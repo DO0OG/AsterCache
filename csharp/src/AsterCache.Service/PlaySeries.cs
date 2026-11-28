@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -52,7 +53,8 @@ internal readonly record struct PlaySeriesWriters(long Game, long? Service, long
 /// 원시 값 두 개의 차이로 초 단위 값을 만듭니다 (표본 루프 스레드 하나에서만 부름).
 /// 게임 프로세스의 읽기 전송 바이트 증가분과 작업 집합은 같은 프로세스 목록에서 구합니다 (앞의 값이 없던 프로세스는 증가분을 셈하지 않음).
 /// 프로세스는 이름으로 묶어 셉니다 (같은 이름의 프로세스가 여럿이어도 합쳐서 가장 많이 쓴 것을 가림). 번호가 다시 쓰여 CPU 시간이 줄어든 항목은 0 으로 둡니다 (shortcut: 번호가 다시 쓰이고 앞의 값보다 크면 그 한 초가 틀림).
-/// 프로세스별 쓰기 (PlaySeriesWriters) 는 번호와 생성 시각이 모두 앞 표본과 같은 프로세스만 셉니다: 이 초에 뜬 프로세스와 번호가 다시 쓰인 프로세스는 증가분을 알 수 없어 셈하지 않고, 누계가 줄었으면 0 입니다.
+/// 프로세스별 쓰기 (PlaySeriesWriters) 는 번호와 생성 시각이 모두 앞 표본과 같은 프로세스만 셉니다: 이 초에 뜬 프로세스와 번호가 다시 쓰인 프로세스는 증가분을 알 수 없어 셈하지 않고, 누계가 줄었으면 0 입니다. 게임 프로세스 번호는 처음 보인 생성 시각과 같을 때만 게임으로 세고 (다른 프로그램이 그 번호를 다시 쓰면 그 밖의 프로세스로 셈), 표본 간격이 MaxWriteIntervalSeconds 를 넘은 초는 쓰기 열 전체를 비웁니다.
+/// shortcut: 게임 프로세스가 죽고 같은 번호로 다시 뜬 게임 프로세스도 그 밖으로 셈 (드묾), 생성 시각을 모르는 채 이미 죽은 번호가 목록에 있던 첫 표본은 가르지 못함.
 internal sealed class PlaySeriesBuilder
 {
     private PlaySeriesRaw? _previous;
@@ -61,6 +63,16 @@ internal sealed class PlaySeriesBuilder
     private readonly Dictionary<string, long> _writeByName = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, long> _growByName = new(StringComparer.OrdinalIgnoreCase);
     private const int SystemProcessId = 4; // Windows 의 `System` 프로세스 번호
+
+    /// 프로세스별 쓰기 열을 적는 표본 간격의 상한 (초). 표본이 이보다 늦으면 그 사이 쓰기 전량이 한 `t_s` 에 실려 그 초의 프레임 끊김과 잘못 이어지므로 6칸을 비웁니다.
+    /// 1.5 초는 1 초 주기에 타이머 오차와 조회 시간을 더한 값을 넉넉히 덮고, 한 초를 건너뛴 표본은 걸러내려고 고른 값이며 실측 근거는 없습니다.
+    public const double MaxWriteIntervalSeconds = 1.5;
+
+    private readonly Func<long> _timestamp;
+    private readonly Dictionary<int, long> _gameCreated = []; // 게임 프로세스 번호가 처음 보였을 때의 생성 시각: 종료된 게임 프로세스의 번호를 다른 프로그램이 다시 쓰면 게임 쓰기로 세지 않으려는 것 (Reset 과 무관하게 유지)
+    private long _previousTimestamp;
+
+    public PlaySeriesBuilder(Func<long>? timestamp = null) => _timestamp = timestamp ?? Stopwatch.GetTimestamp;
 
     /// 앞 값을 버립니다: 값을 읽지 못한 초 (프레임 세션이 닫혔거나 조회 실패) 뒤의 첫 초가 여러 초의 누계 차이를 한 초 값으로 적지 않게 (그 초는 차이 칸이 비고 기준값만 새로 잡힘).
     public void Reset()
@@ -73,6 +85,9 @@ internal sealed class PlaySeriesBuilder
     {
         PlaySeriesRaw? before = _previous;
         _previous = raw;
+        long timestamp = _timestamp();
+        bool timely = Stopwatch.GetElapsedTime(_previousTimestamp, timestamp).TotalSeconds <= MaxWriteIntervalSeconds;
+        _previousTimestamp = timestamp;
         long totalDelta = before is { CpuTotalTicks: { } t0 } && raw.CpuTotalTicks is { } t1 ? t1 - t0 : 0;
         double? system = totalDelta > 0 && before!.CpuIdleTicks is { } i0 && raw.CpuIdleTicks is { } i1 ? Math.Clamp(100.0 * (1.0 - ((double)(i1 - i0) / totalDelta)), 0, 100) : null;
         bool hasProcesses = before is not null && _before.Count > 0 && raw.Processes.Count > 0;
@@ -124,7 +139,7 @@ internal sealed class PlaySeriesBuilder
 
                 if (known && old.CreateTime == p.CreateTime)
                 {
-                    if (gamePids.Contains(p.Pid))
+                    if (gamePids.Contains(p.Pid) && (!_gameCreated.TryGetValue(p.Pid, out long created) || created == p.CreateTime))
                     {
                         writeGame += write;
                     }
@@ -162,6 +177,10 @@ internal sealed class PlaySeriesBuilder
         foreach (ProcessUsage p in raw.Processes)
         {
             _before[p.Pid] = p;
+            if (gamePids.Contains(p.Pid))
+            {
+                _gameCreated.TryAdd(p.Pid, p.CreateTime);
+            }
         }
 
         bool cpuKnown = hasProcesses && totalDelta > 0;
@@ -193,7 +212,7 @@ internal sealed class PlaySeriesBuilder
             hasProcesses ? gameRead : null, hasProcesses ? gameWorkingSet >> 20 : null, load,
             hasProcesses ? otherWorkingSet >> 20 : null, hasProcesses ? grow1?.Name : null, hasProcesses ? grow1?.Value ?? 0 : 0,
             before?.YieldApplied is { } a0 && raw.YieldApplied is { } a1 && a1 >= a0 ? a1 - a0 : null, raw.ServiceReads, Wide(before?.SystemWide, raw.SystemWide),
-            hasProcesses ? new PlaySeriesWriters(writeGame, writeService, writeSystem, writeOthers, writeTopName, writeTopBytes) : null);
+            hasProcesses && timely ? new PlaySeriesWriters(writeGame, writeService, writeSystem, writeOthers, writeTopName, writeTopBytes) : null);
     }
 
     /// 시스템 전체 값의 한 초: 앞 값이 없거나 줄어든 누계는 차이 칸만 비움.

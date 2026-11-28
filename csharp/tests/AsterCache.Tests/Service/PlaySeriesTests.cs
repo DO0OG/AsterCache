@@ -77,17 +77,54 @@ public sealed class PlaySeriesTests
     {
         var builder = new PlaySeriesBuilder();
         _ = builder.Next(Raw(0, 1000, [W(100, "game.exe", 9000), W(200, "AsterCache.Service.exe", 500), W(300, "gone.exe", 100), W(301, "reused.exe", 1_000_000), W(302, "shrunk.exe", 5000)]), [100], [], []);
-        PlaySeriesPoint point = builder.Next(Raw(0, 2000, [W(100, "game.exe", 9100), W(200, "AsterCache.Service.exe", 600), W(301, "other.exe", 700, created: 2), W(302, "shrunk.exe", 10)]), [100], [], []); // 300 은 끝남, 301 은 번호를 다른 프로세스가 씀, 302 는 누계가 줄음
+        PlaySeriesPoint point = builder.Next(Raw(0, 2000, [W(100, "game.exe", 9100), W(200, "AsterCache.Service.exe", 600), W(301, "other.exe", 2_000_000, created: 2), W(302, "shrunk.exe", 10)]), [100], [], []); // 300 은 끝남, 301 은 번호를 다른 프로세스가 씀 (새 누계가 앞 값보다 큼), 302 는 누계가 줄음
 
         Assert.Equal(new PlaySeriesWriters(100, 100, null, 0, null, 0), point.Writers); // System 항목이 없으면 그 값만 null, 그 밖은 0 (이름 없음)
         string line = PlaySeriesFormat.Line(3, default, point);
         Assert.Equal(("100", "100", string.Empty, string.Empty, string.Empty, "0"), (Cell(line, "proc_write_game_bytes"), Cell(line, "proc_write_service_bytes"), Cell(line, "proc_write_system_bytes"), Cell(line, "proc_write_other_top_name"), Cell(line, "proc_write_other_top_bytes"), Cell(line, "proc_write_other_bytes")));
+
+        PlaySeriesPoint third = builder.Next(Raw(0, 2500, [W(100, "game.exe", 9100), W(200, "AsterCache.Service.exe", 600), W(301, "other.exe", 2_000_500, created: 2), W(302, "shrunk.exe", 10)]), [100], [], []);
+        Assert.Equal(new PlaySeriesWriters(0, 0, null, 500, "other.exe", 500), third.Writers); // 번호를 다시 쓴 프로세스도 다음 표본부터는 셈 (그 밖의 프로세스로)
 
         PlaySeriesPoint none = builder.Next(Raw(0, 3000, []), [100], [], []); // 프로세스 목록을 못 읽은 초
         Assert.Null(none.Writers);
         string empty = PlaySeriesFormat.Line(4, default, none);
         Assert.Equal(PlaySeriesFormat.Header.Split(',').Length, empty.Split(',').Length);
         Assert.Equal(string.Empty, Cell(empty, "proc_write_game_bytes"));
+    }
+
+    [Fact]
+    public void ADeadGameProcessNumberReusedByAnotherProgramIsNotCountedAsGameWritesEvenAfterTheFirstSample()
+    {
+        var builder = new PlaySeriesBuilder();
+        _ = builder.Next(Raw(0, 1000, [W(100, "game.exe", 100, created: 1)]), [100], [], []);
+        Assert.Equal(new PlaySeriesWriters(50, null, null, 0, null, 0), builder.Next(Raw(0, 2000, [W(100, "game.exe", 150, created: 1)]), [100], [], []).Writers);
+
+        // 게임 프로세스가 끝나고 다른 프로그램이 같은 번호를 씀 (게임 번호 목록에는 그대로 남아 있음): 첫 표본은 앞 값이 다른 프로세스라 셈하지 않음
+        Assert.Equal(new PlaySeriesWriters(0, null, null, 0, null, 0), builder.Next(Raw(0, 3000, [W(100, "browser.exe", 5000, created: 9)]), [100], [], []).Writers);
+        // 다음 표본부터는 앞 값과 생성 시각이 같지만, 처음 보인 게임의 생성 시각과 달라 게임이 아니라 그 밖의 프로세스
+        Assert.Equal(new PlaySeriesWriters(0, null, null, 400, "browser.exe", 400), builder.Next(Raw(0, 4000, [W(100, "browser.exe", 5400, created: 9)]), [100], [], []).Writers);
+    }
+
+    [Fact]
+    public void ASampleLaterThanTheLimitLeavesTheSixWriterCellsEmptyAndTheNextOnTimeSampleCountsAgain()
+    {
+        long now = 0;
+        var builder = new PlaySeriesBuilder(() => now);
+        long second = Stopwatch.Frequency;
+        List<ProcessUsage> Procs(long write) => [W(100, "game.exe", write), W(300, "obs.exe", 2 * write)];
+
+        _ = builder.Next(Raw(0, 1000, Procs(0)), [100], [], []);
+        now += second; // 제때 (1 초)
+        Assert.Equal(new PlaySeriesWriters(10, null, null, 20, "obs.exe", 20), builder.Next(Raw(0, 2000, Procs(10)), [100], [], []).Writers);
+        now += 3 * second; // 3 초 늦은 표본: 그 사이 쓰기 전량이 한 초에 실리므로 비움
+        PlaySeriesPoint late = builder.Next(Raw(0, 3000, Procs(1010)), [100], [], []);
+        Assert.Null(late.Writers);
+        Assert.Equal(("obs.exe", 2000L), (late.WriteName, late.WriteBytes)); // 기존 열은 그대로
+        string line = PlaySeriesFormat.Line(5, default, late);
+        Assert.All(new[] { "proc_write_game_bytes", "proc_write_service_bytes", "proc_write_system_bytes", "proc_write_other_top_name", "proc_write_other_top_bytes", "proc_write_other_bytes" }, c => Assert.Equal(string.Empty, Cell(line, c)));
+        now += second + second / 2; // 딱 한계 (1.5 초) 는 셈
+        Assert.Equal(new PlaySeriesWriters(5, null, null, 10, "obs.exe", 10), builder.Next(Raw(0, 4000, Procs(1015)), [100], [], []).Writers);
     }
 
     [Fact]

@@ -41,6 +41,7 @@ public sealed class LiveSession : IDisposable
     private int _stopRequested;
     private int _disposeRequested;
     private int _sessionDisposed;
+    private DateTimeOffset? _stoppedAtUtc; // ETW 세션을 멈춘 시각: 초별 쓰기 집계의 관찰 끝 (그 뒤 처리 스레드가 끝나기까지는 관찰이 아님)
     private int _pumpWaitTimedOut; // Stop 이 처리 스레드를 limit 만큼 기다리고도 못 끝냈음: Dispose 가 같은 시간을 또 기다리지 않고 바로 지연 해제로 넘김
 
     private LiveSession(TraceEventSession session, KernelCollector collector, Task pump, Timer? flusher, ILog? log)
@@ -177,7 +178,7 @@ public sealed class LiveSession : IDisposable
         try
         {
             List<TraceRecord> records = FinishAfterPump(_pump, PumpWaitLimit, _collector.Finish, _log);
-            IoRequests = _collector.FinishIoRequests(DateTimeOffset.UtcNow, EventsLost);
+            IoRequests = _collector.FinishIoRequests(DateTimeOffset.UtcNow, EventsLost, _stoppedAtUtc);
             return records;
         }
         catch (TraceIncompleteException)
@@ -193,7 +194,11 @@ public sealed class LiveSession : IDisposable
         {
             _flusher?.Dispose();
             return _session.EventsLost;
-        }, () => _session.Stop()) is { } eventsLost)
+        }, () =>
+        {
+            _session.Stop();
+            _stoppedAtUtc = DateTimeOffset.UtcNow;
+        }) is { } eventsLost)
         {
             EventsLost = eventsLost;
         }

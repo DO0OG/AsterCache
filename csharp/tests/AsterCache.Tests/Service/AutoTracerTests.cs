@@ -759,6 +759,51 @@ public sealed class AutoTracerTests : IDisposable
         Assert.Empty(RunWithDiskIoSeries(playSeries: false));
     }
 
+    // 정책으로 멈춰 보류한 기록의 저장: 멈춘 뒤 (게임이 끝나기 전에) 바뀐 설정을 afterPause 로 넣고, 게임 종료 또는 서비스 종료로 저장 경로를 탐
+    private string[] RunHeldWithDiskIoSeries(Func<GameSettings, GameSettings> afterPause, bool shutdownWhileRunning)
+    {
+        _rig.Settings = _rig.Settings with { Auto = _rig.Settings.Auto with { IoSummaryEnabled = true } };
+        string dir = Path.Combine(_rig.Dir, "play_series");
+        _rig.World.SeriesDirectory = dir;
+        var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0 };
+        _trace.IoRequests = IoRequests() with { DiskIo = new DiskIoSeriesSnapshot(_rig.World.Now, true, false, 0, [new DiskIoSecond(0, 1, 2, 3, 4, 5, "x.exe", 4, 1, 1000, 1000, 0, 0, 0, 0)]) };
+        tracer.Start(_game);
+        _rig.World.Running = true;
+        GameSettings paused = _game with { Paused = true };
+        _rig.Settings = _rig.Settings with { Games = [paused] };
+        tracer.Step(); // 정책으로 멈춤: 기록을 보류하고 게임이 끝난 뒤 저장
+        _rig.Settings = _rig.Settings with { Games = [afterPause(paused)] };
+        if (shutdownWhileRunning)
+        {
+            tracer.Shutdown();
+        }
+        else
+        {
+            EndAfterExitGrace(tracer);
+        }
+
+        return Directory.Exists(dir) ? Directory.GetFiles(dir) : [];
+    }
+
+    [Fact]
+    public void AHeldTraceSavesTheDiskWriteSeriesAfterTheGameEnds()
+    {
+        Assert.Single(RunHeldWithDiskIoSeries(g => g, shutdownWhileRunning: false));
+    }
+
+    [Fact]
+    public void AHeldTraceDiscardsTheDiskWriteSeriesWhenTheLatestAntiCheatForbidsTracing()
+    {
+        Assert.Empty(RunHeldWithDiskIoSeries(g => g with { AntiCheat = "eac" }, shutdownWhileRunning: false));
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("disk write series discarded (anti-cheat: eac)", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ServiceShutdownWhileTheGameRunsDoesNotWriteANewDiskWriteSeries()
+    {
+        Assert.Empty(RunHeldWithDiskIoSeries(g => g, shutdownWhileRunning: true));
+    }
+
     [Fact]
     public void IoSummaryDoesNotAttachToARawTraceChangedDuringTheSession()
     {

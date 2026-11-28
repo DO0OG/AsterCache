@@ -120,7 +120,8 @@ internal sealed class KernelCollector
     }
 
     /// 처리 스레드가 끝난 뒤에 부릅니다: 요청 표와 총계를 내줍니다 (파일·블록으로의 변환은 IoBlockMapper 가 따로).
-    public IoRequestSnapshot? FinishIoRequests(DateTimeOffset endedAtUtc, long eventsLost)
+    /// observedUntilUtc: 세션을 멈춘 시각 (초별 쓰기 집계의 관찰 끝, 없으면 endedAtUtc). 멈춘 뒤 처리 스레드가 끝나기까지의 시간은 관찰한 구간이 아님.
+    public IoRequestSnapshot? FinishIoRequests(DateTimeOffset endedAtUtc, long eventsLost, DateTimeOffset? observedUntilUtc = null)
     {
         if (_ioSummary is null)
         {
@@ -134,7 +135,7 @@ internal sealed class KernelCollector
             return _ioSummary.Snapshot(endedAtUtc, _rawWindows, eventsLost, RawTraceZeroUs) with
             {
                 TargetStartsUs = [.. _targetStartsUs],
-                DiskIo = _diskIo?.Snapshot(endedAtUtc, eventsLost),
+                DiskIo = _diskIo?.Snapshot(observedUntilUtc ?? endedAtUtc, eventsLost),
             };
         }
     }
@@ -281,7 +282,7 @@ internal sealed class KernelCollector
                 _sawTarget = true;
             }
 
-            _diskIo?.StartProcess(pid, image); // 쓰기 주체의 이름 표 (PID 재사용은 새 시작이 앞 항목을 바꿈)
+            _diskIo?.StartProcess(pid, image, alreadyRunning ? long.MinValue : SessionTimeUs(time)); // 쓰기 주체의 이름 표 (PID 재사용은 새 시작이 앞 항목을 바꿈)
 
             _active = _tree.ActiveCount;
             if (!_rawFrozen)

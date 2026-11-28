@@ -21,15 +21,15 @@ public sealed class PlayDiskIoFileTests : IDisposable
         new(t, 1, 2, 3, 4, 5, top, top is null ? 0 : 4, 2, 3000, 2500, 1, 700, 700, 1);
 
     [Fact]
-    public void ARowHasTheSeventeenColumnsEmptyMeansNoEventsAndTheNameIsMadeSafe()
+    public void ARowHasTheEighteenColumnsEmptyMeansNoEventsAndTheNameIsMadeSafe()
     {
-        string[] lines = PlayDiskIoFile.Format(new DiskIoSeriesSnapshot(Origin, true, false, 0, [Row(0, "a,\"b.exe"), new DiskIoSecond(1, 0, 0, 0, 0, 0, null, 0, 0, 0, 0, 0, 0, 0, 0)])).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        string[] lines = PlayDiskIoFile.Format(new DiskIoSeriesSnapshot(Origin, true, false, 0, [Row(0, "a,\"b.exe"), new DiskIoSecond(1, 0, 0, 0, 0, 0, null, 0, 0, 0, 0, 0, 0, 0, 0, 400)])).Split('\n', StringSplitOptions.RemoveEmptyEntries);
 
         Assert.Equal(PlayDiskIoFile.Header, lines[0]);
-        Assert.All(lines, l => Assert.Equal(17, l.Split(',').Length));
+        Assert.All(lines, l => Assert.Equal(18, l.Split(',').Length));
         long ms = Origin.ToUnixTimeMilliseconds();
-        Assert.Equal($"0,{ms},ok,1,2,3,4,5,a__b.exe,4,2,1.50,2.50,1,0.70,0.70,1", lines[1]);
-        Assert.Equal($"1,{ms + 1000},ok,0,0,0,0,0,,,0,,,0,,,0", lines[2]);
+        Assert.Equal($"0,{ms},ok,1000,1,2,3,4,5,a__b.exe,4,2,1.50,2.50,1,0.70,0.70,1", lines[1]);
+        Assert.Equal($"1,{ms + 1000},ok,400,0,0,0,0,0,,,0,,,0,,,0", lines[2]);
     }
 
     [Fact]
@@ -41,10 +41,24 @@ public sealed class PlayDiskIoFileTests : IDisposable
         string[] unmapped = PlayDiskIoFile.Format(new DiskIoSeriesSnapshot(Origin, false, false, 0, [])).Split('\n', StringSplitOptions.RemoveEmptyEntries);
         Assert.Equal(2, unmapped.Length);
         Assert.StartsWith("0," + Origin.ToUnixTimeMilliseconds() + ",no_disk,,", unmapped[1]);
-        Assert.Equal(17, unmapped[1].Split(',').Length);
+        Assert.Equal(18, unmapped[1].Split(',').Length);
 
         string[] capped = PlayDiskIoFile.Format(new DiskIoSeriesSnapshot(Origin, true, true, 0, [Row(0), Row(1)])).Split('\n', StringSplitOptions.RemoveEmptyEntries);
         Assert.StartsWith($"2,{Origin.ToUnixTimeMilliseconds() + 2000},cap,,", capped[^1]);
+    }
+
+    [Fact]
+    public void AFailedReplacementLeavesNoTempFileAndKeepsTheOlderFiles()
+    {
+        Directory.CreateDirectory(_dir);
+        var startedAt = new DateTimeOffset(2026, 2, 1, 0, 0, 0, TimeSpan.Zero);
+        File.WriteAllText(Path.Combine(_dir, "foo_20250101-000001.diskio.csv"), "old");
+        Directory.CreateDirectory(Path.Combine(_dir, PlayDiskIoFile.FileName("foo", startedAt))); // 같은 이름이 폴더라 교체가 실패함
+
+        Assert.ThrowsAny<Exception>(() => PlayDiskIoFile.Save(_dir, "foo", startedAt, new DiskIoSeriesSnapshot(Origin, true, false, 0, [Row(0)]), new ListLog()));
+
+        Assert.Empty(Directory.EnumerateFiles(_dir, "*.tmp"));
+        Assert.True(File.Exists(Path.Combine(_dir, "foo_20250101-000001.diskio.csv")));
     }
 
     [Fact]

@@ -401,9 +401,20 @@ public sealed class KernelCollectorTests
 
         Assert.Equal(1, Assert.Single(requests.Requests).Count); // 쓰기는 읽기 요청 표에 들어가지 않음
         DiskIoSeriesSnapshot series = Assert.IsType<DiskIoSeriesSnapshot>(requests.DiskIo);
-        Assert.Equal([0L, 1, 2, 3], series.Rows.Select(r => r.T));
+        Assert.Equal([0L, 1, 2], series.Rows.Select(r => r.T)); // 3 초에 멈췄으므로 길이 0 인 3 초는 행이 없음
         Assert.Equal(("other.exe", 8192L, 1L), (series.Rows[0].OtherTopName, series.Rows[0].OtherWriteBytes, series.Rows[0].WriteCount));
         Assert.Equal((4096L, 100L, 1L), (series.Rows[1].GameWriteBytes, series.Rows[1].UnknownWriteBytes, series.Rows[1].GameReadCount));
+    }
+
+    [Fact]
+    public void TheDiskSeriesStopsAtTheSessionStopTimeNotAtTheTimeTheProcessingEnded()
+    {
+        KernelCollector c = WithSummary(out _, new HashSet<uint> { 3 });
+        c.AddDiskWrite(3, 10, 4096, 1.0, T0.AddSeconds(0.5));
+
+        IoRequestSnapshot requests = Assert.IsType<IoRequestSnapshot>(c.FinishIoRequests(new DateTimeOffset(T0.AddSeconds(10)), 0, new DateTimeOffset(T0.AddSeconds(2.5))));
+
+        Assert.Equal([1000L, 1000, 500], Assert.IsType<DiskIoSeriesSnapshot>(requests.DiskIo).Rows.Select(r => r.ObservedMs));
     }
 
     [Fact]

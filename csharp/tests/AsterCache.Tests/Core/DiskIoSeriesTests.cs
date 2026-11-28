@@ -135,6 +135,62 @@ public sealed class DiskIoSeriesTests
     }
 
     [Fact]
+    public void PidFourIsSystemEvenWithoutAStartEventAndAnImageNamedSystemOnAnotherPidIsOther()
+    {
+        var s = new DiskIoSeries(Origin, new HashSet<uint> { GameDisk }, ServicePid, pid => pid == GamePid);
+        s.StartProcess(99, "System"); // 이름만 System 인 다른 PID
+        s.AddWrite(3, 4, 100, 1000, Us(0.1)); // 시작 이벤트를 못 본 PID 4
+        s.AddWrite(3, 99, 7, 1000, Us(0.2));
+
+        DiskIoSecond row = End(s, 1).Rows[0];
+
+        Assert.Equal((100L, 7L, 0L), (row.SystemWriteBytes, row.OtherWriteBytes, row.UnknownWriteBytes));
+    }
+
+    [Fact]
+    public void ACompletionOfARequestIssuedBeforeThePidWasReusedIsUnknown()
+    {
+        DiskIoSeries s = Series();
+        s.StartProcess(88, "new.exe", Us(5)); // PID 재사용: 5 초에 시작
+        s.AddWrite(3, 88, 100, 2_000_000, Us(6)); // 요청은 4 초에 나감 (앞 주인)
+        s.AddWrite(3, 88, 10, 500_000, Us(6.5)); // 요청 6 초
+
+        DiskIoSeriesSnapshot snapshot = End(s, 7);
+
+        Assert.Equal((100L, 10L), (snapshot.Rows[6].UnknownWriteBytes, snapshot.Rows[6].OtherWriteBytes));
+    }
+
+    [Fact]
+    public void ObservationEndsAtTheStopTimeAndTheLastSecondIsMarkedPartial()
+    {
+        DiskIoSeries s = Series();
+        s.AddWrite(3, GamePid, 1, 1000, Us(0.5));
+        s.AddWrite(3, GamePid, 2, 1000, Us(2.25));
+
+        DiskIoSeriesSnapshot snapshot = End(s, 2.3); // 멈춘 뒤 처리 스레드가 끝난 시각은 넘기지 않음
+
+        Assert.Equal([0L, 1, 2], snapshot.Rows.Select(r => r.T));
+        Assert.Equal([1000L, 1000, 300], snapshot.Rows.Select(r => r.ObservedMs));
+        Assert.Equal(2, End(Series(), 2.0).Rows.Count); // 초 경계에서 멈추면 길이 0 인 초는 행이 없음
+    }
+
+    [Fact]
+    public void TheTopOtherProcessNeedsNoPerSecondListEvenWhenManyProcessesComeAndGo()
+    {
+        DiskIoSeries s = Series();
+        for (int pid = 2000; pid < 2500; pid++)
+        {
+            s.StartProcess(pid, $"p{pid}.exe");
+            s.AddWrite(3, pid, pid - 1999, 1000, Us(0.1));
+            s.StopProcess(pid);
+        }
+
+        DiskIoSecond row = End(s, 1).Rows[0];
+
+        Assert.Equal(("p2499.exe", 500L), (row.OtherTopName, row.OtherTopBytes));
+    }
+
+    [Fact]
     public void TheProcessTableIsBounded()
     {
         DiskIoSeries s = Series();

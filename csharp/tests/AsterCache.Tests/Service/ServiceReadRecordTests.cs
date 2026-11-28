@@ -23,14 +23,14 @@ public sealed class ServiceReadRecordTests
     public void TheNewColumnsAreAppendedAtTheEndAndTheOldColumnsKeepTheirPlace()
     {
         string[] names = PlaySeriesFormat.Header.Split(',');
-        Assert.Equal(["yield_applied_n", "service_read_bytes", "service_stream_requested_bytes", "service_stream_accepted_bytes"], names[^14..^10]); // 그 뒤에 시스템 전체 열 열 개가 더해짐
+        Assert.Equal(["yield_applied_n", "service_read_bytes", "service_stream_requested_bytes", "service_stream_accepted_bytes"], names[^20..^16]); // 그 뒤에 시스템 전체 열 열 개와 프로세스별 쓰기 열 여섯 개가 더해짐
 
         string line = PlaySeriesFormat.Line(7, default, Point() with { Load = LoadState.Loading, ServiceReads = new ServiceReadSecond(48 * Mib, 64 * Mib, 60 * Mib) });
         Assert.Equal(names.Length, line.Split(',').Length);
         Assert.Equal(((48 * Mib).ToString(), (64 * Mib).ToString(), (60 * Mib).ToString()), (Cell(line, "service_read_bytes"), Cell(line, "service_stream_requested_bytes"), Cell(line, "service_stream_accepted_bytes")));
         Assert.Equal("loading", Cell(line, "load_phase")); // 앞 열은 그대로
 
-        string old = string.Join(',', line.Split(',')[..^13]); // 이 열을 모르던 예전 파일의 줄: 앞 열은 같은 이름으로 읽힘
+        string old = string.Join(',', line.Split(',')[..^19]); // 이 열을 모르던 예전 파일의 줄: 앞 열은 같은 이름으로 읽힘
         Assert.Equal("loading", Cell(old, "load_phase"));
     }
 

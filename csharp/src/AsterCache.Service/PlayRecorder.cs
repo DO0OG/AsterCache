@@ -411,6 +411,26 @@ public sealed class PlayRecorder : IDisposable
         }
     }
 
+    /// 다음 표본까지 기다릴 틱: 표본 처리 시간이 주기에 더해져 시각이 밀리지 않게 절대 시각 (due) 기준으로 셈. 정시를 한 주기 이상 놓쳤으면 (경계 포함) 놓친 정시는 건너뛰고 지금부터 한 주기 뒤로 다시 잡음:
+    /// 몰아서 읽지 않고, 늦은 직후에도 두 표본 사이가 한 주기보다 짧아지지 않음.
+    internal static long NextWaitTicks(ref long due, long now, long interval)
+    {
+        due += interval;
+        if (now - due >= interval)
+        {
+            due = now + interval;
+        }
+
+        return Math.Max(0, due - now);
+    }
+
+    /// 같은 초 행에 표본 구간이 둘 들어갈 때 (정시를 한 주기 미만 놓친 뒤 다음 표본이 바로 오는 경우) 디스크 값을 합침: 읽기 수는 더하고 평균 시간은 읽기 수로 가중하며 느린 표시는 하나라도 있으면 남김.
+    internal static (ulong Reads, double MeanReadMs, bool Slow) MergeDiskSecond(ulong readsA, double meanA, bool slowA, ulong readsB, double meanB, bool slowB)
+    {
+        ulong reads = readsA + readsB;
+        return (reads, reads == 0 ? 0 : (meanA * readsA + meanB * readsB) / reads, slowA || slowB);
+    }
+
     private async Task SampleSessionAsync(Session session)
     {
         IPlayDiskCounter? counter = null;
@@ -438,9 +458,11 @@ public sealed class PlayRecorder : IDisposable
             OpenFrames(session);
             system = session.HasFrames ? OpenSystem() : null;
 
+            long due = previousTick;
+            long intervalTicks = Math.Max(1, (long)(_sampleInterval.TotalSeconds * Stopwatch.Frequency));
             while (true)
             {
-                await Task.Delay(_sampleInterval, session.Stop.Token).ConfigureAwait(false);
+                await Task.Delay(Stopwatch.GetElapsedTime(0, NextWaitTicks(ref due, _timestamp(), intervalTicks)), session.Stop.Token).ConfigureAwait(false);
                 long tick = _timestamp();
                 IReadOnlyList<PlayDiskCounters>? current = counter.Read();
                 if (current is null)
@@ -1278,7 +1300,13 @@ public sealed class PlayRecorder : IDisposable
                         StopSeries(e);
                     }
 
-                    _pending[(long)Math.Floor((previousElapsed + elapsed) / 2)] = new PendingSecond(reads, meanReadMs, slow, system, point);
+                    long row = (long)Math.Floor((previousElapsed + elapsed) / 2);
+                    if (_pending.TryGetValue(row, out PendingSecond earlier))
+                    {
+                        (reads, meanReadMs, slow) = MergeDiskSecond(earlier.Reads, earlier.MeanReadMs, earlier.Slow, reads, meanReadMs, slow); // shortcut: 시스템 값·초 단위 기록은 뒤 구간의 것만 남김, 같은 초에 두 구간이 드문 경우라 합산하지 않음
+                    }
+
+                    _pending[row] = new PendingSecond(reads, meanReadMs, slow, system, point);
                     ApplyFrameSeconds(frames, through);
                 }
                 else

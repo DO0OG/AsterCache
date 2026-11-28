@@ -1858,6 +1858,32 @@ public sealed class KeepHoldTests
     }
 
     [Fact]
+    public void TheHoldAgainShrinksItsBatchesToTheRestOfThePlayBudgetSoTheRequestsStayWithinIt()
+    {
+        Prewarmer p = Make(Reads);
+        bool armed = false;
+        int before = -1;
+        RunFor(130, e =>
+        {
+            _avail = e == 1 ? 100 : 20000;
+            if (e > 1 && !armed)
+            {
+                armed = true;
+                before = _hold.Batches.Count;
+                _hold.Missing.Add(F(3)); // 첫 붙들기가 끝난 뒤: 파일 3 이 메모리에서 밀려남 (디스크 읽기 3 MiB)
+                _hold.DiskPerMiss = 3 * Mib;
+                SpendHoldAgainDisk(p, Prewarmer.HoldAgainDiskCapBytes - (4 * Mib)); // 플레이 합계 상한까지 4 MiB 남음
+            }
+        });
+
+        p.TouchAtGameStart(Game("a"), "a.exe");
+
+        Assert.All(_hold.Batches.Skip(before), b => Assert.True(b.Sum(o => o.Length) <= 4 * Mib)); // 묶음 (16 MiB) 이 남은 4 MiB 에 맞춰 줄어듦
+        string again = Assert.Single(_log.Lines, l => l.Contains("held again after the memory floor released everything"));
+        Assert.Contains("disk reads of the play 1023 MiB of 1024 MiB", again); // 합계를 넘지 않음
+    }
+
+    [Fact]
     public void WithThePlayBudgetUsedUpTheHoldAgainIssuesNoRequestThatCouldReadTheDiskAndSaysWhyOnce()
     {
         Prewarmer p = Make(Reads);

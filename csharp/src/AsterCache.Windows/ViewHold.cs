@@ -922,13 +922,14 @@ public sealed unsafe class ViewHold : IKeepHold
             if (!ok)
             {
                 tally.Errors++;
+                // 실패한 요청은 복사량 (got) 이 0 이어도 디스크를 읽으려 했을 수 있으므로 요청 크기 (n) 를 다음 조회·예산에 반영함 (복사량만 더하면 연달아 실패해도 잔여량이 줄지 않고 조회도 일어나지 않음)
                 if (measured)
                 {
-                    tally.SinceCheck += (long)got; // 일부만 읽고 실패한 요청도 다음 조회·예산에 반영
+                    tally.SinceCheck += n;
                 }
                 else
                 {
-                    tally.Assumed += (long)got;
+                    tally.Assumed += n;
                 }
 
                 failed = true; // 읽을 수 없는 구간 (파일이 줄었거나 디스크 오류)

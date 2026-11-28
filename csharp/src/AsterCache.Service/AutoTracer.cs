@@ -1440,6 +1440,7 @@ public sealed class AutoTracer
                 return false;
             }
 
+            SaveDiskIoSeries(run); // 파일 배치 변환보다 앞에서, 그 성패와 무관하게 한 번
             ResolveIoSummary(run);
             (List<TraceEvent> events, _) = TraceBuilder.Build(records, g.ExeNames, g.OriginRoot);
             List<TraceEvent> canonical = _env.Canonicalize(events);
@@ -2156,6 +2157,25 @@ public sealed class AutoTracer
         }
     }
 
+    // 게임 디스크의 초별 쓰기 요약을 플레이 기록 폴더에 남깁니다: 게임이 끝난 뒤 (보류한 기록의 저장 때도) 한 번만, 플레이 기록 설정이 꺼졌으면 남기지 않고, 쓰지 못해도 저장을 막지 않음.
+    private void SaveDiskIoSeries(Run run)
+    {
+        if (run.DiskIoSaved || run.IoRequests?.DiskIo is not { } series || _env.SeriesDirectory is not { } directory || !_settings().Play.Series)
+        {
+            return;
+        }
+
+        run.DiskIoSaved = true;
+        try
+        {
+            PlayDiskIoFile.Save(directory, run.Game.Name, run.StartedAt, series, _log);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            _log.Warn($"{run.Game.Name}: disk write series not written ({e.GetType().Name})");
+        }
+    }
+
     private void LogIoSummary(Run run)
     {
         if (run.IoSummary is not { } summary || run.IoSummaryLogged)
@@ -2695,6 +2715,9 @@ public sealed class AutoTracer
         public IoSummary? IoSummary { get; set; }
 
         public bool IoSummaryResolved { get; set; }
+
+        /// 디스크 쓰기 초별 요약을 이미 저장했는지.
+        public bool DiskIoSaved { get; set; }
 
         /// Finish 가 세션을 멈추기 시작했음 (_lock 으로 보호).
         public bool Finishing { get; set; }

@@ -729,6 +729,36 @@ public sealed class AutoTracerTests : IDisposable
         Assert.Contains(_rig.Log.Lines, line => line.Contains("too small", StringComparison.Ordinal));
     }
 
+    private string[] RunWithDiskIoSeries(bool playSeries)
+    {
+        _rig.Settings = _rig.Settings with { Auto = _rig.Settings.Auto with { IoSummaryEnabled = true }, Play = new PlaySettings(Series: playSeries) };
+        string dir = Path.Combine(_rig.Dir, "play_series");
+        _rig.World.SeriesDirectory = dir;
+        var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0 };
+        _trace.IoRequests = IoRequests() with { DiskIo = new DiskIoSeriesSnapshot(_rig.World.Now, true, false, 0, [new DiskIoSecond(0, 1, 2, 3, 4, 5, "x.exe", 4, 1, 1000, 1000, 0, 0, 0, 0)]) };
+
+        tracer.Start(_game); // 읽기가 없어 파일 배치 변환·원시 기록은 남지 않는 플레이
+        EndAfterExitGrace(tracer);
+
+        return Directory.Exists(dir) ? Directory.GetFiles(dir) : [];
+    }
+
+    [Fact]
+    public void TheDiskWriteSeriesIsSavedOnceAfterTheGameEndsEvenWhenTheTraceKeepsNothing()
+    {
+        string file = Assert.Single(RunWithDiskIoSeries(playSeries: true));
+
+        Assert.EndsWith(".diskio.csv", file, StringComparison.Ordinal);
+        Assert.Equal(2, File.ReadAllLines(file).Length);
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("no reads captured", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void TheDiskWriteSeriesIsNotSavedWhenThePlaySeriesSettingIsOff()
+    {
+        Assert.Empty(RunWithDiskIoSeries(playSeries: false));
+    }
+
     [Fact]
     public void IoSummaryDoesNotAttachToARawTraceChangedDuringTheSession()
     {

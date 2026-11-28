@@ -238,6 +238,9 @@ internal sealed class FakeWorld
 
     public List<IReadOnlyCollection<string>?> IoSummaryRoots { get; } = [];
 
+    /// 디스크 쓰기 요약을 남길 폴더 (없으면 남기지 않음).
+    public string? SeriesDirectory { get; set; }
+
     public Exception? StartTraceThrows { get; set; }
 
     public int TraceStarts { get; private set; }
@@ -400,6 +403,7 @@ internal sealed class FakeWorld
 
     public AutoEnv Env() => new()
     {
+        SeriesDirectory = SeriesDirectory,
         Now = () => Now,
         Ticks = Ticks ?? FakeClock.Ticks(() => Now),
         Wait = Wait,

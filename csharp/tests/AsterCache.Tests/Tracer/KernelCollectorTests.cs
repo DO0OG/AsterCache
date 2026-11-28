@@ -384,4 +384,34 @@ public sealed class KernelCollectorTests
         Assert.Equal([new IoWriteRange(0, 12288)], file.Ranges); // 이어 붙는 쓰기는 한 구간
         Assert.Single(c.Finish(), r => r.Kind == RecordKind.Write); // 원시 기록은 파일마다 첫 쓰기 하나뿐
     }
+
+    [Fact]
+    public void DiskWritesAndGameReadsFeedTheSecondBySecondSeriesWithoutChangingTheReadRequests()
+    {
+        KernelCollector c = WithSummary(out _, new HashSet<uint> { 3 });
+        c.StartProcess(T0, 20, 1, "other.exe", alreadyRunning: true);
+        c.AddDiskWrite(3, 20, 8192, 2.0, T0.AddSeconds(0.5));
+        c.AddDiskWrite(7, 20, 4096, 2.0, T0.AddSeconds(0.5)); // 게임 디스크가 아님
+        c.AddDiskWrite(3, 10, 4096, 1.0, T0.AddSeconds(1.5));
+        c.AddDiskRead(3, 0, 4096, 1.5, T0.AddSeconds(1.6), paging: false, pid: 10);
+        c.StopProcess(T0.AddSeconds(1.7), 20);
+        c.AddDiskWrite(3, 20, 100, 1.0, T0.AddSeconds(1.8)); // 종료한 PID
+
+        IoRequestSnapshot requests = Assert.IsType<IoRequestSnapshot>(c.FinishIoRequests(new DateTimeOffset(T0.AddSeconds(3)), eventsLost: 0));
+
+        Assert.Equal(1, Assert.Single(requests.Requests).Count); // 쓰기는 읽기 요청 표에 들어가지 않음
+        DiskIoSeriesSnapshot series = Assert.IsType<DiskIoSeriesSnapshot>(requests.DiskIo);
+        Assert.Equal([0L, 1, 2, 3], series.Rows.Select(r => r.T));
+        Assert.Equal(("other.exe", 8192L, 1L), (series.Rows[0].OtherTopName, series.Rows[0].OtherWriteBytes, series.Rows[0].WriteCount));
+        Assert.Equal((4096L, 100L, 1L), (series.Rows[1].GameWriteBytes, series.Rows[1].UnknownWriteBytes, series.Rows[1].GameReadCount));
+    }
+
+    [Fact]
+    public void WithoutAnIoSummaryThereIsNoDiskSeries()
+    {
+        var c = new KernelCollector(["game.exe"], new DevicePaths([]));
+        c.AddDiskWrite(3, 10, 4096, 1.0, T0);
+
+        Assert.Null(c.FinishIoRequests(new DateTimeOffset(T0.AddSeconds(1)), 0));
+    }
 }

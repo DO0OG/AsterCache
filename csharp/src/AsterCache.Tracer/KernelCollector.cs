@@ -34,6 +34,7 @@ internal sealed class KernelCollector
     private volatile int _active;
     private volatile bool _sawTarget;
     private readonly IoSummaryCollector? _ioSummary;
+    private readonly DiskIoSeries? _diskIo; // 게임 디스크의 쓰기·읽기·플러시 완료 초별 집계 (입출력 요약을 켠 세션에서만, 이벤트는 처리 스레드 하나에서만 옴)
     private readonly DateTimeOffset _originUtc;
     private readonly List<IoSummaryWindow> _rawWindows = [];
     private readonly List<long> _targetStartsUs = [];
@@ -55,7 +56,9 @@ internal sealed class KernelCollector
         kernel.FileIOWrite += d => AddWrite(d.TimeStamp, d.ProcessID, d.FileKey, d.FileObject, d.Offset, d.IoSize, unchecked((uint)d.IoFlags));
         if (_ioSummary is not null)
         {
-            kernel.DiskIORead += d => AddDiskRead(d.DiskNumber, d.ByteOffset, d.TransferSize, d.ElapsedTimeMSec, d.TimeStamp, ((int)d.IrpFlags & IrpPagingIo) != 0);
+            kernel.DiskIORead += d => AddDiskRead(d.DiskNumber, d.ByteOffset, d.TransferSize, d.ElapsedTimeMSec, d.TimeStamp, ((int)d.IrpFlags & IrpPagingIo) != 0, d.ProcessID);
+            kernel.DiskIOWrite += d => AddDiskWrite(d.DiskNumber, d.ProcessID, d.TransferSize, d.ElapsedTimeMSec, d.TimeStamp);
+            kernel.DiskIOFlushBuffers += d => _diskIo?.AddFlush(d.DiskNumber, SessionTimeUs(d.TimeStamp));
         }
     }
 
@@ -67,6 +70,7 @@ internal sealed class KernelCollector
         _listener = listener;
         _ioSummary = ioSummary;
         _originUtc = ioSummary?.ObservedAtUtc ?? DateTimeOffset.UtcNow;
+        _diskIo = ioSummary is null ? null : new DiskIoSeries(_originUtc, ioSummary.GameDiskNumbers, Environment.ProcessId, _tree.IsTarget);
         _rawWindowStartedUs = _ioSummary is null ? null : 0;
         _names = new FileNames((name, offset, size) => _listener?.OnLateRead?.Invoke(_devices.ToDosPath(name), offset, size));
     }
@@ -127,7 +131,11 @@ internal sealed class KernelCollector
         {
             CloseRawWindow(endedAtUtc);
             FlushPendingReadModes();
-            return _ioSummary.Snapshot(endedAtUtc, _rawWindows, eventsLost, RawTraceZeroUs) with { TargetStartsUs = [.. _targetStartsUs] };
+            return _ioSummary.Snapshot(endedAtUtc, _rawWindows, eventsLost, RawTraceZeroUs) with
+            {
+                TargetStartsUs = [.. _targetStartsUs],
+                DiskIo = _diskIo?.Snapshot(endedAtUtc, eventsLost),
+            };
         }
     }
 
@@ -273,6 +281,8 @@ internal sealed class KernelCollector
                 _sawTarget = true;
             }
 
+            _diskIo?.StartProcess(pid, image); // 쓰기 주체의 이름 표 (PID 재사용은 새 시작이 앞 항목을 바꿈)
+
             _active = _tree.ActiveCount;
             if (!_rawFrozen)
             {
@@ -292,6 +302,7 @@ internal sealed class KernelCollector
         {
             bool target = _tree.IsTarget(pid);
             _tree.Stop(pid);
+            _diskIo?.StopProcess(pid);
             _active = _tree.ActiveCount;
             if (target && !_rawFrozen)
             {
@@ -397,8 +408,17 @@ internal sealed class KernelCollector
     }
 
     /// 디스크 읽기 완료: 잠금 없이 요청 표만 갱신합니다 (이 이벤트는 처리 스레드 하나에서만 오고, 원시 기록 상태와 만나지 않음).
-    internal void AddDiskRead(int diskNumber, long byteOffset, long bytes, double elapsedMilliseconds, DateTime time, bool paging) =>
-        _ioSummary?.AddDiskRead(diskNumber >= 0 ? (uint)diskNumber : uint.MaxValue, byteOffset, bytes, ToMicroseconds(elapsedMilliseconds), SessionTimeUs(time), paging);
+    internal void AddDiskRead(int diskNumber, long byteOffset, long bytes, double elapsedMilliseconds, DateTime time, bool paging, int pid = -1)
+    {
+        long latencyUs = ToMicroseconds(elapsedMilliseconds);
+        long timeUs = SessionTimeUs(time);
+        _ioSummary?.AddDiskRead(diskNumber >= 0 ? (uint)diskNumber : uint.MaxValue, byteOffset, bytes, latencyUs, timeUs, paging);
+        _diskIo?.AddRead(diskNumber, pid, latencyUs, timeUs);
+    }
+
+    /// 디스크 쓰기 완료: 읽기와 같이 잠금 없이 초별 집계만 갱신합니다 (요청 표에는 넣지 않음).
+    internal void AddDiskWrite(int diskNumber, int pid, long bytes, double elapsedMilliseconds, DateTime time) =>
+        _diskIo?.AddWrite(diskNumber, pid, bytes, ToMicroseconds(elapsedMilliseconds), SessionTimeUs(time));
 
     private void CloseRawWindow(DateTimeOffset atUtc)
     {

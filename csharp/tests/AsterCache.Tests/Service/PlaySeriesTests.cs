@@ -236,19 +236,79 @@ public sealed class PlaySeriesTests
     }
 
     [Fact]
-    public void TheBusiest3dEngineIsTheLargestSumOverTheProcessesOfOneAdapterAndEngine()
+    public void TheEngineKeyIsTheSameForEveryProcessOfOneAdapterAndEngineAndDiffersByEngineAndAdapter()
     {
-        var values = new Dictionary<string, double>
-        {
-            ["pid_1_luid_0x00000000_0x0000fa06_phys_0_eng_0_engtype_3D"] = 30,
-            ["pid_2_luid_0x00000000_0x0000fa06_phys_0_eng_0_engtype_3D"] = 25.5,
-            ["pid_3_luid_0x00000000_0x0000fa06_phys_0_eng_1_engtype_3D"] = 40, // 같은 어댑터의 다른 엔진
-            ["pid_4_luid_0x00000000_0x0000fb07_phys_0_eng_0_engtype_3D"] = 10, // 다른 어댑터
-        };
+        static string Key(string name) => DiskActivity.GpuSystemLoad.EngineKey(name).ToString();
 
-        Assert.Equal(55.5, DiskActivity.GpuSystemLoad.Busiest3d(values));
-        Assert.Equal(100.0, DiskActivity.GpuSystemLoad.Busiest3d(new Dictionary<string, double> { ["pid_1_luid_a_eng_0_engtype_3D"] = 80, ["pid_2_luid_a_eng_0_engtype_3D"] = 70 })); // 합이 100 을 넘으면 100
-        Assert.Equal(0.0, DiskActivity.GpuSystemLoad.Busiest3d(new Dictionary<string, double>()));
+        Assert.Equal(Key("pid_1_luid_0x00000000_0x0000fa06_phys_0_eng_0_engtype_3D"), Key("pid_2_luid_0x00000000_0x0000fa06_phys_0_eng_0_engtype_3D"));
+        Assert.NotEqual(Key("pid_1_luid_0x00000000_0x0000fa06_phys_0_eng_0_engtype_3D"), Key("pid_1_luid_0x00000000_0x0000fa06_phys_0_eng_1_engtype_3D")); // 같은 어댑터의 다른 엔진
+        Assert.NotEqual(Key("pid_1_luid_0x00000000_0x0000fa06_phys_0_eng_0_engtype_3D"), Key("pid_1_luid_0x00000000_0x0000fb07_phys_0_eng_0_engtype_3D")); // 다른 어댑터
+        Assert.Equal("no_marker", Key("no_marker")); // `_luid_` 가 없으면 이름 전체
+    }
+
+    [Fact]
+    public void ACounterThatShrankIsADifferenceOnlyWhenItWrappedAround32BitsAndAResetLeavesTheCellEmpty()
+    {
+        Assert.Equal(500L, PlaySeriesBuilder.CounterDelta(1000, 1500));
+        Assert.Equal(796L, PlaySeriesBuilder.CounterDelta(4_294_967_000u, 500)); // 32비트 순환: 2^32 - 4,294,967,000 + 500
+        Assert.Null(PlaySeriesBuilder.CounterDelta(1_000_000, 5)); // 초기화 (앞 값이 범위 끝에 있지 않음)
+        Assert.Null(PlaySeriesBuilder.CounterDelta(4_294_967_000u, 3_000_000_000u)); // 순환으로는 보기 어려운 감소
+
+        var builder = new PlaySeriesBuilder();
+        _ = builder.Next(Raw(0, 1000, []) with { SystemWide = new PlaySeriesSystemRaw(4_294_967_000u, null, null, null, null, null) }, [], [], []);
+        PlaySeriesPoint wrapped = builder.Next(Raw(0, 2000, []) with { SystemWide = new PlaySeriesSystemRaw(500, null, null, null, null, null) }, [], [], []);
+        PlaySeriesPoint increased = builder.Next(Raw(0, 3000, []) with { SystemWide = new PlaySeriesSystemRaw(900_000, null, null, null, null, null) }, [], [], []);
+        PlaySeriesPoint afterReset = builder.Next(Raw(0, 4000, []) with { SystemWide = new PlaySeriesSystemRaw(5, null, null, null, null, null) }, [], [], []);
+        Assert.Equal(796L, wrapped.Wide!.PagefileWritePages);
+        Assert.Equal(899_500L, increased.Wide!.PagefileWritePages); // 500 에서 900,000 으로 늘어남
+        Assert.Null(afterReset.Wide!.PagefileWritePages); // 900,000 에서 5 로 줄어든 초기화
+    }
+
+    [Fact]
+    public void AnExistingFileWithAnotherHeaderIsNeverAppendedToAndTheRowsGoToANewFile()
+    {
+        using var dir = new TempDir();
+        string folder = dir.Combine("play_series");
+        var probe = new PlaySeriesFile(folder, "Game", Start, new ListLog(), () => Start);
+        _ = Directory.CreateDirectory(folder);
+        string oldPath = Path.Combine(folder, probe.FileName);
+        File.WriteAllText(oldPath, "t_s,frames\n1,2\n"); // 열이 다른 예전 파일이 같은 이름으로 있음
+
+        var file = new PlaySeriesFile(folder, "Game", Start, new ListLog(), () => Start);
+        file.AddRow("5,x");
+        file.Close();
+
+        Assert.Equal(["t_s,frames", "1,2"], Lines(oldPath)); // 예전 파일은 그대로
+        Assert.NotEqual(probe.FileName, file.FileName);
+        Assert.Equal([PlaySeriesFormat.Header, "5,x"], Lines(Path.Combine(folder, file.FileName)));
+
+        var same = new PlaySeriesFile(folder, "Game", Start.AddSeconds(30), new ListLog(), () => Start); // 머리줄이 같은 파일은 이어 씀
+        File.WriteAllText(Path.Combine(folder, same.FileName), PlaySeriesFormat.Header + "\n1,a\n");
+        same.AddRow("2,b");
+        same.Close();
+        Assert.Equal([PlaySeriesFormat.Header, "1,a", "2,b"], Lines(Path.Combine(folder, same.FileName)));
+    }
+
+    [Fact]
+    public void TheSystemWideValuesAreReadSeparatelyAndAFailureThereLeavesTheOtherValuesAndEmptiesOnlyThose()
+    {
+        using var dir = new TempDir();
+        var probe = new WideProbe();
+        var file = new PlaySeriesFile(dir.Combine("play_series"), "Game", Start, new ListLog(), () => Start);
+        using var recorder = new PlaySeriesRecorder(probe, file);
+
+        PlaySeriesRaw before = recorder.Read([]);
+        recorder.RefreshWide();
+        PlaySeriesRaw after = recorder.Read([]);
+        probe.Throw = true;
+        _ = Assert.Throws<InvalidOperationException>(recorder.RefreshWide);
+        PlaySeriesRaw failed = recorder.Read([]);
+
+        Assert.Null(before.SystemWide); // 처음 읽을 때는 아직 읽어 둔 값이 없음 (기존 값은 그대로)
+        Assert.Equal(7000L, before.AvailableMib);
+        Assert.Equal(70L, after.SystemWide!.ModifiedMib);
+        Assert.Null(failed.SystemWide); // 앞의 값을 다시 쓰지 않음
+        Assert.Equal(7000L, failed.AvailableMib);
     }
 
     [Fact]
@@ -683,6 +743,21 @@ public sealed class PlaySeriesTests
         public MemoryPriorityLists? ReadLists() => new([.. Enumerable.Range(0, 8).Select(i => (100L + i) * Mib)], [.. Enumerable.Range(0, 8).Select(i => (1000L + i) * Mib)], 30 * Mib);
 
         public void Dispose() => Disposed = true;
+    }
+
+    private sealed class WideProbe : IPlaySeriesProbe
+    {
+        public bool Throw { get; set; }
+
+        public PlaySeriesRaw Read(IReadOnlyCollection<int> gamePids) => new(0, 1000, [], 200, 7000, null, null, null, null, string.Empty);
+
+        public MemoryPriorityLists? ReadLists() => null;
+
+        public PlaySeriesSystemRaw? ReadWide() => Throw ? throw new InvalidOperationException("wide failed") : new PlaySeriesSystemRaw(1, 70, null, null, null, null);
+
+        public void Dispose()
+        {
+        }
     }
 
     private sealed class FakeSystem : IPlaySystemProbe

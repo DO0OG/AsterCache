@@ -30,6 +30,9 @@ internal interface IPlaySeriesProbe : IDisposable
 
     /// 우선순위별 대기 목록 (30 초마다 부름). 읽지 못하면 null.
     MemoryPriorityLists? ReadLists();
+
+    /// 시스템 전체 값 (PlaySeriesSystemRaw): 성능 카운터·디스크 조회처럼 오래 걸릴 수 있어 Read 와 따로, 그 초의 표본을 다 처리한 뒤에 부릅니다. 조회마다 실패는 그 값만 null.
+    PlaySeriesSystemRaw? ReadWide() => null;
 }
 
 /// 게임이 설치된 디스크의 한 초 동안의 읽기·쓰기 (디스크가 여럿이면 합).
@@ -165,8 +168,19 @@ internal sealed class PlaySeriesBuilder
         }
 
         ProcessorUsage? cpu = before?.Cores is { } c0 && now.Cores is { } c1 ? ProcessorTimes.Usage(c0, c1) : null;
-        return new PlaySeriesSystemPoint(before?.PagefileWrites is { } w0 && now.PagefileWrites is { } w1 ? unchecked((uint)(w1 - w0)) : null, now.ModifiedMib,
+        return new PlaySeriesSystemPoint(before?.PagefileWrites is { } w0 && now.PagefileWrites is { } w1 ? CounterDelta(w0, w1) : null, now.ModifiedMib,
             cpu?.BusiestPct, cpu?.DpcPct, cpu?.InterruptPct, now.GpuSharedMib, now.Gpu3dPct, before?.SystemDisk is { } d0 && now.SystemDisk is { } d1 ? Disk(d0, d1) : null);
+    }
+
+    /// 32비트 누계의 앞뒤 차이: 줄었으면 앞 값이 범위 끝 (3/4 위) 에서 지금 값이 범위 처음 (1/4 아래) 으로 넘어간 순환일 때만 차이로 보고, 그 밖의 감소 (초기화) 는 null.
+    internal static long? CounterDelta(uint before, uint now)
+    {
+        if (now >= before)
+        {
+            return now - before;
+        }
+
+        return before > 0xC000_0000u && now < 0x4000_0000u ? unchecked((uint)(now - before)) : null;
     }
 
     /// 디스크별 앞뒤 차이의 합 (디스크 번호로 맞추고, 짝이 없거나 누계가 줄어든 디스크는 뺌). 읽기 횟수는 32비트 순환을 고려합니다. 평균 시간은 시간 합 / 횟수 (ms), 대기열은 지금 값의 합.
@@ -309,14 +323,15 @@ internal sealed class PlaySeriesFile(string directory, string gameName, DateTime
     private readonly StringBuilder _lists = new();
     private readonly string _key = Key(gameName);
     private DateTimeOffset _lastFlush = now();
+    private DateTimeOffset _stampAt = startedAt;
     private bool _created;
     private bool _failed;
     private bool _closed;
 
     /// 초 단위 기록 파일 이름: `<게임 키>_<시작 시각>.csv` (시작 시각은 PC 시계, 목록 파일은 `.lists.csv`).
-    public string FileName => $"{_key}_{Stamp(startedAt)}.csv";
+    public string FileName => $"{_key}_{Stamp(_stampAt)}.csv";
 
-    public string ListsFileName => $"{_key}_{Stamp(startedAt)}.lists.csv";
+    public string ListsFileName => $"{_key}_{Stamp(_stampAt)}.lists.csv";
 
     public void AddRow(string line) => Add(_rows, line);
 
@@ -374,6 +389,11 @@ internal sealed class PlaySeriesFile(string directory, string gameName, DateTime
         try
         {
             _ = Directory.CreateDirectory(directory);
+            if (!_created)
+            {
+                AvoidOtherHeader();
+            }
+
             Append(FileName, PlaySeriesFormat.Header, _rows);
             Append(ListsFileName, PlaySeriesFormat.ListsHeader, _lists);
             if (!_created)
@@ -390,6 +410,22 @@ internal sealed class PlaySeriesFile(string directory, string gameName, DateTime
             _ = _lists.Clear();
             log.Warn("play series not written: " + e.GetType().Name);
         }
+    }
+
+    // 같은 이름의 기존 파일이 (같은 초에 다시 시작한 서비스, 열이 다른 예전 버전) 다른 머리줄이면 이어 쓰지 않고 시작 시각을 1 초씩 늦춰 새 파일로 씁니다.
+    private void AvoidOtherHeader()
+    {
+        for (int i = 0; i < 60 && File.Exists(Path.Combine(directory, FileName)) && !HasHeader(Path.Combine(directory, FileName)); i++)
+        {
+            _stampAt = _stampAt.AddSeconds(1);
+        }
+    }
+
+    private static bool HasHeader(string path)
+    {
+        using var reader = new StreamReader(path, Encoding.UTF8);
+        string? first = reader.ReadLine();
+        return first is null || first == PlaySeriesFormat.Header; // 빈 파일은 머리줄부터 쓰므로 이어 써도 됨
     }
 
     private void Append(string fileName, string header, StringBuilder buffer)
@@ -445,7 +481,17 @@ internal sealed class PlaySeriesRecorder(IPlaySeriesProbe probe, PlaySeriesFile 
     private readonly PlaySeriesBuilder _builder = new();
     private long _nextLists;
 
-    public PlaySeriesRaw Read(IReadOnlyCollection<int> gamePids) => probe.Read(gamePids);
+    private PlaySeriesSystemRaw? _wide;
+
+    /// 지금 값에 가장 최근에 읽어 둔 시스템 전체 값 (RefreshWide) 을 붙임: 표본 처리 앞에서 느린 조회를 기다리지 않음 (그 값은 한 표본 주기 앞선 시점).
+    public PlaySeriesRaw Read(IReadOnlyCollection<int> gamePids) => probe.Read(gamePids) with { SystemWide = _wide };
+
+    /// 시스템 전체 값을 새로 읽어 둡니다 (표본 루프가 그 초의 처리를 마친 뒤). 읽다가 실패하면 앞 값을 다시 쓰지 않고 비움.
+    public void RefreshWide()
+    {
+        _wide = null;
+        _wide = probe.ReadWide();
+    }
 
     public PlaySeriesPoint Point(PlaySeriesRaw raw, IReadOnlyCollection<int> gamePids, IReadOnlyList<PlayDiskCounters> previousDisk, IReadOnlyList<PlayDiskCounters> currentDisk, LoadState load = LoadState.Unknown) =>
         _builder.Next(raw, gamePids, previousDisk, currentDisk, load);
@@ -501,7 +547,7 @@ internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, IL
     private readonly PlaySeriesWarning _warning = new(log);
     private readonly DiskActivity.GpuProcessMemory? _gpuProcesses = Open(DiskActivity.GpuProcessMemory.Open);
     private readonly DiskActivity.GpuSystemLoad? _gpuLoad = Open(DiskActivity.GpuSystemLoad.Open);
-    private readonly DiskPerformanceMonitor? _systemDisk = Open(() => DiskInfo.OpenPerformanceMonitor(PagefileRoot()));
+    private readonly DiskPerformanceMonitor? _systemDisk = Open(() => PagefileRoot() is { } root ? DiskInfo.OpenPerformanceMonitor(root, keepEnabled: true) : null);
 
     /// yieldApplied: 배경 양보가 새로 우선순위를 적용한 프로세스 수의 누계 (없으면 그 열은 빈 칸). log: 읽지 못한 값을 플레이당 한 번 알릴 곳.
     public static IPlaySeriesProbe Open(Func<long>? yieldApplied = null, ILog? log = null) => new WindowsPlaySeriesProbe(yieldApplied, log);
@@ -511,9 +557,8 @@ internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, IL
         bool times = CpuLoad.Times(out long idle, out long total);
         _ = ProcessFaults.Snapshot(_processes); // 못 읽으면 목록이 비어 프로세스 값만 빠짐
         long available = SystemMemory.AvailableMib();
-        MemoryLists? lists = MemoryListInfo.Query();
         return new PlaySeriesRaw(times ? idle : null, times ? total : null, _processes, Environment.ProcessId, available > 0 ? available : null,
-            lists?.CacheRepurposedBytes, SystemPageReads.Query(), null, gamePids.Count == 0 ? null : _gpuProcesses?.Mib(gamePids), ServiceActivity.Take(), yieldApplied?.Invoke(), SystemWide: ReadSystemWide(lists));
+            MemoryListInfo.Query()?.CacheRepurposedBytes, SystemPageReads.Query(), null, gamePids.Count == 0 ? null : _gpuProcesses?.Mib(gamePids), ServiceActivity.Take(), yieldApplied?.Invoke());
     }
 
     public MemoryPriorityLists? ReadLists() => MemoryListInfo.QueryPriorities();
@@ -525,26 +570,34 @@ internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, IL
         _systemDisk?.Dispose();
     }
 
-    private PlaySeriesSystemRaw ReadSystemWide(MemoryLists? lists)
+    /// 조회마다 예외를 가두어 그 값만 비웁니다 (다른 열과 기존 열은 그대로).
+    public PlaySeriesSystemRaw? ReadWide()
     {
-        uint? writes = SystemPageReads.QueryPagefileWrites();
-        ProcessorTime[]? cores = ProcessorTimes.Query();
-        long? modified = lists is { ModifiedBytes: >= 0 } l ? l.ModifiedBytes >> 20 : null;
-        int? sharedMib = null;
-        double? engine3d = null;
-        if (_gpuLoad is not null)
-        {
-            (sharedMib, engine3d) = _gpuLoad.Read();
-        }
-
-        IReadOnlyList<PlayDiskCounters>? disk = _systemDisk?.Read()?.Select(s => new PlayDiskCounters(s.DiskNumber, s.ReadBytes, s.ReadCount, s.ReadTime100ns, s.IdleTime100ns, s.QueueDepth, s.WriteBytes, s.WriteCount, s.WriteTime100ns)).ToArray();
+        uint? writes = Guard<uint?>(SystemPageReads.QueryPagefileWrites, "the page file write count");
+        ProcessorTime[]? cores = Guard(ProcessorTimes.Query, "the per-processor times");
+        long? modified = Guard<long?>(() => MemoryListInfo.Query() is { ModifiedBytes: >= 0 } l ? l.ModifiedBytes >> 20 : null, "the modified page list size");
+        (int? sharedMib, double? engine3d) = _gpuLoad is { } gpu ? Guard<(int?, double?)>(gpu.Read, "the graphics counters") : (null, null);
+        IReadOnlyList<PlayDiskCounters>? disk = Guard(() => _systemDisk?.Read()?.Select(s => new PlayDiskCounters(s.DiskNumber, s.ReadBytes, s.ReadCount, s.ReadTime100ns, s.IdleTime100ns, s.QueueDepth, s.WriteBytes, s.WriteCount, s.WriteTime100ns)).ToArray(), "the disk counters of the page file drive");
         NoteMissing(writes is null, "the page file write count");
         NoteMissing(modified is null, "the modified page list size");
-        NoteMissing(cores is null, "the per-processor times");
+        NoteMissing(cores is null, "the per-processor times (all processors cannot be read at once on a PC with several processor groups)");
         NoteMissing(sharedMib is null, "the graphics shared memory");
         NoteMissing(engine3d is null, "the 3D engine usage");
         NoteMissing(disk is null, "the disk counters of the page file drive");
         return new PlaySeriesSystemRaw(writes, modified, cores, sharedMib, engine3d, disk);
+    }
+
+    private T? Guard<T>(Func<T?> read, string source)
+    {
+        try
+        {
+            return read();
+        }
+        catch (Exception e) when (e is not (StackOverflowException or OutOfMemoryException))
+        {
+            _warning.Note(source);
+            return default;
+        }
     }
 
     private void NoteMissing(bool missing, string source)
@@ -555,9 +608,9 @@ internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, IL
         }
     }
 
-    // 페이지 파일이 있는 드라이브: `ExistingPageFiles` 의 첫 항목 (`\??\C:\pagefile.sys`), 읽지 못하거나 없으면 시스템 드라이브.
+    // 페이지 파일이 있는 드라이브: `ExistingPageFiles` 의 첫 항목 (`\??\C:\pagefile.sys`), 읽지 못하거나 없으면 null (시스템 드라이브로 대신하지 않고 그 열을 비움).
     // shortcut: 페이지 파일이 여러 드라이브에 있어도 첫 항목의 드라이브만 봄, 드라이브별 값이 필요해지면 항목마다 모니터를 엶.
-    private static string PagefileRoot()
+    private static string? PagefileRoot()
     {
         try
         {
@@ -569,10 +622,10 @@ internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, IL
         }
         catch (Exception e) when (e is System.Security.SecurityException or UnauthorizedAccessException or IOException)
         {
-            // 읽지 못하면 시스템 드라이브로 대신함
+            // 읽지 못하면 그 열을 비움
         }
 
-        return Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
+        return null;
     }
 
     private static T? Open<T>(Func<T?> open)

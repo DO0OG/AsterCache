@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using AsterCache.Windows.Native;
 
 namespace AsterCache.Windows;
@@ -10,14 +11,23 @@ public readonly record struct ProcessorTime(long Idle, long Busy, long Dpc, long
 public readonly record struct ProcessorUsage(double BusiestPct, double DpcPct, double InterruptPct);
 
 /// 논리 프로세서별 시간 (NtQuerySystemInformation SystemProcessorPerformanceInformation): 프로세스를 열지 않는 시스템 통계이고 권한이 필요 없습니다.
-public static unsafe class ProcessorTimes
+public static unsafe partial class ProcessorTimes
 {
     private const int SystemProcessorPerformanceInformation = 8;
     private const int EntryBytes = 48; // IdleTime, KernelTime, UserTime, DpcTime, InterruptTime (8 바이트 5 개) + InterruptCount (4) + 정렬 4
     private const int StatusInfoLengthMismatch = unchecked((int)0xC0000004);
+    private const ushort AllProcessorGroups = 0xFFFF;
 
     /// 지금의 누계, 읽을 수 없으면 null. 버퍼 크기가 프로세서 수와 정확히 맞아야 해서 틀리면 돌려받은 크기로 한 번 더 부릅니다.
+    /// 이 조회는 프로세서 그룹 하나 (그룹 0) 만 돌려주므로, 활성 프로세서 수보다 적게 읽었으면 (프로세서 그룹이 둘 이상인 PC) 일부만 반영한 값을 쓰지 않도록 null 입니다.
+    /// shortcut: 그룹이 둘 이상이면 프로세서 세 열을 비움, 그룹별 조회가 필요해지면 그룹마다 따로 읽어 합침.
     public static ProcessorTime[]? Query()
+    {
+        ProcessorTime[]? times = QueryGroupZero();
+        return times is not null && times.Length == GetActiveProcessorCount(AllProcessorGroups) ? times : null;
+    }
+
+    private static ProcessorTime[]? QueryGroupZero()
     {
         uint size = (uint)(Environment.ProcessorCount * EntryBytes);
         for (int attempt = 0; attempt < 2; attempt++)
@@ -45,6 +55,9 @@ public static unsafe class ProcessorTimes
 
         return null;
     }
+
+    [LibraryImport("kernel32.dll")]
+    private static partial uint GetActiveProcessorCount(ushort groupNumber);
 
     /// 조회 결과 (프로세서마다 48 바이트) 를 프로세서별 누계로 풉니다.
     public static ProcessorTime[] Parse(ReadOnlySpan<byte> bytes)

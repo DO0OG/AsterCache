@@ -606,6 +606,15 @@ public sealed class PlayRecorder : IDisposable
         {
             // 기록 실패는 세션이나 서비스를 중단시키지 않습니다.
         }
+
+        try
+        {
+            series?.RefreshWide(); // 시스템 전체 값 (성능 카운터·디스크 조회) 은 그 초의 표본 처리를 모두 마친 뒤에 읽음: 로딩 판정과 기존 열이 이 조회를 기다리지 않음
+        }
+        catch (Exception e) when (e is not (StackOverflowException or OutOfMemoryException))
+        {
+            // 이 값들만 비고 기존 열은 그대로입니다.
+        }
     }
 
     private static void CloseSeries(PlaySeriesRecorder? series)

@@ -690,11 +690,20 @@ public static partial class DiskActivity
 
     /// 시스템 전체 그래픽 값 둘: `GPU Adapter Memory` 의 Shared Usage 합계 (모든 어댑터, MiB) 와 `GPU Engine` 의 3D 엔진 사용률 (%).
     /// 엔진 카운터는 프로세스 × 엔진마다 인스턴스가 하나라 전체는 수백 개이므로 `engtype_3D` 인스턴스만 와일드카드로 받습니다. 쿼리를 한 번 열어 두고 부를 때마다 수집하며 프로세스를 열지 않습니다.
-    public sealed class GpuSystemLoad : IDisposable
+    /// 수집은 매초 인스턴스 목록을 새로 받으므로 (PDH 가 와일드카드를 그때 펼침) 그 비용은 남지만, 읽는 쪽의 네이티브 버퍼와 엔진별 합산 사전은 재사용해 매초 할당하지 않습니다.
+    public sealed unsafe class GpuSystemLoad : IDisposable
     {
+        private const uint ItemValidData = 0; // PDH_CSTATUS_VALID_DATA
+        private const uint ItemNewData = 1; // PDH_CSTATUS_NEW_DATA: 처음 수집된 인스턴스의 정상 값
+        private const string LuidMarker = "_luid_";
+
         private readonly nint _query;
         private readonly nint _shared; // 0 이면 이 PC 에 그 카운터가 없음
         private readonly nint _engine;
+        private readonly Dictionary<string, double> _sums = new(StringComparer.OrdinalIgnoreCase); // 어댑터·엔진별 사용률 합 (키는 처음 보일 때만 만듦)
+        private readonly List<string> _keys = [];
+        private nint _buffer;
+        private uint _bufferSize;
 
         private GpuSystemLoad(nint query, nint shared, nint engine) => (_query, _shared, _engine) = (query, shared, engine);
 
@@ -718,6 +727,7 @@ public static partial class DiskActivity
         }
 
         /// 지금 값: 공유 메모리 합계 (MiB) 와 가장 바쁜 3D 엔진의 사용률. 읽지 못한 값은 null (사용률은 앞 수집과의 사이 값이라 첫 수집은 Open 이 이미 함).
+        /// 인스턴스 하나의 읽기 실패는 그 인스턴스만 건너뜁니다 (읽은 인스턴스가 하나도 없을 때만 null).
         public (int? SharedMib, double? Engine3dPct) Read()
         {
             if (PdhCollectQueryData(_query) != 0)
@@ -727,34 +737,118 @@ public static partial class DiskActivity
 
             int? sharedMib = null;
             double? engine3d = null;
-            if (_shared != 0 && ReadInstances(_shared) is { } shared)
+            if (_shared != 0 && Fetch(_shared, out uint sharedCount))
             {
-                sharedMib = (int)Math.Min(int.MaxValue, shared.Values.Sum() / 1_048_576d);
+                sharedMib = SharedMibOf(sharedCount);
             }
 
-            if (_engine != 0 && ReadInstances(_engine) is { } engine)
+            if (_engine != 0 && Fetch(_engine, out uint engineCount))
             {
-                engine3d = Busiest3d(engine);
+                engine3d = Busiest3d(engineCount);
             }
 
             return (sharedMib, engine3d);
         }
 
-        /// 인스턴스 이름 (`pid_<번호>_luid_<..>_phys_<..>_eng_<번호>_engtype_3D`) 의 값을 같은 어댑터·엔진끼리 더해 (프로세스마다 하나씩 있음) 가장 큰 합을 돌려줍니다 (%, 100 상한).
-        public static double Busiest3d(IReadOnlyDictionary<string, double> values)
+        /// 인스턴스 이름 (`pid_<번호>_luid_<..>_phys_<..>_eng_<번호>_engtype_3D`) 에서 어댑터·엔진을 가리키는 `_luid_` 부터의 뒷부분 (같은 엔진은 프로세스마다 인스턴스가 있어도 키가 같음). `_luid_` 가 없으면 이름 전체.
+        public static ReadOnlySpan<char> EngineKey(ReadOnlySpan<char> name)
         {
-            Dictionary<string, double> byEngine = new(StringComparer.OrdinalIgnoreCase);
-            foreach ((string name, double value) in values)
-            {
-                int at = name.IndexOf("_luid_", StringComparison.Ordinal);
-                string key = at < 0 ? name : name[at..];
-                byEngine[key] = byEngine.GetValueOrDefault(key) + value;
-            }
-
-            return byEngine.Count == 0 ? 0 : Math.Min(100, byEngine.Values.Max());
+            int at = name.IndexOf(LuidMarker, StringComparison.Ordinal);
+            return at < 0 ? name : name[at..];
         }
 
-        public void Dispose() => _ = PdhCloseQuery(_query);
+        public void Dispose()
+        {
+            _ = PdhCloseQuery(_query);
+            if (_buffer != 0)
+            {
+                Marshal.FreeHGlobal(_buffer);
+                _buffer = 0;
+            }
+        }
+
+        // 카운터의 인스턴스별 값을 재사용 버퍼에 받음 (모자라면 여유를 두고 한 번만 키움).
+        private bool Fetch(nint counter, out uint count)
+        {
+            uint size = _bufferSize;
+            uint status = PdhGetFormattedCounterArrayW(counter, FormatDouble, ref size, out count, _buffer);
+            if (status == MoreData)
+            {
+                if (_buffer != 0)
+                {
+                    Marshal.FreeHGlobal(_buffer);
+                }
+
+                _bufferSize = size + (size >> 2);
+                _buffer = Marshal.AllocHGlobal((nint)_bufferSize);
+                size = _bufferSize;
+                status = PdhGetFormattedCounterArrayW(counter, FormatDouble, ref size, out count, _buffer);
+            }
+
+            return status == 0;
+        }
+
+        private static bool Usable(in CounterItem item) => item.Status is ItemValidData or ItemNewData;
+
+        private int? SharedMibOf(uint count)
+        {
+            double bytes = 0;
+            bool any = false;
+            for (uint i = 0; i < count; i++)
+            {
+                CounterItem item = *((CounterItem*)_buffer + i);
+                if (Usable(item))
+                {
+                    bytes += item.Value;
+                    any = true;
+                }
+            }
+
+            return any ? (int)Math.Min(int.MaxValue, bytes / 1_048_576d) : null;
+        }
+
+        private double? Busiest3d(uint count)
+        {
+            foreach (string key in _keys)
+            {
+                _sums[key] = 0;
+            }
+
+            var sums = _sums.GetAlternateLookup<ReadOnlySpan<char>>();
+            bool any = false;
+            for (uint i = 0; i < count; i++)
+            {
+                CounterItem item = *((CounterItem*)_buffer + i);
+                if (!Usable(item) || item.Name == 0)
+                {
+                    continue;
+                }
+
+                char* name = (char*)item.Name;
+                int length = 0;
+                while (name[length] != '\0')
+                {
+                    length++;
+                }
+
+                ReadOnlySpan<char> key = EngineKey(new ReadOnlySpan<char>(name, length));
+                if (!sums.TryGetValue(key, out double sum))
+                {
+                    _keys.Add(key.ToString());
+                }
+
+                sums[key] = sum + item.Value;
+                any = true;
+            }
+
+            double busiest = 0;
+            foreach (string key in _keys)
+            {
+                busiest = Math.Max(busiest, _sums[key]);
+            }
+
+            return any ? Math.Min(100, busiest) : null;
+        }
     }
 
     // 카운터 하나의 인스턴스별 값 (한 인스턴스라도 읽지 못하면 전체를 믿지 않음: 보수적).

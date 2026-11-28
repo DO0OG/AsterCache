@@ -18,7 +18,8 @@ public static unsafe class DiskInfo
     private const uint StorageDeviceTrimProperty = 8;
 
     /// 게임 설치 경로가 있는 물리 디스크의 누적 읽기 통계 수집기. 게임 파일을 열거나 읽지 않습니다.
-    public static DiskPerformanceMonitor? OpenPerformanceMonitor(string path) => DiskPerformanceMonitor.Open(path);
+    /// keepEnabled: 조회 사이에도 디스크 성능 카운터를 켜 둠 (다른 쪽이 켜 두지 않아도 표본 사이의 읽기·쓰기가 집계되도록, 닫을 때 끔).
+    public static DiskPerformanceMonitor? OpenPerformanceMonitor(string path, bool keepEnabled = false) => DiskPerformanceMonitor.Open(path, keepEnabled);
 
     /// 'X:' 의 디스크. 열지 못하거나 질의가 실패한 항목은 빈 모델과 null.
     public static DiskDetails Query(string letter)
@@ -109,11 +110,13 @@ public sealed unsafe class DiskPerformanceMonitor : IDisposable
     }
 
     private readonly List<Device> _devices;
+    private readonly bool _keepEnabled;
     private bool _disposed;
 
-    private DiskPerformanceMonitor(List<Device> devices, string physicalKey)
+    private DiskPerformanceMonitor(List<Device> devices, string physicalKey, bool keepEnabled)
     {
         _devices = devices;
+        _keepEnabled = keepEnabled;
         PhysicalKey = physicalKey;
     }
 
@@ -121,7 +124,7 @@ public sealed unsafe class DiskPerformanceMonitor : IDisposable
     public IReadOnlyList<DiskPerformanceSample> Initial => _devices.Select(device => device.Initial).ToArray();
     public string PhysicalKey { get; }
 
-    public static DiskPerformanceMonitor? Open(string path)
+    public static DiskPerformanceMonitor? Open(string path, bool keepEnabled = false)
     {
         IReadOnlySet<uint>? numbers = VolumeDisks.DiskNumbers(path);
         if (numbers is not { Count: > 0 })
@@ -143,7 +146,7 @@ public sealed unsafe class DiskPerformanceMonitor : IDisposable
 
                 Device device = new(number, handle);
                 devices.Add(device);
-                if (QueryAndDisable(device) is not { } sample || !Valid(sample))
+                if (QueryAndDisable(device, keepEnabled) is not { } sample || !Valid(sample))
                 {
                     return DisposeAndFail(devices);
                 }
@@ -152,7 +155,7 @@ public sealed unsafe class DiskPerformanceMonitor : IDisposable
             }
 
             string physicalKey = "disk" + string.Join('+', numbers.Order());
-            return new DiskPerformanceMonitor(devices, physicalKey);
+            return new DiskPerformanceMonitor(devices, physicalKey, keepEnabled);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or OverflowException)
         {
@@ -172,7 +175,7 @@ public sealed unsafe class DiskPerformanceMonitor : IDisposable
         List<DiskPerformanceSample> samples = [];
         foreach (Device device in _devices)
         {
-            if (QueryAndDisable(device) is not { } sample || !Valid(sample))
+            if (QueryAndDisable(device, _keepEnabled) is not { } sample || !Valid(sample))
             {
                 return null;
             }
@@ -236,7 +239,8 @@ public sealed unsafe class DiskPerformanceMonitor : IDisposable
         }
     }
 
-    private static DiskPerformanceSample? QueryAndDisable(Device device)
+    // keep: 참조 하나는 남겨 닫을 때까지 카운터를 켜 둠 (Dispose 가 남은 참조를 끔)
+    private static DiskPerformanceSample? QueryAndDisable(Device device, bool keep)
     {
         DiskPerformanceSample? sample = null;
         try
@@ -245,7 +249,7 @@ public sealed unsafe class DiskPerformanceMonitor : IDisposable
         }
         finally
         {
-            if (!DisableOne(device))
+            if (!(keep && device.References <= 1) && !DisableOne(device))
             {
                 sample = null;
             }

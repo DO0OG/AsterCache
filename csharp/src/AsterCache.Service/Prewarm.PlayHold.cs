@@ -1232,7 +1232,7 @@ public sealed partial class Prewarmer
 
             if (hold.HeldBytes <= 0 && pendingBytes == 0)
             {
-                _log.Info($"{game.Name}: cache hold while playing ({exe}): nothing of the {total >> 20} MiB list was in memory ({walk.Disk >> 20} MiB read from disk{ErrorsText(errors)}), left to the cache touching{FirstPassProbe(game, reads, total, linked.Token)}");
+                _log.Info($"{game.Name}: cache hold while playing ({exe}): nothing of the {total >> 20} MiB list was in memory ({walk.Disk >> 20} MiB read from disk{ErrorsText(errors)}), left to the cache touching{FirstPassProbe(game, reads, total, linked.Token, budgeted)}");
                 hold.Dispose();
                 outcome = HoldOutcome.No;
                 return null;
@@ -1246,7 +1246,7 @@ public sealed partial class Prewarmer
             string writtenText = rules.IsWritten is null ? string.Empty
                 : $", game-written files: {hold.WrittenHeldBytes >> 20} MiB held in {hold.WrittenFiles} files, not held by condition: {writtenNoHistory >> 20} MiB with too little size history, {writtenShrank >> 20} MiB that shrank before, {writtenUpdated >> 20} MiB after a game update or with the update unknown";
             string left = pendingBytes > 0 ? $", {pendingBytes >> 20} MiB left to continue with ({Math.Max(0, pendingBytes - walk.LeftBytes) >> 20} MiB skipped after a missing stretch, {walk.LeftBytes >> 20} MiB not visited)" : string.Empty;
-            _log.Info($"{game.Name}: cache held while playing ({exe}): {hold.HeldBytes >> 20} MiB of {targetBytes >> 20} MiB target ({total >> 20} MiB list) in {hold.Files} files, {hold.Views} views, in {elapsed:F1} s{sinceStart} (cpu {cpu:F1} s, {checks} checks), {walk.Disk >> 20} MiB read from disk ({hardFaults} hard faults){ErrorsText(errors)}{missing}{left}{excludedText}{writtenText}{stopped}{(walk.Boundaries > 0 ? FirstPassProbe(game, reads, total, linked.Token) : string.Empty)}{(cheatKind is null ? string.Empty : $" (anti-cheat: {cheatKind}, hold allowed)")}{(again ? $", held again after the memory floor released everything: disk reads of the play {memory.HoldAgainDiskBytes >> 20} MiB of {HoldAgainDiskCapBytes >> 20} MiB, available {availMib} MiB before" : string.Empty)}");
+            _log.Info($"{game.Name}: cache held while playing ({exe}): {hold.HeldBytes >> 20} MiB of {targetBytes >> 20} MiB target ({total >> 20} MiB list) in {hold.Files} files, {hold.Views} views, in {elapsed:F1} s{sinceStart} (cpu {cpu:F1} s, {checks} checks), {walk.Disk >> 20} MiB read from disk ({hardFaults} hard faults){ErrorsText(errors)}{missing}{left}{excludedText}{writtenText}{stopped}{(walk.Boundaries > 0 ? FirstPassProbe(game, reads, total, linked.Token, budgeted) : string.Empty)}{(cheatKind is null ? string.Empty : $" (anti-cheat: {cheatKind}, hold allowed)")}{(again ? $", held again after the memory floor released everything: disk reads of the play {memory.HoldAgainDiskBytes >> 20} MiB of {HoldAgainDiskCapBytes >> 20} MiB, available {availMib} MiB before" : string.Empty)}");
             SetHeld(game.Name, hold.HeldBytes);
             outcome = HoldOutcome.Done;
             return hold;
@@ -1324,8 +1324,8 @@ public sealed partial class Prewarmer
             : [op])];
     }
 
-    // 처음 붙들기 뒤의 표본 확인: 이 플레이에서 디스크 읽기를 가려내지 못했으면 (표시가 켜짐) 표본도 읽지 않습니다.
-    private string FirstPassProbe(GameSettings game, IReadOnlyList<ReadOp> reads, long total, CancellationToken ct) => KeepMemoryOf(game.Name).HoldDiskUnmeasured ? string.Empty : HoldProbe(reads, total, ct);
+    // 처음 붙들기 뒤의 표본 확인: 이 플레이에서 디스크 읽기를 가려내지 못했으면 (표시가 켜짐) 표본도 읽지 않고, 플레이 합계 예산을 따르는 붙들기 (budgeted: 다시 붙들기·내놓은 적이 있는 플레이의 붙들기) 는 표본이 합계 밖에서 읽게 되므로 읽지 않습니다.
+    private string FirstPassProbe(GameSettings game, IReadOnlyList<ReadOp> reads, long total, CancellationToken ct, bool budgeted) => budgeted || KeepMemoryOf(game.Name).HoldDiskUnmeasured ? string.Empty : HoldProbe(reads, total, ct);
 
     // 표본 확인 (기록용): 메모리에 없는 조각이 있었을 때 목록 전체에서 고른 16 곳이 메모리에 있는지를 로그 꼬리 (앞에 쉼표) 로 남깁니다. 실패해도 빈 문자열.
     private string HoldProbe(IReadOnlyList<ReadOp> reads, long total, CancellationToken ct)
@@ -1560,7 +1560,7 @@ public sealed partial class Prewarmer
             return 0; // 이 플레이에서 디스크 읽기를 가려내지 못했으면 다시 붙들기·이어 붙들기를 하지 않음
         }
 
-        if (cont is not null && HoldAgainDiskCapBytes - memory.HoldAgainDiskBytes < HoldContinueBytes)
+        if (cont is not null && HoldAgainRoom(memory) <= 0)
         {
             memory.SetHoldPending([]); // 플레이 합계 상한을 다 씀: 이 플레이에서는 다시 풀리지 않으므로 후보를 비우고 한 번만 남김 (감시도 1 초 간격으로 돌 까닭이 없음)
             NoteContinue(game, exe, cont, "stopped: the disk read cap of the play is used", hold, memory);
@@ -1589,7 +1589,7 @@ public sealed partial class Prewarmer
                 string? why = HoldAgainBlocker(game)
                     ?? (target < HoldMinTargetBytes ? HoldAgainNoRoom
                         : cont is not null && hold.HeldBytes >= HoldTargetCapBytes ? "the held amount is at the target cap"
-                        : cont is not null && HoldAgainDiskCapBytes - memory.HoldAgainDiskBytes < HoldContinueBytes ? "the disk read cap of the play is used"
+                        : cont is not null && HoldAgainRoom(memory) <= 0 ? "the disk read cap of the play is used"
                         : cont is null && HoldAgainRoundCap(memory) <= 0 ? HoldAgainCapUsed // 합계를 다 썼으면 요청 전에 멈춤 (요청하면 디스크에서 읽는 첫 묶음까지 읽음)
                         : null);
                 if (why is not null)

@@ -1881,6 +1881,7 @@ public sealed class KeepHoldTests
         Assert.All(_hold.Batches.Skip(before), b => Assert.True(b.Sum(o => o.Length) <= 4 * Mib)); // 묶음 (16 MiB) 이 남은 4 MiB 에 맞춰 줄어듦
         string again = Assert.Single(_log.Lines, l => l.Contains("held again after the memory floor released everything"));
         Assert.Contains("disk reads of the play 1023 MiB of 1024 MiB", again); // 합계를 넘지 않음
+        Assert.Equal(0, _probeCalls); // 합계를 따르는 다시 붙들기는 합계 밖에서 읽는 표본 읽기를 하지 않음 (첫 붙들기는 경계가 없어 표본도 없었음)
     }
 
     [Fact]
@@ -2526,7 +2527,7 @@ public sealed class KeepHoldTests
             {
                 _hold.DiskPerMiss = 0;
                 before = _hold.Batches.Count;
-                SpendHoldAgainDisk(p, Prewarmer.HoldAgainDiskCapBytes - (2 * Mib)); // 플레이 합계 상한까지 2 MiB: 한 번 요청분 (4 MiB) 보다 적음
+                SpendHoldAgainDisk(p, Prewarmer.HoldAgainDiskCapBytes); // 플레이 합계를 다 씀
             }
         });
 
@@ -2534,6 +2535,29 @@ public sealed class KeepHoldTests
 
         Assert.Equal(before, _hold.Batches.Count); // 더 요청하지 않음
         _ = Assert.Single(_log.Lines, l => l.Contains("cache hold continuing after the first pass") && l.Contains("stopped: the disk read cap of the play is used"));
+    }
+
+    [Fact]
+    public void WithLessThanOneRequestOfThePlayBudgetLeftTheContinuationShrinksItsRequestsToTheRestInsteadOfStopping()
+    {
+        StopTheFirstHoldAtTheCap();
+        Prewarmer p = Make(Reads);
+        int before = -1;
+        RunFor(12, e =>
+        {
+            if (e == 1)
+            {
+                _hold.DiskPerMiss = 0;
+                before = _hold.Batches.Count;
+                SpendHoldAgainDisk(p, Prewarmer.HoldAgainDiskCapBytes - Mib); // 플레이 합계 상한까지 1 MiB: 한 번 요청분 (4 MiB) 보다 적음
+            }
+        });
+
+        p.TouchAtGameStart(Game("a"), "a.exe");
+
+        Assert.True(_hold.Batches.Count > before, "the continuation goes on with the rest of the budget");
+        Assert.All(_hold.Batches.Skip(before), b => Assert.True(b.Sum(o => o.Length) <= Mib)); // 요청이 남은 1 MiB 에 맞춰 줄어듦
+        Assert.DoesNotContain(_log.Lines, l => l.Contains("stopped: the disk read cap of the play is used"));
     }
 
     [Fact]

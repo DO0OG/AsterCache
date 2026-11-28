@@ -146,6 +146,7 @@ public sealed unsafe class ViewHold : IKeepHold
         public bool Signal = true;
         public bool Boundary;
         public bool Canceled;
+        public int Failed; // 읽기를 시도했지만 복사하지 못한 요청 수 (읽은 조각 (Bytes) 에는 들지 않음)
         public long Assumed; // 읽기 수를 조회할 수 없는 동안 읽은 양: 상한에는 디스크 읽기로 세지만 읽은 양 (Disk) 으로 보고하지는 않음
         public bool CapHit; // 다시 읽기가 상한 때문에 멈춘 (읽지 못한 쪽이 남음) 이거나 측정한 읽기가 상한을 넘음
     }
@@ -289,7 +290,7 @@ public sealed unsafe class ViewHold : IKeepHold
                 boundary = tally.Boundary ? batch.Count - 1 : -1;
             }
 
-            return new HoldBatchResult(tally.Bytes, tally.Disk, tally.Skipped, tally.Errors, tally.Slow, tally.Views, tally.Checks, tally.Faults, Stopwatch.GetElapsedTime(started).TotalSeconds, Math.Max(0, StandbyTouch.ThreadCpuSeconds() - cpuBefore), boundary, tally.Images, tally.Smalls, tally.Bytes == 0 || (tally.Signal && tally.SinceCheck == 0)); // 읽은 조각이 조회로 닫히지 않았거나 한 번이라도 조회가 실패했으면 계측하지 못한 묶음
+            return new HoldBatchResult(tally.Bytes, tally.Disk, tally.Skipped, tally.Errors, tally.Slow, tally.Views, tally.Checks, tally.Faults, Stopwatch.GetElapsedTime(started).TotalSeconds, Math.Max(0, StandbyTouch.ThreadCpuSeconds() - cpuBefore), boundary, tally.Images, tally.Smalls, (tally.Bytes == 0 && tally.Failed == 0) || (tally.Signal && tally.SinceCheck == 0)); // 읽은 조각이 조회로 닫히지 않았거나 한 번이라도 조회가 실패했으면 계측하지 못한 묶음
         }
     }
 
@@ -586,6 +587,16 @@ public sealed unsafe class ViewHold : IKeepHold
         if (!ok)
         {
             tally.Errors++;
+            tally.Failed++;
+            if (tally.Signal)
+            {
+                tally.SinceCheck += n; // 복사하지 못한 요청도 디스크를 읽으려 했을 수 있으므로 조회 대상으로 잡아 읽은 양을 잼
+            }
+            else
+            {
+                tally.Disk += n; // 읽기 수를 잴 수 없으면 요청 크기 전부를 디스크 읽기로 셈 (호출한 쪽 예산에 빠지지 않게)
+            }
+
             tally.SlowMs += ms; // 망가진 디스크에서 범위마다 오래 실패해도 멈추게 실패한 시간도 셈
             tally.Boundary |= !tally.Signal && tally.SlowMs > StandbyTouch.SlowBudgetMs;
             return 0;

@@ -66,7 +66,7 @@ public sealed partial class Prewarmer
     /// 붙들 목표가 이보다 작으면 붙들지 않습니다.
     public const long HoldMinTargetBytes = 64L << 20;
 
-    /// 다시 붙들기 (하한 때문에 내놓은 것을 되붙듦) 가 한 플레이에서 디스크로 읽는 양의 합의 상한: 1 GiB. 다 쓰면 그 플레이에서는 다시 붙들기 요청을 내지 않습니다 (요청이 디스크를 읽을지는 읽어 보기 전에는 알 수 없으므로). 남은 양이 있는 마지막 회차는 묶음 하나 (HoldBatchBytes) 만큼 넘을 수 있습니다.
+    /// 다시 붙들기 (하한 때문에 내놓은 것을 되붙듦) 가 한 플레이에서 디스크로 읽는 양의 합의 상한: 1 GiB. 다 쓰면 그 플레이에서는 다시 붙들기 요청을 내지 않습니다 (요청이 디스크를 읽을지는 읽어 보기 전에는 알 수 없으므로). 남은 양이 묶음 (HoldBatchBytes) 보다 작아지면 묶음을 남은 양에 맞춰 줄여 요청하므로 요청한 양은 합계를 넘지 않습니다 (운영체제가 요청보다 더 읽어 오는 양은 막지 못함).
     /// 근거 (설계 3.2): 다시 붙들기의 디스크 읽기는 회차 상한 (KeepDiskReadCapBytes) 만 있으면 경기 내내 되풀이될 수 있어 플레이 합계에도 상한을 둡니다. 1 GiB 는 처음 붙들기 목표의 5분의 1 이고 실측으로 고른 값이 아닙니다.
     public const long HoldAgainDiskCapBytes = 1L << 30;
 
@@ -146,8 +146,11 @@ public sealed partial class Prewarmer
     private const string HoldAgainNoRoom = "available memory leaves no room above the floor and the margin";
     private const string HoldAgainCapUsed = "the disk read cap of the play is used";
 
+    // 이 플레이에서 다시 붙들기·이어 붙들기가 디스크에서 더 읽을 수 있는 남은 합계.
+    private static long HoldAgainRoom(KeepMemory memory) => Math.Max(0, HoldAgainDiskCapBytes - memory.HoldAgainDiskBytes);
+
     // 다시 붙들 때 한 회차의 디스크 읽기 상한: 회차 상한과 이 플레이의 남은 합계 가운데 작은 값 (0 이면 다시 붙들기 요청을 내지 않음: HoldAgainCapUsed).
-    private static long HoldAgainRoundCap(KeepMemory memory) => Math.Min(KeepDiskReadCapBytes, Math.Max(0, HoldAgainDiskCapBytes - memory.HoldAgainDiskBytes));
+    private static long HoldAgainRoundCap(KeepMemory memory) => Math.Min(KeepDiskReadCapBytes, HoldAgainRoom(memory));
 
     // 읽는 스레드의 I/O 우선순위와 CPU 우선순위를 이 범위 안에서만 낮춥니다 (게임의 읽기와 CPU 를 다투지 않게). 스레드 배경 모드는 메모리 우선순위까지 낮추므로 쓰지 않습니다.
     private sealed class LowPriorityReader : IDisposable
@@ -189,7 +192,8 @@ public sealed partial class Prewarmer
 
     // 목록을 중요한 쪽부터 HoldBatchBytes 씩 처리합니다. 경계를 만나면 (skipSameFile 이면) 그 파일의 이어지는 범위 (목록에서 바로 뒤따르는 같은 파일의 범위) 를 건너뛰고 다음 범위로 계속하며,
     // 디스크에서 읽은 양이 diskCap 을 넘으면 거기서 끝냅니다. mayContinue 가 거짓이 되면 (가용 메모리가 하한에 닿음) 멈춥니다.
-    private static WalkResult Walk(IReadOnlyList<ReadOp> reads, long diskCap, CancellationToken ct, Func<bool> mayContinue, Func<IReadOnlyList<ReadOp>, WalkStep> step, bool skipSameFile = true)
+    // playRoom 이 있으면 (플레이 합계가 있는 다시 붙들기·이어 붙들기) 묶음을 남은 합계 (playRoom - 이 걸음에서 읽은 양) 에 맞춰 줄이고, 남은 합계가 없으면 거기서 끝냅니다 (요청이 합계를 넘지 않게).
+    private static WalkResult Walk(IReadOnlyList<ReadOp> reads, long diskCap, CancellationToken ct, Func<bool> mayContinue, Func<IReadOnlyList<ReadOp>, WalkStep> step, bool skipSameFile = true, long? playRoom = null)
     {
         List<ReadOp> rest = [.. reads.Where(r => r.Length > 0)];
         List<ReadOp> kept = [];
@@ -224,7 +228,14 @@ public sealed partial class Prewarmer
                 continue;
             }
 
-            List<ReadOp> batch = TakeBatch(rest, ref next);
+            long batchBytes = playRoom is { } room ? Math.Min(HoldBatchBytes, room - disk) : HoldBatchBytes;
+            if (batchBytes <= 0)
+            {
+                capReached = true;
+                break;
+            }
+
+            List<ReadOp> batch = TakeBatch(rest, ref next, batchBytes);
             WalkStep s = step(batch);
             disk += s.Disk;
             noted += s.NotedDisk;
@@ -262,11 +273,11 @@ public sealed partial class Prewarmer
         return new WalkResult(kept, missing, hit, disk, boundaries, skipped, unvisited.Sum(o => o.Length), capReached, stopped, unvisited, unmeasured, noted);
     }
 
-    // rest[next..] 에서 HoldBatchBytes 만큼 떼어 냅니다 (걸친 범위는 잘라 나머지를 남김).
-    private static List<ReadOp> TakeBatch(List<ReadOp> rest, ref int next)
+    // rest[next..] 에서 batchBytes 만큼 떼어 냅니다 (걸친 범위는 잘라 나머지를 남김).
+    private static List<ReadOp> TakeBatch(List<ReadOp> rest, ref int next, long batchBytes)
     {
         List<ReadOp> batch = [];
-        long room = HoldBatchBytes;
+        long room = batchBytes;
         while (next < rest.Count && room > 0)
         {
             ReadOp op = rest[next];
@@ -1195,7 +1206,7 @@ public sealed partial class Prewarmer
             {
                 (images, smalls) = (images + r.ImageBytes, smalls + r.SmallBytes);
                 (cpu, checks, errors, hardFaults, diskOnly) = (cpu + r.CpuSeconds, checks + r.Checks, errors + r.Errors, hardFaults + r.HardFaults, diskOnly + DiskOf(r));
-            });
+            }, budgeted ? HoldAgainRoom(memory) : null);
 
             NoteServiceRead(game, walk.NotedDisk); // 계측하지 못한 묶음의 보수적 양은 예산에만 쓰고 로딩 판정에는 넘기지 않음
             if (budgeted)
@@ -1221,7 +1232,7 @@ public sealed partial class Prewarmer
 
             if (hold.HeldBytes <= 0 && pendingBytes == 0)
             {
-                _log.Info($"{game.Name}: cache hold while playing ({exe}): nothing of the {total >> 20} MiB list was in memory ({walk.Disk >> 20} MiB read from disk{ErrorsText(errors)}), left to the cache touching{FirstPassProbe(game, reads, total, linked.Token)}");
+                _log.Info($"{game.Name}: cache hold while playing ({exe}): nothing of the {total >> 20} MiB list was in memory ({walk.Disk >> 20} MiB read from disk{ErrorsText(errors)}), left to the cache touching{FirstPassProbe(game, reads, total, linked.Token, budgeted)}");
                 hold.Dispose();
                 outcome = HoldOutcome.No;
                 return null;
@@ -1235,7 +1246,7 @@ public sealed partial class Prewarmer
             string writtenText = rules.IsWritten is null ? string.Empty
                 : $", game-written files: {hold.WrittenHeldBytes >> 20} MiB held in {hold.WrittenFiles} files, not held by condition: {writtenNoHistory >> 20} MiB with too little size history, {writtenShrank >> 20} MiB that shrank before, {writtenUpdated >> 20} MiB after a game update or with the update unknown";
             string left = pendingBytes > 0 ? $", {pendingBytes >> 20} MiB left to continue with ({Math.Max(0, pendingBytes - walk.LeftBytes) >> 20} MiB skipped after a missing stretch, {walk.LeftBytes >> 20} MiB not visited)" : string.Empty;
-            _log.Info($"{game.Name}: cache held while playing ({exe}): {hold.HeldBytes >> 20} MiB of {targetBytes >> 20} MiB target ({total >> 20} MiB list) in {hold.Files} files, {hold.Views} views, in {elapsed:F1} s{sinceStart} (cpu {cpu:F1} s, {checks} checks), {walk.Disk >> 20} MiB read from disk ({hardFaults} hard faults){ErrorsText(errors)}{missing}{left}{excludedText}{writtenText}{stopped}{(walk.Boundaries > 0 ? FirstPassProbe(game, reads, total, linked.Token) : string.Empty)}{(cheatKind is null ? string.Empty : $" (anti-cheat: {cheatKind}, hold allowed)")}{(again ? $", held again after the memory floor released everything: disk reads of the play {memory.HoldAgainDiskBytes >> 20} MiB of {HoldAgainDiskCapBytes >> 20} MiB, available {availMib} MiB before" : string.Empty)}");
+            _log.Info($"{game.Name}: cache held while playing ({exe}): {hold.HeldBytes >> 20} MiB of {targetBytes >> 20} MiB target ({total >> 20} MiB list) in {hold.Files} files, {hold.Views} views, in {elapsed:F1} s{sinceStart} (cpu {cpu:F1} s, {checks} checks), {walk.Disk >> 20} MiB read from disk ({hardFaults} hard faults){ErrorsText(errors)}{missing}{left}{excludedText}{writtenText}{stopped}{(walk.Boundaries > 0 ? FirstPassProbe(game, reads, total, linked.Token, budgeted) : string.Empty)}{(cheatKind is null ? string.Empty : $" (anti-cheat: {cheatKind}, hold allowed)")}{(again ? $", held again after the memory floor released everything: disk reads of the play {memory.HoldAgainDiskBytes >> 20} MiB of {HoldAgainDiskCapBytes >> 20} MiB, available {availMib} MiB before" : string.Empty)}");
             SetHeld(game.Name, hold.HeldBytes);
             outcome = HoldOutcome.Done;
             return hold;
@@ -1248,8 +1259,8 @@ public sealed partial class Prewarmer
     }
 
     // 목록을 HoldBatchBytes 씩 붙들며 걷습니다 (처음 붙들기와 다시 붙들기 공통): 직렬화 잠금은 HoldLockBatches 배치마다 (또는 속도 상한으로 쉬기 전에) 놓고, 가용 메모리가 하한에 닿으면 멈추고,
-    // 디스크에서 읽은 양이 diskCap 을 넘으면 끝냅니다. 배치마다 결과를 each 에 넘깁니다.
-    private WalkResult WalkHold(IKeepHold hold, IReadOnlyList<ReadOp> reads, long diskCap, long floor, CancellationToken ct, Action<HoldBatchResult>? each = null)
+    // 디스크에서 읽은 양이 diskCap 을 넘으면 끝냅니다. 배치마다 결과를 each 에 넘깁니다. playRoom 은 플레이 합계에서 남은 양 (다시 붙들기·이어 붙들기만 넘김, Walk 참고).
+    private WalkResult WalkHold(IKeepHold hold, IReadOnlyList<ReadOp> reads, long diskCap, long floor, CancellationToken ct, Action<HoldBatchResult>? each = null, long? playRoom = null)
     {
         bool locked = false; // _touchSerial 을 쥐고 있는가: HoldLockBatches 배치마다, 그리고 속도 제한으로 쉬기 전에 놓아 다른 만지기가 끼어들 수 있게 함
         int inGroup = 0;
@@ -1278,7 +1289,7 @@ public sealed partial class Prewarmer
                 }
 
                 return new WalkStep(r.BoundaryIndex + 1, r.Bytes + r.SkippedBytes, DiskOf(r), r.BoundaryIndex >= 0, !r.Measured, r.Measured ? r.DiskBytes : 0);
-            });
+            }, playRoom: playRoom);
         }
         finally
         {
@@ -1313,8 +1324,8 @@ public sealed partial class Prewarmer
             : [op])];
     }
 
-    // 처음 붙들기 뒤의 표본 확인: 이 플레이에서 디스크 읽기를 가려내지 못했으면 (표시가 켜짐) 표본도 읽지 않습니다.
-    private string FirstPassProbe(GameSettings game, IReadOnlyList<ReadOp> reads, long total, CancellationToken ct) => KeepMemoryOf(game.Name).HoldDiskUnmeasured ? string.Empty : HoldProbe(reads, total, ct);
+    // 처음 붙들기 뒤의 표본 확인: 이 플레이에서 디스크 읽기를 가려내지 못했으면 (표시가 켜짐) 표본도 읽지 않고, 플레이 합계 예산을 따르는 붙들기 (budgeted: 다시 붙들기·내놓은 적이 있는 플레이의 붙들기) 는 표본이 합계 밖에서 읽게 되므로 읽지 않습니다.
+    private string FirstPassProbe(GameSettings game, IReadOnlyList<ReadOp> reads, long total, CancellationToken ct, bool budgeted) => budgeted || KeepMemoryOf(game.Name).HoldDiskUnmeasured ? string.Empty : HoldProbe(reads, total, ct);
 
     // 표본 확인 (기록용): 메모리에 없는 조각이 있었을 때 목록 전체에서 고른 16 곳이 메모리에 있는지를 로그 꼬리 (앞에 쉼표) 로 남깁니다. 실패해도 빈 문자열.
     private string HoldProbe(IReadOnlyList<ReadOp> reads, long total, CancellationToken ct)
@@ -1549,7 +1560,7 @@ public sealed partial class Prewarmer
             return 0; // 이 플레이에서 디스크 읽기를 가려내지 못했으면 다시 붙들기·이어 붙들기를 하지 않음
         }
 
-        if (cont is not null && HoldAgainDiskCapBytes - memory.HoldAgainDiskBytes < HoldContinueBytes)
+        if (cont is not null && HoldAgainRoom(memory) <= 0)
         {
             memory.SetHoldPending([]); // 플레이 합계 상한을 다 씀: 이 플레이에서는 다시 풀리지 않으므로 후보를 비우고 한 번만 남김 (감시도 1 초 간격으로 돌 까닭이 없음)
             NoteContinue(game, exe, cont, "stopped: the disk read cap of the play is used", hold, memory);
@@ -1578,7 +1589,7 @@ public sealed partial class Prewarmer
                 string? why = HoldAgainBlocker(game)
                     ?? (target < HoldMinTargetBytes ? HoldAgainNoRoom
                         : cont is not null && hold.HeldBytes >= HoldTargetCapBytes ? "the held amount is at the target cap"
-                        : cont is not null && HoldAgainDiskCapBytes - memory.HoldAgainDiskBytes < HoldContinueBytes ? "the disk read cap of the play is used"
+                        : cont is not null && HoldAgainRoom(memory) <= 0 ? "the disk read cap of the play is used"
                         : cont is null && HoldAgainRoundCap(memory) <= 0 ? HoldAgainCapUsed // 합계를 다 썼으면 요청 전에 멈춤 (요청하면 디스크에서 읽는 첫 묶음까지 읽음)
                         : null);
                 if (why is not null)
@@ -1634,7 +1645,7 @@ public sealed partial class Prewarmer
                 WalkResult walk;
                 try
                 {
-                    walk = WalkHold(hold, candidates, HoldAgainRoundCap(memory), floorMib, linked!.Token);
+                    walk = WalkHold(hold, candidates, HoldAgainRoundCap(memory), floorMib, linked!.Token, playRoom: HoldAgainRoom(memory));
                 }
                 finally
                 {

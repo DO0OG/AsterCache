@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using AsterCache.Core.Prefetch;
 using AsterCache.Windows;
@@ -483,6 +484,97 @@ public sealed class ViewHoldTests : IDisposable
 
         Assert.True(r.CapReached, $"trimmed {r.TrimmedBytes}");
         Assert.True(read <= (70L * Mib) + (64 * 1024), $"read {read}"); // 64 MiB 를 읽은 뒤의 조회 실패에서 그 양 전체를 차감해 남은 6 MiB 까지만 더 읽음
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint VirtualAlloc(nint address, nuint size, uint allocationType, uint protect);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool VirtualFree(nint address, nuint size, uint freeType);
+
+    [Theory]
+    [InlineData(true, "SinceCheck")]
+    [InlineData(false, "Assumed")]
+    public void AFailedRefillReadChargesTheWholeRequestEvenWhenNothingWasCopied(bool signal, string field)
+    {
+        using var hold = new ViewHold(Counter(0), Counter(0), minFileBytes: 0);
+        hold.Rebase();
+        nint reserved = VirtualAlloc(0, 64 * 1024, 0x2000, 0x04); // MEM_RESERVE: 확정되지 않은 주소라 ReadProcessMemory 가 한 바이트도 복사하지 못하고 실패함
+        Assert.NotEqual(nint.Zero, reserved);
+        try
+        {
+            Type tallyType = typeof(ViewHold).GetNestedType("Tally", BindingFlags.NonPublic)!;
+            object tally = Activator.CreateInstance(tallyType)!;
+            tallyType.GetField("Signal")!.SetValue(tally, signal);
+            object?[] args = [reserved, 64L * 1024, tally, 32L * Mib, CancellationToken.None, null, false];
+
+            bool done = (bool)typeof(ViewHold).GetMethod("ReadRange", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(hold, args)!;
+
+            Assert.False(done);
+            Assert.True((bool)args[6]!); // 읽을 수 없는 구간
+            Assert.Equal(1, (int)tallyType.GetField("Errors")!.GetValue(tally)!);
+            Assert.Equal(64L * 1024, (long)tallyType.GetField(field)!.GetValue(tally)!); // 복사량은 0 이지만 요청 크기만큼 잔여량이 줄어듦
+        }
+        finally
+        {
+            _ = VirtualFree(reserved, 0, 0x8000); // MEM_RELEASE
+        }
+    }
+
+    private static (bool Done, bool Failed, object Tally) ReadRangeOf(ViewHold hold, object? tally, nint address, long length, long stopBytes, bool signal = true)
+    {
+        Type tallyType = typeof(ViewHold).GetNestedType("Tally", BindingFlags.NonPublic)!;
+        tally ??= Activator.CreateInstance(tallyType)!;
+        tallyType.GetField("Signal")!.SetValue(tally, signal);
+        object?[] args = [address, length, tally, stopBytes, CancellationToken.None, null, false];
+        bool done = (bool)typeof(ViewHold).GetMethod("ReadRange", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(hold, args)!;
+        return (done, (bool)args[6]!, tally);
+    }
+
+    private static T TallyField<T>(object tally, string name) => (T)tally.GetType().GetField(name)!.GetValue(tally)!;
+
+    [Fact]
+    public void ConsecutiveFailedRefillReadsUseUpTheCapWithoutACountSoTheCheckEndsInsteadOfAskingAgainWithTheSameRoom()
+    {
+        using var hold = new ViewHold(Counter(0), Counter(0), minFileBytes: 0);
+        hold.Rebase();
+        nint reserved = VirtualAlloc(0, 64 * 1024, 0x2000, 0x04); // MEM_RESERVE
+        Assert.NotEqual(nint.Zero, reserved);
+        try
+        {
+            object? tally = null;
+            bool capHit = false;
+            for (int call = 0; call < 6 && !capHit; call++)
+            {
+                (_, bool failed, tally) = ReadRangeOf(hold, tally, reserved, 64 * 1024, 100 * 1024, signal: false); // 읽기 수를 잴 수 없는 점검: 실패한 요청도 모두 디스크 읽기로 셈
+                capHit = TallyField<bool>(tally, "CapHit");
+                Assert.True(failed || capHit);
+            }
+
+            Assert.True(capHit, "the check ends at the cap after a few failed requests");
+            Assert.Equal(100L * 1024, TallyField<long>(tally!, "Assumed")); // 요청 크기만큼 잔여량이 줄어 상한까지만 요청함 (64 + 32 + 4 KiB)
+        }
+        finally
+        {
+            _ = VirtualFree(reserved, 0, 0x8000);
+        }
+    }
+
+    [Fact]
+    public void ARefillReadOfAnIntactRangeReadsItThroughWithoutAnErrorOrAFailure()
+    {
+        string a = Make("a.bin", 4);
+        using var hold = new ViewHold(Counter(0), Counter(0), minFileBytes: 0);
+        hold.Rebase();
+        _ = hold.Hold([new ReadOp(a, 0, 4L * Mib)], CancellationToken.None);
+        (nint address, long length) = hold.LiveRanges().Single();
+
+        (bool done, bool failed, object tally) = ReadRangeOf(hold, null, address, length, 32L * Mib);
+
+        Assert.True(done);
+        Assert.False(failed);
+        Assert.Equal(0, TallyField<int>(tally, "Errors"));
+        Assert.False(TallyField<bool>(tally, "CapHit"));
     }
 
     [Fact]

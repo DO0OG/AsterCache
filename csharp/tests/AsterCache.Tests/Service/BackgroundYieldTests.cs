@@ -631,7 +631,7 @@ public sealed class BackgroundYieldTests
     public void MemoryListSummaryAddsFreeAndLowPriorityStandbyAsHeadroomAndSumsCacheReuse()
     {
         var v = new nuint[22];
-        (v[0], v[1]) = (10, 20); // zero, free
+        (v[0], v[1], v[2]) = (10, 20, 7); // zero, free, modified
         for (int i = 0; i < 8; i++)
         {
             (v[5 + i], v[13 + i]) = ((nuint)(100 * (i + 1)), (nuint)(1000 * (i + 1)));
@@ -639,6 +639,7 @@ public sealed class BackgroundYieldTests
 
         MemoryLists lists = MemoryListInfo.Summarize(v, 4096);
 
+        Assert.Equal(7 * 4096L, lists.ModifiedBytes); // 수정된 페이지 목록
         Assert.Equal((10 + 20 + 100 + 200 + 300 + 400 + 500) * 4096L, lists.HeadroomBytes); // 우선순위 0~4 만
         Assert.Equal((6000 + 7000 + 8000) * 4096L, lists.CacheRepurposedBytes); // 우선순위 5~7 만
         Assert.Equal((600 + 700 + 800) * 4096L, lists.CacheStandbyBytes); // 우선순위 5~7 만

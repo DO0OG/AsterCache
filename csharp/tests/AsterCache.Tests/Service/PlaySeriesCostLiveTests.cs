@@ -65,6 +65,8 @@ public sealed class PlaySeriesCostLiveTests
         List<ProcessUsage> processes = [];
         using DiskActivity.GpuDedicatedMemory? gpu = DiskActivity.GpuDedicatedMemory.Open();
         using DiskActivity.GpuProcessMemory? gpuProcesses = DiskActivity.GpuProcessMemory.Open();
+        using DiskActivity.GpuSystemLoad? gpuLoad = DiskActivity.GpuSystemLoad.Open();
+        using DiskPerformanceMonitor? systemDisk = DiskInfo.OpenPerformanceMonitor(Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\");
         string parts = string.Join("\n", new (string Name, Action Call)[]
         {
             ("CpuLoad.Times", () => _ = CpuLoad.Times(out _, out _)),
@@ -74,6 +76,10 @@ public sealed class PlaySeriesCostLiveTests
             ("SystemPageReads.Query", () => _ = SystemPageReads.Query()),
             ("GpuDedicatedMemory.Mib (adapters)", () => _ = gpu?.Mib()),
             ("GpuProcessMemory.Mib (game processes)", () => _ = gpuProcesses?.Mib(gamePids)),
+            ("SystemPageReads.QueryPagefileWrites", () => _ = SystemPageReads.QueryPagefileWrites()),
+            ("ProcessorTimes.Query", () => _ = ProcessorTimes.Query()),
+            ("GpuSystemLoad.Read (shared memory + 3D engine)", () => _ = gpuLoad?.Read()),
+            ("DiskPerformanceMonitor.Read (system drive)", () => _ = systemDisk?.Read()),
         }.Select(part =>
         {
             part.Call();

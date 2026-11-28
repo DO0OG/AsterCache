@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -43,11 +44,17 @@ internal readonly record struct PlaySeriesDisk(ulong ReadCount, long ReadBytes, 
 internal sealed record PlaySeriesPoint(double? CpuSystemPct, double? CpuGamePct, double? CpuServicePct, (string Name, double Pct)? Other1, (string Name, double Pct)? Other2,
     long? AvailableMib, double? ReusedMib, long? PageReads, int? GpuMib, int? GpuGameMib, PlaySeriesDisk? Disk, string? WriteName, long WriteBytes, string Ops,
     long? GameReadBytes = null, long? GameWorkingSetMib = null, LoadState Load = LoadState.Unknown,
-    long? OtherWorkingSetMib = null, string? WsGrowName = null, long WsGrowBytes = 0, long? YieldApplied = null, ServiceReadSecond? ServiceReads = null, PlaySeriesSystemPoint? Wide = null);
+    long? OtherWorkingSetMib = null, string? WsGrowName = null, long WsGrowBytes = 0, long? YieldApplied = null, ServiceReadSecond? ServiceReads = null, PlaySeriesSystemPoint? Wide = null, PlaySeriesWriters? Writers = null);
+
+/// 그 초의 프로세스별 쓰기 전송 바이트 (프로세스 전체의 쓰기이며 드라이브별이 아님): Game 은 서비스가 아는 게임 프로세스의 합, Service 는 서비스 자신, System 은 `System` 프로세스 (번호 4, 캐시 지연 쓰기가 잡히는 곳),
+/// OtherTotal 은 위 셋을 뺀 프로세스의 합, OtherTop 은 그 가운데 가장 많이 쓴 프로세스 하나 (쓴 프로세스가 없으면 이름이 null). 서비스·System 항목을 못 찾으면 그 값만 null.
+internal readonly record struct PlaySeriesWriters(long Game, long? Service, long? System, long OtherTotal, string? OtherTopName, long OtherTopBytes);
 
 /// 원시 값 두 개의 차이로 초 단위 값을 만듭니다 (표본 루프 스레드 하나에서만 부름).
 /// 게임 프로세스의 읽기 전송 바이트 증가분과 작업 집합은 같은 프로세스 목록에서 구합니다 (앞의 값이 없던 프로세스는 증가분을 셈하지 않음).
 /// 프로세스는 이름으로 묶어 셉니다 (같은 이름의 프로세스가 여럿이어도 합쳐서 가장 많이 쓴 것을 가림). 번호가 다시 쓰여 CPU 시간이 줄어든 항목은 0 으로 둡니다 (shortcut: 번호가 다시 쓰이고 앞의 값보다 크면 그 한 초가 틀림).
+/// 프로세스별 쓰기 (PlaySeriesWriters) 는 번호와 생성 시각이 모두 앞 표본과 같은 프로세스만 셉니다: 이 초에 뜬 프로세스와 번호가 다시 쓰인 프로세스는 증가분을 알 수 없어 셈하지 않고, 누계가 줄었으면 0 입니다. 게임 프로세스 번호는 처음 보인 생성 시각과 같을 때만 게임으로 세고 (다른 프로그램이 그 번호를 다시 쓰면 그 밖의 프로세스로 셈), 표본 간격이 MaxWriteIntervalSeconds 를 넘은 초는 쓰기 열 전체를 비웁니다.
+/// shortcut: 게임 프로세스가 죽고 같은 번호로 다시 뜬 게임 프로세스도 그 밖으로 셈 (드묾), 생성 시각을 모르는 채 이미 죽은 번호가 목록에 있던 첫 표본은 가르지 못함.
 internal sealed class PlaySeriesBuilder
 {
     private PlaySeriesRaw? _previous;
@@ -55,6 +62,17 @@ internal sealed class PlaySeriesBuilder
     private readonly Dictionary<string, long> _cpuByName = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, long> _writeByName = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, long> _growByName = new(StringComparer.OrdinalIgnoreCase);
+    private const int SystemProcessId = 4; // Windows 의 `System` 프로세스 번호
+
+    /// 프로세스별 쓰기 열을 적는 표본 간격의 상한 (초). 표본이 이보다 늦으면 그 사이 쓰기 전량이 한 `t_s` 에 실려 그 초의 프레임 끊김과 잘못 이어지므로 6칸을 비웁니다.
+    /// 1.5 초는 1 초 주기에 타이머 오차와 조회 시간을 더한 값을 넉넉히 덮고, 한 초를 건너뛴 표본은 걸러내려고 고른 값이며 실측 근거는 없습니다.
+    public const double MaxWriteIntervalSeconds = 1.5;
+
+    private readonly Func<long> _timestamp;
+    private readonly Dictionary<int, long> _gameCreated = []; // 게임 프로세스 번호가 처음 보였을 때의 생성 시각: 종료된 게임 프로세스의 번호를 다른 프로그램이 다시 쓰면 게임 쓰기로 세지 않으려는 것 (Reset 과 무관하게 유지)
+    private long _previousTimestamp;
+
+    public PlaySeriesBuilder(Func<long>? timestamp = null) => _timestamp = timestamp ?? Stopwatch.GetTimestamp;
 
     /// 앞 값을 버립니다: 값을 읽지 못한 초 (프레임 세션이 닫혔거나 조회 실패) 뒤의 첫 초가 여러 초의 누계 차이를 한 초 값으로 적지 않게 (그 초는 차이 칸이 비고 기준값만 새로 잡힘).
     public void Reset()
@@ -67,6 +85,9 @@ internal sealed class PlaySeriesBuilder
     {
         PlaySeriesRaw? before = _previous;
         _previous = raw;
+        long timestamp = _timestamp();
+        bool timely = Stopwatch.GetElapsedTime(_previousTimestamp, timestamp).TotalSeconds <= MaxWriteIntervalSeconds;
+        _previousTimestamp = timestamp;
         long totalDelta = before is { CpuTotalTicks: { } t0 } && raw.CpuTotalTicks is { } t1 ? t1 - t0 : 0;
         double? system = totalDelta > 0 && before!.CpuIdleTicks is { } i0 && raw.CpuIdleTicks is { } i1 ? Math.Clamp(100.0 * (1.0 - ((double)(i1 - i0) / totalDelta)), 0, 100) : null;
         bool hasProcesses = before is not null && _before.Count > 0 && raw.Processes.Count > 0;
@@ -75,6 +96,12 @@ internal sealed class PlaySeriesBuilder
         long gameRead = 0;
         long gameWorkingSet = 0;
         long otherWorkingSet = 0;
+        long writeGame = 0;
+        long? writeService = null;
+        long? writeSystem = null;
+        long writeOthers = 0;
+        string? writeTopName = null;
+        long writeTopBytes = 0;
         _cpuByName.Clear();
         _writeByName.Clear();
         _growByName.Clear();
@@ -110,6 +137,30 @@ internal sealed class PlaySeriesBuilder
                     _writeByName[p.Name] = _writeByName.GetValueOrDefault(p.Name) + write;
                 }
 
+                if (known && old.CreateTime == p.CreateTime)
+                {
+                    if (gamePids.Contains(p.Pid) && (!_gameCreated.TryGetValue(p.Pid, out long created) || created == p.CreateTime))
+                    {
+                        writeGame += write;
+                    }
+                    else if (p.Pid == raw.ServicePid)
+                    {
+                        writeService = write;
+                    }
+                    else if (p.Pid == SystemProcessId)
+                    {
+                        writeSystem = write;
+                    }
+                    else
+                    {
+                        writeOthers += write;
+                        if (write > writeTopBytes)
+                        {
+                            (writeTopName, writeTopBytes) = (p.Name, write);
+                        }
+                    }
+                }
+
                 if (!gamePids.Contains(p.Pid) && p.Pid != raw.ServicePid)
                 {
                     otherWorkingSet += p.WorkingSetBytes; // 게임·서비스 밖 프로세스의 작업 집합 (앞의 값이 없던 새 프로세스는 그 값 전체가 늘어난 양)
@@ -126,6 +177,10 @@ internal sealed class PlaySeriesBuilder
         foreach (ProcessUsage p in raw.Processes)
         {
             _before[p.Pid] = p;
+            if (gamePids.Contains(p.Pid))
+            {
+                _gameCreated.TryAdd(p.Pid, p.CreateTime);
+            }
         }
 
         bool cpuKnown = hasProcesses && totalDelta > 0;
@@ -156,7 +211,8 @@ internal sealed class PlaySeriesBuilder
             raw.GpuMib, raw.GpuGameMib, Disk(previousDisk, currentDisk), hasProcesses ? write1?.Name : null, hasProcesses ? write1?.Value ?? 0 : 0, raw.Ops,
             hasProcesses ? gameRead : null, hasProcesses ? gameWorkingSet >> 20 : null, load,
             hasProcesses ? otherWorkingSet >> 20 : null, hasProcesses ? grow1?.Name : null, hasProcesses ? grow1?.Value ?? 0 : 0,
-            before?.YieldApplied is { } a0 && raw.YieldApplied is { } a1 && a1 >= a0 ? a1 - a0 : null, raw.ServiceReads, Wide(before?.SystemWide, raw.SystemWide));
+            before?.YieldApplied is { } a0 && raw.YieldApplied is { } a1 && a1 >= a0 ? a1 - a0 : null, raw.ServiceReads, Wide(before?.SystemWide, raw.SystemWide),
+            hasProcesses && timely ? new PlaySeriesWriters(writeGame, writeService, writeSystem, writeOthers, writeTopName, writeTopBytes) : null);
     }
 
     /// 시스템 전체 값의 한 초: 앞 값이 없거나 줄어든 누계는 차이 칸만 비움.
@@ -241,10 +297,13 @@ internal static class PlaySeriesFormat
     /// 끝의 10개 열은 끊김의 원인을 가르는 시스템 전체 값입니다. pagefile_write_pages_n 은 그 초에 시스템이 수정된 페이지를 페이지 파일에 쓴 쪽 수, modified_mib 는 수정된 페이지 목록 크기, cpu_core_max_pct 는 가장 바쁜 논리 프로세서의 사용률,
     /// cpu_dpc_pct·cpu_interrupt_pct 는 모든 프로세서의 시간 대비 DPC·인터럽트 처리 시간 (%), gpu_shared_mib 는 모든 어댑터의 공유 그래픽 메모리, gpu_3d_pct 는 가장 바쁜 3D 엔진의 사용률,
     /// sysdisk_* 는 페이지 파일이 있는 드라이브의 디스크 대기열과 평균 읽기·쓰기 시간 (ms) 입니다 (게임 디스크와 같은 디스크면 disk_* 와 같은 값).
+    /// 맨 끝의 6개 열 (proc_write_*) 은 그 초의 프로세스별 쓰기 전송 바이트입니다: 게임 프로세스의 합, 서비스, `System` 프로세스, 그 밖의 프로세스 중 가장 많이 쓴 이름과 바이트, 그 밖의 프로세스 전체의 합.
+    /// write_anyvol_top_* 처럼 프로세스 전체의 쓰기이며 (디스크·볼륨·네트워크·파이프를 가리지 않음) 드라이브별이 아닙니다. 이 초에 뜬 프로세스는 셈하지 않고, 이미지 이름의 쉼표·따옴표는 CSV 규칙대로 따옴표로 감쌉니다.
     public const string Header = "t_s,frames,max_frame_ms,over50_n,over100_n,pauses_n,pause_max_ms,cpu_sys_pct,cpu_game_pct,cpu_service_pct,cpu_other1_name,cpu_other1_pct,cpu_other2_name,cpu_other2_pct,"
         + "avail_mib,standby57_reused_mib,page_reads_n,gpu_mib,gpu_game_mib,disk_read_n,disk_read_bytes,disk_read_mean_ms,disk_write_n,disk_write_bytes,disk_write_mean_ms,disk_queue,"
         + "write_anyvol_top_name,write_anyvol_top_bytes,service_ops,game_read_bytes,game_ws_mib,load_phase,other_ws_mib,ws_grow_top_name,ws_grow_top_mib,yield_applied_n,service_read_bytes,service_stream_requested_bytes,service_stream_accepted_bytes,"
-        + "pagefile_write_pages_n,modified_mib,cpu_core_max_pct,cpu_dpc_pct,cpu_interrupt_pct,gpu_shared_mib,gpu_3d_pct,sysdisk_queue,sysdisk_read_mean_ms,sysdisk_write_mean_ms";
+        + "pagefile_write_pages_n,modified_mib,cpu_core_max_pct,cpu_dpc_pct,cpu_interrupt_pct,gpu_shared_mib,gpu_3d_pct,sysdisk_queue,sysdisk_read_mean_ms,sysdisk_write_mean_ms,"
+        + "proc_write_game_bytes,proc_write_service_bytes,proc_write_system_bytes,proc_write_other_top_name,proc_write_other_top_bytes,proc_write_other_bytes";
 
     /// 우선순위별 대기 목록 파일의 머리줄: 여유 + 0 으로 채운 목록 MiB, 우선순위 0~7 별 대기 MiB, 우선순위 0~7 별 재사용 누계 MiB.
     public const string ListsHeader = "t_s,free_zero_mib,standby_mib_p0,standby_mib_p1,standby_mib_p2,standby_mib_p3,standby_mib_p4,standby_mib_p5,standby_mib_p6,standby_mib_p7,"
@@ -287,6 +346,9 @@ internal static class PlaySeriesFormat
         sb.Append(',').Append(Num(w?.PagefileWritePages, "F0")).Append(',').Append(Num(w?.ModifiedMib, "F0")).Append(',').Append(Num(w?.BusiestCorePct, "F1"))
             .Append(',').Append(Num(w?.DpcPct, "F2")).Append(',').Append(Num(w?.InterruptPct, "F2")).Append(',').Append(Num(w?.GpuSharedMib, "F0")).Append(',').Append(Num(w?.Gpu3dPct, "F1"))
             .Append(',').Append(Num(w?.SystemDisk?.Queue, "F0")).Append(',').Append(Num(w?.SystemDisk?.ReadMeanMs, "F2")).Append(',').Append(Num(w?.SystemDisk?.WriteMeanMs, "F2"));
+        PlaySeriesWriters? x = p.Writers;
+        sb.Append(',').Append(Num(x?.Game, "F0")).Append(',').Append(Num(x?.Service, "F0")).Append(',').Append(Num(x?.System, "F0")).Append(',').Append(Csv(x?.OtherTopName))
+            .Append(',').Append(x?.OtherTopName is null ? string.Empty : Num(x.Value.OtherTopBytes, "F0")).Append(',').Append(Num(x?.OtherTotal, "F0"));
         return sb.ToString();
     }
 
@@ -305,6 +367,18 @@ internal static class PlaySeriesFormat
     private static string Num(double? value, string format) => value is { } v ? v.ToString(format, CultureInfo.InvariantCulture) : string.Empty;
 
     private static string Num(long? value, string format) => value is { } v ? v.ToString(format, CultureInfo.InvariantCulture) : string.Empty;
+
+    // CSV 규칙대로 감쌈: 쉼표·따옴표·줄바꿈이 있으면 따옴표로 묶고 안의 따옴표는 두 번 (줄바꿈은 줄을 깨지 않게 밑줄로)
+    private static string Csv(string? name)
+    {
+        if (name is null)
+        {
+            return string.Empty;
+        }
+
+        name = name.Replace('\r', '_').Replace('\n', '_');
+        return name.AsSpan().IndexOfAny(',', '"') < 0 ? name : $"\"{name.Replace("\"", "\"\"")}\"";
+    }
 
     // 이름 칸: 쉼표·따옴표·줄바꿈이 줄을 깨지 않게 밑줄로 바꿈 (프로세스 이름은 파일 이름이라 드묾)
     private static string Name(string? name) => name is null ? string.Empty : string.Concat(name.Select(c => c is ',' or '"' or '\r' or '\n' ? '_' : c));

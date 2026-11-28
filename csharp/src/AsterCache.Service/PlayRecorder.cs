@@ -411,6 +411,18 @@ public sealed class PlayRecorder : IDisposable
         }
     }
 
+    /// 다음 표본까지 기다릴 틱: 표본 처리 시간이 주기에 더해져 시각이 밀리지 않게 절대 시각 (due) 기준으로 셈. 한 주기보다 더 늦었으면 놓친 정시는 건너뛰고 다음 정시로 감 (몰아서 읽지 않음).
+    internal static long NextWaitTicks(ref long due, long now, long interval)
+    {
+        due += interval;
+        if (now - due > interval)
+        {
+            due += ((now - due) / interval + 1) * interval;
+        }
+
+        return Math.Max(0, due - now);
+    }
+
     private async Task SampleSessionAsync(Session session)
     {
         IPlayDiskCounter? counter = null;
@@ -438,9 +450,11 @@ public sealed class PlayRecorder : IDisposable
             OpenFrames(session);
             system = session.HasFrames ? OpenSystem() : null;
 
+            long due = previousTick;
+            long intervalTicks = Math.Max(1, (long)(_sampleInterval.TotalSeconds * Stopwatch.Frequency));
             while (true)
             {
-                await Task.Delay(_sampleInterval, session.Stop.Token).ConfigureAwait(false);
+                await Task.Delay(Stopwatch.GetElapsedTime(0, NextWaitTicks(ref due, _timestamp(), intervalTicks)), session.Stop.Token).ConfigureAwait(false);
                 long tick = _timestamp();
                 IReadOnlyList<PlayDiskCounters>? current = counter.Read();
                 if (current is null)

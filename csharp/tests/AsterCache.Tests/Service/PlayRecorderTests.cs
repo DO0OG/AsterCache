@@ -280,6 +280,34 @@ public sealed class PlayRecorderTests
     }
 
     [Fact]
+    public void SampleTimesDoNotDriftWhenProcessingTakesTime()
+    {
+        const long interval = 1000;
+        long due = 0, now = 0;
+        for (int i = 1; i <= 200; i++)
+        {
+            now += PlayRecorder.NextWaitTicks(ref due, now, interval);
+            Assert.Equal(i * interval, now); // 대기 시각이 정시에 맞음
+            now += 150; // 표본 처리에 쓴 시간이 다음 정시를 밀지 않음
+        }
+    }
+
+    [Fact]
+    public void LateSampleSkipsMissedBoundariesWithoutBunching()
+    {
+        const long interval = 1000;
+        long due = 0;
+        long now = interval;                  // 첫 정시에 읽음
+        _ = PlayRecorder.NextWaitTicks(ref due, 0, interval);
+        now += 3500;                          // 처리가 3.5 주기 걸림 (4500)
+        long wait = PlayRecorder.NextWaitTicks(ref due, now, interval);
+        Assert.Equal(5000, now + wait);       // 놓친 정시는 건너뛰고 다음 정시로
+        now += wait;
+        Assert.Equal(1000, PlayRecorder.NextWaitTicks(ref due, now, interval)); // 이후는 한 주기씩
+        Assert.Equal(6000, due);
+    }
+
+    [Fact]
     public async Task CounterOpenFailureIsPersistedAsUnavailableWithoutThrowing()
     {
         using var dir = new TempDir();

@@ -688,6 +688,75 @@ public static partial class DiskActivity
         public void Dispose() => _ = PdhCloseQuery(_query);
     }
 
+    /// 시스템 전체 그래픽 값 둘: `GPU Adapter Memory` 의 Shared Usage 합계 (모든 어댑터, MiB) 와 `GPU Engine` 의 3D 엔진 사용률 (%).
+    /// 엔진 카운터는 프로세스 × 엔진마다 인스턴스가 하나라 전체는 수백 개이므로 `engtype_3D` 인스턴스만 와일드카드로 받습니다. 쿼리를 한 번 열어 두고 부를 때마다 수집하며 프로세스를 열지 않습니다.
+    public sealed class GpuSystemLoad : IDisposable
+    {
+        private readonly nint _query;
+        private readonly nint _shared; // 0 이면 이 PC 에 그 카운터가 없음
+        private readonly nint _engine;
+
+        private GpuSystemLoad(nint query, nint shared, nint engine) => (_query, _shared, _engine) = (query, shared, engine);
+
+        /// 두 카운터가 모두 없거나 쿼리를 열지 못하면 null.
+        public static GpuSystemLoad? Open()
+        {
+            if (PdhOpenQueryW(null, 0, out nint query) != 0)
+            {
+                return null;
+            }
+
+            nint shared = PdhAddEnglishCounterW(query, @"\GPU Adapter Memory(*)\Shared Usage", 0, out nint sharedCounter) == 0 ? sharedCounter : 0;
+            nint engine = PdhAddEnglishCounterW(query, @"\GPU Engine(*engtype_3D)\Utilization Percentage", 0, out nint engineCounter) == 0 ? engineCounter : 0;
+            if ((shared == 0 && engine == 0) || PdhCollectQueryData(query) != 0)
+            {
+                _ = PdhCloseQuery(query);
+                return null;
+            }
+
+            return new GpuSystemLoad(query, shared, engine);
+        }
+
+        /// 지금 값: 공유 메모리 합계 (MiB) 와 가장 바쁜 3D 엔진의 사용률. 읽지 못한 값은 null (사용률은 앞 수집과의 사이 값이라 첫 수집은 Open 이 이미 함).
+        public (int? SharedMib, double? Engine3dPct) Read()
+        {
+            if (PdhCollectQueryData(_query) != 0)
+            {
+                return (null, null);
+            }
+
+            int? sharedMib = null;
+            double? engine3d = null;
+            if (_shared != 0 && ReadInstances(_shared) is { } shared)
+            {
+                sharedMib = (int)Math.Min(int.MaxValue, shared.Values.Sum() / 1_048_576d);
+            }
+
+            if (_engine != 0 && ReadInstances(_engine) is { } engine)
+            {
+                engine3d = Busiest3d(engine);
+            }
+
+            return (sharedMib, engine3d);
+        }
+
+        /// 인스턴스 이름 (`pid_<번호>_luid_<..>_phys_<..>_eng_<번호>_engtype_3D`) 의 값을 같은 어댑터·엔진끼리 더해 (프로세스마다 하나씩 있음) 가장 큰 합을 돌려줍니다 (%, 100 상한).
+        public static double Busiest3d(IReadOnlyDictionary<string, double> values)
+        {
+            Dictionary<string, double> byEngine = new(StringComparer.OrdinalIgnoreCase);
+            foreach ((string name, double value) in values)
+            {
+                int at = name.IndexOf("_luid_", StringComparison.Ordinal);
+                string key = at < 0 ? name : name[at..];
+                byEngine[key] = byEngine.GetValueOrDefault(key) + value;
+            }
+
+            return byEngine.Count == 0 ? 0 : Math.Min(100, byEngine.Values.Max());
+        }
+
+        public void Dispose() => _ = PdhCloseQuery(_query);
+    }
+
     // 카운터 하나의 인스턴스별 값 (한 인스턴스라도 읽지 못하면 전체를 믿지 않음: 보수적).
     private static unsafe Dictionary<string, double>? ReadInstances(nint counter)
     {

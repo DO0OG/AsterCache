@@ -280,6 +280,91 @@ public sealed class PlayRecorderTests
     }
 
     [Fact]
+    public void SampleTimesDoNotDriftWhenProcessingTakesTime()
+    {
+        const long interval = 1000;
+        long due = 0, now = 0;
+        for (int i = 1; i <= 200; i++)
+        {
+            now += PlayRecorder.NextWaitTicks(ref due, now, interval);
+            Assert.Equal(i * interval, now); // 대기 시각이 정시에 맞음
+            now += 150; // 표본 처리에 쓴 시간이 다음 정시를 밀지 않음
+        }
+    }
+
+    [Fact]
+    public void LateSampleSkipsMissedBoundariesAndKeepsAFullIntervalAfterwards()
+    {
+        const long interval = 1000;
+        long due = 0;
+        _ = PlayRecorder.NextWaitTicks(ref due, 0, interval);
+        long now = 1000 + 3500;               // 첫 정시 뒤 처리가 3.5 주기 걸림 (4500)
+        long wait = PlayRecorder.NextWaitTicks(ref due, now, interval);
+        Assert.Equal(1000, wait);             // 놓친 정시는 건너뛰고 지금부터 한 주기 뒤
+        Assert.Equal(1000, PlayRecorder.NextWaitTicks(ref due, now + wait, interval)); // 이후는 한 주기씩
+    }
+
+    [Fact]
+    public void SampleExactlyOneIntervalLateDoesNotReadTwiceInARow()
+    {
+        const long interval = 1000;
+        long due = 1000;                      // 직전 표본의 정시
+        long now = 3000;                      // 다음 정시 (2000) 를 정확히 한 주기 늦게 확인
+        long wait = PlayRecorder.NextWaitTicks(ref due, now, interval);
+        Assert.Equal(1000, wait);             // 즉시 읽지 않음: 두 표본 사이가 한 주기보다 짧아지지 않음
+        Assert.Equal(1000, PlayRecorder.NextWaitTicks(ref due, now + wait + 20, interval) + 20); // 그 표본의 처리 직후에도 즉시 읽지 않음
+    }
+
+    [Fact]
+    public void SlightlyLateSamplesFillEverySecondRowOnce()
+    {
+        const long interval = 1000;
+        var random = new Random(155);
+        long due = 0, previous = 0, now = 0;
+        long lastRow = -1;
+        for (int i = 0; i < 2000; i++)
+        {
+            now += 5 + random.Next(0, 60);    // 표본 처리 시간
+            now += PlayRecorder.NextWaitTicks(ref due, now, interval);
+            now += random.Next(0, 120);       // 타이머가 늦게 깨움 (주기의 12% 안)
+            long row = (previous + now) / 2 / interval; // Session.AddSample 의 행 배정과 같은 식
+            Assert.Equal(lastRow + 1, row);   // 겹치지도 비지도 않음
+            (lastRow, previous) = (row, now);
+        }
+    }
+
+    [Fact]
+    public void SameSecondDiskValuesAreSummedAndSlowStaysMarked()
+    {
+        (ulong reads, double mean, bool slow) = PlayRecorder.MergeDiskSecond(5, 100, true, 15, 20, false);
+        Assert.Equal(20UL, reads);
+        Assert.Equal(40, mean, 6);            // (5*100 + 15*20) / 20
+        Assert.True(slow);
+        Assert.Equal((0UL, 0.0, false), PlayRecorder.MergeDiskSecond(0, 0, false, 0, 0, false));
+    }
+
+    [Fact]
+    public async Task StopDuringTheWaitEndsTheLoopWithoutAnotherRegularRead()
+    {
+        using var dir = new TempDir();
+        var counter = new FakeCounter();
+        var recorder = new PlayRecorder(dir.Combine("play_samples.json"), new ListLog(), _ => counter, sampleInterval: TimeSpan.FromMinutes(10));
+        GameSettings game = Games.Make("cancel wait", "cancel-wait.exe");
+
+        Assert.True(recorder.ObserveStart(game, new ProcessStart(34, game.ExeNames[0], Stopwatch.GetTimestamp()), null));
+        await Task.Delay(100); // 루프가 첫 대기에 들어가 있음
+        long started = Stopwatch.GetTimestamp();
+        recorder.StopAll("service_stop");
+
+        Assert.True(Stopwatch.GetElapsedTime(started).TotalSeconds < 5, "stop waited for the sample interval");
+        Assert.True(counter.Disposed);
+        Assert.True(counter.Reads <= 1); // 마지막 확인 읽기 한 번뿐
+        using JsonDocument json = JsonDocument.Parse(File.ReadAllText(dir.Combine("play_samples.json")));
+        JsonElement sample = Assert.Single(json.RootElement.GetProperty("games").GetProperty(game.Name).EnumerateArray());
+        Assert.Equal("interrupted", sample.GetProperty("status").GetString());
+    }
+
+    [Fact]
     public async Task CounterOpenFailureIsPersistedAsUnavailableWithoutThrowing()
     {
         using var dir = new TempDir();

@@ -261,7 +261,8 @@ public sealed class FrameTimeTests
         Assert.Equal(0, stutter.GetProperty("t").GetInt32());
         Assert.Equal(120, stutter.GetProperty("maxMs").GetDouble());
         Assert.Equal(100, stutter.GetProperty("frames").GetInt32());
-        Assert.Equal(5, stutter.GetProperty("diskReads").GetInt32()); // 같은 초의 디스크 읽기 (표본마다 5 건, 100 ms)
+        int reads = stutter.GetProperty("diskReads").GetInt32();
+        Assert.True(reads >= 5 && reads % 5 == 0, $"disk reads of the same second were not summed: {reads}"); // 같은 초에 든 표본 구간의 읽기는 더함 (표본마다 5 건, 100 ms)
         Assert.Equal(100, stutter.GetProperty("diskMeanReadMs").GetDouble(), 3);
         Assert.Equal(12.5, stutter.GetProperty("cpuPercent").GetDouble());
         Assert.Equal(6128, stutter.GetProperty("gpuDedicatedMib").GetInt32());

@@ -1345,4 +1345,40 @@ public sealed class SupplementResumeTests : IDisposable
         Assert.True(p.Supplement(g, CancellationToken.None)); // 하한이 지나면 다시 읽음
         Assert.True(_streamer.Calls.Count > calls);
     }
+
+    // 실제 로그 (2026-11-29): 몫 12301 MiB, 계획 창 4546 MiB, 창 목록 4136 MiB. 가용 메모리는 줄지 않았는데 재확인이 하한을 한 번 더 적용해 2068 MiB 만 읽었음.
+    [Fact]
+    public void AFootprintGamesSupplementReadsThePlannedWindowWhenMemoryDidNotFall()
+    {
+        _listMib = 16339;
+        GameSettings g = Game();
+        Prewarmer p = PartiallyWarmedAtServiceCap(g, 13188);
+        p.Footprint = _ => (12301, 3);
+        _streamer.ReadSetMib = 4136; // 창 4546 에서 캐시 없이 읽는 파일을 뺀 목록
+        _streamer.ScheduleMib = 4136;
+        _streamer.RequestedMib = 4136;
+
+        Assert.True(p.Supplement(g, CancellationToken.None));
+
+        Assert.Equal(4546, Assert.Single(_streamer.Calls).MaxStreamMib); // 계획이 하한으로 정한 창 그대로
+        Assert.DoesNotContain(_log.Lines, l => l.Contains("fell after planning", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AFootprintGamesSupplementStillShrinksTheWindowWhenMemoryReallyFellAfterPlanning()
+    {
+        _listMib = 16339;
+        GameSettings g = Game();
+        Prewarmer p = PartiallyWarmedAtServiceCap(g, 13188);
+        p.Footprint = _ => (12301, 3);
+        _streamer.ReadSetMib = 4136;
+        _streamer.ScheduleMib = 4136;
+        _streamer.RequestedMib = 4136;
+        _streamer.OnReadSet = () => _avail = 9000 + Prewarmer.FinalShrinkHeadroomMib; // 계획 뒤 가용이 4000 MiB 넘게 줄어듦
+
+        Assert.True(p.Supplement(g, CancellationToken.None));
+
+        Assert.True(Assert.Single(_streamer.Calls).MaxStreamMib < 4546);
+        Assert.Contains(_log.Lines, l => l.Contains("supplement memory budget fell after planning", StringComparison.Ordinal));
+    }
 }

@@ -701,7 +701,10 @@ public sealed partial class Prewarmer
                 }
 
                 long reserveMib = ReserveMib(game, FootprintOf(game)?.Mib);
-                long allowedMib = Math.Min(Math.Min(physCap, allocatedMib ?? long.MaxValue), WindowAvailableMib(avail) - reserveMib);
+                // 부분 경로의 창은 계획이 몫을 반영한 하한 (FootprintCap) 까지 이미 줄인 값이므로 같은 식으로 비교함: 몫 예비만 빼면 항상 모자라 보여 창이 한 번 더 반으로 줄었음
+                long allowedMib = needsPartial
+                    ? AvailableCap(game, WindowAvailableMib(avail), Math.Min(budgetCap, physCap), FootprintOf(game)?.Mib)
+                    : Math.Min(Math.Min(physCap, allocatedMib ?? long.MaxValue), WindowAvailableMib(avail) - reserveMib);
                 if (finalReadMib > allowedMib)
                 {
                     if (PartialCapMib(game, finalReadMib, WindowAvailableMib(avail), physCap, budgetCap, FootprintOf(game)?.Mib) is { } capMib)

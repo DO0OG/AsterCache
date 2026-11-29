@@ -59,6 +59,9 @@ public sealed class BackgroundYieldEnv
     /// 모든 프로세스의 CPU 시간·읽기/쓰기 바이트 누계 (프로세스를 열지 않는 조회, 못 읽으면 false). 기본값은 조회 불가라 쓰고 있는 프로세스를 가릴 수 없어 아무것도 비우거나 메모리 우선순위를 낮추지 않습니다.
     public Func<List<ProcessUsage>, bool> Usage { get; init; } = _ => false;
 
+    /// 위와 같고 스레드 목록도 훑어 실시간 스레드가 있는 프로세스를 표시한 표본 (CPU 설정이 켜진 틱에서만 부름). 기본값은 없음: 그러면 Usage 를 쓰고 실시간 판정은 하지 않습니다.
+    public Func<List<ProcessUsage>, bool>? UsageRealtime { get; init; }
+
     public Func<DateTimeOffset> Now { get; init; } = () => DateTimeOffset.UtcNow;
 
     /// 시스템이 부팅한 시각. 복구가 재부팅 앞에 적힌 항목의 프로세스 번호를 부모로 쓰지 않게 합니다 (기본값은 아주 옛날: 재부팅하지 않은 것으로 봄).
@@ -109,6 +112,7 @@ public sealed class BackgroundYieldEnv
         Lists = MemoryListInfo.Query,
         PhysicalBytes = SystemMemory.TotalBytes,
         Usage = ProcessFaults.Snapshot,
+        UsageRealtime = list => ProcessFaults.Snapshot(list, realtimeThreads: true),
         KnownGameFolders = knownGameFolders ?? (() => []),
         WindowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows),
         SelfPid = Environment.ProcessId,
@@ -237,9 +241,11 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
     /// 프로세스별 CPU·I/O 누계 표본을 하나 더합니다 (틱마다와 세션 시작 때). 못 읽으면 기록이 늘지 않아 쓰고 있는 프로세스를 가릴 수 없고, 그러면 아무것도 비우거나 메모리 우선순위를 낮추지 않습니다.
     internal void SampleUsage(TimeSpan at)
     {
-        if (env.Usage(_usageBuffer))
+        Func<List<ProcessUsage>, bool> read = CpuEnabled && env.UsageRealtime is { } withThreads ? withThreads : env.Usage; // 스레드 목록은 CPU 설정이 켜졌을 때만 훑음
+        if (read(_usageBuffer))
         {
             _usage.Add(at, _usageBuffer);
+            NoteRealtime(_usageBuffer);
         }
     }
 
@@ -293,7 +299,7 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
             return;
         }
 
-        string lowered = $"memory priority lowered for {started.Lowered}, I/O priority lowered for {started.IoLowered}, CPU priority lowered for {started.CpuLowered}, {started.Spared} in-use processes spared"
+        string lowered = $"memory priority lowered for {started.Lowered}, I/O priority lowered for {started.IoLowered}, CPU priority lowered for {started.CpuLowered}{KeptText(started.CpuKept)}, {started.Spared} in-use processes spared"
             + (started.InUseLowered > 0 ? $" (memory priority set below normal for {started.InUseLowered} of them)" : string.Empty)
             + started.Failures;
         if (!started.DidTrim)
@@ -425,6 +431,12 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
         _trimMemo.Clear();
         (_lastRepurposed, _listsWarned, _ioReleaseDone) = (null, false, false);
         (_cpuReleaseDone, _cpuApplied) = (false, false);
+        _realtime.Clear();
+        if (_childRetry.Count == 0)
+        {
+            _releasedParents.Clear(); // 되돌린 부모의 기록은 세션이 끝나면 지움
+        }
+
         (_lastTrimSkip, _trimmedTotal) = (null, 0);
         _ = SaveState();
         ScheduleRestoreRetry();
@@ -456,7 +468,7 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
     // 로그 한 줄 끝에 붙일 쓰기 실패 사유 (없으면 빈 문자열): 세션 시작의 적용과 비우기, 유지의 다시 비우기가 같은 모양으로 남김.
     private static string FailureSuffix(YieldTally tally) => tally.Failed > 0 ? $", {tally.FailureText}" : string.Empty;
 
-    private sealed record YieldStart(long Before, int Trimmed, long TrimmedBytes, int Lowered, int IoLowered, int CpuLowered, bool DidTrim, int Spared, long NeedMib, long ExpectedMib, long FloorMib, int InUseLowered = 0, string Failures = "", long TrimmedBefore = 0, int TrimAttempted = 0);
+    private sealed record YieldStart(long Before, int Trimmed, long TrimmedBytes, int Lowered, int IoLowered, int CpuLowered, bool DidTrim, int Spared, long NeedMib, long ExpectedMib, long FloorMib, int InUseLowered = 0, string Failures = "", long TrimmedBefore = 0, int TrimAttempted = 0, int CpuKept = 0);
 }
 
 /// 비운 대상이 비우기 직전에 쓰던 작업 집합 (After 는 비운 직후 값, Count 는 이 세션에서 비운 횟수). Busy 는 다음 유지에서 비운 직후보다 회수량의 절반 이상 되찾은 것으로 판정돼 이 세션에서 다시 비우지 않는 대상, Judged 는 마지막 비우기의 되참을 이미 판정함 (pid 재사용은 생성 시각으로 거름).
@@ -474,4 +486,4 @@ internal readonly record struct YieldTarget(int Pid, string Exe, string Path, lo
 /// LoweredAt (FILETIME) 은 낮춘 시각이고 이보다 늦게 만들어진 자식은 낮은 값을 물려받습니다. 물려받은 항목 (Inherited) 은 만든 시각이 곧 낮춰진 시각입니다.
 /// Applied 는 메모리 우선순위로 지금 설정해 둔 값 (매우 낮음 1 또는 쓰고 있는 프로세스의 보통보다 낮음 4) 입니다: 상태 파일에는 1 이 아닐 때만 적고 (되돌릴 값은 Priority 뿐), 적지 않은 옛 항목은 1 로 봅니다. 되돌릴 때와 물려받은 자식을 찾을 때는 이 값 하나가 아니라 서비스가 쓰는 두 값 (1, 4) 중 하나인지로 판정합니다 (전환 도중 기록이 어긋나도 놓치지 않게).
 /// 둘 다 상태 파일에 (lowered_at, inherited) 적고 읽지만, 옛 형식 파일이거나 재부팅 앞에 적힌 항목은 낮춘 시각을 알 수 없음 (MaxValue) 이고, 그 항목의 자식은 물려받은 것으로 보지 않습니다.
-internal readonly record struct LoweredProcess(int Pid, string? Exe, string? Path, long Created, int Priority, long LoweredAt = long.MaxValue, bool Inherited = false, int Io = BackgroundYield.NotLowered, int Cpu = BackgroundYield.NotLowered, int Applied = ProcessMemory.PriorityVeryLow);
+internal readonly record struct LoweredProcess(int Pid, string? Exe, string? Path, long Created, int Priority, long LoweredAt = long.MaxValue, bool Inherited = false, int Io = BackgroundYield.NotLowered, int Cpu = BackgroundYield.NotLowered, int Applied = ProcessMemory.PriorityVeryLow, long RestoredAt = long.MaxValue);

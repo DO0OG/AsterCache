@@ -60,6 +60,7 @@ internal sealed class PlaySeriesBuilder
     private PlaySeriesRaw? _previous;
     private readonly Dictionary<int, ProcessUsage> _before = [];
     private readonly Dictionary<string, long> _cpuByName = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, long> _playCpuByName = new(StringComparer.OrdinalIgnoreCase); // 플레이 전체에서 게임·서비스를 뺀 이름별 CPU 시간 (100 ns): 초마다 이미 구한 _cpuByName 에 더하기만 함
     private readonly Dictionary<string, long> _writeByName = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, long> _growByName = new(StringComparer.OrdinalIgnoreCase);
     private const int SystemProcessId = 4; // Windows 의 `System` 프로세스 번호
@@ -71,6 +72,15 @@ internal sealed class PlaySeriesBuilder
     private readonly Func<long> _timestamp;
     private readonly Dictionary<int, long> _gameCreated = []; // 게임 프로세스 번호가 처음 보였을 때의 생성 시각: 종료된 게임 프로세스의 번호를 다른 프로그램이 다시 쓰면 게임 쓰기로 세지 않으려는 것 (Reset 과 무관하게 유지)
     private long _previousTimestamp;
+
+    /// 이름별 합산에 담을 이름 수의 상한: 넘는 새 이름의 CPU 시간은 이름 없이 PlayCpuOverflow 에만 더합니다 (이미 담긴 이름은 계속 더함). 종료 때의 정렬이 이 수 안에 있게 하려는 값이며 실측 근거는 없습니다.
+    public const int PlayCpuNameLimit = 256;
+
+    /// 플레이가 지금까지 쌓은, 게임·서비스를 뺀 이름별 CPU 시간 (100 ns).
+    public IReadOnlyDictionary<string, long> PlayCpuByName => _playCpuByName;
+
+    /// 이름 수 상한을 넘어 이름 없이 더한 CPU 시간 (100 ns).
+    public long PlayCpuOverflow { get; private set; }
 
     public PlaySeriesBuilder(Func<long>? timestamp = null) => _timestamp = timestamp ?? Stopwatch.GetTimestamp;
 
@@ -180,6 +190,18 @@ internal sealed class PlaySeriesBuilder
             if (gamePids.Contains(p.Pid))
             {
                 _gameCreated.TryAdd(p.Pid, p.CreateTime);
+            }
+        }
+
+        foreach ((string name, long ticks) in _cpuByName)
+        {
+            if (_playCpuByName.Count < PlayCpuNameLimit || _playCpuByName.ContainsKey(name))
+            {
+                _playCpuByName[name] = _playCpuByName.GetValueOrDefault(name) + ticks;
+            }
+            else
+            {
+                PlayCpuOverflow += ticks;
             }
         }
 
@@ -364,6 +386,23 @@ internal static class PlaySeriesFormat
         return sb.ToString();
     }
 
+    /// 플레이가 끝날 때 남길 한 줄: 게임·서비스를 뺀 프로세스 중 CPU 시간이 가장 큰 top 개의 이름과 코어-초 (100 ns 누계 / 10^7), 나머지의 합과 이름 수 (이름 수 상한을 넘어 이름 없이 더한 overflowTicks 가 있으면 합에 넣고 이름 수 뒤에 + 를 붙임). 쓴 것이 없으면 null.
+    public static string? OtherCpuSummary(IReadOnlyDictionary<string, long> ticksByName, long overflowTicks = 0, int top = 8)
+    {
+        if (ticksByName.Count == 0)
+        {
+            return null;
+        }
+
+        List<KeyValuePair<string, long>> ranked = [.. ticksByName.OrderByDescending(c => c.Value).ThenBy(c => c.Key, StringComparer.Ordinal)];
+        string head = string.Join(", ", ranked.Take(top).Select(c => $"{c.Key} {CoreSeconds(c.Value)}"));
+        List<KeyValuePair<string, long>> rest = [.. ranked.Skip(top)];
+        long restTicks = rest.Sum(c => c.Value) + overflowTicks;
+        return $"CPU outside the game and the service over this play (core-seconds): {head}" + (restTicks > 0 || rest.Count > 0 ? $", {rest.Count}{(overflowTicks > 0 ? "+" : string.Empty)} other names {CoreSeconds(restTicks)}" : string.Empty);
+    }
+
+    private static string CoreSeconds(long ticks) => (ticks / 10_000_000d).ToString("F1", CultureInfo.InvariantCulture);
+
     private static string Num(double? value, string format) => value is { } v ? v.ToString(format, CultureInfo.InvariantCulture) : string.Empty;
 
     private static string Num(long? value, string format) => value is { } v ? v.ToString(format, CultureInfo.InvariantCulture) : string.Empty;
@@ -422,6 +461,9 @@ internal sealed class PlaySeriesFile(string directory, string gameName, DateTime
             }
         }
     }
+
+    /// 서비스 로그에 이 플레이의 한 줄을 남깁니다 (게임 이름이 앞에 붙음).
+    public void Note(string text) => log.Info($"{gameName}: {text}");
 
     /// 남은 줄을 쓰고 닫습니다 (이후 더하는 줄은 버림).
     public void Close()
@@ -594,6 +636,11 @@ internal sealed class PlaySeriesRecorder(IPlaySeriesProbe probe, PlaySeriesFile 
 
     public void Dispose()
     {
+        if (PlaySeriesFormat.OtherCpuSummary(_builder.PlayCpuByName, _builder.PlayCpuOverflow) is { } summary)
+        {
+            file.Note(summary);
+        }
+
         file.Close();
         probe.Dispose();
     }

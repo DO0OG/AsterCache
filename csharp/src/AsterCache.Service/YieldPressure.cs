@@ -18,10 +18,6 @@ public static class YieldPressure
     public static bool GrewMarkedly(long current, long afterTrim) =>
         current >= afterTrim * BackgroundYield.RetrimGrowthFactor && current - afterTrim >= BackgroundYield.RetrimGrowthMinBytes;
 
-    /// 비우기 뒤 가용 메모리 (게임 작업 집합이 늘어난 만큼 더한 값) 가 비운 양의 TrimGainMinPercent 이상 올랐는지 (아니면 비운 메모리가 가용으로도 게임으로도 가지 못함).
-    public static bool TrimHelped(long availableBeforeMib, long availableNowMib, long trimmedBytes) =>
-        (availableNowMib - availableBeforeMib) << 20 >= trimmedBytes * BackgroundYield.TrimGainMinPercent / 100;
-
-    /// 비우기 직전 작업 집합의 절반 이상을 되찾았으면 활발한 프로세스입니다.
-    public static bool RegainedMost(long current, long before) => before > 0 && current * 2 >= before;
+    /// 비운 직후 이후 늘어난 양 (regained) 이 그 대상 회수량의 절반 이상이면 실제로 쓰는 프로세스라 다시 비우지 않습니다 (회수량이 0 이면 판정하지 않음).
+    public static bool RegainedHalf(long regainedBytes, long reclaimedBytes) => reclaimedBytes > 0 && regainedBytes * 2 >= reclaimedBytes;
 }

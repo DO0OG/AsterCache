@@ -12,6 +12,7 @@ internal sealed class YieldTally
     public int InUse; // 쓰고 있는 프로세스의 메모리 우선순위를 보통보다 낮음으로 낮춘 수
     public int Io;
     public int Cpu;
+    public int CpuKept; // CPU 등급이 보통이라 낮출 대상이었지만 실시간 스레드가 보여 낮추지 않은 수
     public int Switched; // 쓰고 있다가 쉬게 됐거나 그 반대라 메모리 우선순위 값을 바꾼 수
     public int Denied; // 쓰기 실패 사유: 접근 거부
     public int Ended; // 그 사이 끝났거나 번호를 다른 프로세스가 이어받아 쓰지 않은 것
@@ -21,7 +22,7 @@ internal sealed class YieldTally
 
     public int Failed => Denied + Ended + Other;
 
-    public bool Any => Seen + Excluded + Memory + InUse + Io + Cpu + Switched + Failed + Pending + Changed > 0;
+    public bool Any => Seen + Excluded + Memory + InUse + Io + Cpu + Switched + CpuKept + Failed + Pending + Changed > 0;
 
     public string FailureText => $"{Failed} failed ({Denied} access denied, {Ended} ended, {Other} other)";
 
@@ -55,6 +56,7 @@ internal sealed class YieldTally
         InUse += other.InUse;
         Io += other.Io;
         Cpu += other.Cpu;
+        CpuKept += other.CpuKept;
         Switched += other.Switched;
         Denied += other.Denied;
         Ended += other.Ended;
@@ -63,7 +65,7 @@ internal sealed class YieldTally
         Changed += other.Changed;
     }
 
-    public void Clear() => (Seen, Excluded, Memory, InUse, Io, Cpu, Switched, Denied, Ended, Other, Pending, Changed) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    public void Clear() => (Seen, Excluded, Memory, InUse, Io, Cpu, CpuKept, Switched, Denied, Ended, Other, Pending, Changed) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 }
 
 /// BackgroundYield 의 빠른 경로: 등록 게임이 도는 동안 새로 뜬 프로세스를 약 3 초 안에 알아채 기존 Select·Lower 를 그 프로세스들에만 돌립니다 (설정 memory.background_yield_fast).
@@ -213,7 +215,7 @@ public sealed partial class BackgroundYield
         if (round.Any)
         {
             string within = span is { } s ? $" in {(int)s.TotalSeconds} s" : string.Empty;
-            log.Info($"background yield maintenance{within}: fast path saw {round.Seen} new processes ({round.Excluded} not eligible), memory priority lowered for {round.Memory}, set below normal for {round.InUse} in-use, switched for {round.Switched}, I/O priority lowered for {round.Io}, CPU priority lowered for {round.Cpu}, {round.FailureText}" + (round.Pending + round.Changed > 0 ? $", {round.Pending} restores left pending, {round.Changed} left alone because the program changed them" : string.Empty));
+            log.Info($"background yield maintenance{within}: fast path saw {round.Seen} new processes ({round.Excluded} not eligible), memory priority lowered for {round.Memory}, set below normal for {round.InUse} in-use, switched for {round.Switched}, I/O priority lowered for {round.Io}, CPU priority lowered for {round.Cpu}{KeptText(round.CpuKept)}, {round.FailureText}" + (round.Pending + round.Changed > 0 ? $", {round.Pending} restores left pending, {round.Changed} left alone because the program changed them" : string.Empty));
         }
     }
 }

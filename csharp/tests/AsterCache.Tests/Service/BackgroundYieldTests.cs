@@ -27,6 +27,7 @@ internal sealed class YieldWorld
         public int Parent;
         public long CpuTicks; // CPU 시간 누계 (100 ns)
         public long IoBytes; // 읽기 + 쓰기 전송 바이트 누계
+        public bool Realtime; // 현재 우선순위 16 이상 스레드가 있음 (멀티미디어 일정 서비스가 올린 오디오·캡처 스레드)
         public long UsageWs; // 프로세스별 조회가 알려 주는 작업 집합 (0 이면 모름)
     }
 
@@ -262,7 +263,7 @@ internal sealed class YieldWorld
                 return false;
             }
 
-            list.AddRange(Procs.Select(p => new ProcessUsage(p.Key, p.Value.Exe, p.Value.CpuTicks, 0, p.Value.IoBytes, p.Value.UsageWs)));
+            list.AddRange(Procs.Select(p => new ProcessUsage(p.Key, p.Value.Exe, p.Value.CpuTicks, 0, p.Value.IoBytes, p.Value.UsageWs, p.Value.Created, p.Value.Realtime)));
             return true;
         },
         Now = () => Now,
@@ -1249,6 +1250,122 @@ public sealed class BackgroundYieldTests
         Assert.Equal(0x20, _w.Procs[50].Cpu);
         Assert.Equal(5, _w.Procs[50].Priority);
         Assert.Null(_w.State);
+    }
+
+    [Fact]
+    public void AProcessWithARealtimeThreadKeepsItsCpuClassWhileMemoryAndIoAreStillLoweredAndOthersAreLowered()
+    {
+        _ = _w.Add(10, "cod.exe");
+        _w.Add(50, "voice.exe").Realtime = true;
+        _ = _w.Add(51, "plain.exe");
+
+        BackgroundYield y = Make();
+        y.Begin("trigger", settle: false);
+
+        Assert.Equal([(51, 0x4000)], _w.CpuSets);
+        Assert.Equal(0x20, _w.Procs[50].Cpu);
+        Assert.Contains((50, 1), _w.Sets); // 메모리·I/O 쪽은 그대로
+        Assert.Contains((50, 1), _w.IoSets);
+        Assert.True(Logged("CPU priority lowered for 1, 1 kept for real-time threads, "));
+
+        y.End();
+
+        Assert.Equal([(51, 0x4000), (51, 0x20)], _w.CpuSets);
+    }
+
+    [Fact]
+    public void WithTheCpuSwitchOffARealtimeThreadChangesNothing()
+    {
+        _settings = _settings with { Memory = new MemorySettings(BackgroundCpuPriority: false) };
+        _ = _w.Add(10, "cod.exe");
+        _w.Add(50, "voice.exe").Realtime = true;
+
+        Make().Begin("trigger", settle: false);
+
+        Assert.Empty(_w.CpuReads);
+        Assert.Empty(_w.CpuSets);
+        Assert.Contains((50, 1), _w.Sets);
+        Assert.False(Logged("kept for real-time threads"));
+    }
+
+    [Fact]
+    public void ARealtimeThreadSeenOnceKeepsTheProcessOutOfTheCpuLoweringUntilTheSessionEndsEvenWhenItGoesAwayAndANewSessionStartsClean()
+    {
+        _w.Add(50, "voice.exe").Realtime = true;
+        _ = _w.Add(51, "plain.exe");
+        BackgroundYield y = Make();
+        y.Begin("trigger", settle: false); // 게임이 아직 없음: CPU 등급은 그때 낮춤
+
+        _w.Procs[50].Realtime = false; // 멀티미디어 일정 서비스가 스레드를 잠깐 낮은 범위로 내린 순간
+        _ = _w.Add(10, "cod.exe");
+        y.Tick(_w.Snapshot());
+
+        Assert.Equal([(51, 0x4000)], _w.CpuSets);
+        Assert.Equal(0x20, _w.Procs[50].Cpu);
+        Assert.True(Logged("CPU priority lowered for 1 processes (game started), 1 kept for real-time threads"));
+
+        y.End();
+        _w.Now += TimeSpan.FromMinutes(2);
+        y.Begin("again", settle: false); // 새 세션은 앞 세션의 표시를 이어받지 않음
+
+        Assert.Contains((50, 0x4000), _w.CpuSets);
+    }
+
+    [Fact]
+    public void AProcessLoweredEarlierGetsOnlyItsCpuClassBackAtTheNextMaintenanceWhenARealtimeThreadAppears()
+    {
+        BackgroundYield y = RunningYield();
+        Assert.Equal(0x4000, _w.Procs[50].Cpu);
+
+        _w.Procs[50].Realtime = true;
+        y.Tick(_w.Snapshot()); // 표본만 쌓는 틱: 유지가 아니라 아직 그대로
+        Assert.Equal(0x4000, _w.Procs[50].Cpu);
+
+        MaintainAt(y, 2);
+
+        Assert.Equal(0x20, _w.Procs[50].Cpu);
+        Assert.Equal(1, _w.Procs[50].Priority); // 메모리·I/O 는 세션 끝까지 낮은 채
+        Assert.Equal(1, _w.Procs[50].Io);
+        Assert.Contains("\"priority\": 5", _w.State, StringComparison.Ordinal);
+        Assert.DoesNotContain("cpu_priority", _w.State, StringComparison.Ordinal); // 기록에서 CPU 쪽만 정리됨
+        Assert.True(Logged("CPU priority restored for 1 processes (real-time threads found)"));
+
+        MaintainAt(y, 4);
+        Assert.Equal(2, _w.CpuSets.Count); // 다시 낮추거나 되풀이하지 않음
+    }
+
+    [Fact]
+    public void ARealtimeMarkOfAProcessNumberTakenOverByAnotherProcessIsDropped()
+    {
+        _w.Add(50, "voice.exe").Realtime = true;
+        _ = _w.Add(10, "cod.exe");
+        BackgroundYield y = Make();
+        y.Begin("trigger", settle: false);
+        Assert.Empty(_w.CpuSets);
+
+        _w.Add(50, "other.exe").Created = 5000; // 같은 번호를 다른 프로세스가 이어받음
+        y.Tick(_w.Snapshot());
+        MaintainAt(y, 2);
+
+        Assert.Equal([(50, 0x4000)], _w.CpuSets);
+    }
+
+    [Fact]
+    public void AGameThatShowsUpWithinTheMinimumIntervalAfterATriggerStartStillGetsTheCpuClassOfAlreadyChosenTargetsLowered()
+    {
+        _ = _w.Add(50, "normal.exe");
+        BackgroundYield y = Make();
+        y.Begin("trigger", settle: false);
+        Assert.Empty(_w.CpuSets);
+
+        _ = _w.Add(10, "cod.exe");
+        _w.Now += TimeSpan.FromSeconds(20);
+        y.Begin("game started", settle: false); // 60초 안이라 새 세션은 시작하지 않음 (이미 고른 대상은 그대로)
+        Assert.Empty(_w.CpuSets);
+
+        y.Tick(_w.Snapshot()); // 게임이 뜬 것을 본 틱이 이미 대상이던 프로세스의 CPU 등급을 낮춤
+
+        Assert.Equal([(50, 0x4000)], _w.CpuSets);
     }
 
     [Fact]

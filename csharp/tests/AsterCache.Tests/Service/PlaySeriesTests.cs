@@ -56,6 +56,32 @@ public sealed class PlaySeriesTests
         Assert.Equal((6500, 3000), (point.GpuMib, point.GpuGameMib));
     }
 
+    [Fact]
+    public void TheWholePlayAddsOtherCpuByNameWithoutTheGameTheServiceAndTheIdleProcessAndSummarizesTheTopEightWithTheRest()
+    {
+        var builder = new PlaySeriesBuilder();
+        static long Sec(double seconds) => (long)(seconds * 10_000_000); // 100 ns 틱
+        static List<ProcessUsage> Procs(int step) =>
+        [
+            new(0, "Idle", Sec(900) * step, 0), new(100, "game.exe", Sec(100) * step, 0), new(200, "AsterCache.Service.exe", Sec(1) * step, 0), new(300, "chrome.exe", Sec(5) * step, 0), new(301, "Chrome.exe", Sec(5) * step, 0),
+            new(400, "obs.exe", Sec(3) * step, 0), .. Enumerable.Range(0, 8).Select(i => new ProcessUsage(500 + i, "p" + i + ".exe", Sec(0.1 * (i + 1)) * step, 0)),
+        ];
+
+        _ = builder.Next(Raw(0, 1000, Procs(0)), [100], [], []);
+        _ = builder.Next(Raw(0, 2000, Procs(1)), [100], [], []);
+        _ = builder.Next(Raw(0, 3000, Procs(2)), [100], [], []);
+
+        IReadOnlyDictionary<string, long> total = builder.PlayCpuByName;
+        Assert.Equal(Sec(20), total["chrome.exe"]); // 같은 이름 (대소문자 무시) 의 두 프로세스를 합쳐 두 초에 걸쳐 더함
+        Assert.Equal(Sec(6), total["obs.exe"]);
+        Assert.False(total.ContainsKey("game.exe"));
+        Assert.False(total.ContainsKey("AsterCache.Service.exe"));
+        Assert.False(total.ContainsKey("Idle"));
+        Assert.Equal("CPU outside the game and the service over this play (core-seconds): chrome.exe 20.0, obs.exe 6.0, p7.exe 1.6, p6.exe 1.4, p5.exe 1.2, p4.exe 1.0, p3.exe 0.8, p2.exe 0.6, 2 other names 0.6", PlaySeriesFormat.OtherCpuSummary(total));
+        Assert.Null(PlaySeriesFormat.OtherCpuSummary(new Dictionary<string, long>()));
+        Assert.Equal("CPU outside the game and the service over this play (core-seconds): a 1.0", PlaySeriesFormat.OtherCpuSummary(new Dictionary<string, long> { ["a"] = Sec(1) })); // 나머지가 없으면 그 항목 없음
+    }
+
     private static ProcessUsage W(int pid, string name, long write, long created = 1) => new(pid, name, 0, write, 0, 0, created);
 
     [Fact]

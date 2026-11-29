@@ -239,6 +239,7 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
         if (env.Usage(_usageBuffer))
         {
             _usage.Add(at, _usageBuffer);
+            NoteRealtime(_usageBuffer);
         }
     }
 
@@ -292,7 +293,7 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
             return;
         }
 
-        string lowered = $"memory priority lowered for {started.Lowered}, I/O priority lowered for {started.IoLowered}, CPU priority lowered for {started.CpuLowered}, {started.Spared} in-use processes spared"
+        string lowered = $"memory priority lowered for {started.Lowered}, I/O priority lowered for {started.IoLowered}, CPU priority lowered for {started.CpuLowered}{KeptText(started.CpuKept)}, {started.Spared} in-use processes spared"
             + (started.InUseLowered > 0 ? $" (memory priority set below normal for {started.InUseLowered} of them)" : string.Empty)
             + started.Failures;
         if (!started.DidTrim)
@@ -423,6 +424,7 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
         _trimMemo.Clear();
         (_lastRepurposed, _listsWarned, _ioReleaseDone) = (null, false, false);
         (_cpuReleaseDone, _cpuApplied) = (false, false);
+        _realtime.Clear();
         (_lastTrimResult, _trimIneffective) = (null, false);
         _ = SaveState();
         ScheduleRestoreRetry();
@@ -454,7 +456,7 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
     // 로그 한 줄 끝에 붙일 쓰기 실패 사유 (없으면 빈 문자열): 세션 시작의 적용과 비우기, 유지의 다시 비우기가 같은 모양으로 남김.
     private static string FailureSuffix(YieldTally tally) => tally.Failed > 0 ? $", {tally.FailureText}" : string.Empty;
 
-    private sealed record YieldStart(long Before, int Trimmed, long TrimmedBytes, int Lowered, int IoLowered, int CpuLowered, bool DidTrim, int Spared, long NeedMib, long ExpectedMib, long FloorMib, int InUseLowered = 0, string Failures = "");
+    private sealed record YieldStart(long Before, int Trimmed, long TrimmedBytes, int Lowered, int IoLowered, int CpuLowered, bool DidTrim, int Spared, long NeedMib, long ExpectedMib, long FloorMib, int InUseLowered = 0, string Failures = "", int CpuKept = 0);
 }
 
 /// 비운 대상이 비우기 직전에 쓰던 작업 집합 (After 는 비운 직후 값). Busy 는 되찾은 것으로 판정돼 이 세션에서 다시 비우지 않는 대상 (pid 재사용은 생성 시각으로 거름).

@@ -491,6 +491,16 @@ public sealed class StandbyTouchTests : IDisposable
     }
 
     [Fact]
+    public void ProcessSnapshotMarksSystemAsHavingRealtimeThreadsButNotMostProcesses()
+    {
+        List<ProcessUsage> all = [];
+        Assert.True(ProcessFaults.Snapshot(all));
+
+        Assert.True(all.Single(p => p.Pid == 4).RealtimeThreads); // System 의 스레드는 현재 우선순위 16 이상
+        Assert.True(all.Count(p => p.RealtimeThreads) * 10 < all.Count); // 규칙이 넓게 번지지 않음
+    }
+
+    [Fact]
     public void MemoryListPrioritiesAreReadPerPriorityInBytes()
     {
         nuint[] v = new nuint[22];

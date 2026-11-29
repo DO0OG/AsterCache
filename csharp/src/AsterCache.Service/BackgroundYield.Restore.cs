@@ -267,8 +267,15 @@ public sealed partial class BackgroundYield
 
         (_cpuReleaseDone, _cpuApplied) = (true, false); // 한 번만: 못 되돌린 것은 세션 끝의 되돌리기가 다시 시도
 
+        int cpuRestored = RestoreCpuOnly(processes, _ => true);
+        log.Info($"background yield: CPU priority restored for {cpuRestored} processes (setting turned off)");
+    }
+
+    // 낮춘 프로세스 가운데 pick 에 맞는 것의 CPU 등급만 되돌리고 메모리·I/O 쪽 기록은 그대로 둡니다 (되돌리기에 실패한 것은 기록에 남겨 다음에 다시 시도). 되돌린 수를 돌려줍니다.
+    private int RestoreCpuOnly(IReadOnlyList<(int Pid, string Exe)> processes, Func<LoweredProcess, bool> pick)
+    {
         CatchInherited(processes);
-        List<LoweredProcess> held = [.. _lowered.Values.Where(l => l.Cpu != NotLowered)];
+        List<LoweredProcess> held = [.. _lowered.Values.Where(l => l.Cpu != NotLowered && pick(l))];
         var kept = new List<LoweredProcess>();
         (_, _, _, int cpuRestored) = Restore(held, processes, kept, _fastTally, cpuOnly: true);
         foreach (LoweredProcess h in held)
@@ -285,7 +292,7 @@ public sealed partial class BackgroundYield
         }
 
         _ = SaveState();
-        log.Info($"background yield: CPU priority restored for {cpuRestored} processes (setting turned off)");
+        return cpuRestored;
     }
 
     // 트리거로 시작한 세션에서 게임이 뜬 뒤 한 번: 이미 고른 대상 가운데 CPU 등급이 보통인 것을 낮춥니다 (메모리·I/O 기록이 이미 있으면 거기에 CPU 값만 더함). 기록을 먼저 쓰고, 쓰지 못하면 낮추지 않습니다 (ApplyPlan: 처음 적용과 같은 경로).
@@ -294,10 +301,17 @@ public sealed partial class BackgroundYield
         _cpuApplied = true;
         long at = env.Now().ToFileTime();
         var plan = new List<LoweredProcess>();
+        int kept = 0;
         foreach (YieldTarget t in _targets.Values.Where(t => !t.InheritOnly))
         {
             if (env.CpuClass(t.Pid) is not ProcessMemory.CpuClassNormal)
             {
+                continue;
+            }
+
+            if (IsRealtime(t.Pid))
+            {
+                kept++; // 실시간 스레드가 보인 프로세스는 CPU 등급을 낮추지 않음
                 continue;
             }
 
@@ -314,14 +328,18 @@ public sealed partial class BackgroundYield
             }
         }
 
-        if (plan.Count == 0)
+        if (plan.Count == 0 && kept == 0)
         {
             return;
         }
 
-        var late = new YieldTally();
-        _ = ApplyPlan(plan, late, durable: true);
-        log.Info($"background yield: CPU priority lowered for {late.Cpu} processes (game started)" + (late.Failed > 0 ? $", {late.FailureText}" : string.Empty));
+        var late = new YieldTally { CpuKept = kept };
+        if (plan.Count > 0)
+        {
+            _ = ApplyPlan(plan, late, durable: true);
+        }
+
+        log.Info($"background yield: CPU priority lowered for {late.Cpu} processes (game started)" + KeptText(late.CpuKept) + (late.Failed > 0 ? $", {late.FailureText}" : string.Empty));
     }
 
     private static Dictionary<int, string> NamesOf(IReadOnlyList<(int Pid, string Exe)> processes)

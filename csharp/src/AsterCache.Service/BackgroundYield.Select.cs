@@ -92,7 +92,10 @@ public sealed partial class BackgroundYield
             int goal = MemoryGoal(t.Pid); // 쓰고 있는 프로세스는 매우 낮음 (1) 으로 낮추지 않음 (I/O 는 낮춤: 게임 디스크 경합에서 실측된 효과)
             int memory = goal != NotLowered && env.MemoryPriority(t.Pid) is { } m && m > goal ? m : NotLowered;
             int io = ioOn && env.IoPriority(t.Pid) is { } d && d == ProcessMemory.IoPriorityNormal ? d : NotLowered;
-            int cpu = cpuOn && env.CpuClass(t.Pid) is ProcessMemory.CpuClassNormal ? ProcessMemory.CpuClassNormal : NotLowered;
+            bool cpuLowerable = cpuOn && env.CpuClass(t.Pid) is ProcessMemory.CpuClassNormal;
+            bool realtime = cpuLowerable && IsRealtime(t.Pid); // 실시간 스레드가 보인 프로세스는 CPU 등급을 낮추지 않음 (메모리·I/O 는 그대로)
+            tally.CpuKept += realtime ? 1 : 0;
+            int cpu = cpuLowerable && !realtime ? ProcessMemory.CpuClassNormal : NotLowered;
             if (memory != NotLowered || io != NotLowered || cpu != NotLowered)
             {
                 plan.Add(new LoweredProcess(t.Pid, t.Exe, t.Path, t.Created, memory, at, Io: io, Cpu: cpu, Applied: memory == NotLowered ? ProcessMemory.PriorityVeryLow : goal));

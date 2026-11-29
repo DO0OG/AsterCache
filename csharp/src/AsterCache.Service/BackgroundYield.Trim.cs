@@ -38,12 +38,12 @@ public sealed partial class BackgroundYield
         _beginTrimmed = need > 0 && !_trimIneffective; // 이 플레이에서 효과가 없었던 비우기는 새 실행 파일이 떠도 되풀이하지 않음
         if (!_beginTrimmed)
         {
-            return new YieldStart(before, 0, 0, lowered, ioLowered, cpuLowered, false, spared, 0, expectedMib, floorMib, begun.InUse, FailureSuffix(begun));
+            return new YieldStart(before, 0, 0, lowered, ioLowered, cpuLowered, false, spared, 0, expectedMib, floorMib, begun.InUse, FailureSuffix(begun), begun.CpuKept);
         }
 
         (int trimmed, long bytes, _) = TrimAll(found, now, need, begun);
         NoteTrim(before, bytes, processes);
-        return new YieldStart(before, trimmed, bytes, lowered, ioLowered, cpuLowered, true, spared, need >> 20, expectedMib, floorMib, begun.InUse, FailureSuffix(begun));
+        return new YieldStart(before, trimmed, bytes, lowered, ioLowered, cpuLowered, true, spared, need >> 20, expectedMib, floorMib, begun.InUse, FailureSuffix(begun), begun.CpuKept);
     }
 
     // 조회 실패는 세션당 한 번만 알립니다.
@@ -138,6 +138,7 @@ public sealed partial class BackgroundYield
         _ = Lower(fresh, processes, tally: round);
         LowerDeferredMemory(processes, round);
         ReclassifyInUse(processes, round);
+        ReleaseRealtimeCpu(processes); // 낮춘 뒤 실시간 스레드가 보인 프로세스는 CPU 등급만 되돌림
         PruneEnded(names);
         LogTally(round, span);
         long? repurposed = QueryLists()?.CacheRepurposedBytes;

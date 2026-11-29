@@ -1071,14 +1071,55 @@ public sealed partial class PrefetchStreamer : IGameStreamer
     }
 
     /// 부분 예열이 읽은 목록 (예열 전용 범위 포함, 상한에 맞춰 마지막 범위를 자른 것): 재예열 표본은 여기서만 고릅니다.
-    internal static List<(string Path, long Offset, int Bytes)> PartialProbeSamples(GameSettings game, int round = 0) =>
-        CacheProbe.PickSamples(ScheduleOps(game, true, trimLast: true).Ops, round: round);
+    internal static List<(string Path, long Offset, int Bytes)> PartialProbeSamples(GameSettings game, int round = 0, bool reuse = false) =>
+        CacheProbe.PickSamples(ProbeOps(game, reuse), round: round);
 
-    public static ProbeResult? ProbePartialReadMs(GameSettings game, Func<bool>? canIssue = null) => CacheProbe.Probe(PartialProbeSamples(game, CacheProbe.NextRound(game.Name)), canIssue: canIssue);
+    // 표본을 고르는 잘라낸 목록. 만드는 데 계획 해석과 파일마다 물리 배치 조회로 1~2초 (12만 행) 가 드는데 입력이 같으면 결과도 같으므로, reuse 면 입력 서명과 게임 설정이 같은 동안 점검 사이에 재사용합니다.
+    // 서명에 없는 것 (게임 파일의 물리 배치·길이 변화) 은 표본 위치만 바꾸고 읽는 양·판정 기준은 그대로라 ProbeOpsMaxAge 까지만 기억하며, 새 예열 회가 시작되면 (PrewarmRun.Begin) 버립니다.
+    private static List<ReadOp> ProbeOps(GameSettings game, bool reuse)
+    {
+        if (!reuse)
+        {
+            return ScheduleOps(game, true, trimLast: true).Ops;
+        }
+
+        string? stamp = PrewarmRun.InputStamp(game); // 목록을 만들기 전에 떠서 만드는 도중 바뀐 입력도 걸림
+        long now = ProbeOpsClock();
+        if (stamp is not null && ProbeOpsCache.TryGetValue(game.Name, out var hit) && hit.Stamp == stamp && Equals(hit.Game, game) && now - hit.At < ProbeOpsMaxAge.TotalMilliseconds)
+        {
+            return hit.Ops;
+        }
+
+        List<ReadOp> ops = ScheduleOps(game, true, trimLast: true).Ops;
+        Interlocked.Increment(ref _probeOpsBuilds);
+        if (stamp is not null)
+        {
+            ProbeOpsCache[game.Name] = (game, stamp, now, ops);
+        }
+        else
+        {
+            ProbeOpsCache.TryRemove(game.Name, out _);
+        }
+
+        return ops;
+    }
+
+    private static readonly ConcurrentDictionary<string, (GameSettings Game, string Stamp, long At, List<ReadOp> Ops)> ProbeOpsCache = new(StringComparer.OrdinalIgnoreCase);
+    internal static readonly TimeSpan ProbeOpsMaxAge = TimeSpan.FromMinutes(60);
+    internal static Func<long> ProbeOpsClock { get; set; } = () => Environment.TickCount64; // 시험이 시간을 옮길 수 있게 함
+    private static int _probeOpsBuilds;
+
+    /// 표본용 목록을 새로 만든 횟수 (시험이 재사용을 확인하는 데 씀).
+    internal static int ProbeOpsBuilds => Volatile.Read(ref _probeOpsBuilds);
+
+    /// 그 게임의 기억한 표본용 목록을 버립니다 (새 예열 회가 시작될 때).
+    internal static void ForgetProbeOps(string game) => ProbeOpsCache.TryRemove(game, out _);
+
+    public static ProbeResult? ProbePartialReadMs(GameSettings game, Func<bool>? canIssue = null) => CacheProbe.Probe(PartialProbeSamples(game, CacheProbe.NextRound(game.Name), reuse: true), canIssue: canIssue);
 
     /// 끊긴 부분 예열 (game 의 MaxStreamMib 로 잘린 목록) 이 스케줄 순서로 앞에서 bytes 만큼 읽은 구간의 표본을 읽어 잰 결과: 이어 읽기 전에 그 구간이 아직 따뜻한지 봅니다.
     public static ProbeResult? ProbeScheduledHead(GameSettings game, long bytes, Func<bool>? canIssue = null) =>
-        CacheProbe.Probe(CacheProbe.PickSamples(Head(ScheduleOps(game, true, trimLast: true).Ops, bytes), round: CacheProbe.NextRound(game.Name)), canIssue: canIssue);
+        CacheProbe.Probe(CacheProbe.PickSamples(Head(ProbeOps(game, reuse: true), bytes), round: CacheProbe.NextRound(game.Name)), canIssue: canIssue);
 
     /// 선읽기 목록의 앞쪽과 고르게 고른 몇 곳을 읽어 잰 결과 (CacheProbe).
     public static ProbeResult? ProbeReadMs(GameSettings game, Func<bool>? canIssue = null) => CacheProbe.Probe(CacheProbe.PickSamples(Ops(game), round: CacheProbe.NextRound(game.Name)), canIssue: canIssue); // 점검마다 다른 위치 (앞 점검의 읽기가 캐시를 데우지 않게)
@@ -1145,6 +1186,11 @@ internal sealed class PrewarmRun : IDisposable
     /// game: 이 회가 예열하는 게임 (순위 목록을 이 게임에 대해서만 새로 읽게 함). 중첩된 회는 바깥 회의 게임을 그대로 씁니다.
     public static PrewarmRun Begin(string? game = null)
     {
+        if (_current is null && game is not null)
+        {
+            PrefetchStreamer.ForgetProbeOps(game); // 예열이 읽는 동안 파일 배치가 바뀔 수 있어 다음 표본은 목록을 새로 만듦
+        }
+
         PrewarmRun run = _current ??= new PrewarmRun();
         run._game ??= game;
         run._depth++;

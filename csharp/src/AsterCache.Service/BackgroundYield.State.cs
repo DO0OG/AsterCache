@@ -29,14 +29,15 @@ public sealed partial class BackgroundYield
                     _lowered[e.Pid] = e;
                 }
 
-                IReadOnlyList<(int Pid, string Exe)> processes = env.Processes();
+                (IReadOnlyList<(int Pid, string Exe)> processes, bool complete) = ListProcesses();
                 if (entries.Any(e => e.LoweredAt != long.MaxValue))
                 {
-                    CatchInherited(processes); // 마지막 기록 뒤와 서비스가 내려가 있던 동안 낮춘 프로세스가 띄운 자식도 함께 되돌림 (낮춘 시각이 없는 옛 파일은 해당 없음)
+                    CatchInheritedKeepingParents(processes); // 마지막 기록 뒤와 서비스가 내려가 있던 동안 낮춘 프로세스가 띄운 자식도 함께 되돌림 (낮춘 시각이 없는 옛 파일은 해당 없음)
                 }
 
                 var kept = new List<LoweredProcess>();
-                (int restored, _, int ioRestored, int cpuRestored) = Restore([.. _lowered.Values], processes, kept);
+                var tally = new YieldTally();
+                (int restored, _, int ioRestored, int cpuRestored) = Restore([.. _lowered.Values], processes, kept, tally, complete: complete);
                 _lowered.Clear();
                 _targets.Clear();
                 _skipped.Clear();
@@ -46,9 +47,10 @@ public sealed partial class BackgroundYield
                 }
 
                 _ = SaveState();
-                if (restored > 0 || ioRestored > 0 || cpuRestored > 0)
+                ScheduleRestoreRetry();
+                if (restored > 0 || ioRestored > 0 || cpuRestored > 0 || tally.RestoreText.Length > 0)
                 {
-                    log.Info($"background yield: restored memory priority for {restored} processes left by the previous run, I/O priority for {ioRestored}, CPU priority for {cpuRestored}");
+                    log.Info($"background yield: restored memory priority for {restored} processes left by the previous run, I/O priority for {ioRestored}, CPU priority for {cpuRestored}{tally.RestoreText}");
                 }
             }
             catch (Exception e) when (e is not OperationCanceledException)

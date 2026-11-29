@@ -227,7 +227,7 @@ public sealed class BackgroundYieldFastTests
         _w.Now = _w.Start + TimeSpan.FromMinutes(4);
         y.Tick(_w.Snapshot());
 
-        Assert.True(Logged("background yield maintenance in 120 s: fast path saw 3 new processes (2 not eligible), memory priority lowered for 0, set below normal for 0 in-use, switched for 0, I/O priority lowered for 1, CPU priority lowered for 0, 2 failed"), string.Join(" | ", _log.Lines));
+        Assert.True(Logged("background yield maintenance in 120 s: fast path saw 3 new processes (2 not eligible), memory priority lowered for 0, set below normal for 0 in-use, switched for 0, I/O priority lowered for 1, CPU priority lowered for 0, 2 failed (0 access denied, 0 ended, 2 other)"), string.Join(" | ", _log.Lines));
     }
 
     private static MemorySettings ParseMemory(string memory)

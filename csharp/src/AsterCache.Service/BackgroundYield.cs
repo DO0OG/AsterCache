@@ -12,6 +12,9 @@ public sealed class BackgroundYieldEnv
 {
     public required Func<IReadOnlyList<(int Pid, string Exe)>> Processes { get; init; }
 
+    /// 프로세스 목록과 그 열거가 끝까지 갔는지 (끝까지 못 갔으면 목록에 없는 프로세스를 끝난 것으로 볼 수 없음). 되돌리기 경로만 씁니다. 기본값은 Processes 를 완전한 것으로 봄.
+    public Func<(IReadOnlyList<(int Pid, string Exe)> Processes, bool Complete)>? ProcessesChecked { get; init; }
+
     /// 실행 중인 프로세스 번호만 (프로세스를 열지 않는 가벼운 열거). 빠른 경로가 새 프로세스를 알아채는 데만 씁니다. 기본값은 빈 목록이라 빠른 경로는 아무것도 하지 않습니다.
     public Func<IReadOnlyList<int>> ProcessIds { get; init; } = () => [];
 
@@ -21,21 +24,29 @@ public sealed class BackgroundYieldEnv
     /// 조회 권한만으로 경로·작업 집합·생성 시각을 읽습니다 (못 읽으면 null).
     public required Func<int, ProcessInfo?> Describe { get; init; }
 
-    public required Func<int, bool> Trim { get; init; }
+    /// 쓰는 함수는 모두 고른 때 읽어 둔 생성 시각을 받아 (같은 프로세스일 때만 쓰고) 결과를 돌려줍니다.
+    public required Func<int, long, WriteResult> Trim { get; init; }
 
     public required Func<int, int?> MemoryPriority { get; init; }
 
-    public required Func<int, int, bool> SetMemoryPriority { get; init; }
+    public required Func<int, long, int, WriteResult> SetMemoryPriority { get; init; }
 
     /// 프로세스 I/O 우선순위 (읽지 못하면 null). 기본값은 읽을 수 없음이라 I/O 쪽은 아무것도 하지 않습니다.
     public Func<int, int?> IoPriority { get; init; } = _ => null;
 
-    public Func<int, int, bool> SetIoPriority { get; init; } = (_, _) => false;
+    public Func<int, long, int, WriteResult> SetIoPriority { get; init; } = (_, _, _) => WriteResult.Failed;
 
     /// 프로세스 CPU 우선순위 등급 (GetPriorityClass 값, 읽지 못하면 null). 기본값은 읽을 수 없음이라 CPU 쪽은 아무것도 하지 않습니다.
     public Func<int, int?> CpuClass { get; init; } = _ => null;
 
-    public Func<int, int, bool> SetCpuClass { get; init; } = (_, _) => false;
+    public Func<int, long, int, WriteResult> SetCpuClass { get; init; } = (_, _, _) => WriteResult.Failed;
+
+    /// 되돌리기: 쓰는 핸들에서 현재 값을 다시 읽어 서비스가 설정한 값일 때만 원래 값을 씁니다 (그 밖에는 Changed·Unreadable 로 쓰지 않음).
+    public required Func<int, long, int, WriteResult> RestoreMemoryPriority { get; init; }
+
+    public Func<int, long, int, WriteResult> RestoreIoPriority { get; init; } = (_, _, _) => WriteResult.Failed;
+
+    public Func<int, long, int, WriteResult> RestoreCpuClass { get; init; } = (_, _, _) => WriteResult.Failed;
 
     public required Func<long> AvailableMib { get; init; }
 
@@ -80,6 +91,7 @@ public sealed class BackgroundYieldEnv
     public static BackgroundYieldEnv Create(string stateFile, Func<IReadOnlyList<string>>? knownGameFolders = null) => new()
     {
         Processes = ProcessSnapshot.Take,
+        ProcessesChecked = () => (ProcessSnapshot.TakeChecked(out bool complete), complete),
         ProcessIds = ProcessSnapshot.Pids,
         SessionId = ProcessMemory.SessionId,
         Describe = ProcessMemory.Describe,
@@ -90,6 +102,9 @@ public sealed class BackgroundYieldEnv
         SetIoPriority = ProcessMemory.SetIoPriority,
         CpuClass = ProcessMemory.CpuPriorityClass,
         SetCpuClass = ProcessMemory.SetCpuPriorityClass,
+        RestoreMemoryPriority = ProcessMemory.RestoreMemoryPriority,
+        RestoreIoPriority = ProcessMemory.RestoreIoPriority,
+        RestoreCpuClass = ProcessMemory.RestoreCpuPriorityClass,
         AvailableMib = SystemMemory.AvailableMib,
         Lists = MemoryListInfo.Query,
         PhysicalBytes = SystemMemory.TotalBytes,
@@ -136,6 +151,9 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
     public const long SettleCalmMib = 64;
     public const int RetrimGrowthFactor = 2; // 같은 프로세스를 다시 비우려면 작업 집합이 직전에 비운 뒤 값의 이 배수 이상이고
     public const long RetrimGrowthMinBytes = 256L << 20; // 이만큼 이상 늘어야 함 (그보다 덜 늘었으면 비워도 얻을 것이 적고 그 프로그램만 계속 작업 집합을 빼앗김)
+    public static readonly TimeSpan RestoreRetryEvery = TimeSpan.FromSeconds(30); // 세션이 끝난 뒤 못 되돌린 항목의 재시도 간격 (30초 틱마다 한 번)
+    public static readonly TimeSpan RestoreRetryMax = TimeSpan.FromMinutes(10); // 재시도 기간 상한
+    public const int RestoreRetryTries = 10; // 재시도 횟수 상한 (둘 중 먼저 닿는 쪽에서 멈추고, 남은 항목은 상태 파일에 두어 다음 시작의 복구가 다시 시도)
     public const int TrimGainMinPercent = 50; // 비운 뒤 가용 메모리가 비운 양의 이 비율만큼은 올라야 효과가 있는 것으로 봄 (아니면 그 플레이는 더 비우지 않음)
     internal const int NotLowered = -1; // 그쪽 우선순위는 낮추지 않았음 (되돌릴 것 없음)
 
@@ -161,6 +179,11 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
     private long _startAvailableMib; // 마지막 세션 시작 때의 가용 메모리 (그 뒤 줄어든 만큼은 게임이 이미 가져간 것으로 봄)
     private (long AvailableMib, long Bytes, long GameMib)? _lastTrimResult; // 마지막으로 실제 비운 때의 (비우기 직전 가용 메모리, 비운 작업 집합 양, 그때 게임 작업 집합): 다음 유지에서 한 번만 효과를 판정하고 지움
     private bool _trimIneffective; // 직전 비우기가 가용 메모리를 올리지 못해 세션이 끝날 때까지 다시 비우지 않음
+    private int _restoreTries; // 세션이 끝난 뒤 남은 항목을 다시 되돌려 본 횟수
+    private TimeSpan _restoreFirst; // 그 재시도를 시작한 (세션이 끝난) 단조 시각: 기한은 벽시계 조정에 흔들리지 않게 단조 시계로 잼
+    private TimeSpan _restoreNext; // 다음 재시도의 단조 시각
+    private HashSet<int> _childRetry = []; // 세션이 끝날 때 (또는 시작 복구에서) 세션·설명을 읽지 못해 낮춘 부모의 자식인지 가리지 못한 프로세스 번호: 재시도가 자식을 다시 찾음
+    private readonly Dictionary<int, LoweredProcess> _pendingParents = []; // 그 재시도가 부모로 쓸, 되돌리기 전의 낮춘 프로세스 기록 (메모리에만 두고 상태 파일에는 쓰지 않음)
 
     /// 게임이 실행 뒤 잡는 메모리 (플레이 기록의 최근 중앙값, 기록이 없거나 연결되지 않았으면 null).
     public Func<string, (long Mib, int Plays)?>? Footprint { get; set; }
@@ -270,7 +293,8 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
         }
 
         string lowered = $"memory priority lowered for {started.Lowered}, I/O priority lowered for {started.IoLowered}, CPU priority lowered for {started.CpuLowered}, {started.Spared} in-use processes spared"
-            + (started.InUseLowered > 0 ? $" (memory priority set below normal for {started.InUseLowered} of them)" : string.Empty);
+            + (started.InUseLowered > 0 ? $" (memory priority set below normal for {started.InUseLowered} of them)" : string.Empty)
+            + started.Failures;
         if (!started.DidTrim)
         {
             log.Info($"background yield ({reason}): {lowered}, no trim needed (available {started.Before} MiB, expected game use {started.ExpectedMib} MiB, floor {started.FloorMib} MiB)");
@@ -299,6 +323,7 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
 
             if (!_active)
             {
+                RetryRestore(); // 세션이 끝난 뒤에도 못 되돌린 항목은 설정과 상관없이 상한 안에서 다시 시도
                 return;
             }
 
@@ -377,14 +402,15 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
         }
 
         EndFast();
-        IReadOnlyList<(int Pid, string Exe)> processes = env.Processes();
+        (IReadOnlyList<(int Pid, string Exe)> processes, bool complete) = ListProcesses();
         if (_active)
         {
-            CatchInherited(processes);
+            CatchInheritedKeepingParents(processes);
         }
 
         var kept = new List<LoweredProcess>();
-        (int restored, int inherited, int ioRestored, int cpuRestored) = Restore([.. _lowered.Values], processes, kept);
+        var tally = new YieldTally();
+        (int restored, int inherited, int ioRestored, int cpuRestored) = Restore([.. _lowered.Values], processes, kept, tally, complete: complete);
         (_active, _lastBegin) = (false, null); // 끝난 세션은 60초 제한에 걸리지 않음
         _lowered.Clear();
         foreach (LoweredProcess k in kept)
@@ -399,7 +425,8 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
         (_cpuReleaseDone, _cpuApplied) = (false, false);
         (_lastTrimResult, _trimIneffective) = (null, false);
         _ = SaveState();
-        log.Info($"background yield ended: memory priority restored for {restored} processes ({inherited} inherited), I/O priority restored for {ioRestored} processes, CPU priority restored for {cpuRestored} processes");
+        ScheduleRestoreRetry();
+        log.Info($"background yield ended: memory priority restored for {restored} processes ({inherited} inherited), I/O priority restored for {ioRestored} processes, CPU priority restored for {cpuRestored} processes{tally.RestoreText}");
     }
 
     // 비운 페이지는 변경 목록을 거쳐 대기 목록으로 가는 중이라 (2초 +2.1 GiB, 5초 +3.0, 10초 +3.7) 가용 메모리가 가라앉을 때까지 500ms 간격으로 잽니다:
@@ -424,7 +451,10 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
         return previous;
     }
 
-    private sealed record YieldStart(long Before, int Trimmed, long TrimmedBytes, int Lowered, int IoLowered, int CpuLowered, bool DidTrim, int Spared, long NeedMib, long ExpectedMib, long FloorMib, int InUseLowered = 0);
+    // 로그 한 줄 끝에 붙일 쓰기 실패 사유 (없으면 빈 문자열): 세션 시작의 적용과 비우기, 유지의 다시 비우기가 같은 모양으로 남김.
+    private static string FailureSuffix(YieldTally tally) => tally.Failed > 0 ? $", {tally.FailureText}" : string.Empty;
+
+    private sealed record YieldStart(long Before, int Trimmed, long TrimmedBytes, int Lowered, int IoLowered, int CpuLowered, bool DidTrim, int Spared, long NeedMib, long ExpectedMib, long FloorMib, int InUseLowered = 0, string Failures = "");
 }
 
 /// 비운 대상이 비우기 직전에 쓰던 작업 집합 (After 는 비운 직후 값). Busy 는 되찾은 것으로 판정돼 이 세션에서 다시 비우지 않는 대상 (pid 재사용은 생성 시각으로 거름).
@@ -436,6 +466,6 @@ internal readonly record struct YieldTarget(int Pid, string Exe, string Path, lo
 
 /// 메모리·I/O·CPU 우선순위를 낮춘 프로세스와 원래 값 (Priority 는 메모리, Io 는 I/O, Cpu 는 CPU 등급이고 그쪽을 낮추지 않았으면 NotLowered. Cpu 는 보통 등급에서만 낮추므로 NotLowered 가 아니면 항상 보통). 상태 파일에서 읽은 옛 항목은 이름이 없을 수 있고 Io 도 없으며, 경로는 파일에 적지 않습니다.
 /// LoweredAt (FILETIME) 은 낮춘 시각이고 이보다 늦게 만들어진 자식은 낮은 값을 물려받습니다. 물려받은 항목 (Inherited) 은 만든 시각이 곧 낮춰진 시각입니다.
-/// Applied 는 메모리 우선순위로 지금 설정해 둔 값 (매우 낮음 1 또는 쓰고 있는 프로세스의 보통보다 낮음 4) 입니다: 상태 파일에는 1 이 아닐 때만 적고 (되돌릴 값은 Priority 뿐이고, 복구가 4 를 물려받은 자식을 찾는 데 씀), 적지 않은 옛 항목은 1 로 봅니다.
+/// Applied 는 메모리 우선순위로 지금 설정해 둔 값 (매우 낮음 1 또는 쓰고 있는 프로세스의 보통보다 낮음 4) 입니다: 상태 파일에는 1 이 아닐 때만 적고 (되돌릴 값은 Priority 뿐), 적지 않은 옛 항목은 1 로 봅니다. 되돌릴 때와 물려받은 자식을 찾을 때는 이 값 하나가 아니라 서비스가 쓰는 두 값 (1, 4) 중 하나인지로 판정합니다 (전환 도중 기록이 어긋나도 놓치지 않게).
 /// 둘 다 상태 파일에 (lowered_at, inherited) 적고 읽지만, 옛 형식 파일이거나 재부팅 앞에 적힌 항목은 낮춘 시각을 알 수 없음 (MaxValue) 이고, 그 항목의 자식은 물려받은 것으로 보지 않습니다.
 internal readonly record struct LoweredProcess(int Pid, string? Exe, string? Path, long Created, int Priority, long LoweredAt = long.MaxValue, bool Inherited = false, int Io = BackgroundYield.NotLowered, int Cpu = BackgroundYield.NotLowered, int Applied = ProcessMemory.PriorityVeryLow);

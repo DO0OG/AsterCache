@@ -139,7 +139,12 @@ public static unsafe partial class ProcessSnapshot
 {
     private const uint SnapProcess = 2;
 
-    public static IReadOnlyList<(int Pid, string Exe)> Take()
+    private const int ErrorNoMoreFiles = 18;
+
+    public static IReadOnlyList<(int Pid, string Exe)> Take() => TakeChecked(out _);
+
+    /// Take 와 같되, 열거가 정상 끝 (더 없음) 이 아니라 중간에 실패했으면 complete 가 거짓입니다: 그때 목록에 없는 프로세스를 끝난 것으로 보면 안 됩니다.
+    public static IReadOnlyList<(int Pid, string Exe)> TakeChecked(out bool complete)
     {
         nint snap = CreateToolhelp32Snapshot(SnapProcess, 0);
         if (snap == -1)
@@ -156,6 +161,8 @@ public static unsafe partial class ProcessSnapshot
             {
                 list.Add(((int)e.ProcessId, new string(e.ExeFile)));
             }
+
+            complete = Marshal.GetLastPInvokeError() == ErrorNoMoreFiles;
         }
         finally
         {

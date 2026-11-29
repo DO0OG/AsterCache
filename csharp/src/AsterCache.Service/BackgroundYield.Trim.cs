@@ -38,12 +38,12 @@ public sealed partial class BackgroundYield
         _beginTrimmed = need > 0 && !_trimIneffective; // 이 플레이에서 효과가 없었던 비우기는 새 실행 파일이 떠도 되풀이하지 않음
         if (!_beginTrimmed)
         {
-            return new YieldStart(before, 0, 0, lowered, ioLowered, cpuLowered, false, spared, 0, expectedMib, floorMib, begun.InUse);
+            return new YieldStart(before, 0, 0, lowered, ioLowered, cpuLowered, false, spared, 0, expectedMib, floorMib, begun.InUse, FailureSuffix(begun));
         }
 
-        (int trimmed, long bytes, _) = TrimAll(found, now, need);
+        (int trimmed, long bytes, _) = TrimAll(found, now, need, begun);
         NoteTrim(before, bytes, processes);
-        return new YieldStart(before, trimmed, bytes, lowered, ioLowered, cpuLowered, true, spared, need >> 20, expectedMib, floorMib, begun.InUse);
+        return new YieldStart(before, trimmed, bytes, lowered, ioLowered, cpuLowered, true, spared, need >> 20, expectedMib, floorMib, begun.InUse, FailureSuffix(begun));
     }
 
     // 조회 실패는 세션당 한 번만 알립니다.
@@ -60,7 +60,7 @@ public sealed partial class BackgroundYield
     }
 
     // 쓰고 있지 않은 대상 가운데 작업 집합이 TrimMinBytes 이상인 것을 큰 것부터, 비운 양이 needBytes 가 될 때까지만 비웁니다. 지난번 비우기 직전 값의 절반 이상을 되찾은 대상은 활발한 프로세스라 이 세션에서 다시 비우지 않습니다 (메모리는 안 생기고 비용만 듦).
-    private (int Count, long Bytes, int Active) TrimAll(IEnumerable<YieldTarget> targets, DateTimeOffset now, long needBytes)
+    private (int Count, long Bytes, int Active) TrimAll(IEnumerable<YieldTarget> targets, DateTimeOffset now, long needBytes, YieldTally tally)
     {
         using var activity = ServiceActivity.Begin(ServiceOp.Trim); // 초 단위 기록의 동작 표시
         int count = 0;
@@ -83,10 +83,15 @@ public sealed partial class BackgroundYield
             {
                 active++; // 비운 뒤 뚜렷이 늘지 않은 프로세스는 다시 비우지 않음
             }
-            else if (env.Trim(t.Pid))
+            else
             {
-                (count, bytes) = (count + 1, bytes + t.WorkingSetBytes);
-                _trimMemo[t.Pid] = new TrimMemo(t.Created, t.WorkingSetBytes, false, env.Describe(t.Pid)?.WorkingSetBytes ?? 0);
+                WriteResult result = env.Trim(t.Pid, t.Created);
+                tally.Count(result);
+                if (result == WriteResult.Done)
+                {
+                    (count, bytes) = (count + 1, bytes + t.WorkingSetBytes);
+                    _trimMemo[t.Pid] = new TrimMemo(t.Created, t.WorkingSetBytes, false, env.Describe(t.Pid)?.WorkingSetBytes ?? 0);
+                }
             }
         }
 
@@ -165,8 +170,9 @@ public sealed partial class BackgroundYield
 
         List<YieldTarget> measured = Measure(processes);
         int spared = measured.Count(t => !t.InheritOnly && _usage.IsInUse(t.Pid));
-        (int count, long bytes, int active) = TrimAll(measured, now, need);
+        var trimTally = new YieldTally();
+        (int count, long bytes, int active) = TrimAll(measured, now, need, trimTally);
         NoteTrim(availableMib, bytes, processes);
-        log.Info($"background yield: trimmed again {count} processes ({bytes >> 20} MiB working set, shortfall {need >> 20} MiB), cache repurposed {delta!.Value >> 20} MiB in {(int)span.TotalSeconds} s, {active} active processes skipped, {spared} in-use processes spared, {facts}");
+        log.Info($"background yield: trimmed again {count} processes ({bytes >> 20} MiB working set, shortfall {need >> 20} MiB), cache repurposed {delta!.Value >> 20} MiB in {(int)span.TotalSeconds} s, {active} active processes skipped, {spared} in-use processes spared, {facts}{FailureSuffix(trimTally)}");
     }
 }

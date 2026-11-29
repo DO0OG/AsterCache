@@ -66,6 +66,9 @@ internal sealed class YieldWorld
     /// 프로세스 열거에서 빠지는 pid (열거가 중간에 실패해 목록이 모자란 경우를 흉내): 하나라도 있으면 열거가 끝까지 가지 못한 것으로 알림.
     public HashSet<int> HiddenFromEnumeration { get; } = [];
 
+    /// 비운 직후의 작업 집합을 읽지 못하는 pid (비우기는 되고 전·후 값만 모름).
+    public HashSet<int> TrimReadFails { get; } = [];
+
     /// 세션 id 를 읽지 못하는 pid (일시 실패를 흉내).
     public HashSet<int> SessionUnknown { get; } = [];
 
@@ -224,14 +227,19 @@ internal sealed class YieldWorld
             Trimmed.Add(pid);
             if (!Procs.TryGetValue(pid, out Proc? p) || p.Created != created)
             {
-                return WriteResult.Ended;
+                return new TrimOutcome(WriteResult.Ended);
+            }
+
+            if (DeniedPids.Contains(pid))
+            {
+                return new TrimOutcome(WriteResult.Denied);
             }
 
             long before = p.Ws;
             p.Ws = Math.Min(p.Ws, 20 * Mib); // 비우면 작업 집합이 줄어듦
             FreedMib += (before - p.Ws) / Mib;
             Now += TrimCost;
-            return WriteResult.Done;
+            return TrimReadFails.Contains(pid) ? new TrimOutcome(WriteResult.Done) : new TrimOutcome(WriteResult.Done, before, p.Ws);
         },
         MemoryPriority = pid =>
         {
@@ -299,7 +307,7 @@ internal static class LiveWrite
 
     public static bool CpuClass(int pid, int value) => ProcessMemory.SetCpuPriorityClass(pid, Created(pid), value) == WriteResult.Done;
 
-    public static bool Trim(int pid) => ProcessMemory.Trim(pid, Created(pid)) == WriteResult.Done;
+    public static bool Trim(int pid) => ProcessMemory.Trim(pid, Created(pid)).Result == WriteResult.Done;
 }
 
 /// 배경 메모리 양보: 대상 선택, 세션 수명, 상태 파일, 설정, 서비스 연결.
@@ -620,18 +628,19 @@ public sealed class BackgroundYieldTests
     }
 
     [Fact]
-    public void AProcessThatLeftTheSessionLosesItsTrimMemory()
+    public void ARecordIsKeptWhenTheProcessIsMissingFromTheProcessListForAWhile()
     {
         BackgroundYield y = RunningSession(Lists(1000, 0));
         YieldWorld.Proc gone = _w.Procs[50];
         _ = _w.Procs.Remove(50);
 
-        _w.Now = _w.Start + TimeSpan.FromMinutes(2); // 50 이 목록에 없는 유지 주기
+        _w.Now = _w.Start + TimeSpan.FromMinutes(2); // 50 이 목록에 없는 유지 주기 (열거가 끝까지 가지 못했을 수도 있음)
         y.Tick(_w.Snapshot());
         _w.Procs[50] = gone; // 같은 생성 시각으로 다시 나타남
-        TickAt(y, 4, 400, Lists(1000, 600)); // 기억이 남았다면 절반 이상 되찾은 것으로 보고 건너뜀
+        TickAt(y, 4, 400, Lists(1000, 600)); // 기록이 남아 있으니 회수량의 절반 (240) 이상 되찬 것으로 보고 건너뜀
 
-        Assert.Equal([50, 50], _w.Trimmed);
+        Assert.Single(_w.Trimmed);
+        Assert.True(Logged("1 regained processes"), string.Join(" | ", _log.Lines));
     }
 
     [Fact]
@@ -2091,7 +2100,7 @@ public sealed class BackgroundYieldTests
         Assert.Equal([50, 50], _w.Trimmed);
         Assert.DoesNotContain(_log.Lines, l => l.Contains("neither", StringComparison.Ordinal) || l.Contains("no more trimming", StringComparison.Ordinal));
         Assert.True(Logged("trimmed again 1 processes (280 MiB reclaimed of 300 MiB working set)"), string.Join(" | ", _log.Lines));
-        Assert.True(Logged("last round: 0 processes regained half or more of what was reclaimed (0 MiB regained)"), string.Join(" | ", _log.Lines));
+        Assert.True(Logged("regain check: 1 processes checked for the first time, 0 newly marked as regained half or more of what was reclaimed (0 MiB regained)"), string.Join(" | ", _log.Lines));
     }
 
     [Fact]
@@ -2117,10 +2126,10 @@ public sealed class BackgroundYieldTests
         TickAt(y, 2, 260, Lists(1000, 600)); // 비운 직후 20 MiB 에서 240 MiB 늘어 회수량 480 MiB 의 절반
 
         Assert.Single(_w.Trimmed);
-        Assert.True(Logged("not trimmed, no candidates (1 regained processes, 0 at the limit of 3 trims, 0 not grown since the last trim, 0 in-use processes spared; shortfall 5904 MiB"), string.Join(" | ", _log.Lines));
-        Assert.True(Logged("last round: 1 processes regained half or more of what was reclaimed (240 MiB regained)"), string.Join(" | ", _log.Lines));
+        Assert.True(Logged("not trimmed, no candidates (1 regained processes, 0 at the limit of 3 trims, 0 not grown since the last trim, 0 in-use processes spared); shortfall 5904 MiB"), string.Join(" | ", _log.Lines));
+        Assert.True(Logged("regain check: 1 processes checked for the first time, 1 newly marked as regained half or more of what was reclaimed (240 MiB regained)"), string.Join(" | ", _log.Lines));
 
-        TickAt(y, 4, 40, Lists(1000, 1200)); // 다시 줄었어도 이 세션에서는 대상이 아님
+        TickAt(y, 4, 400, Lists(1000, 1200)); // 늘어난 정도와 압박이 비우기 조건을 만족해도 되찬 대상으로 표시돼 이 세션에서는 비우지 않음
         Assert.Single(_w.Trimmed);
     }
 
@@ -2180,6 +2189,155 @@ public sealed class BackgroundYieldTests
         y.Begin("game started", settle: false);
 
         Assert.Equal([50, 50], _w.Trimmed); // 다음 세션에서는 다시 비움
+    }
+
+    [Fact]
+    public void AnAdditionalBeginInAnActiveSessionDoesNotTrimATargetThatRegainedHalfButStillTrimsOneThatDidNot()
+    {
+        BackgroundYield y = RunningSession(Lists(1000, 0), 2000); // 시작에서 2000 → 20 MiB (회수량 1980 MiB)
+        Assert.Single(_w.Trimmed);
+
+        _w.Now = _w.Start + TimeSpan.FromSeconds(61); // 첫 유지 (2분) 전에 다른 등록 실행 파일이 떠 같은 경로가 다시 돎
+        _w.Procs[50].Ws = 1500 * Mib; // 비운 직후보다 1480 MiB 늘어 회수량의 절반 (990) 이상
+        y.Begin("another executable started", settle: false);
+
+        Assert.Single(_w.Trimmed);
+
+        _w.Now = _w.Start + TimeSpan.FromSeconds(125);
+        _w.Procs[50].Ws = 1500 * Mib;
+        y.Begin("another executable started", settle: false);
+        Assert.Single(_w.Trimmed); // 되찬 대상으로 표시됐으므로 그 뒤의 표본과 상관없이 이 세션에서는 비우지 않음
+    }
+
+    [Fact]
+    public void AnAdditionalBeginStillTrimsATargetThatGrewButRegainedLessThanHalfAndHonorsTheLimitOfThreeTrims()
+    {
+        _w.Avail = () => 10000;
+        BackgroundYield y = RunningSession(Lists(1000, 0), 6000);
+        TickAt(y, 2, 2000, Lists(1000, 600));
+        TickAt(y, 4, 1000, Lists(1000, 1200));
+        Assert.Equal([50, 50, 50], _w.Trimmed); // 세 번째까지 비움 (회수량 980 MiB)
+
+        _w.Now = _w.Start + TimeSpan.FromMinutes(7);
+        _w.Procs[50].Ws = 400 * Mib; // 뚜렷이 늘었고 회수량의 절반 (490) 미만이지만 이미 세 번
+        y.Begin("another executable started", settle: false);
+
+        Assert.Equal([50, 50, 50], _w.Trimmed);
+    }
+
+    [Fact]
+    public void AnAdditionalBeginKeepsTheScopeOfMainAndTrimsATargetThatRegainedLessThanHalfWithoutTheIntervalAndCacheConditions()
+    {
+        BackgroundYield y = RunningSession(Lists(1000, 0), 2000);
+        _w.Now = _w.Start + TimeSpan.FromSeconds(61);
+        _w.Procs[50].Ws = 400 * Mib; // 비운 직후 20 에서 380 늘어 (회수량 1980 의 절반 미만, 뚜렷이 늘었음)
+
+        y.Begin("another executable started", settle: false);
+
+        Assert.Equal([50, 50], _w.Trimmed); // 2분 간격과 캐시 재사용 조건은 이 경로에 걸리지 않음 (main 과 같은 범위)
+    }
+
+    [Fact]
+    public void TheShortfallIsCountedByTheWorkingSetBeforeTheTrimSoTheNumberOfTrimmedProcessesDoesNotGrow()
+    {
+        _ = _w.Add(50, "mid.exe", wsMib: 500);
+        _ = _w.Add(51, "small.exe", wsMib: 200);
+        _w.Avail = () => 16384 - 490; // 490 MiB 모자람: 500 MiB 를 비우기 전 기준으로 세면 하나로 충분 (실제 회수량 480 MiB 로 세면 둘을 비움)
+
+        Make().Begin("game started", settle: false);
+
+        Assert.Equal([50], _w.Trimmed);
+        Assert.True(Logged("trimmed 1 processes (480 MiB reclaimed of 500 MiB working set, shortfall 490 MiB)"), string.Join(" | ", _log.Lines));
+    }
+
+    [Fact]
+    public void ASessionStopsTrimmingWhenWhatItEmptiedReachesHalfOfThePhysicalMemoryAndSaysSo()
+    {
+        _w.PhysicalRam = 2048 * Mib; // 세션 누적 상한 1024 MiB, 하한 4096 MiB
+        _w.Avail = () => 10000;
+        foreach (int pid in new[] { 50, 51, 52 })
+        {
+            _ = _w.Add(pid, $"big{pid}.exe", wsMib: 600);
+        }
+
+        _ = _w.Add(10, "cod.exe");
+        _w.ListsNow = Lists(1000, 0);
+        BackgroundYield y = Make();
+
+        y.Begin("game started", settle: false);
+
+        Assert.Equal([50, 51], _w.Trimmed); // 600 + 600 >= 1024 라 셋째는 비우지 않음
+        _w.Avail = () => 10000;
+        TickAt(y, 2, 600, Lists(1000, 600)); // 50 은 되찬 대상, 52 는 후보지만 누적 상한
+
+        Assert.Equal([50, 51], _w.Trimmed);
+        Assert.True(Logged("not trimmed, session limit reached (1200 MiB of working sets emptied in this session, limit 1024 MiB)"), string.Join(" | ", _log.Lines));
+    }
+
+    [Fact]
+    public void WhenTheWorkingSetCannotBeReadRightAfterTheTrimTheReclaimedAmountIsZeroAndTheTargetIsNotMarkedAsRegained()
+    {
+        _ = _w.Add(50, "big.exe", wsMib: 500);
+        _ = _w.Add(10, "cod.exe");
+        _ = _w.TrimReadFails.Add(50);
+        _w.ListsNow = Lists(1000, 0);
+        BackgroundYield y = Make();
+
+        y.Begin("trigger", settle: false);
+
+        Assert.True(Logged("trimmed 1 processes (0 MiB reclaimed of 500 MiB working set"), string.Join(" | ", _log.Lines));
+        TickAt(y, 2, 1200, Lists(1000, 600)); // 직후 값을 모르니 비우기 전 (500) 을 기준으로 두 배 이상, 256 MiB 이상 늘어난 것으로 봄
+        Assert.Equal([50, 50], _w.Trimmed);
+    }
+
+    [Fact]
+    public void ANumberTakenOverByAGameExecutableAfterTheTrimIsNeverOpenedByTheRegainCheck()
+    {
+        BackgroundYield y = RunningSession(Lists(1000, 0), 2000);
+        int opened = _w.Described.Count(p => p == 50);
+        _w.Procs[50].Exe = "cod.exe"; // 번호를 등록 게임이 이어받음
+        _w.Procs[50].Created = 5000;
+        _w.Procs[50].Path = @"D:\Games\cod\cod.exe";
+
+        TickAt(y, 2, 600, Lists(1000, 600));
+
+        Assert.Equal(opened, _w.Described.Count(p => p == 50)); // 이름 제외 규칙에서 걸러 열지 않음
+        Assert.Single(_w.Trimmed);
+    }
+
+    [Fact]
+    public void WhenEveryWriteOfARoundFailsTheLogSaysTrimmingFailedInsteadOfTrimmedAgainZero()
+    {
+        _ = _w.Add(50, "big.exe", wsMib: 500);
+        _ = _w.Add(10, "cod.exe");
+        _w.Avail = () => 16384;
+        _w.ListsNow = Lists(1000, 0);
+        BackgroundYield y = Make();
+        y.Begin("game started", settle: false);
+        Assert.Empty(_w.Trimmed);
+        _w.Avail = () => 1000;
+        _ = _w.DeniedPids.Add(50);
+
+        TickAt(y, 2, 500, Lists(1000, 600));
+
+        Assert.Single(_w.Trimmed);
+        Assert.True(Logged("trimming failed for 1 processes (1 failed (1 access denied, 0 ended, 0 other))"), string.Join(" | ", _log.Lines));
+        Assert.DoesNotContain(_log.Lines, l => l.Contains("trimmed again 0", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ACheckWithNoEarlierReadingOfTheMemoryListsIsToldApartFromUnreadableStatistics()
+    {
+        _ = _w.Add(50, "big.exe", wsMib: 500);
+        _ = _w.Add(10, "cod.exe");
+        _w.ListsNow = null; // 세션 시작에서 읽지 못함
+        BackgroundYield y = Make();
+        y.Begin("trigger", settle: false);
+
+        TickAt(y, 2, 40, Lists(1000, 600)); // 이번에는 읽었지만 비교할 이전 값이 없음
+
+        Assert.True(Logged("condition not met (no earlier reading of the memory lists to compare with"), string.Join(" | ", _log.Lines));
+        Assert.DoesNotContain(_log.Lines, l => l.Contains("memory lists unreadable", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -2400,7 +2558,10 @@ public sealed class ProcessWriteGuardLiveTests
             Assert.Equal(WriteResult.Ended, ProcessMemory.SetMemoryPriority(pid, created + 1, ProcessMemory.PriorityVeryLow));
             Assert.Equal(WriteResult.Ended, ProcessMemory.SetIoPriority(pid, created + 1, ProcessMemory.IoPriorityLow));
             Assert.Equal(WriteResult.Ended, ProcessMemory.SetCpuPriorityClass(pid, created + 1, ProcessMemory.CpuClassBelowNormal));
-            Assert.Equal(WriteResult.Ended, ProcessMemory.Trim(pid, created + 1));
+            Assert.Equal(WriteResult.Ended, ProcessMemory.Trim(pid, created + 1).Result);
+            TrimOutcome trimmed = ProcessMemory.Trim(pid, created); // 같은 핸들에서 읽은 직전·직후 작업 집합
+            Assert.Equal(WriteResult.Done, trimmed.Result);
+            Assert.True(trimmed.Before > 0 && trimmed.After >= 0 && trimmed.After <= trimmed.Before, $"{trimmed.Before} -> {trimmed.After}");
             Assert.Equal((memory, io, cpu), (ProcessMemory.MemoryPriority(pid), ProcessMemory.IoPriority(pid), ProcessMemory.CpuPriorityClass(pid)));
 
             Assert.Equal(WriteResult.Done, ProcessMemory.SetMemoryPriority(pid, created, ProcessMemory.PriorityVeryLow));

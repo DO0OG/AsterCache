@@ -380,17 +380,8 @@ public sealed partial class BackgroundYield
         var result = new List<YieldTarget>();
         foreach (YieldTarget t in _targets.Values.ToList())
         {
-            if (t.InheritOnly && names.TryGetValue(t.Pid, out string? same) && string.Equals(same, t.Exe, StringComparison.OrdinalIgnoreCase))
+            if (MeasureOne(t, names) is { } updated)
             {
-                result.Add(t); // 비우지 않는 대상이라 다시 열지 않음
-                continue;
-            }
-
-            if (names.TryGetValue(t.Pid, out string? current) && string.Equals(current, t.Exe, StringComparison.OrdinalIgnoreCase) && env.SessionId(t.Pid) is not (null or 0)
-                && env.Describe(t.Pid) is { } info && info.Created == t.Created)
-            {
-                YieldTarget updated = t with { WorkingSetBytes = info.WorkingSetBytes };
-                _targets[t.Pid] = updated;
                 result.Add(updated);
             }
             else
@@ -400,5 +391,24 @@ public sealed partial class BackgroundYield
         }
 
         return result;
+    }
+
+    // 대상 하나를 다시 읽습니다 (Measure 와 비우기의 되참 판정이 같은 순서로 씀): 프로세스 목록의 이름·세션을 먼저 확인하고 통과한 것만 조회 권한으로 열어, 생성 시각이 같을 때만 새 작업 집합을 돌려줍니다 (아니면 null).
+    private YieldTarget? MeasureOne(YieldTarget t, Dictionary<int, string> names)
+    {
+        if (t.InheritOnly && names.TryGetValue(t.Pid, out string? same) && string.Equals(same, t.Exe, StringComparison.OrdinalIgnoreCase))
+        {
+            return t; // 비우지 않는 대상이라 다시 열지 않음
+        }
+
+        if (names.TryGetValue(t.Pid, out string? current) && string.Equals(current, t.Exe, StringComparison.OrdinalIgnoreCase) && env.SessionId(t.Pid) is not (null or 0)
+            && env.Describe(t.Pid) is { } info && info.Created == t.Created)
+        {
+            YieldTarget updated = t with { WorkingSetBytes = info.WorkingSetBytes };
+            _targets[t.Pid] = updated;
+            return updated;
+        }
+
+        return null;
     }
 }

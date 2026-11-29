@@ -7,6 +7,9 @@ namespace AsterCache.Windows;
 /// 다른 프로세스의 경로·작업 집합·생성 시각 (FILETIME)·부모 pid (모르면 0). 읽을 수 없으면 Describe 가 null.
 public readonly record struct ProcessInfo(string Path, long WorkingSetBytes, long Created, int Parent = 0);
 
+/// 작업 집합 비우기의 결과와, 같은 핸들에서 읽은 비우기 직전·직후 작업 집합 (바이트, 읽지 못했거나 비우지 못했으면 null).
+public readonly record struct TrimOutcome(WriteResult Result, long? Before = null, long? After = null);
+
 /// 다른 프로세스에 쓴 결과. Ended 는 그 번호의 프로세스가 없거나 (끝남) 생성 시각이 달라진 것 (번호를 다른 프로세스가 이어받음) 이라 쓰지 않았고, Denied 는 열 권한이 없음, Failed 는 그 밖의 실패입니다.
 /// 되돌리는 함수만 돌려주는 값: Changed 는 현재 값이 서비스가 설정한 값이 아니라 (프로그램이 바꿈) 쓰지 않았고, Unreadable 은 현재 값을 읽지 못해 쓰지 않았습니다.
 public enum WriteResult
@@ -76,14 +79,27 @@ public static unsafe class ProcessMemory
         return new ProcessInfo(new string(buf, 0, (int)size), (long)Math.Min(counters.WorkingSetSize, long.MaxValue), created, parent);
     }
 
-    /// 작업 집합을 비웁니다 (페이지는 대기 목록으로 가고, 프로세스가 다시 만지면 소프트 폴트로 돌아옴).
-    public static WriteResult Trim(int pid, long created)
+    /// 작업 집합을 비웁니다 (페이지는 대기 목록으로 가고, 프로세스가 다시 만지면 소프트 폴트로 돌아옴). 생성 시각을 확인한 같은 핸들에서 비우기 직전과 직후의 작업 집합을 읽어 함께 돌려줍니다 (읽지 못하면 null).
+    public static TrimOutcome Trim(int pid, long created)
     {
         WriteResult opened = OpenSame(pid, created, Win32.ProcessSetQuota, out SafeProcessHandle h);
         using (h)
         {
-            return opened != WriteResult.Done ? opened : Done(NativeMethods.EmptyWorkingSet(h));
+            if (opened != WriteResult.Done)
+            {
+                return new TrimOutcome(opened);
+            }
+
+            long? before = WorkingSetOf(h);
+            WriteResult result = Done(NativeMethods.EmptyWorkingSet(h));
+            return result == WriteResult.Done && before is not null && WorkingSetOf(h) is { } after ? new TrimOutcome(result, before, after) : new TrimOutcome(result);
         }
+    }
+
+    private static long? WorkingSetOf(SafeProcessHandle h)
+    {
+        ProcessMemoryCounters counters = default;
+        return NativeMethods.GetProcessMemoryInfo(h, &counters, (uint)sizeof(ProcessMemoryCounters)) ? (long)Math.Min(counters.WorkingSetSize, long.MaxValue) : null;
     }
 
     /// 메모리 우선순위 (0~7, 보통 5).

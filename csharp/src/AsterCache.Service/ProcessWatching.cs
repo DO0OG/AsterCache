@@ -66,22 +66,21 @@ public sealed class PollingProcessWatcher : IProcessWatcher
 
     private async Task RunPidsAsync(Action<ProcessStart> onStart, CancellationToken cancellationToken)
     {
-        HashSet<int> known = [.. ProcessSnapshot.Pids()];
+        var scanner = new PidScanner();
+        scanner.Scan(null);
+        Action<int> notify = pid => // 틱마다 새 대리자를 만들지 않게 루프 밖에서 한 번만 만듦
+        {
+            if (ProcessSnapshot.ImageName(pid) is { } exe && _names.Contains(exe))
+            {
+                onStart(new ProcessStart(pid, exe, Stopwatch.GetTimestamp(), "poll"));
+            }
+        };
         using var timer = new PeriodicTimer(_interval);
         try
         {
             while (await timer.WaitForNextTickAsync(cancellationToken))
             {
-                IReadOnlyList<int> now = ProcessSnapshot.Pids();
-                foreach (int pid in now)
-                {
-                    if (!known.Contains(pid) && ProcessSnapshot.ImageName(pid) is { } exe && _names.Contains(exe))
-                    {
-                        onStart(new ProcessStart(pid, exe, Stopwatch.GetTimestamp(), "poll"));
-                    }
-                }
-
-                known = [.. now];
+                scanner.Scan(notify);
             }
         }
         catch (OperationCanceledException)
@@ -103,6 +102,35 @@ public sealed class PollingProcessWatcher : IProcessWatcher
         }
 
         return now;
+    }
+}
+
+/// PID 목록 폴링 한 틱의 상태: 버퍼와 두 집합을 틱마다 새로 만들지 않고 재사용합니다 (50 ms 틱마다의 할당과 GC 를 없애려고).
+internal delegate int PidReader(ref uint[] ids);
+
+internal sealed class PidScanner(PidReader? read = null)
+{
+    private readonly PidReader _read = read ?? ProcessSnapshot.PidsInto; // 시험은 고정된 PID 목록을 주입
+    private uint[] _ids = new uint[2048];
+    private HashSet<int> _known = [];
+    private HashSet<int> _now = [];
+
+    /// 지금 PID 목록을 읽어 직전 목록에 없던 PID 마다 onNew 를 부릅니다. onNew 가 null 이면 기준선만 갱신합니다 (처음 목록은 알리지 않음).
+    public void Scan(Action<int>? onNew)
+    {
+        int count = _read(ref _ids);
+        _now.Clear();
+        for (int i = 0; i < count; i++)
+        {
+            int pid = (int)_ids[i];
+            _ = _now.Add(pid);
+            if (onNew is not null && !_known.Contains(pid))
+            {
+                onNew(pid);
+            }
+        }
+
+        (_known, _now) = (_now, _known);
     }
 }
 
@@ -147,6 +175,13 @@ public static unsafe partial class ProcessSnapshot
     public static IReadOnlyList<int> Pids()
     {
         uint[] ids = new uint[2048];
+        int count = PidsInto(ref ids);
+        return ids.Take(count).Select(x => (int)x).ToList();
+    }
+
+    /// Pids 와 같은 조회를 호출자가 준 버퍼에 받아 개수를 돌려줍니다 (꽉 차면 버퍼를 두 배로 키워 ids 에 되돌려 줌). 폴링 감시기가 틱마다 버퍼를 새로 만들지 않게 합니다.
+    internal static int PidsInto(ref uint[] ids)
+    {
         while (true)
         {
             uint needed;
@@ -160,7 +195,7 @@ public static unsafe partial class ProcessSnapshot
 
             if (needed < ids.Length * sizeof(uint))
             {
-                return ids.Take((int)(needed / sizeof(uint))).Select(x => (int)x).ToList();
+                return (int)(needed / sizeof(uint));
             }
 
             ids = new uint[ids.Length * 2]; // 꽉 찼으면 더 있을 수 있음

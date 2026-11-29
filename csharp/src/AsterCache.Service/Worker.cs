@@ -42,6 +42,7 @@ public sealed class Worker : BackgroundService
     private CancellationTokenSource? _generation;
     private bool _restart;
     private int _maintaining;
+    private readonly TickProfile _tickProfile;
     private readonly GameExitTracker _exits;
     private readonly SessionReads _reads = new();
     private readonly BootQuiet _quiet;
@@ -58,6 +59,7 @@ public sealed class Worker : BackgroundService
         RiotPhaseWatcher? riot = null, BootQuiet? quiet = null, DiskReadCoordinator? coordinator = null, PlayRecorder? playRecorder = null, Func<DateTimeOffset>? now = null, BackgroundYield? backgroundYield = null, QuickExitGuard? quickExit = null)
     {
         _now = now ?? (() => DateTimeOffset.UtcNow);
+        _tickProfile = new TickProfile(log, "reapply tick");
         _exits = new GameExitTracker(_now);
         _coordinator = coordinator ?? new DiskReadCoordinator(AsterCache.Windows.VolumeDisks.Shared, log);
         _prewarm = prewarm;
@@ -808,8 +810,10 @@ public sealed class Worker : BackgroundService
     /// 재적용 틱 하나: 재적용 루프가 부르고, 시험도 같은 틱을 직접 부릅니다. 부팅 조용 구간이면 배치 검사와 자동 재배치를 보류하고 기한을 그대로 둬서 구간이 끝난 다음 틱에 합니다. 보류한 계기는 구간이 끝나면 돌립니다.
     public void ReapplyTick(DateTimeOffset start, Dictionary<string, DateTimeOffset> due, HashSet<string> resuming, CancellationToken ct)
     {
+        _tickProfile.Begin();
         _quiet.Refresh();
         RunHeldTriggers();
+        _tickProfile.Mark("held triggers");
         GameSettings[] games = [.. _settings.Games];
         HashSet<string> registered = games.Select(g => g.Name).ToHashSet(StringComparer.Ordinal);
         _checker.RetainGames(registered);
@@ -824,8 +828,10 @@ public sealed class Worker : BackgroundService
             _reapplyHold.Remove(name);
         }
 
+        _tickProfile.Mark("registered cleanup");
         DriveOptimization.Current?.Refresh(); // 최적화의 시작·끝 기록 (재배치를 하지 않을 때도 로그가 남게), 끝났으면 통째 계획 게임의 검사를 앞당김
         _ = _layoutAdvance.Run(DriveOptimization.Current, due, games, LayoutCheckAdvance.UsesWholeLayout, DateTimeOffset.UtcNow, _log);
+        _tickProfile.Mark("drive optimization");
         foreach (GameSettings g in games)
         {
             due.TryAdd(g.Name, start + FirstCheckDelay);
@@ -849,14 +855,19 @@ public sealed class Worker : BackgroundService
             due[g.Name] = DateTimeOffset.UtcNow + (waiting ? ResumeRetry : TimeSpan.FromMinutes(g.ReapplyMinutes));
         }
 
+        _tickProfile.Mark("games loop");
         NoteGameExits();
+        _tickProfile.Mark("game exits");
 
         if (_auto is not null && RelocationAllowed(_quiet))
         {
             _auto.RelocateTick(_gate, ct);
         }
 
+        _tickProfile.Mark("relocate tick");
         MaintainPrewarm();
+        _tickProfile.Mark("prewarm start");
+        _tickProfile.End();
     }
 
     // 게임별 정책이 재배치를 막았거나, 재배치 시간대 (auto.relocate_hours) 밖이면 true. 이미 시작한 미완료 배치 (resuming) 는 시간대와 상관없이 이어 끝냅니다.
@@ -891,10 +902,13 @@ public sealed class Worker : BackgroundService
         try
         {
             IReadOnlyList<(int Pid, string Exe)> procs = _settings.Games.Count == 0 ? [] : ProcessSnapshot.Take();
+            _tickProfile.Mark("exits: process snapshot");
             if (procs.Count > 0)
             {
                 NoteReads(procs);
             }
+
+            _tickProfile.Mark("exits: read counters");
 
             HashSet<string> names = new(procs.Select(p => p.Exe), StringComparer.OrdinalIgnoreCase);
             GameSettings[] exited;
@@ -928,8 +942,10 @@ public sealed class Worker : BackgroundService
                 TryPlayRecording("gone", () => recorder.NoteGone(_exits.GoneSince));
             }
 
+            _tickProfile.Mark("exits: tracker");
             _prewarm?.NoteGamesGone(grace);
             _backgroundYield?.Tick(procs);
+            _tickProfile.Mark("exits: background yield");
             ObserveRunningGames(procs);
             foreach (GameSettings g in exited)
             {

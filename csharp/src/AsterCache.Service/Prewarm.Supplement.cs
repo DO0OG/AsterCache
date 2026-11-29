@@ -342,6 +342,7 @@ public sealed partial class Prewarmer
     private bool FrontCold(GameSettings game, long warmedMib, CancellationToken ct, out bool refused)
     {
         refused = false;
+        _tickProfile.Mark("supplement checks"); // 틱 단계 기록: 표본 앞까지와 표본 자체를 가름
         try
         {
             GameSettings front = game with { MaxStreamMib = (int)Math.Min(warmedMib, int.MaxValue), MaxStreamSet = true };
@@ -351,6 +352,10 @@ public sealed partial class Prewarmer
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or PlanRejectedException or PyValueException or Win32Exception)
         {
             return false;
+        }
+        finally
+        {
+            _tickProfile.Mark("supplement front sample");
         }
     }
 
@@ -375,8 +380,10 @@ public sealed partial class Prewarmer
             try
             {
                 GameSettings window = game with { MaxStreamMib = (int)r.WindowMib, MaxStreamSet = true };
+                _tickProfile.Mark("supplement checks");
                 probe = GuardedProbe(game, "supplement resume sample", ct, () => probeDone(window, r.Bytes),
                     _env.ProbeDoneChecked is { } checkedDone ? canIssue => checkedDone(window, r.Bytes, canIssue) : null, out refused);
+                _tickProfile.Mark("supplement resume sample");
                 if (refused)
                 {
                     return (cap, 0);
@@ -417,7 +424,9 @@ public sealed partial class Prewarmer
             SupplementPending(pending, pendingPartial, ct);
         }
 
+        _tickProfile.Mark("supplement games");
         RetryPendingWarmTick(ct, pendingPartial);
+        _tickProfile.Mark("pending warm retry");
     }
 
     private void SupplementPending(string[] pending, HashSet<string> pendingPartial, CancellationToken ct)
@@ -654,7 +663,9 @@ public sealed partial class Prewarmer
                 return false;
             }
 
+            _tickProfile.Mark("supplement checks");
             long? freshZone = _env.ZoneBytes(game); // 읽기로 정해진 뒤에는 계획을 새로 읽음
+            _tickProfile.Mark("supplement plan read");
             if (ZoneListMib(freshZone) != ZoneListMib(zoneBytes))
             {
                 // 추정이 낡았음: 새 값을 추정에 넣고 이번 회는 읽지 않음 (재시도 기한 상태도 되돌림), 다음 보충이 새 값으로 판정

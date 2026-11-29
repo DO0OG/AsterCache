@@ -437,7 +437,9 @@ public sealed partial class Rewarmer
         {
             NoteCheck(g, pause.Resting ? "partial-rewarm-rest" : "partial-rewarm-limit", PartialRewarmRestMessage(g, pause.Until,
                 pause.Resting ? "it went cold again soon after the last read" : $"it was already read again {Prewarmer.MaxPartialRewarmsPerDay} times in the last 24 h"));
+            _prewarm.MarkTick("rewarm check");
             _ = _prewarm.SupplementWhenIdle(g, ct);
+            _prewarm.MarkTick("rewarm supplement");
             return null;
         }
 
@@ -454,7 +456,9 @@ public sealed partial class Rewarmer
         else if (_prewarm.SupplementPending(g.Name))
         {
             NoteCheck(g, "supplement", $"{g.Name}: rewarm check: the rest of the hot set is not read yet, supplementing once the drive has stayed idle"); // 부분 예열 뒤에는 표본이 cold 든 warm 이든 전체 재예열로 가지 않고, 보충은 SupplementTick 과 같은 연속 유휴 판정을 거침
+            _prewarm.MarkTick("rewarm check");
             bool supplemented = _prewarm.SupplementWhenIdle(g, ct);
+            _prewarm.MarkTick("rewarm supplement");
             if (!supplemented && !probe.Cold)
             {
                 LadderWaitingSupplement(g, ct); // 보충이 메모리를 기다리는 중이면 (곧 더 읽을 수 있는 상태가 아니면) 읽은 범위의 첫 사다리를 만듦

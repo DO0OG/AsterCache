@@ -54,36 +54,159 @@ public sealed class ProbeOpsReuseTests
     public void SecondProbeWithTheSameInputsReusesTheListAndPicksTheSameSamples()
     {
         using var fx = new Fixture("probe_reuse_same");
-        int before = PrefetchStreamer.ProbeOpsBuilds;
+        int before = PrefetchStreamer.ProbeOpsBuildsOf(fx.Game.Name);
 
         var first = PrefetchStreamer.PartialProbeSamples(fx.Game, 1, reuse: true);
         var second = PrefetchStreamer.PartialProbeSamples(fx.Game with { }, 1, reuse: true); // 같은 값의 다른 객체 (점검마다 잘라낸 사본을 새로 만듦)
 
-        Assert.Equal(before + 1, PrefetchStreamer.ProbeOpsBuilds);
+        Assert.Equal(before + 1, PrefetchStreamer.ProbeOpsBuildsOf(fx.Game.Name));
         Assert.NotEmpty(first);
         Assert.Equal(first, second);
         Assert.Equal(PrefetchStreamer.PartialProbeSamples(fx.Game, 1), second); // 재사용하지 않고 새로 만든 목록과 같은 표본
     }
 
-    [Fact]
-    public void ChangedTraceOrSettingsRebuildTheList()
+    private static int Rebuilds(Fixture fx, Action probe)
     {
-        using var fx = new Fixture("probe_reuse_changed");
-        _ = PrefetchStreamer.PartialProbeSamples(fx.Game, 0, reuse: true);
-        int built = PrefetchStreamer.ProbeOpsBuilds;
+        int before = PrefetchStreamer.ProbeOpsBuildsOf(fx.Game.Name);
+        probe();
+        return PrefetchStreamer.ProbeOpsBuildsOf(fx.Game.Name) - before;
+    }
 
-        _ = PrefetchStreamer.PartialProbeSamples(fx.Game with { MaxStreamMib = 2 }, 0, reuse: true); // 읽은 앞부분 크기가 다름
-        Assert.Equal(built + 1, PrefetchStreamer.ProbeOpsBuilds);
-
-        fx.Save(new TraceEvent(fx.A, 0, 3 * Mib), new TraceEvent(fx.B, 0, 3 * Mib), new TraceEvent(fx.B, 4 * Mib, Mib)); // 트레이스 길이가 달라짐
-        built = PrefetchStreamer.ProbeOpsBuilds;
+    [Fact]
+    public void ChangedSettingsRebuildTheList()
+    {
+        using var fx = new Fixture("probe_reuse_settings");
         _ = PrefetchStreamer.PartialProbeSamples(fx.Game, 0, reuse: true);
-        Assert.Equal(built + 1, PrefetchStreamer.ProbeOpsBuilds);
 
-        File.SetLastWriteTimeUtc(fx.Game.Trace, File.GetLastWriteTimeUtc(fx.Game.Trace).AddMinutes(1)); // 길이는 같고 수정 시각만 달라짐
-        built = PrefetchStreamer.ProbeOpsBuilds;
+        Assert.Equal(1, Rebuilds(fx, () => PrefetchStreamer.PartialProbeSamples(fx.Game with { MaxStreamMib = 2 }, 0, reuse: true))); // 읽은 앞부분 크기가 다름
+    }
+
+    [Fact]
+    public void ChangedTraceLengthWithTheSameSettingsRebuildsTheList()
+    {
+        using var fx = new Fixture("probe_reuse_tracelen");
         _ = PrefetchStreamer.PartialProbeSamples(fx.Game, 0, reuse: true);
-        Assert.Equal(built + 1, PrefetchStreamer.ProbeOpsBuilds);
+
+        fx.Save(new TraceEvent(fx.A, 0, 3 * Mib), new TraceEvent(fx.B, 0, 3 * Mib), new TraceEvent(fx.B, 4 * Mib, Mib)); // 설정은 그대로, 트레이스 길이만 달라짐
+        File.SetLastWriteTimeUtc(fx.Game.Trace, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc)); // 수정 시각은 같게 맞춰 길이만 비교되게 함
+        _ = PrefetchStreamer.PartialProbeSamples(fx.Game, 0, reuse: true); // 새 서명으로 다시 저장
+        int cachedWrite = PrefetchStreamer.ProbeOpsBuildsOf(fx.Game.Name);
+
+        fx.Save(new TraceEvent(fx.A, 0, 3 * Mib), new TraceEvent(fx.B, 0, 3 * Mib)); // 다시 짧아짐
+        File.SetLastWriteTimeUtc(fx.Game.Trace, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        _ = PrefetchStreamer.PartialProbeSamples(fx.Game, 0, reuse: true);
+        Assert.Equal(cachedWrite + 1, PrefetchStreamer.ProbeOpsBuildsOf(fx.Game.Name));
+    }
+
+    [Fact]
+    public void ChangedTraceModificationTimeWithTheSameLengthRebuildsTheList()
+    {
+        using var fx = new Fixture("probe_reuse_tracetime");
+        _ = PrefetchStreamer.PartialProbeSamples(fx.Game, 0, reuse: true);
+
+        File.SetLastWriteTimeUtc(fx.Game.Trace, File.GetLastWriteTimeUtc(fx.Game.Trace).AddMinutes(1));
+        Assert.Equal(1, Rebuilds(fx, () => PrefetchStreamer.PartialProbeSamples(fx.Game, 0, reuse: true)));
+    }
+
+    [Fact]
+    public void ChangedShrunkOrDeletedGameFileRebuildsTheListAndNeverSamplesAMissingFile()
+    {
+        using var fx = new Fixture("probe_reuse_gamefile");
+        _ = PrefetchStreamer.PartialProbeSamples(fx.Game, 0, reuse: true);
+        Assert.Equal(0, Rebuilds(fx, () => PrefetchStreamer.PartialProbeSamples(fx.Game, 1, reuse: true)));
+
+        File.SetLastWriteTimeUtc(fx.A, File.GetLastWriteTimeUtc(fx.A).AddMinutes(1)); // 게임 파일 수정 시각만 바뀜 (계획·트레이스·설정은 그대로)
+        Assert.Equal(1, Rebuilds(fx, () => PrefetchStreamer.PartialProbeSamples(fx.Game, 1, reuse: true)));
+
+        File.WriteAllBytes(fx.A, new byte[2 * (int)Mib]); // 파일이 줄어듦
+        Assert.Equal(1, Rebuilds(fx, () => PrefetchStreamer.PartialProbeSamples(fx.Game, 1, reuse: true)));
+
+        File.Delete(fx.B); // 파일이 사라짐
+        List<(string Path, long Offset, int Bytes)> samples = [];
+        Assert.Equal(1, Rebuilds(fx, () => samples = PrefetchStreamer.PartialProbeSamples(fx.Game, 1, reuse: true)));
+        Assert.DoesNotContain(samples, s => s.Path == fx.B);
+    }
+
+    [Fact]
+    public void TheResumeSampleNeverUsesOrFillsTheRememberedList()
+    {
+        using var fx = new Fixture("probe_reuse_resume");
+        _ = PrefetchStreamer.PartialProbeSamples(fx.Game, 0, reuse: true);
+        int builds = PrefetchStreamer.ProbeOpsBuildsOf(fx.Game.Name);
+        (int count, long bytes) = PrefetchStreamer.ProbeOpsHeld;
+
+        _ = PrefetchStreamer.ProbeScheduledHead(fx.Game, 2 * Mib); // 이어 읽기 판정은 순서가 맞아야 하므로 항상 새로 만든 목록
+
+        Assert.Equal(builds, PrefetchStreamer.ProbeOpsBuildsOf(fx.Game.Name));
+        Assert.Equal((count, bytes), PrefetchStreamer.ProbeOpsHeld);
+    }
+
+    [Fact]
+    public void AnInvalidationDuringTheBuildKeepsTheResultFromBeingStored()
+    {
+        using var fx = new Fixture("probe_reuse_race");
+        Func<long> saved = PrefetchStreamer.ProbeOpsClock;
+        PrefetchStreamer.ProbeOpsClock = () =>
+        {
+            PrefetchStreamer.ForgetProbeOps(fx.Game.Name); // 계산이 시작된 뒤 다른 스레드의 무효화를 흉내
+            return 1_000;
+        };
+        try
+        {
+            _ = PrefetchStreamer.PartialProbeSamples(fx.Game, 0, reuse: true);
+            PrefetchStreamer.ProbeOpsClock = saved;
+            Assert.Equal(1, Rebuilds(fx, () => PrefetchStreamer.PartialProbeSamples(fx.Game, 0, reuse: true))); // 저장되지 않았으므로 다시 만듦
+            Assert.Equal(0, Rebuilds(fx, () => PrefetchStreamer.PartialProbeSamples(fx.Game, 0, reuse: true))); // 이번에는 저장됨
+        }
+        finally
+        {
+            PrefetchStreamer.ProbeOpsClock = saved;
+        }
+    }
+
+    [Fact]
+    public void HeldListsStayUnderTheByteCapAndExpiredOnesAreDroppedWhenAnotherIsStored()
+    {
+        using var one = new Fixture("probe_reuse_cap1");
+        using var two = new Fixture("probe_reuse_cap2");
+        long now = 5_000_000;
+        Func<long> savedClock = PrefetchStreamer.ProbeOpsClock;
+        long savedCap = PrefetchStreamer.ProbeOpsMaxBytes;
+        PrefetchStreamer.ProbeOpsClock = () => now;
+        try
+        {
+            PrefetchStreamer.ForgetProbeOps(one.Game.Name);
+            PrefetchStreamer.ForgetProbeOps(two.Game.Name);
+            long beforeBytes = PrefetchStreamer.ProbeOpsHeld.Bytes;
+            _ = PrefetchStreamer.PartialProbeSamples(one.Game, 0, reuse: true);
+            long oneBytes = PrefetchStreamer.ProbeOpsHeld.Bytes - beforeBytes;
+            Assert.True(oneBytes > 0);
+
+            PrefetchStreamer.ProbeOpsMaxBytes = beforeBytes + oneBytes + oneBytes / 2; // 하나는 들어가지만 둘은 안 들어감
+            now += 1000;
+            _ = PrefetchStreamer.PartialProbeSamples(two.Game, 0, reuse: true);
+            Assert.True(PrefetchStreamer.ProbeOpsHeld.Bytes <= PrefetchStreamer.ProbeOpsMaxBytes); // 상한 안: 오래된 것이 빠짐
+            Assert.Equal(1, Rebuilds(one, () => PrefetchStreamer.PartialProbeSamples(one.Game, 0, reuse: true))); // 빠진 쪽은 다시 만듦
+
+            PrefetchStreamer.ProbeOpsMaxBytes = savedCap;
+            now += (long)PrefetchStreamer.ProbeOpsMaxAge.TotalMilliseconds;
+            long heldBefore = PrefetchStreamer.ProbeOpsHeld.Count;
+            _ = PrefetchStreamer.PartialProbeSamples(two.Game, 0, reuse: true); // 만료된 항목을 다시 만들며 저장하는 때 다른 만료 항목도 치움
+            Assert.True(PrefetchStreamer.ProbeOpsHeld.Count <= heldBefore);
+
+            PrefetchStreamer.ProbeOpsMaxBytes = 1; // 하나도 못 들어가는 상한: 저장하지 않음
+            PrefetchStreamer.ForgetProbeOps(two.Game.Name);
+            int held = PrefetchStreamer.ProbeOpsHeld.Count;
+            _ = PrefetchStreamer.PartialProbeSamples(two.Game, 0, reuse: true);
+            Assert.Equal(held, PrefetchStreamer.ProbeOpsHeld.Count);
+        }
+        finally
+        {
+            PrefetchStreamer.ProbeOpsClock = savedClock;
+            PrefetchStreamer.ProbeOpsMaxBytes = savedCap;
+            PrefetchStreamer.ForgetProbeOps(one.Game.Name);
+            PrefetchStreamer.ForgetProbeOps(two.Game.Name);
+        }
     }
 
     [Fact]
@@ -96,22 +219,22 @@ public sealed class ProbeOpsReuseTests
         try
         {
             _ = PrefetchStreamer.PartialProbeSamples(fx.Game, 0, reuse: true);
-            int built = PrefetchStreamer.ProbeOpsBuilds;
+            int built = PrefetchStreamer.ProbeOpsBuildsOf(fx.Game.Name);
 
             now += (long)PrefetchStreamer.ProbeOpsMaxAge.TotalMilliseconds - 1;
             _ = PrefetchStreamer.PartialProbeSamples(fx.Game, 0, reuse: true);
-            Assert.Equal(built, PrefetchStreamer.ProbeOpsBuilds); // 기한 안
+            Assert.Equal(built, PrefetchStreamer.ProbeOpsBuildsOf(fx.Game.Name)); // 기한 안
 
             now += 1;
             _ = PrefetchStreamer.PartialProbeSamples(fx.Game, 0, reuse: true);
-            Assert.Equal(built + 1, PrefetchStreamer.ProbeOpsBuilds); // 기한이 지남
+            Assert.Equal(built + 1, PrefetchStreamer.ProbeOpsBuildsOf(fx.Game.Name)); // 기한이 지남
 
             using (PrewarmRun.Begin(fx.Game.Name)) // 새 예열 회
             {
             }
 
             _ = PrefetchStreamer.PartialProbeSamples(fx.Game, 0, reuse: true);
-            Assert.Equal(built + 2, PrefetchStreamer.ProbeOpsBuilds);
+            Assert.Equal(built + 2, PrefetchStreamer.ProbeOpsBuildsOf(fx.Game.Name));
         }
         finally
         {

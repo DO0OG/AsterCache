@@ -144,6 +144,7 @@ public sealed partial class Prewarmer
             foreach (GameSettings gone in before.Where(g => !live.Contains(g.Name)))
             {
                 _removedGames.Add(gone.Name);
+                PrefetchStreamer.ForgetProbeOps(gone.Name); // 설정에서 빠진 게임의 표본용 목록은 남기지 않음
             }
 
             _removedGames.RemoveWhere(live.Contains);
@@ -226,6 +227,9 @@ public sealed partial class Prewarmer
             FlushStatus(); // 읽은 양 기록의 마지막 변경을 종료 때 저장
         }
     }
+
+    /// 재예열 점검이 보충을 부르기 전후에 불러, 점검 자체의 시간이 보충 하위 단계에 섞이지 않게 함 (틱 밖이면 무시).
+    internal void MarkTick(string stage) => _tickProfile.Mark(stage);
 
     /// 주기 점검 (재적용 틱마다): 가용 RAM 이 모자라면 고정 해제, 예열 유지 주기가 되면 식은 게임을 다시 예열. ct 가 취소되면 (게임 시작) 시작하지 않은 예열은 하지 않습니다.
     public void Tick(AutoSettings auto, CancellationToken ct = default)

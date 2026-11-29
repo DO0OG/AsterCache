@@ -89,6 +89,7 @@ public sealed partial class Prewarmer
             }
 
             _relocStarted.Add(game);
+            PrefetchStreamer.ForgetProbeOps(game); // 재배치로 파일 배치가 바뀜: 기억한 표본용 목록을 버림
             return true;
         }
     }
@@ -99,6 +100,7 @@ public sealed partial class Prewarmer
         lock (_gate)
         {
             _relocStarted.Remove(game);
+            PrefetchStreamer.ForgetProbeOps(game);
             PruneRemovedGameLocked(game); // 재배치 중에 설정에서 빠져 보류된 정리를 끝나는 때 마저 함
         }
     }

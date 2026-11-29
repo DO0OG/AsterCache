@@ -1074,8 +1074,9 @@ public sealed partial class PrefetchStreamer : IGameStreamer
     internal static List<(string Path, long Offset, int Bytes)> PartialProbeSamples(GameSettings game, int round = 0, bool reuse = false) =>
         CacheProbe.PickSamples(ProbeOps(game, reuse), round: round);
 
-    // 표본을 고르는 잘라낸 목록. 만드는 데 계획 해석과 파일마다 물리 배치 조회로 1~2초 (12만 행) 가 드는데 입력이 같으면 결과도 같으므로, reuse 면 입력 서명과 게임 설정이 같은 동안 점검 사이에 재사용합니다.
-    // 서명에 없는 것 (게임 파일의 물리 배치·길이 변화) 은 표본 위치만 바꾸고 읽는 양·판정 기준은 그대로라 ProbeOpsMaxAge 까지만 기억하며, 새 예열 회가 시작되면 (PrewarmRun.Begin) 버립니다.
+    // 표본을 고르는 잘라낸 목록. 만드는 데 계획 해석과 파일마다 물리 배치 조회로 1~2초 (12만 행) 가 드는데, reuse 면 아래 조건이 모두 같은 동안만 점검 사이에 재사용합니다.
+    // 입력 파일 서명, 게임 설정, 목록에 든 모든 파일의 (존재, 길이, 수정 시각), 기한 (ProbeOpsMaxAge), 무효화 세대 (새 예열 회·재배치 시작과 끝·게임 삭제). 하나라도 다르거나 확인할 수 없으면 새로 만듭니다.
+    // 읽을 파일 범위의 집합은 입력과 파일 크기로만 정해지고 물리 배치는 그 순서만 바꾸므로, 배치 변화 (조각 모음 포함) 로는 표본이 읽은 앞부분 밖에서 고르지 않습니다. 이어 읽기 판정은 순서에 의존하므로 재사용하지 않습니다 (ProbeScheduledHead).
     private static List<ReadOp> ProbeOps(GameSettings game, bool reuse)
     {
         if (!reuse)
@@ -1084,42 +1085,160 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         }
 
         string? stamp = PrewarmRun.InputStamp(game); // 목록을 만들기 전에 떠서 만드는 도중 바뀐 입력도 걸림
+        long generation = ProbeOpsGeneration(game.Name); // 만드는 동안 이 게임의 무효화가 일어났으면 결과를 저장하지 않음
         long now = ProbeOpsClock();
-        if (stamp is not null && ProbeOpsCache.TryGetValue(game.Name, out var hit) && hit.Stamp == stamp && Equals(hit.Game, game) && now - hit.At < ProbeOpsMaxAge.TotalMilliseconds)
+        ProbeOpsEntry? hit = null;
+        if (stamp is not null)
         {
-            return hit.Ops;
+            lock (ProbeOpsCache)
+            {
+                ProbeOpsCache.TryGetValue(game.Name, out hit);
+            }
+
+            if (hit is not null && hit.Stamp == stamp && Equals(hit.Game, game) && now - hit.At < ProbeOpsMaxAge.TotalMilliseconds && ProbeFilesUnchanged(hit.Files))
+            {
+                return hit.Ops;
+            }
         }
 
         List<ReadOp> ops = ScheduleOps(game, true, trimLast: true).Ops;
-        Interlocked.Increment(ref _probeOpsBuilds);
-        if (stamp is not null)
+        NoteProbeOpsBuild(game.Name);
+        if (stamp is not null && ProbeFileStamps(ops) is { } files)
         {
-            ProbeOpsCache[game.Name] = (game, stamp, now, ops);
+            StoreProbeOps(game.Name, new ProbeOpsEntry(game, stamp, now, ops, files, ProbeOpsBytes(ops)), generation, now);
         }
         else
         {
-            ProbeOpsCache.TryRemove(game.Name, out _);
+            ForgetProbeOps(game.Name); // 서명을 만들 수 없으면 옛 항목도 쓰지 않음
         }
 
         return ops;
     }
 
-    private static readonly ConcurrentDictionary<string, (GameSettings Game, string Stamp, long At, List<ReadOp> Ops)> ProbeOpsCache = new(StringComparer.OrdinalIgnoreCase);
+    private sealed record ProbeOpsEntry(GameSettings Game, string Stamp, long At, List<ReadOp> Ops, (string Path, long Length, long WriteTicks)[] Files, long Bytes);
+
+    private static readonly Dictionary<string, ProbeOpsEntry> ProbeOpsCache = new(StringComparer.OrdinalIgnoreCase); // 자기 자신으로 잠금
     internal static readonly TimeSpan ProbeOpsMaxAge = TimeSpan.FromMinutes(60);
+    internal static long ProbeOpsMaxBytes { get; set; } = 64L << 20; // 보관하는 목록 전체의 대략 크기 상한 (시험이 줄일 수 있음)
     internal static Func<long> ProbeOpsClock { get; set; } = () => Environment.TickCount64; // 시험이 시간을 옮길 수 있게 함
-    private static int _probeOpsBuilds;
+    private static readonly Dictionary<string, long> ProbeOpsGenerations = new(StringComparer.OrdinalIgnoreCase); // 게임별 무효화 횟수, ProbeOpsCache 로 잠금
+    private static readonly Dictionary<string, int> ProbeOpsBuildCounts = new(StringComparer.OrdinalIgnoreCase); // 게임별 새로 만든 횟수, ProbeOpsCache 로 잠금
 
-    /// 표본용 목록을 새로 만든 횟수 (시험이 재사용을 확인하는 데 씀).
-    internal static int ProbeOpsBuilds => Volatile.Read(ref _probeOpsBuilds);
+    /// 그 게임의 표본용 목록을 새로 만든 횟수 (시험이 재사용을 확인하는 데 씀).
+    internal static int ProbeOpsBuildsOf(string game)
+    {
+        lock (ProbeOpsCache)
+        {
+            return ProbeOpsBuildCounts.GetValueOrDefault(game);
+        }
+    }
 
-    /// 그 게임의 기억한 표본용 목록을 버립니다 (새 예열 회가 시작될 때).
-    internal static void ForgetProbeOps(string game) => ProbeOpsCache.TryRemove(game, out _);
+    private static void NoteProbeOpsBuild(string game)
+    {
+        lock (ProbeOpsCache)
+        {
+            ProbeOpsBuildCounts[game] = ProbeOpsBuildCounts.GetValueOrDefault(game) + 1;
+        }
+    }
+
+    /// 기억한 표본용 목록의 수와 대략 크기 합 (시험용).
+    internal static (int Count, long Bytes) ProbeOpsHeld
+    {
+        get
+        {
+            lock (ProbeOpsCache)
+            {
+                return (ProbeOpsCache.Count, ProbeOpsCache.Values.Sum(e => e.Bytes));
+            }
+        }
+    }
+
+    private static long ProbeOpsGeneration(string game)
+    {
+        lock (ProbeOpsCache)
+        {
+            return ProbeOpsGenerations.GetValueOrDefault(game);
+        }
+    }
+
+    private static long ProbeOpsBytes(List<ReadOp> ops) => ops.Sum(o => 64L + 2L * o.Path.Length); // 구조체와 경로 문자열의 상한 쪽 어림
+
+    private static (string Path, long Length, long WriteTicks)[]? ProbeFileStamps(List<ReadOp> ops)
+    {
+        try
+        {
+            return [.. ops.Select(o => o.Path).Distinct(StringComparer.OrdinalIgnoreCase).Select(p =>
+            {
+                var info = new FileInfo(p);
+                return info.Exists ? (p, info.Length, info.LastWriteTimeUtc.Ticks) : throw new FileNotFoundException(p);
+            })];
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null; // 확인할 수 없으면 재사용하지 않음
+        }
+    }
+
+    private static bool ProbeFilesUnchanged((string Path, long Length, long WriteTicks)[] files)
+    {
+        try
+        {
+            foreach ((string path, long length, long ticks) in files)
+            {
+                var info = new FileInfo(path);
+                if (!info.Exists || info.Length != length || info.LastWriteTimeUtc.Ticks != ticks)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    // 만료된 항목을 치우고, 상한을 넘으면 오래된 것부터 뺍니다. 계산을 시작한 뒤 무효화가 있었으면 저장하지 않음.
+    private static void StoreProbeOps(string game, ProbeOpsEntry entry, long generation, long now)
+    {
+        lock (ProbeOpsCache)
+        {
+            if (generation != ProbeOpsGenerations.GetValueOrDefault(game) || entry.Bytes > ProbeOpsMaxBytes)
+            {
+                ProbeOpsCache.Remove(game);
+                return;
+            }
+
+            ProbeOpsCache[game] = entry;
+            foreach (string stale in ProbeOpsCache.Where(p => now - p.Value.At >= ProbeOpsMaxAge.TotalMilliseconds).Select(p => p.Key).ToList())
+            {
+                ProbeOpsCache.Remove(stale);
+            }
+
+            while (ProbeOpsCache.Values.Sum(e => e.Bytes) > ProbeOpsMaxBytes)
+            {
+                ProbeOpsCache.Remove(ProbeOpsCache.OrderBy(p => p.Value.At).First().Key);
+            }
+        }
+    }
+
+    /// 그 게임의 기억한 표본용 목록을 버리고, 이미 계산 중인 목록이 저장되지 않게 합니다 (새 예열 회, 재배치 시작·끝, 게임 삭제).
+    internal static void ForgetProbeOps(string game)
+    {
+        lock (ProbeOpsCache)
+        {
+            ProbeOpsCache.Remove(game);
+            ProbeOpsGenerations[game] = ProbeOpsGenerations.GetValueOrDefault(game) + 1;
+        }
+    }
 
     public static ProbeResult? ProbePartialReadMs(GameSettings game, Func<bool>? canIssue = null) => CacheProbe.Probe(PartialProbeSamples(game, CacheProbe.NextRound(game.Name), reuse: true), canIssue: canIssue);
 
     /// 끊긴 부분 예열 (game 의 MaxStreamMib 로 잘린 목록) 이 스케줄 순서로 앞에서 bytes 만큼 읽은 구간의 표본을 읽어 잰 결과: 이어 읽기 전에 그 구간이 아직 따뜻한지 봅니다.
     public static ProbeResult? ProbeScheduledHead(GameSettings game, long bytes, Func<bool>? canIssue = null) =>
-        CacheProbe.Probe(CacheProbe.PickSamples(Head(ProbeOps(game, reuse: true), bytes), round: CacheProbe.NextRound(game.Name)), canIssue: canIssue);
+        CacheProbe.Probe(CacheProbe.PickSamples(Head(ProbeOps(game, reuse: false), bytes), round: CacheProbe.NextRound(game.Name)), canIssue: canIssue);
 
     /// 선읽기 목록의 앞쪽과 고르게 고른 몇 곳을 읽어 잰 결과 (CacheProbe).
     public static ProbeResult? ProbeReadMs(GameSettings game, Func<bool>? canIssue = null) => CacheProbe.Probe(CacheProbe.PickSamples(Ops(game), round: CacheProbe.NextRound(game.Name)), canIssue: canIssue); // 점검마다 다른 위치 (앞 점검의 읽기가 캐시를 데우지 않게)

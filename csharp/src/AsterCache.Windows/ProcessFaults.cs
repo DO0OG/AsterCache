@@ -87,7 +87,10 @@ public static unsafe class ProcessFaults
 
     /// 모든 프로세스의 CPU 시간 (커널 + 사용자, 100 ns 누계) 과 쓰기·읽기 바이트 누계를 into 에 담습니다 (프로세스를 열지 않고, 위 조회 한 번으로 얻음). 읽을 수 없으면 (조회 실패, 64 비트가 아님) false.
     /// 이름은 이미지 이름 (경로 없음) 이고, 시스템 유휴 프로세스 (번호 0) 는 CPU 시간이 유휴 시간이라 그대로 담으니 쓰는 쪽이 빼야 합니다.
-    public static bool Snapshot(List<ProcessUsage> into)
+    public static bool Snapshot(List<ProcessUsage> into) => Snapshot(into, realtimeThreads: false);
+
+    /// 위와 같고, realtimeThreads 가 참이면 스레드 목록도 훑어 ProcessUsage.RealtimeThreads 를 채웁니다 (CPU 판정이 필요한 호출에서만: 거짓이면 스레드를 읽지 않음).
+    public static bool Snapshot(List<ProcessUsage> into, bool realtimeThreads)
     {
         into.Clear();
         if (sizeof(nint) != 8)
@@ -109,7 +112,7 @@ public static unsafe class ProcessFaults
                     int length = *(ushort*)(entry + ImageNameLengthOffset) / 2;
                     char* name = *(char**)(entry + ImageNameBufferOffset);
                     into.Add(new ProcessUsage((int)*(long*)(entry + ProcessIdOffset), name == null ? string.Empty : new string(name, 0, length),
-                        *(long*)(entry + UserTimeOffset) + *(long*)(entry + KernelTimeOffset), (long)*(ulong*)(entry + WriteTransferCountOffset), (long)*(ulong*)(entry + ReadTransferCountOffset), (long)*(ulong*)(entry + WorkingSetSizeOffset), *(long*)(entry + CreateTimeOffset), HasRealtimeThread(entry)));
+                        *(long*)(entry + UserTimeOffset) + *(long*)(entry + KernelTimeOffset), (long)*(ulong*)(entry + WriteTransferCountOffset), (long)*(ulong*)(entry + ReadTransferCountOffset), (long)*(ulong*)(entry + WorkingSetSizeOffset), *(long*)(entry + CreateTimeOffset), realtimeThreads && HasRealtimeThread(entry)));
                     if (*(uint*)entry == 0) // NextEntryOffset 0 = 마지막 항목
                     {
                         return true;
@@ -124,7 +127,7 @@ public static unsafe class ProcessFaults
         }
     }
 
-    // 현재 우선순위가 RealtimePriority 이상인 스레드가 있는지: 이미 받은 목록의 정수 읽기뿐이고 프로세스를 열지 않음. 목록이 항목 크기를 넘지 않게 다음 항목까지의 거리로 스레드 수를 제한함.
+    // 항목 하나 (헤더 + 스레드 목록) 를 읽는 범위로 좁혀 아래 판정에 넘깁니다. 목록이 항목 크기를 넘지 않게 다음 항목까지의 거리로 스레드 수를 제한함.
     private static bool HasRealtimeThread(byte* entry)
     {
         int count = *(int*)(entry + ThreadCountOffset);
@@ -134,9 +137,16 @@ public static unsafe class ProcessFaults
             count = Math.Min(count, (int)((next - ProcessHeaderSize) / ThreadSize));
         }
 
+        return HasRealtimeThread(new ReadOnlySpan<byte>(entry, ProcessHeaderSize + (Math.Max(count, 0) * ThreadSize)));
+    }
+
+    /// 현재 우선순위가 RealtimePriority 이상인 스레드가 있는지: 이미 받은 목록의 정수 읽기뿐이고 프로세스를 열지 않음. 기준 우선순위 (BasePriority) 는 보지 않습니다.
+    internal static bool HasRealtimeThread(ReadOnlySpan<byte> entry)
+    {
+        int count = Math.Min(MemoryMarshal.Read<int>(entry[ThreadCountOffset..]), (entry.Length - ProcessHeaderSize) / ThreadSize);
         for (int i = 0; i < count; i++)
         {
-            if (*(int*)(entry + ProcessHeaderSize + (i * ThreadSize) + ThreadPriorityOffset) >= RealtimePriority)
+            if (MemoryMarshal.Read<int>(entry[(ProcessHeaderSize + (i * ThreadSize) + ThreadPriorityOffset)..]) >= RealtimePriority)
             {
                 return true;
             }

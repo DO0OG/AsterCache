@@ -93,7 +93,7 @@ public sealed partial class BackgroundYield
             int memory = goal != NotLowered && env.MemoryPriority(t.Pid) is { } m && m > goal ? m : NotLowered;
             int io = ioOn && env.IoPriority(t.Pid) is { } d && d == ProcessMemory.IoPriorityNormal ? d : NotLowered;
             bool cpuLowerable = cpuOn && env.CpuClass(t.Pid) is ProcessMemory.CpuClassNormal;
-            bool realtime = cpuLowerable && IsRealtime(t.Pid); // 실시간 스레드가 보인 프로세스는 CPU 등급을 낮추지 않음 (메모리·I/O 는 그대로)
+            bool realtime = cpuLowerable && IsRealtime(t.Pid, t.Created); // 실시간 스레드가 보인 프로세스는 CPU 등급을 낮추지 않음 (메모리·I/O 는 그대로)
             tally.CpuKept += realtime ? 1 : 0;
             int cpu = cpuLowerable && !realtime ? ProcessMemory.CpuClassNormal : NotLowered;
             if (memory != NotLowered || io != NotLowered || cpu != NotLowered)
@@ -172,7 +172,7 @@ public sealed partial class BackgroundYield
     }
 
     // 부모는 낮춘 기록에서 찾고, 세션 끝 때 자식을 가리지 못해 되돌린 뒤에도 재시도가 찾을 수 있게 남겨 둔 기록에서도 찾습니다.
-    private bool TryParent(int pid, out LoweredProcess parent) => _lowered.TryGetValue(pid, out parent) || _pendingParents.TryGetValue(pid, out parent);
+    private bool TryParent(int pid, out LoweredProcess parent) => _lowered.TryGetValue(pid, out parent) || _pendingParents.TryGetValue(pid, out parent) || _releasedParents.TryGetValue(pid, out parent);
 
     private bool IsAnotherProcess(int pid, LoweredProcess recorded, Dictionary<int, string> names)
     {
@@ -223,7 +223,8 @@ public sealed partial class BackgroundYield
                 bool background = childIo == 0; // 스스로 배경 모드에 들어간 자식 (I/O 매우 낮음, 메모리도 1) 은 물려받은 것이 아님
                 int memory = parent.Priority != NotLowered && !background && env.MemoryPriority(t.Pid) is { } childMemory && ProcessMemory.IsServiceMemoryPriority(childMemory) ? parent.Priority : NotLowered; // 물려받은 값은 서비스가 쓰는 값 (1 또는 4): 부모가 쉬는 쪽과 쓰는 쪽을 오갈 수 있어 기록한 적용값 하나와는 비교하지 않음
                 int io = childIo == ProcessMemory.IoPriorityLow ? parent.Io : NotLowered;
-                int cpu = parent.Cpu != NotLowered && env.CpuClass(t.Pid) is ProcessMemory.CpuClassBelowNormal ? parent.Cpu : NotLowered; // 보통보다 낮음은 Windows 가 부모에게서 물려줌
+                int parentCpu = parent.Cpu != NotLowered ? parent.Cpu : ReleasedCpu(t, parent.Created); // 되돌린 부모라도 그 부모가 낮아져 있던 동안 생긴 자식은 낮은 등급을 물려받았음
+                int cpu = parentCpu != NotLowered && env.CpuClass(t.Pid) is ProcessMemory.CpuClassBelowNormal ? parentCpu : NotLowered; // 보통보다 낮음은 Windows 가 부모에게서 물려줌
                 if (memory == NotLowered && io == NotLowered && cpu == NotLowered)
                 {
                     continue;

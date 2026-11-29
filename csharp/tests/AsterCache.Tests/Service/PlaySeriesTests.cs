@@ -82,6 +82,23 @@ public sealed class PlaySeriesTests
         Assert.Equal("CPU outside the game and the service over this play (core-seconds): a 1.0", PlaySeriesFormat.OtherCpuSummary(new Dictionary<string, long> { ["a"] = Sec(1) })); // 나머지가 없으면 그 항목 없음
     }
 
+    [Fact]
+    public void ThePlayTotalKeepsAtMostTheNameLimitAndAddsTheCpuOfLaterNewNamesToTheRestOnly()
+    {
+        var builder = new PlaySeriesBuilder();
+        static List<ProcessUsage> Procs(long cpu, int names) => [.. Enumerable.Range(0, names).Select(i => new ProcessUsage(1000 + i, "n" + i + ".exe", cpu, 0))];
+
+        _ = builder.Next(Raw(0, 1000, Procs(0, 300)), [], [], []);
+        _ = builder.Next(Raw(0, 2000, Procs(10_000_000, 300)), [], [], []); // 이름 300개가 한 초에 코어-초 1.0 씩
+        _ = builder.Next(Raw(0, 3000, Procs(20_000_000, 300)), [], [], []); // 이미 담긴 이름은 계속 더함
+
+        Assert.Equal(PlaySeriesBuilder.PlayCpuNameLimit, builder.PlayCpuByName.Count);
+        Assert.All(builder.PlayCpuByName.Values, v => Assert.Equal(20_000_000L, v));
+        Assert.Equal((300 - PlaySeriesBuilder.PlayCpuNameLimit) * 20_000_000L, builder.PlayCpuOverflow);
+        string? line = PlaySeriesFormat.OtherCpuSummary(builder.PlayCpuByName, builder.PlayCpuOverflow);
+        Assert.EndsWith($", {PlaySeriesBuilder.PlayCpuNameLimit - 8}+ other names {((PlaySeriesBuilder.PlayCpuNameLimit - 8) * 2.0) + ((300 - PlaySeriesBuilder.PlayCpuNameLimit) * 2.0):F1}", line, StringComparison.Ordinal);
+    }
+
     private static ProcessUsage W(int pid, string name, long write, long created = 1) => new(pid, name, 0, write, 0, 0, created);
 
     [Fact]

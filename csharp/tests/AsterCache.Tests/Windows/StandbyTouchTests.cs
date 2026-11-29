@@ -490,14 +490,44 @@ public sealed class StandbyTouchTests : IDisposable
         Assert.True(later.WriteBytes >= mine.WriteBytes + (4 * Mib));
     }
 
-    [Fact]
-    public void ProcessSnapshotMarksSystemAsHavingRealtimeThreadsButNotMostProcesses()
+    // SYSTEM_PROCESS_INFORMATION 한 항목을 흉내 냄: 헤더 256 바이트 뒤에 스레드 항목 (80 바이트) 이 이어지고, 현재 우선순위는 +56, 기준 우선순위는 +60.
+    private static byte[] ProcessEntry(params (int Current, int Base)[] threads)
     {
-        List<ProcessUsage> all = [];
-        Assert.True(ProcessFaults.Snapshot(all));
+        byte[] entry = new byte[256 + (threads.Length * 80)];
+        BitConverter.TryWriteBytes(entry.AsSpan(4), threads.Length);
+        for (int i = 0; i < threads.Length; i++)
+        {
+            BitConverter.TryWriteBytes(entry.AsSpan(256 + (i * 80) + 56), threads[i].Current);
+            BitConverter.TryWriteBytes(entry.AsSpan(256 + (i * 80) + 60), threads[i].Base);
+        }
 
-        Assert.True(all.Single(p => p.Pid == 4).RealtimeThreads); // System 의 스레드는 현재 우선순위 16 이상
-        Assert.True(all.Count(p => p.RealtimeThreads) * 10 < all.Count); // 규칙이 넓게 번지지 않음
+        return entry;
+    }
+
+    [Fact]
+    public void RealtimeThreadsAreJudgedByTheCurrentPriorityOfSixteenOrMoreAndNeverByTheBasePriority()
+    {
+        Assert.False(ProcessFaults.HasRealtimeThread(ProcessEntry((15, 15), (8, 8)))); // 순간 올림은 15 까지
+        Assert.True(ProcessFaults.HasRealtimeThread(ProcessEntry((8, 8), (16, 8))));
+        Assert.True(ProcessFaults.HasRealtimeThread(ProcessEntry((26, 15)))); // 멀티미디어 일정 서비스가 올린 스레드: 기준 15, 현재 26
+        Assert.False(ProcessFaults.HasRealtimeThread(ProcessEntry((8, 16)))); // 기준 우선순위는 보지 않음
+        Assert.False(ProcessFaults.HasRealtimeThread(ProcessEntry())); // 스레드 없음
+        byte[] cut = ProcessEntry((8, 8), (26, 15));
+        Assert.False(ProcessFaults.HasRealtimeThread(cut.AsSpan(0, 256 + 80))); // 항목이 잘렸으면 있는 만큼만 읽음
+    }
+
+    [Fact]
+    public void ProcessSnapshotReadsTheThreadListOnlyWhenAskedAndTheCreationTimeMatchesTheOneTheServiceReadsPerProcess()
+    {
+        List<ProcessUsage> plain = [];
+        List<ProcessUsage> withThreads = [];
+        Assert.True(ProcessFaults.Snapshot(plain));
+        Assert.True(ProcessFaults.Snapshot(withThreads, realtimeThreads: true));
+
+        Assert.DoesNotContain(plain, p => p.RealtimeThreads); // 요청하지 않으면 스레드를 훑지 않음
+        Assert.True(withThreads.Single(p => p.Pid == 4).RealtimeThreads); // System 의 스레드는 현재 우선순위 16 이상
+        ProcessUsage mine = withThreads.Single(p => p.Pid == Environment.ProcessId);
+        Assert.Equal(ProcessMemory.Describe(Environment.ProcessId)!.Value.Created, mine.CreateTime); // 표시와 낮춘 기록을 대조하는 생성 시각은 같은 값
     }
 
     [Fact]

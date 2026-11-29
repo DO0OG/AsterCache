@@ -147,6 +147,7 @@ public sealed partial class BackgroundYield
         if (!left)
         {
             _pendingParents.Clear();
+            _releasedParents.Clear();
         }
         else if (_restoreTries >= RestoreRetryTries)
         {
@@ -161,6 +162,7 @@ public sealed partial class BackgroundYield
         log.Info($"background yield: giving up restoring after the session ended, {_lowered.Count} left in the state file for the next start" + (_childRetry.Count > 0 ? $", {_childRetry.Count} processes could not be checked for inheriting a lowered value" : string.Empty));
         _childRetry = [];
         _pendingParents.Clear();
+        _releasedParents.Clear();
     }
 
     // 되돌리고 남은 항목이 있으면 세션이 끝난 뒤 재시도를 처음부터 셉니다 (EndLocked·Recover 가 부름).
@@ -190,6 +192,11 @@ public sealed partial class BackgroundYield
         CatchInherited(processes, unreadable);
         _childRetry = unreadable;
         _pendingParents.Clear();
+        if (unreadable.Count == 0)
+        {
+            _releasedParents.Clear(); // 못 가린 자식이 없으면 되돌린 부모의 기록도 더는 필요 없음 (있으면 재시도가 끝날 때까지 남김)
+        }
+
         if (unreadable.Count > 0)
         {
             foreach (LoweredProcess p in parents)
@@ -208,6 +215,7 @@ public sealed partial class BackgroundYield
         if (unreadable.Count == 0)
         {
             _pendingParents.Clear();
+            _releasedParents.Clear();
         }
 
         _targets.Clear();
@@ -272,7 +280,7 @@ public sealed partial class BackgroundYield
     }
 
     // 낮춘 프로세스 가운데 pick 에 맞는 것의 CPU 등급만 되돌리고 메모리·I/O 쪽 기록은 그대로 둡니다 (되돌리기에 실패한 것은 기록에 남겨 다음에 다시 시도). 되돌린 수를 돌려줍니다.
-    private int RestoreCpuOnly(IReadOnlyList<(int Pid, string Exe)> processes, Func<LoweredProcess, bool> pick)
+    private int RestoreCpuOnly(IReadOnlyList<(int Pid, string Exe)> processes, Func<LoweredProcess, bool> pick, List<LoweredProcess>? released = null)
     {
         CatchInherited(processes);
         List<LoweredProcess> held = [.. _lowered.Values.Where(l => l.Cpu != NotLowered && pick(l))];
@@ -280,7 +288,13 @@ public sealed partial class BackgroundYield
         (_, _, _, int cpuRestored) = Restore(held, processes, kept, _fastTally, cpuOnly: true);
         foreach (LoweredProcess h in held)
         {
-            LoweredProcess left = h with { Cpu = kept.Any(k => k.Pid == h.Pid) ? h.Cpu : NotLowered };
+            bool stays = kept.Any(k => k.Pid == h.Pid);
+            LoweredProcess left = h with { Cpu = stays ? h.Cpu : NotLowered };
+            if (!stays)
+            {
+                released?.Add(h); // 되돌렸거나 버린 항목: 호출한 쪽이 부모 기록으로 남길 수 있게 알림
+            }
+
             if (left.Priority == NotLowered && left.Io == NotLowered && left.Cpu == NotLowered)
             {
                 _ = _lowered.Remove(h.Pid);
@@ -309,7 +323,7 @@ public sealed partial class BackgroundYield
                 continue;
             }
 
-            if (IsRealtime(t.Pid))
+            if (IsRealtime(t.Pid, t.Created))
             {
                 kept++; // 실시간 스레드가 보인 프로세스는 CPU 등급을 낮추지 않음
                 continue;

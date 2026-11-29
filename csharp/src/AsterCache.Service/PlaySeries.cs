@@ -73,8 +73,14 @@ internal sealed class PlaySeriesBuilder
     private readonly Dictionary<int, long> _gameCreated = []; // 게임 프로세스 번호가 처음 보였을 때의 생성 시각: 종료된 게임 프로세스의 번호를 다른 프로그램이 다시 쓰면 게임 쓰기로 세지 않으려는 것 (Reset 과 무관하게 유지)
     private long _previousTimestamp;
 
+    /// 이름별 합산에 담을 이름 수의 상한: 넘는 새 이름의 CPU 시간은 이름 없이 PlayCpuOverflow 에만 더합니다 (이미 담긴 이름은 계속 더함). 종료 때의 정렬이 이 수 안에 있게 하려는 값이며 실측 근거는 없습니다.
+    public const int PlayCpuNameLimit = 256;
+
     /// 플레이가 지금까지 쌓은, 게임·서비스를 뺀 이름별 CPU 시간 (100 ns).
     public IReadOnlyDictionary<string, long> PlayCpuByName => _playCpuByName;
+
+    /// 이름 수 상한을 넘어 이름 없이 더한 CPU 시간 (100 ns).
+    public long PlayCpuOverflow { get; private set; }
 
     public PlaySeriesBuilder(Func<long>? timestamp = null) => _timestamp = timestamp ?? Stopwatch.GetTimestamp;
 
@@ -189,7 +195,14 @@ internal sealed class PlaySeriesBuilder
 
         foreach ((string name, long ticks) in _cpuByName)
         {
-            _playCpuByName[name] = _playCpuByName.GetValueOrDefault(name) + ticks;
+            if (_playCpuByName.Count < PlayCpuNameLimit || _playCpuByName.ContainsKey(name))
+            {
+                _playCpuByName[name] = _playCpuByName.GetValueOrDefault(name) + ticks;
+            }
+            else
+            {
+                PlayCpuOverflow += ticks;
+            }
         }
 
         bool cpuKnown = hasProcesses && totalDelta > 0;
@@ -373,8 +386,8 @@ internal static class PlaySeriesFormat
         return sb.ToString();
     }
 
-    /// 플레이가 끝날 때 남길 한 줄: 게임·서비스를 뺀 프로세스 중 CPU 시간이 가장 큰 top 개의 이름과 코어-초 (100 ns 누계 / 10^7), 나머지의 합과 프로세스 이름 수. 쓴 것이 없으면 null.
-    public static string? OtherCpuSummary(IReadOnlyDictionary<string, long> ticksByName, int top = 8)
+    /// 플레이가 끝날 때 남길 한 줄: 게임·서비스를 뺀 프로세스 중 CPU 시간이 가장 큰 top 개의 이름과 코어-초 (100 ns 누계 / 10^7), 나머지의 합과 이름 수 (이름 수 상한을 넘어 이름 없이 더한 overflowTicks 가 있으면 합에 넣고 이름 수 뒤에 + 를 붙임). 쓴 것이 없으면 null.
+    public static string? OtherCpuSummary(IReadOnlyDictionary<string, long> ticksByName, long overflowTicks = 0, int top = 8)
     {
         if (ticksByName.Count == 0)
         {
@@ -384,7 +397,8 @@ internal static class PlaySeriesFormat
         List<KeyValuePair<string, long>> ranked = [.. ticksByName.OrderByDescending(c => c.Value).ThenBy(c => c.Key, StringComparer.Ordinal)];
         string head = string.Join(", ", ranked.Take(top).Select(c => $"{c.Key} {CoreSeconds(c.Value)}"));
         List<KeyValuePair<string, long>> rest = [.. ranked.Skip(top)];
-        return $"CPU outside the game and the service over this play (core-seconds): {head}" + (rest.Count > 0 ? $", {rest.Count} other names {CoreSeconds(rest.Sum(c => c.Value))}" : string.Empty);
+        long restTicks = rest.Sum(c => c.Value) + overflowTicks;
+        return $"CPU outside the game and the service over this play (core-seconds): {head}" + (restTicks > 0 || rest.Count > 0 ? $", {rest.Count}{(overflowTicks > 0 ? "+" : string.Empty)} other names {CoreSeconds(restTicks)}" : string.Empty);
     }
 
     private static string CoreSeconds(long ticks) => (ticks / 10_000_000d).ToString("F1", CultureInfo.InvariantCulture);
@@ -622,7 +636,7 @@ internal sealed class PlaySeriesRecorder(IPlaySeriesProbe probe, PlaySeriesFile 
 
     public void Dispose()
     {
-        if (PlaySeriesFormat.OtherCpuSummary(_builder.PlayCpuByName) is { } summary)
+        if (PlaySeriesFormat.OtherCpuSummary(_builder.PlayCpuByName, _builder.PlayCpuOverflow) is { } summary)
         {
             file.Note(summary);
         }

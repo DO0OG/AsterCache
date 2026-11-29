@@ -230,16 +230,25 @@ public sealed partial class Prewarmer
     /// 주기 점검 (재적용 틱마다): 가용 RAM 이 모자라면 고정 해제, 예열 유지 주기가 되면 식은 게임을 다시 예열. ct 가 취소되면 (게임 시작) 시작하지 않은 예열은 하지 않습니다.
     public void Tick(AutoSettings auto, CancellationToken ct = default)
     {
+        _tickProfile.Begin();
         _pins.CheckMemory(_games);
         _pins.CheckRecovery();
+        _tickProfile.Mark("pins");
         SampleDriveGames();
+        _tickProfile.Mark("drive games");
         SupplementTick(ct);
+        _tickProfile.Mark("supplement");
         _rewarm.Tick(auto, ct);
+        _tickProfile.Mark("rewarm check");
         _rewarm.LadderTick(auto, ct);
+        _tickProfile.Mark("ladder");
         LogDiskReadsDaily();
         if (_reads.SaveDue())
         {
             FlushStatus(); // 쌓인 변경이 많고 마지막 저장 뒤 10분이 지났을 때만 따로 저장 (그 밖에는 이미 일어나는 저장에 실림)
         }
+
+        _tickProfile.Mark("reads log and status");
+        _tickProfile.End();
     }
 }

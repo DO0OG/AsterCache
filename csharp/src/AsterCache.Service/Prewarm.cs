@@ -28,6 +28,7 @@ public sealed partial class Prewarmer
     private readonly IGameStreamer _streamer;
     private readonly PrewarmEnv _env;
     private readonly ILog _log;
+    private readonly TickProfile _tickProfile;
     private readonly string? _statusPath;
     private readonly Func<DateTimeOffset> _now;
     private readonly WarmEstimateCache _estimates; // 예산 계산 (WarmBudget) 의 게임별 추정 재사용, 읽을 범위를 정하는 호출은 거치지 않음
@@ -123,6 +124,7 @@ public sealed partial class Prewarmer
         _streamer = streamer;
         _env = env;
         _log = log;
+        _tickProfile = new TickProfile(log, "prewarm maintenance tick");
         _statusPath = statusPath;
         _now = now ?? (() => DateTimeOffset.UtcNow);
         _coordinator = coordinator;

@@ -41,6 +41,55 @@ public sealed class TickProfileTests
     }
 
     [Fact]
+    public void ATickExactlyAtTheThresholdIsNotLoggedButOneMillisecondOverIs()
+    {
+        long now = 0;
+        var log = new ListLog();
+        var profile = new TickProfile(log, "t", () => now, TimeSpan.FromMilliseconds(100), TimeSpan.FromMinutes(10));
+
+        profile.Begin();
+        now += Ms(100);
+        profile.Mark("a");
+        profile.End();
+        Assert.Empty(log.Lines);
+
+        profile.Begin();
+        now += Ms(101);
+        profile.Mark("a");
+        profile.End();
+        Assert.Equal("Info: t took 101 ms: a 101 ms", Assert.Single(log.Lines));
+    }
+
+    [Fact]
+    public void ALogThatThrowsDoesNotReachTheTickAndTheIntervalStillApplies()
+    {
+        long now = 0;
+        var log = new ThrowingLog();
+        var profile = new TickProfile(log, "t", () => now, TimeSpan.FromMilliseconds(100), TimeSpan.FromMinutes(10));
+
+        for (int i = 0; i < 2; i++)
+        {
+            profile.Begin();
+            now += Ms(500);
+            profile.Mark("a");
+            profile.End(); // 예외가 나오면 시험이 실패
+        }
+
+        Assert.Equal(1, log.Attempts); // 실패한 시도도 10분 간격에 셈
+    }
+
+    private sealed class ThrowingLog : AsterCache.Core.Logging.ILog
+    {
+        public int Attempts { get; private set; }
+
+        public void Write(AsterCache.Core.Logging.LogLevel level, string message, Exception? exception = null)
+        {
+            Attempts++;
+            throw new IOException("log sink failed");
+        }
+    }
+
+    [Fact]
     public void MarkWithoutBeginIsIgnored()
     {
         var log = new ListLog();
@@ -55,27 +104,80 @@ public sealed class TickProfileTests
 
 public sealed class PidScannerTests
 {
-    [Fact]
-    public void ReportsOnlyProcessesStartedAfterTheBaseline()
+    // 고정된 PID 목록을 차례로 돌려주는 조회: 버퍼가 모자라면 실제 조회처럼 두 배로 키워 돌려줌 (조회 때의 버퍼 길이를 lengths 에 남김)
+    private static (PidReader Read, List<int> BufferLengths) Reader(params int[][] steps)
     {
-        var scanner = new PidScanner();
-        scanner.Scan(null);
-        var seen = new List<int>();
-        scanner.Scan(seen.Add);
-        seen.Clear(); // 기준선 직후 사이에 우연히 뜬 다른 프로세스는 버림
-
-        using Process child = Process.Start(new ProcessStartInfo("cmd.exe") { CreateNoWindow = true, UseShellExecute = false, RedirectStandardInput = true })!; // 입력을 닫을 때까지 사는 cmd (ping 자식은 감지 시험이 오인함)
-        for (int i = 0; i < 100 && !seen.Contains(child.Id); i++)
+        int call = 0;
+        var lengths = new List<int>();
+        int Read(ref uint[] ids)
         {
-            scanner.Scan(seen.Add);
-            Thread.Sleep(50);
+            int[] pids = steps[Math.Min(call++, steps.Length - 1)];
+            while (ids.Length < pids.Length)
+            {
+                ids = new uint[ids.Length * 2];
+            }
+
+            lengths.Add(ids.Length);
+            for (int i = 0; i < pids.Length; i++)
+            {
+                ids[i] = (uint)pids[i];
+            }
+
+            return pids.Length;
         }
 
-        Assert.Contains(child.Id, seen);
+        return (Read, lengths);
+    }
+
+    [Fact]
+    public void BaselineIsNotReportedAndOnlyNewPidsAre()
+    {
+        (PidReader read, _) = Reader([1, 2, 3], [1, 2, 3], [1, 2, 3, 4], [1, 2, 3, 4]);
+        var scanner = new PidScanner(read);
+        var seen = new List<int>();
+
+        scanner.Scan(null);
+        scanner.Scan(seen.Add);
+        Assert.Empty(seen);
+
+        scanner.Scan(seen.Add);
+        Assert.Equal([4], seen);
+
+        scanner.Scan(seen.Add); // 이미 알린 PID 는 다시 알리지 않음
+        Assert.Equal([4], seen);
+    }
+
+    [Fact]
+    public void AShrunkListForgetsEndedPidsSoAReusedPidIsReportedAgain()
+    {
+        (PidReader read, _) = Reader([1, 2, 3, 4], [1, 2], [1, 2, 4]);
+        var scanner = new PidScanner(read);
+        var seen = new List<int>();
+
+        scanner.Scan(null);
+        scanner.Scan(seen.Add); // 3·4 가 끝남: 알릴 것 없음
+        Assert.Empty(seen);
+
+        scanner.Scan(seen.Add); // 4 가 다시 나타남
+        Assert.Equal([4], seen);
+    }
+
+    [Fact]
+    public void AGrownBufferIsKeptAndEveryPidInTheReturnedRangeIsSeen()
+    {
+        int[] big = [.. Enumerable.Range(1, 5000)];
+        (PidReader read, List<int> lengths) = Reader([1, 2, 3], big, [.. big, 9999]);
+        var scanner = new PidScanner(read);
+        var seen = new List<int>();
+
+        scanner.Scan(null);
+        scanner.Scan(seen.Add);
+        Assert.Equal(4997, seen.Count); // 기준선 3개 뒤 5000개 중 새 4997개
+        Assert.Equal(big[3..], seen);
+
         seen.Clear();
         scanner.Scan(seen.Add);
-        Assert.DoesNotContain(child.Id, seen); // 이미 알린 PID 는 다시 알리지 않음
-        child.StandardInput.Close();
-        child.WaitForExit();
+        Assert.Equal([9999], seen);
+        Assert.Equal([2048, 8192, 8192], lengths); // 늘린 버퍼를 다음 틱이 그대로 씀
     }
 }

@@ -106,8 +106,11 @@ public sealed class PollingProcessWatcher : IProcessWatcher
 }
 
 /// PID 목록 폴링 한 틱의 상태: 버퍼와 두 집합을 틱마다 새로 만들지 않고 재사용합니다 (50 ms 틱마다의 할당과 GC 를 없애려고).
-internal sealed class PidScanner
+internal delegate int PidReader(ref uint[] ids);
+
+internal sealed class PidScanner(PidReader? read = null)
 {
+    private readonly PidReader _read = read ?? ProcessSnapshot.PidsInto; // 시험은 고정된 PID 목록을 주입
     private uint[] _ids = new uint[2048];
     private HashSet<int> _known = [];
     private HashSet<int> _now = [];
@@ -115,7 +118,7 @@ internal sealed class PidScanner
     /// 지금 PID 목록을 읽어 직전 목록에 없던 PID 마다 onNew 를 부릅니다. onNew 가 null 이면 기준선만 갱신합니다 (처음 목록은 알리지 않음).
     public void Scan(Action<int>? onNew)
     {
-        int count = ProcessSnapshot.PidsInto(ref _ids);
+        int count = _read(ref _ids);
         _now.Clear();
         for (int i = 0; i < count; i++)
         {

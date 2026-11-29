@@ -10,7 +10,7 @@ internal sealed class TickProfile(ILog log, string name, Func<long>? clock = nul
     private readonly Func<long> _clock = clock ?? Stopwatch.GetTimestamp;
     private readonly TimeSpan _threshold = threshold ?? TimeSpan.FromMilliseconds(100);
     private readonly TimeSpan _minInterval = minInterval ?? TimeSpan.FromMinutes(10);
-    private readonly List<(string Stage, long Ticks)> _stages = [];
+    private readonly List<(string Stage, long Ticks)> _stages = new(32); // 평소 틱에서 배열을 늘리지 않게 미리 확보 (한 틱의 단계는 열 개 안팎)
     private long _begin;
     private long _mark;
     private long? _lastLogged;
@@ -56,7 +56,7 @@ internal sealed class TickProfile(ILog log, string name, Func<long>? clock = nul
             _active = false;
             long now = _clock();
             TimeSpan total = Elapsed(_begin, now);
-            if (total < _threshold || (_lastLogged is { } last && Elapsed(last, now) < _minInterval))
+            if (total <= _threshold || (_lastLogged is { } last && Elapsed(last, now) < _minInterval))
             {
                 return;
             }
@@ -65,7 +65,14 @@ internal sealed class TickProfile(ILog log, string name, Func<long>? clock = nul
             line = $"{name} took {total.TotalMilliseconds:F0} ms: {string.Join(", ", _stages.Select(s => (s.Stage, Ms: Elapsed(0, s.Ticks).TotalMilliseconds)).Where(s => s.Ms >= 1).Select(s => $"{s.Stage} {s.Ms:F0} ms"))}";
         }
 
-        log.Info(line);
+        try
+        {
+            log.Info(line);
+        }
+        catch (Exception)
+        {
+            // 진단 줄을 못 남겨도 틱 본체와 재적용 루프는 영향받지 않아야 함 (로그 출력 예외를 삼킴)
+        }
     }
 
     private static TimeSpan Elapsed(long from, long to) => Stopwatch.GetElapsedTime(from, to);

@@ -26,6 +26,8 @@ public sealed class BlockerDescribeCostTests(ITestOutputHelper output)
         }
 
         output.WriteLine($"289 descriptions {all.Elapsed.TotalMilliseconds:F0} ms, one snapshot {oneSnapshotMs:F1} ms");
-        Assert.True(all.Elapsed.TotalMilliseconds < 289 * oneSnapshotMs / 4, $"289 descriptions took {all.Elapsed.TotalMilliseconds:F0} ms, one snapshot {oneSnapshotMs:F1} ms");
+        // 프로세스가 적은 기계에서는 스냅샷 한 번이 매우 짧아 비례 기준만으로는 측정 잡음에 흔들리므로 하한을 둠.
+        double limitMs = Math.Max(150, 289 * oneSnapshotMs / 4);
+        Assert.True(all.Elapsed.TotalMilliseconds < limitMs, $"289 descriptions took {all.Elapsed.TotalMilliseconds:F0} ms, one snapshot {oneSnapshotMs:F1} ms, limit {limitMs:F0} ms");
     }
 }

@@ -1485,7 +1485,8 @@ public sealed record DispatchEnv
     }
 
     /// 게임 실행 중 판정의 근거가 된 프로세스를 "이름(pid) 경로" 로 최대 3개 돌려줍니다 (없으면 null, 로그용).
-    internal static string? DescribeBlockers(GameSettings g) => DescribeBlockers(g, ProcessSnapshot.Take(), ProcessSnapshot.ImagePath);
+    // 건너뛴 사유 로그용이라 공유 스냅샷을 씀: 같은 디스크의 등록 게임 전체를 게임마다 설명하므로 호출마다 새로 찍으면 한 틱에 수백 번 (한 번 약 10 ms) 찍음.
+    internal static string? DescribeBlockers(GameSettings g) => DescribeBlockers(g, ProcessSnapshot.TakeShared(), ProcessSnapshot.ImagePath);
 
     internal static string? DescribeBlockers(GameSettings g, IReadOnlyList<(int Pid, string Exe)> processes, Func<int, string?> imagePath)
     {

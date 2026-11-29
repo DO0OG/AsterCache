@@ -211,6 +211,9 @@ public sealed class AutoEnv
     /// 파일의 ChangeTime (UTC): 수정 시각을 되돌려도 따라 돌아가지 않는 시각. 열 수 없으면 null (알 수 없음). 시험 기본값은 아주 옛 시각 (바뀌지 않음).
     public Func<string, DateTimeOffset?> ChangeTime { get; init; } = _ => DateTimeOffset.MinValue;
 
+    /// 플레이 기록 파일을 두는 폴더 (`play_series`): 디스크 쓰기 요약을 여기에 남깁니다. 시험 기본값은 null (남기지 않음).
+    public string? SeriesDirectory { get; init; }
+
     /// 이름이 맞는 실행 중인 프로세스의 (PID, 읽은 누적 바이트).
     public required Func<IReadOnlyCollection<string>, IReadOnlyList<(int Pid, long ReadBytes)>> GameProcesses { get; init; }
 
@@ -410,6 +413,7 @@ public sealed class AutoEnv
             DirectoryExists = Directory.Exists,
             FileWriteTime = path => File.Exists(path) ? File.GetLastWriteTimeUtc(path) : null,
             PlaySessions = game => PlaySessionList.Read(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(journalDir)) ?? string.Empty, "play_samples.json"), game),
+            SeriesDirectory = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(journalDir)) ?? string.Empty, "play_series"),
             FileReference = UsnJournal.FileReference,
             ReadUsn = (volume, frns, ct) =>
             {

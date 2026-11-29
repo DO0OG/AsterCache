@@ -1381,4 +1381,26 @@ public sealed class SupplementResumeTests : IDisposable
         Assert.True(Assert.Single(_streamer.Calls).MaxStreamMib < 4546);
         Assert.Contains(_log.Lines, l => l.Contains("supplement memory budget fell after planning", StringComparison.Ordinal));
     }
+
+    // 가용이 줄었을 때 재확인 상한 (계획의 목록 크기로 구한 몫 하한 적용값) 이 창이 됨: 읽기 목록 크기 (4136) 로 하한을 다시 구하면 그 절반 (2068) 으로 더 줄어듦.
+    [Theory]
+    [InlineData(9000)]
+    [InlineData(12000)]
+    public void AFootprintGamesShrunkWindowIsTheRecheckCapNotHalfTheReadList(int windowAvailableMib)
+    {
+        _listMib = 16339;
+        GameSettings g = Game();
+        Prewarmer p = PartiallyWarmedAtServiceCap(g, 13188);
+        p.Footprint = _ => (12301, 3);
+        _streamer.ReadSetMib = 4136;
+        _streamer.ScheduleMib = 4136;
+        _streamer.RequestedMib = 4136;
+        _streamer.OnReadSet = () => _avail = windowAvailableMib + Prewarmer.FinalShrinkHeadroomMib;
+        long expected = Prewarmer.PartialCapMib(g, 16339, windowAvailableMib, 99999, long.MaxValue, 12301)!.Value; // 계획과 같은 식 (목록 크기가 아니라 계획의 목록 크기)
+
+        Assert.True(p.Supplement(g, CancellationToken.None));
+
+        Assert.Equal(expected, Assert.Single(_streamer.Calls).MaxStreamMib);
+        Assert.True(expected > 4136 / 2);
+    }
 }

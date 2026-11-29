@@ -707,7 +707,8 @@ public sealed partial class Prewarmer
                     : Math.Min(Math.Min(physCap, allocatedMib ?? long.MaxValue), WindowAvailableMib(avail) - reserveMib);
                 if (finalReadMib > allowedMib)
                 {
-                    if (PartialCapMib(game, finalReadMib, WindowAvailableMib(avail), physCap, budgetCap, FootprintOf(game)?.Mib) is { } capMib)
+                    // 부분 경로는 몫 하한 (FootprintCap) 의 기준 상한을 위 allowedMib 와 같게 계획의 목록 크기로 구함: 읽기 목록 크기로 구하면 하한이 그 절반이 되어 재확인 상한보다 더 줄어듦
+                    if (PartialCapMib(game, needsPartial ? Math.Max(finalReadMib, p.HotMib) : finalReadMib, WindowAvailableMib(avail), physCap, budgetCap, FootprintOf(game)?.Mib) is { } capMib)
                     {
                         if (SupplementCoveredByCap(game, p, capMib, ct, out _))
                         {

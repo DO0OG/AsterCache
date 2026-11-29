@@ -7,7 +7,9 @@ namespace AsterCache.Service;
 public sealed partial class BackgroundYield
 {
     // 순서가 중요: 이름·세션 단계는 프로세스를 열지 않고, 조회 권한 (0x1000) 으로 경로까지 확인한 것만 대상입니다. 제외 대상은 쓰기 권한으로 열지 않음.
-    private List<YieldTarget> Select(IReadOnlyList<(int Pid, string Exe)> processes, Func<int, bool> skip)
+    // 목록의 이름은 번호를 이어받은 다른 프로세스의 것일 수 있으므로, 연 핸들에서 읽은 경로의 파일 이름이 목록의 이름과 같을 때만 대상입니다 (이름 제외 규칙은 목록의 이름으로 먼저 걸렀으므로, 같아야 같은 규칙을 통과한 프로세스). 세션은 번호로만 물을 수 있어 열기 전에 확인하는 틈이 남습니다.
+    // 세션이나 설명을 읽지 못해 가리지 못한 번호는 unreadable 에 담습니다 (되돌리기 재시도가 자식을 다시 찾는 데 씀).
+    private List<YieldTarget> Select(IReadOnlyList<(int Pid, string Exe)> processes, Func<int, bool> skip, HashSet<int>? unreadable = null)
     {
         IReadOnlyList<GameSettings> games = settings().Games;
         HashSet<string> gameExes = BackgroundProcessRules.GameExes(games);
@@ -23,13 +25,24 @@ public sealed partial class BackgroundYield
             uint? session = env.SessionId(pid);
             if (session is null or 0)
             {
+                if (session is null)
+                {
+                    _ = unreadable?.Add(pid);
+                }
+
                 continue;
             }
 
             if (env.Describe(pid) is not { } info)
             {
                 _ = _skipped.Add(pid);
+                _ = unreadable?.Add(pid);
                 continue;
+            }
+
+            if (!string.Equals(Path.GetFileName(info.Path), exe, StringComparison.OrdinalIgnoreCase))
+            {
+                continue; // 목록을 뜬 뒤 번호를 다른 프로세스가 이어받음: 낡은 이름으로 통과한 규칙을 이 프로세스에는 쓸 수 없음
             }
 
             // Windows 폴더 규칙에만 걸리는 프로세스 (다른 제외 사유를 가를 수 없으면 아래 else 로 열지 않음) 는 낮춘 부모의 자식일 때 물려받은 값을 되돌리려고만 후보로 둡니다.
@@ -155,6 +168,9 @@ public sealed partial class BackgroundYield
         return (lowered, ioLowered, cpuLowered);
     }
 
+    // 부모는 낮춘 기록에서 찾고, 세션 끝 때 자식을 가리지 못해 되돌린 뒤에도 재시도가 찾을 수 있게 남겨 둔 기록에서도 찾습니다.
+    private bool TryParent(int pid, out LoweredProcess parent) => _lowered.TryGetValue(pid, out parent) || _pendingParents.TryGetValue(pid, out parent);
+
     private bool IsAnotherProcess(int pid, LoweredProcess recorded, Dictionary<int, string> names)
     {
         bool alive = names.TryGetValue(pid, out string? liveName);
@@ -194,7 +210,7 @@ public sealed partial class BackgroundYield
             foreach (YieldTarget t in candidates.ToList())
             {
                 // 부모 pid 가 지금 살아 있으면 대상 목록에 같은 생성 시각·같은 이름으로 있어야 부모입니다 (대상이 아닌 프로세스나 이름이 다른 프로세스가 끝난 부모의 pid 를 다시 쓴 경우를 가름, 열지 않고 이미 가진 목록만 봄).
-                if (!_lowered.TryGetValue(t.Parent, out LoweredProcess parent) || t.Created <= parent.LoweredAt || IsAnotherProcess(t.Parent, parent, names))
+                if (!TryParent(t.Parent, out LoweredProcess parent) || t.Created <= parent.LoweredAt || IsAnotherProcess(t.Parent, parent, names))
                 {
                     continue;
                 }
@@ -202,7 +218,7 @@ public sealed partial class BackgroundYield
                 _ = candidates.Remove(t);
                 int? childIo = parent.Io != NotLowered ? env.IoPriority(t.Pid) : null;
                 bool background = childIo == 0; // 스스로 배경 모드에 들어간 자식 (I/O 매우 낮음, 메모리도 1) 은 물려받은 것이 아님
-                int memory = parent.Priority != NotLowered && !background && env.MemoryPriority(t.Pid) == parent.Applied ? parent.Priority : NotLowered; // 물려받은 값은 부모에게 설정해 둔 값 (1 또는 4)
+                int memory = parent.Priority != NotLowered && !background && env.MemoryPriority(t.Pid) is { } childMemory && ProcessMemory.IsServiceMemoryPriority(childMemory) ? parent.Priority : NotLowered; // 물려받은 값은 서비스가 쓰는 값 (1 또는 4): 부모가 쉬는 쪽과 쓰는 쪽을 오갈 수 있어 기록한 적용값 하나와는 비교하지 않음
                 int io = childIo == ProcessMemory.IoPriorityLow ? parent.Io : NotLowered;
                 int cpu = parent.Cpu != NotLowered && env.CpuClass(t.Pid) is ProcessMemory.CpuClassBelowNormal ? parent.Cpu : NotLowered; // 보통보다 낮음은 Windows 가 부모에게서 물려줌
                 if (memory == NotLowered && io == NotLowered && cpu == NotLowered)

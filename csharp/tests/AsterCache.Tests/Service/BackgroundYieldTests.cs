@@ -63,6 +63,9 @@ internal sealed class YieldWorld
     /// 우선순위·I/O·CPU 등급의 현재 값을 읽지 못하는 pid (일시 실패를 흉내).
     public HashSet<int> ReadsFail { get; } = [];
 
+    /// 프로세스 열거에서 빠지는 pid (열거가 중간에 실패해 목록이 모자란 경우를 흉내): 하나라도 있으면 열거가 끝까지 가지 못한 것으로 알림.
+    public HashSet<int> HiddenFromEnumeration { get; } = [];
+
     /// 세션 id 를 읽지 못하는 pid (일시 실패를 흉내).
     public HashSet<int> SessionUnknown { get; } = [];
 
@@ -161,8 +164,45 @@ internal sealed class YieldWorld
         return WriteResult.Done;
     }
 
+    // 되돌리기: 쓰는 핸들에서 현재 값을 다시 읽어 서비스가 설정한 값일 때만 씁니다 (읽지 못하면 Unreadable, 다르면 Changed).
+    private WriteResult RestoreWrite(int pid, long created, int original, Func<Proc, int> read, Func<int, bool> isServiceValue, HashSet<int> fails, List<(int, int)> attempts, Action<Proc, int> apply)
+    {
+        if (!Procs.TryGetValue(pid, out Proc? p) || p.Created != created)
+        {
+            return WriteResult.Ended;
+        }
+
+        if (ReadsFail.Contains(pid))
+        {
+            return WriteResult.Unreadable;
+        }
+
+        if (!isServiceValue(read(p)))
+        {
+            return WriteResult.Changed;
+        }
+
+        attempts.Add((pid, original));
+        if (DeniedPids.Contains(pid))
+        {
+            return WriteResult.Denied;
+        }
+
+        if (fails.Contains(pid))
+        {
+            return WriteResult.Failed;
+        }
+
+        apply(p, original);
+        return WriteResult.Done;
+    }
+
     public BackgroundYieldEnv Env() => new()
     {
+        ProcessesChecked = () => ([.. Snapshot().Where(p => !HiddenFromEnumeration.Contains(p.Pid))], HiddenFromEnumeration.Count == 0),
+        RestoreMemoryPriority = (pid, created, original) => RestoreWrite(pid, created, original, p => p.Priority, ProcessMemory.IsServiceMemoryPriority, SetFails, Sets, (p, v) => p.Priority = v),
+        RestoreIoPriority = (pid, created, original) => RestoreWrite(pid, created, original, p => p.Io, v => v == ProcessMemory.IoPriorityLow, IoSetFails, IoSets, (p, v) => p.Io = v),
+        RestoreCpuClass = (pid, created, original) => RestoreWrite(pid, created, original, p => p.Cpu, v => v == ProcessMemory.CpuClassBelowNormal, CpuSetFails, CpuSets, (p, v) => p.Cpu = v),
         Processes = () =>
         {
             ProcessListCalls++;
@@ -2327,6 +2367,22 @@ public sealed class ProcessWriteGuardLiveTests
             Assert.Equal(ProcessMemory.PriorityVeryLow, ProcessMemory.MemoryPriority(pid));
             Assert.Equal(WriteResult.Done, ProcessMemory.SetMemoryPriority(pid, created, memory!.Value));
             Assert.Equal(WriteResult.Ended, ProcessMemory.SetMemoryPriority(1 << 30, created, ProcessMemory.PriorityVeryLow)); // 없는 번호
+
+            // 되돌리기는 같은 핸들에서 현재 값을 다시 읽음: 서비스가 쓰는 값 (1) 이면 원래 값을 쓰고, 프로그램이 바꾼 값 (3) 이면 쓰지 않음
+            Assert.Equal(WriteResult.Done, ProcessMemory.SetMemoryPriority(pid, created, ProcessMemory.PriorityVeryLow));
+            Assert.Equal(WriteResult.Done, ProcessMemory.RestoreMemoryPriority(pid, created, memory.Value));
+            Assert.Equal(memory, ProcessMemory.MemoryPriority(pid));
+            Assert.Equal(WriteResult.Done, ProcessMemory.SetMemoryPriority(pid, created, 3));
+            Assert.Equal(WriteResult.Changed, ProcessMemory.RestoreMemoryPriority(pid, created, memory.Value));
+            Assert.Equal(3, ProcessMemory.MemoryPriority(pid));
+            Assert.Equal(WriteResult.Done, ProcessMemory.SetIoPriority(pid, created, ProcessMemory.IoPriorityNormal)); // 다른 시험이 시험 프로세스를 낮췄을 수 있어 자식의 값을 명시
+            Assert.Equal(WriteResult.Done, ProcessMemory.SetCpuPriorityClass(pid, created, ProcessMemory.CpuClassNormal));
+            Assert.Equal(WriteResult.Changed, ProcessMemory.RestoreIoPriority(pid, created, ProcessMemory.IoPriorityNormal)); // 낮추지 않았으니 서비스가 쓴 값이 아님
+            Assert.Equal(WriteResult.Changed, ProcessMemory.RestoreCpuPriorityClass(pid, created, ProcessMemory.CpuClassNormal));
+            Assert.Equal(WriteResult.Done, ProcessMemory.SetIoPriority(pid, created, ProcessMemory.IoPriorityLow));
+            Assert.Equal(WriteResult.Done, ProcessMemory.RestoreIoPriority(pid, created, ProcessMemory.IoPriorityNormal));
+            Assert.Equal(ProcessMemory.IoPriorityNormal, ProcessMemory.IoPriority(pid));
+            Assert.Equal(WriteResult.Ended, ProcessMemory.RestoreMemoryPriority(pid, created + 1, memory.Value));
         }
         finally
         {
@@ -2408,6 +2464,9 @@ public sealed class ProcessCpuClassLiveTests
                 SetIoPriority = ProcessMemory.SetIoPriority,
                 CpuClass = ProcessMemory.CpuPriorityClass,
                 SetCpuClass = ProcessMemory.SetCpuPriorityClass,
+                RestoreMemoryPriority = ProcessMemory.RestoreMemoryPriority,
+                RestoreIoPriority = ProcessMemory.RestoreIoPriority,
+                RestoreCpuClass = ProcessMemory.RestoreCpuPriorityClass,
                 AvailableMib = () => 100000,
                 WindowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows),
                 SelfPid = Environment.ProcessId,

@@ -29,15 +29,15 @@ public sealed partial class BackgroundYield
                     _lowered[e.Pid] = e;
                 }
 
-                IReadOnlyList<(int Pid, string Exe)> processes = env.Processes();
+                (IReadOnlyList<(int Pid, string Exe)> processes, bool complete) = ListProcesses();
                 if (entries.Any(e => e.LoweredAt != long.MaxValue))
                 {
-                    CatchInherited(processes); // 마지막 기록 뒤와 서비스가 내려가 있던 동안 낮춘 프로세스가 띄운 자식도 함께 되돌림 (낮춘 시각이 없는 옛 파일은 해당 없음)
+                    CatchInheritedKeepingParents(processes); // 마지막 기록 뒤와 서비스가 내려가 있던 동안 낮춘 프로세스가 띄운 자식도 함께 되돌림 (낮춘 시각이 없는 옛 파일은 해당 없음)
                 }
 
                 var kept = new List<LoweredProcess>();
                 var tally = new YieldTally();
-                (int restored, _, int ioRestored, int cpuRestored) = Restore([.. _lowered.Values], processes, kept, tally);
+                (int restored, _, int ioRestored, int cpuRestored) = Restore([.. _lowered.Values], processes, kept, tally, complete: complete);
                 _lowered.Clear();
                 _targets.Clear();
                 _skipped.Clear();

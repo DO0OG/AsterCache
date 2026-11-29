@@ -121,7 +121,7 @@ public sealed class BackgroundYieldRestoreTests
         }
 
         Assert.Equal(BackgroundYield.RestoreRetryTries, _log.Lines.Count(l => l.Contains("retried restoring", StringComparison.Ordinal)));
-        Assert.True(Logged("giving up with 1 left in the state file"), string.Join(" | ", _log.Lines));
+        Assert.True(Logged("giving up restoring after the session ended, 1 left in the state file"), string.Join(" | ", _log.Lines));
         Assert.Equal(writes, _w.StateWrites); // 바뀐 것이 없으면 상태 파일을 다시 쓰지 않음
         Assert.Contains("\"pid\": 50", _w.State, StringComparison.Ordinal);
 
@@ -150,7 +150,7 @@ public sealed class BackgroundYieldRestoreTests
             y.Tick(_w.Snapshot());
         }
 
-        Assert.Equal(2, _log.Lines.Count(l => l.Contains("retried restoring", StringComparison.Ordinal))); // 5분 뒤 한 번, 10분 뒤 한 번 (기간 상한)
+        Assert.Equal(1, _log.Lines.Count(l => l.Contains("retried restoring", StringComparison.Ordinal))); // 5분 뒤 한 번, 10분 뒤에는 기한을 먼저 확인해 조회·쓰기 없이 멈춤
         Assert.True(Logged("giving up"));
     }
 
@@ -250,5 +250,147 @@ public sealed class BackgroundYieldRestoreTests
         Assert.Equal(0x20, _w.Procs[50].Cpu);
         Assert.DoesNotContain("cpu_priority", _w.State, StringComparison.Ordinal); // 못 낮춘 쪽은 기록에서 지움
         Assert.Equal(applied, y.AppliedTotal);
+    }
+
+    // 부모는 big.exe (원래 5, 낮춘 시각은 가짜 시계의 시작), 자식은 그 뒤에 떠서 낮은 값을 물려받은 프로세스.
+    private YieldWorld.Proc Child(int pid, int parent, int priority = 1)
+    {
+        YieldWorld.Proc kid = _w.Add(pid, "kid.exe", priority: priority);
+        (kid.Parent, kid.Created) = (parent, _w.Start.ToFileTime() + (20 * 10_000_000L));
+        return kid;
+    }
+
+    private string StateOf(int pid, int original, int applied) =>
+        $"{{\"lowered\": [{{\"pid\": {pid}, \"exe\": \"big.exe\", \"created\": 1000, \"lowered_at\": {_w.Start.ToFileTime()}, \"priority\": {original}, \"applied\": {applied}}}]}}";
+
+    [Theory]
+    [InlineData(1, 4)] // 쉬는 값 1 로 낮춘 기록 위에서 쓰고 있는 값 4 로 바꾼 직후 죽음
+    [InlineData(4, 1)] // 반대 방향
+    public void ACrashDuringTheMemoryPrioritySwitchStillRestoresTheOriginalValueAtTheNextStart(int recordedApplied, int actual)
+    {
+        _ = _w.Add(50, "big.exe", priority: actual);
+        _w.State = StateOf(50, 5, recordedApplied);
+
+        Make().Recover();
+
+        Assert.Equal(5, _w.Procs[50].Priority);
+        Assert.Null(_w.State);
+    }
+
+    [Fact]
+    public void AValueOutsideTheTwoValuesTheServiceWritesIsLeftAloneAtRecover()
+    {
+        _ = _w.Add(50, "big.exe", priority: 3);
+        _w.State = StateOf(50, 5, 1);
+
+        Make().Recover();
+
+        Assert.Equal(3, _w.Procs[50].Priority);
+        Assert.Null(_w.State);
+    }
+
+    [Fact]
+    public void AChildWithNoRecordIsFoundWhenTheParentWasSwitchedToTheInUseValueAfterTheChildStarted()
+    {
+        _ = _w.Add(50, "big.exe", priority: 4); // 부모는 4 로 바뀌었고 기록의 적용값도 4
+        _ = Child(60, 50, priority: 1); // 부모가 1 일 때 뜬 자식은 1 을 물려받음
+        _w.State = StateOf(50, 5, 4);
+
+        Make().Recover();
+
+        Assert.Equal([5, 5], new[] { _w.Procs[50].Priority, _w.Procs[60].Priority });
+        Assert.Null(_w.State);
+    }
+
+    [Fact]
+    public void AChildThatCouldNotBeReadAtTheEndIsFoundAgainByTheRetry()
+    {
+        _ = _w.Add(50, "big.exe", wsMib: 500);
+        BackgroundYield y = Make();
+        y.Begin("trigger", settle: false);
+        _ = Child(60, 50);
+        _ = _w.DescribeFails.Add(60);
+
+        y.End();
+
+        Assert.Equal([5, 1], new[] { _w.Procs[50].Priority, _w.Procs[60].Priority }); // 자식은 아직 가리지 못함
+        _ = _w.DescribeFails.Remove(60);
+        _w.Now += BackgroundYield.RestoreRetryEvery;
+        y.Tick(_w.Snapshot());
+
+        Assert.Equal(5, _w.Procs[60].Priority);
+        Assert.Null(_w.State);
+    }
+
+    [Fact]
+    public void AnIncompleteProcessListNeverMakesTheEntriesLookEndedAndTheyAreRestoredOnceTheListIsComplete()
+    {
+        _ = _w.Add(50, "big.exe", wsMib: 500);
+        BackgroundYield y = Make();
+        y.Begin("trigger", settle: false);
+        _ = _w.HiddenFromEnumeration.Add(50);
+
+        y.End();
+
+        Assert.Equal(1, _w.Procs[50].Priority);
+        Assert.Contains("\"pid\": 50", _w.State, StringComparison.Ordinal);
+        _ = _w.HiddenFromEnumeration.Remove(50);
+        _w.Now += BackgroundYield.RestoreRetryEvery;
+        y.Tick(_w.Snapshot());
+
+        Assert.Equal(5, _w.Procs[50].Priority);
+        Assert.Null(_w.State);
+    }
+
+    [Fact]
+    public void TheRetryDeadlineIsCheckedBeforeAnyLookupOrWrite()
+    {
+        _ = _w.Add(50, "big.exe", wsMib: 500);
+        BackgroundYield y = Make();
+        y.Begin("trigger", settle: false);
+        _ = _w.SessionUnknown.Add(50);
+        y.End();
+        _ = _w.SessionUnknown.Remove(50);
+        int sets = _w.Sets.Count;
+        _w.Now += BackgroundYield.RestoreRetryMax + TimeSpan.FromSeconds(1); // 첫 틱이 기한 뒤에 옴
+
+        y.Tick(_w.Snapshot());
+
+        Assert.Equal(sets, _w.Sets.Count);
+        Assert.Equal(1, _w.Procs[50].Priority);
+        Assert.Contains("\"pid\": 50", _w.State, StringComparison.Ordinal); // 상태 파일에 남아 다음 시작이 처리
+        Assert.True(Logged("giving up"), string.Join(" | ", _log.Lines));
+    }
+
+    [Fact]
+    public void ARetryRecordLeftWhenANewSessionStartsKeepsTheOriginalValueAndIsRestoredAtItsEnd()
+    {
+        _ = _w.Add(50, "big.exe", wsMib: 500);
+        BackgroundYield y = Make();
+        y.Begin("trigger", settle: false);
+        _ = _w.SessionUnknown.Add(50);
+        y.End();
+        _ = _w.SessionUnknown.Remove(50);
+
+        y.Begin("trigger again", settle: false);
+
+        Assert.Contains("\"priority\": 5", _w.State, StringComparison.Ordinal); // 낮춘 값 1 이 원래 값으로 기록되지 않음
+        Assert.DoesNotContain("\"priority\": 1", _w.State, StringComparison.Ordinal);
+        y.End();
+        Assert.Equal(5, _w.Procs[50].Priority);
+        Assert.Null(_w.State);
+    }
+
+    [Fact]
+    public void AProcessWhoseImageNameDiffersFromTheListedNameIsNotSelectedBecauseItsNumberWasTakenOver()
+    {
+        _ = _w.Add(50, "big.exe", path: @"C:\Users\u\AppData\Local\Programs\app\other.exe", wsMib: 500); // 목록은 big.exe, 연 핸들의 경로는 다른 이름
+
+        Make().Begin("trigger", settle: false);
+
+        Assert.Empty(_w.Sets);
+        Assert.Empty(_w.IoSets);
+        Assert.Empty(_w.Trimmed);
+        Assert.Null(_w.State);
     }
 }

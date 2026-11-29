@@ -41,6 +41,9 @@ internal sealed class YieldTally
             case WriteResult.Failed:
                 Other++;
                 break;
+            case WriteResult.Changed:
+                Changed++;
+                break;
         }
     }
 

@@ -376,7 +376,7 @@ public sealed class BackgroundYieldTests
 
         Assert.Equal([(50, 1), (51, 1)], _w.Sets);
         Assert.Equal([50, 52], _w.Trimmed); // 32 MiB 이상만
-        Assert.True(Logged("background yield (trigger): trimmed 2 processes (900 MiB working set, shortfall 6384 MiB), memory priority lowered for 2, I/O priority lowered for 3, CPU priority lowered for 0, 0 in-use processes spared, available 10000 MiB, expected game use 8192 MiB, floor 8192 MiB"));
+        Assert.True(Logged("background yield (trigger): trimmed 2 processes (860 MiB reclaimed of 900 MiB working set, shortfall 6384 MiB), memory priority lowered for 2, I/O priority lowered for 3, CPU priority lowered for 0, 0 in-use processes spared, available 10000 MiB, expected game use 8192 MiB, floor 8192 MiB"));
 
         _w.Now += TimeSpan.FromSeconds(30);
         _ = _w.Add(53, "late.exe", wsMib: 300);
@@ -509,7 +509,7 @@ public sealed class BackgroundYieldTests
         _w.Avail = () => 16383;
         Make().Begin("game started", settle: false);
         Assert.Equal([50], _w.Trimmed);
-        Assert.True(Logged("trimmed 1 processes (500 MiB working set, shortfall 1 MiB), memory priority lowered for 1, I/O priority lowered for 1, CPU priority lowered for 0, 0 in-use processes spared, available 16383 MiB, expected game use 8192 MiB, floor 8192 MiB"));
+        Assert.True(Logged("trimmed 1 processes (480 MiB reclaimed of 500 MiB working set, shortfall 1 MiB), memory priority lowered for 1, I/O priority lowered for 1, CPU priority lowered for 0, 0 in-use processes spared, available 16383 MiB, expected game use 8192 MiB, floor 8192 MiB"));
 
         _w.Trimmed.Clear();
         _w.Procs[50].Ws = 500 * Mib;
@@ -583,7 +583,7 @@ public sealed class BackgroundYieldTests
         y.Begin("trigger", settle: false);
 
         Assert.Equal([50], _w.Trimmed);
-        Assert.True(Logged("trimmed 1 processes (500 MiB working set, shortfall 6384 MiB), memory priority lowered for 1, I/O priority lowered for 1, CPU priority lowered for 1, 0 in-use processes spared, available 10000 MiB"));
+        Assert.True(Logged("trimmed 1 processes (480 MiB reclaimed of 500 MiB working set, shortfall 6384 MiB), memory priority lowered for 1, I/O priority lowered for 1, CPU priority lowered for 1, 0 in-use processes spared, available 10000 MiB"));
         TickAt(y, 2, 500, null);
         TickAt(y, 4, 500, null);
         Assert.Single(_w.Trimmed); // 조회가 안 되면 다시 비우지 않음
@@ -597,12 +597,12 @@ public sealed class BackgroundYieldTests
         Assert.Single(_w.Trimmed);
 
         TickAt(y, 2, 400, Lists(1000, 10_000 + 511)); // 작업 집합이 어떻게 늘어도 캐시가 재사용되지 않으면 안 비움
-        TickAt(y, 4, 1500, Lists(1000, 10_000 + 511 + 511));
+        TickAt(y, 4, 900, Lists(1000, 10_000 + 511 + 511)); // 비운 직후 20 MiB 에서 880 MiB 늘었어도 회수량 1980 MiB 의 절반 (990) 미만
         Assert.Single(_w.Trimmed);
 
         TickAt(y, 6, 400, Lists(1000, 10_000 + 1022 + 512));
         Assert.Equal([50, 50], _w.Trimmed);
-        Assert.True(Logged("background yield: trimmed again 1 processes (400 MiB working set, shortfall 4404 MiB), cache repurposed 512 MiB in 120 s, 0 active processes skipped, 0 in-use processes spared, available 11980 MiB, expected game use 8192 MiB, floor 8192 MiB"));
+        Assert.True(Logged("background yield: trimmed again 1 processes (380 MiB reclaimed of 400 MiB working set), shortfall 4404 MiB, cache repurposed 512 MiB in 120 s, 0 regained and 0 at the limit of 3 trims and 0 not grown skipped, 0 in-use processes spared, available 11980 MiB, expected game use 8192 MiB, floor 8192 MiB"), string.Join(" | ", _log.Lines));
     }
 
     [Fact]
@@ -635,26 +635,6 @@ public sealed class BackgroundYieldTests
     }
 
     [Fact]
-    public void AProcessThatRegainedHalfOfItsWorkingSetIsNotTrimmedAgainThisSession()
-    {
-        BackgroundYield y = RunningSession(Lists(1000, 0));
-
-        TickAt(y, 2, 250, Lists(1000, 600)); // 500 MiB 의 절반을 되찾음
-        Assert.Single(_w.Trimmed);
-        Assert.True(Logged("trimmed again 0 processes (0 MiB working set, shortfall 5904 MiB), cache repurposed 600 MiB in 120 s, 1 active processes skipped"));
-
-        TickAt(y, 4, 40, Lists(1000, 1200)); // 다시 줄었어도 이 세션에서는 대상이 아님
-        Assert.Single(_w.Trimmed);
-
-        _w.Now += TimeSpan.FromMinutes(11); // 게임 없이 10분이 지나 세션이 끝나면 기억도 지워짐
-        y.Tick([]);
-        _w.Procs[50].Ws = 500 * Mib;
-        _w.Now += TimeSpan.FromMinutes(2);
-        y.Begin("game started", settle: false);
-        Assert.Equal([50, 50], _w.Trimmed);
-    }
-
-    [Fact]
     public void ProcessesThatStayedSmallAfterTheTrimAreNotTrimmedAgainButNewOnesAre()
     {
         BackgroundYield y = RunningSession(Lists(1000, 0));
@@ -664,8 +644,8 @@ public sealed class BackgroundYieldTests
         TickAt(y, 4, 100, Lists(1000, 600));
 
         Assert.Equal([50, 51], _w.Trimmed); // 50 은 비운 뒤 20 MiB 에서 100 MiB 로 256 MiB 이상 늘지 않아 건너뜀
-        Assert.True(Logged("trimmed again 1 processes (300 MiB working set"));
-        Assert.True(Logged("1 active processes skipped"));
+        Assert.True(Logged("trimmed again 1 processes (280 MiB reclaimed of 300 MiB working set)"), string.Join(" | ", _log.Lines));
+        Assert.True(Logged("0 regained and 0 at the limit of 3 trims and 1 not grown skipped"), string.Join(" | ", _log.Lines));
     }
 
     [Fact]
@@ -681,15 +661,12 @@ public sealed class BackgroundYieldTests
         Assert.False(YieldPressure.ShouldRetrim(TimeSpan.FromMinutes(2), (512L << 20) - 1));
         Assert.False(YieldPressure.ShouldRetrim(TimeSpan.FromMinutes(2), null));
         Assert.True(YieldPressure.ShouldRetrim(TimeSpan.FromMinutes(2), 512L << 20));
-        Assert.True(YieldPressure.RegainedMost(250, 500));
-        Assert.False(YieldPressure.RegainedMost(249, 500));
-        Assert.False(YieldPressure.RegainedMost(100, 0));
+        Assert.True(YieldPressure.RegainedHalf(240, 480));
+        Assert.False(YieldPressure.RegainedHalf(239, 480));
+        Assert.False(YieldPressure.RegainedHalf(100, 0)); // 회수량이 0 이면 판정하지 않음
         Assert.True(YieldPressure.GrewMarkedly(276L << 20, 20L << 20));
         Assert.False(YieldPressure.GrewMarkedly(275L << 20, 20L << 20)); // 256 MiB 미만 증가
         Assert.False(YieldPressure.GrewMarkedly(600L << 20, 400L << 20)); // 2배 미만
-        Assert.True(YieldPressure.TrimHelped(1000, 1250, 500L << 20));
-
-        Assert.False(YieldPressure.TrimHelped(1000, 1249, 500L << 20));
     }
 
     [Fact]
@@ -2057,7 +2034,7 @@ public sealed class BackgroundYieldTests
         TickAt(y, 2, 100, Lists(1000, 600)); // 캐시는 재사용됐지만 가용 메모리가 충분
 
         Assert.Single(_w.Trimmed);
-        Assert.True(Logged("background yield: not trimmed again, memory is sufficient (available 16384 MiB, expected game use 8192 MiB, floor 8192 MiB), cache repurposed 600 MiB in 120 s"));
+        Assert.True(Logged("background yield: not trimmed, memory is sufficient (available 16384 MiB, expected game use 8192 MiB, floor 8192 MiB), cache repurposed 600 MiB in 120 s"));
     }
 
     [Fact]
@@ -2078,7 +2055,7 @@ public sealed class BackgroundYieldTests
         y.Tick(_w.Snapshot());
 
         Assert.Empty(_w.Trimmed);
-        Assert.True(Logged("not trimmed again, memory is sufficient (available 8292 MiB"));
+        Assert.True(Logged("not trimmed, memory is sufficient (available 8292 MiB"));
     }
 
     [Fact]
@@ -2090,56 +2067,119 @@ public sealed class BackgroundYieldTests
 
         Make().Begin("game started", settle: false);
 
-        Assert.True(Logged("trimmed 1 processes (500 MiB working set, shortfall 5384 MiB)")); // 하한 8192 + 남은 192 - 가용 3000
+        Assert.True(Logged("trimmed 1 processes (480 MiB reclaimed of 500 MiB working set, shortfall 5384 MiB)")); // 하한 8192 + 남은 192 - 가용 3000
+    }
+
+    [Theory]
+    [InlineData(2164, 10614, 6569, 4532, 8192)] // 11-29: 가용 변화 −4045 MiB + 게임 작업 집합 증가 4532 MiB = 487 MiB 가 기준 1082 MiB 에 못 미쳐 예전에는 이 플레이의 비우기가 멈췄음
+    [InlineData(2396, 17214, 6441, 10542, 20480)] // 11-30: −10773 + 10542 = −231 MiB 가 기준 1198 MiB 에 못 미쳤음
+    public void ARetrimThatTheOldGlobalStopWouldHaveBlockedIsAllowedWhenThePressureConditionsHold(long bigMib, long startAvailable, long nowAvailable, long gameWsMib, long footprintMib)
+    {
+        _ = _w.Add(50, "big.exe", wsMib: bigMib);
+        _ = _w.Add(10, "cod.exe");
+        _w.Avail = () => startAvailable;
+        _w.ListsNow = Lists(1000, 0);
+        BackgroundYield y = Make();
+        y.Footprint = name => name == "cod" ? ((long Mib, int Plays)?)(footprintMib, 5) : null;
+        y.Begin("game started", settle: false);
+        Assert.Single(_w.Trimmed);
+
+        _w.Avail = () => nowAvailable; // 비운 뒤 게임이 가져가 가용이 내려감
+        _w.Procs[10].UsageWs = gameWsMib * Mib;
+        TickAt(y, 2, 300, Lists(1000, 600)); // 대상은 비운 직후 (20 MiB) 보다 280 MiB 늘었을 뿐 (회수량의 절반 미만)
+
+        Assert.Equal([50, 50], _w.Trimmed);
+        Assert.DoesNotContain(_log.Lines, l => l.Contains("neither", StringComparison.Ordinal) || l.Contains("no more trimming", StringComparison.Ordinal));
+        Assert.True(Logged("trimmed again 1 processes (280 MiB reclaimed of 300 MiB working set)"), string.Join(" | ", _log.Lines));
+        Assert.True(Logged("last round: 0 processes regained half or more of what was reclaimed (0 MiB regained)"), string.Join(" | ", _log.Lines));
     }
 
     [Fact]
-    public void AfterATrimThatDidNotRaiseAvailableMemoryNothingIsTrimmedAgainUntilTheSessionEnds()
+    public void TheReclaimedAmountIsWhatTheTargetShrankByRightAfterTheTrimNotItsWholeWorkingSet()
     {
-        _w.Avail = () => 10000; // 비워도 가용 메모리가 오르지 않음
-        BackgroundYield y = RunningSession(Lists(1000, 0), 2000);
-        _ = _w.Add(51, "other.exe", wsMib: 300);
+        _ = _w.Add(50, "big.exe", wsMib: 500);
+        _ = _w.Add(51, "small.exe", wsMib: 200);
+        _w.Avail = () => 16384 - 600; // 600 MiB 모자람
 
-        TickAt(y, 2, 400, Lists(1000, 600));
-        TickAt(y, 4, 400, Lists(1000, 1200));
+        Make().Begin("game started", settle: false);
+
+        // 500 → 20 (480 회수) 만으로는 600 에 모자라 200 → 20 (180 회수) 도 비움: 합계는 작업 집합 전체 (700) 가 아니라 실제 회수량 (660)
+        Assert.Equal([50, 51], _w.Trimmed);
+        Assert.True(Logged("trimmed 2 processes (660 MiB reclaimed of 700 MiB working set, shortfall 600 MiB)"), string.Join(" | ", _log.Lines));
+    }
+
+    [Fact]
+    public void ATargetThatRegainedHalfOfWhatWasReclaimedIsMarkedAndNeverTrimmedAgainAndTheSkipReasonSaysWhy()
+    {
+        BackgroundYield y = RunningSession(Lists(1000, 0));
+        Assert.Single(_w.Trimmed);
+
+        TickAt(y, 2, 260, Lists(1000, 600)); // 비운 직후 20 MiB 에서 240 MiB 늘어 회수량 480 MiB 의 절반
 
         Assert.Single(_w.Trimmed);
-        Assert.Single(_log.Lines, l => l.Contains("raised neither available memory (10000 -> 10000 MiB) nor the game's working set (+0 MiB) by half of it, no more trimming until the game ends", StringComparison.Ordinal)); // 상태가 바뀔 때 한 번만
+        Assert.True(Logged("not trimmed, no candidates (1 regained processes, 0 at the limit of 3 trims, 0 not grown since the last trim, 0 in-use processes spared; shortfall 5904 MiB"), string.Join(" | ", _log.Lines));
+        Assert.True(Logged("last round: 1 processes regained half or more of what was reclaimed (240 MiB regained)"), string.Join(" | ", _log.Lines));
+
+        TickAt(y, 4, 40, Lists(1000, 1200)); // 다시 줄었어도 이 세션에서는 대상이 아님
+        Assert.Single(_w.Trimmed);
+    }
+
+    [Fact]
+    public void ATargetIsTrimmedAtMostThreeTimesInASession()
+    {
+        _w.Avail = () => 10000; // 비워도 가용 메모리가 오르지 않아 회차마다 부족분이 같음
+        BackgroundYield y = RunningSession(Lists(1000, 0), 6000);
+        TickAt(y, 2, 2000, Lists(1000, 600)); // 두 번째 (회수량 5980 의 절반 미만을 되찾음)
+        TickAt(y, 4, 1000, Lists(1000, 1200)); // 세 번째 (회수량 1980 의 절반 미만)
+        Assert.Equal([50, 50, 50], _w.Trimmed);
+
+        TickAt(y, 6, 400, Lists(1000, 1800)); // 회수량 980 의 절반 (490) 미만이고 뚜렷이 늘었지만 이미 세 번
+
+        Assert.Equal([50, 50, 50], _w.Trimmed);
+        Assert.True(Logged("not trimmed, no candidates (0 regained processes, 1 at the limit of 3 trims"), string.Join(" | ", _log.Lines));
+    }
+
+    [Fact]
+    public void ANumberTakenOverByAnotherProcessLosesTheTrimRecordAndTheNewProcessIsTrimmedAsAFreshOne()
+    {
+        BackgroundYield y = RunningSession(Lists(1000, 0), 2000);
+        TickAt(y, 2, 400, Lists(1000, 0));
+        _w.Procs[50].Created = 5000; // 같은 이름의 새 프로세스가 번호를 이어받음 (이전 기록의 생성 시각과 다름)
+        TickAt(y, 4, 400, Lists(1000, 600)); // 낡은 기록이 남았다면 되찬 대상으로 건너뜀
+        TickAt(y, 6, 400, Lists(1000, 1200));
+
+        Assert.Equal([50, 50], _w.Trimmed);
+    }
+
+    [Fact]
+    public void TheSkipReasonIsLoggedOncePerKindAndTheConditionNamesWhichConditionFailed()
+    {
+        BackgroundYield y = RunningSession(Lists(1000, 0));
+
+        TickAt(y, 2, 40, Lists(1000, 100)); // 캐시 재사용 100 MiB < 512 MiB
+        TickAt(y, 4, 40, Lists(1000, 200));
+        TickAt(y, 6, 40, null); // 조회 불가
+
+        Assert.Single(_log.Lines, l => l.Contains("not trimmed, condition not met (cache repurposed 100 MiB since the last check, less than 512 MiB)", StringComparison.Ordinal));
+        Assert.Single(_log.Lines, l => l.Contains("not trimmed, condition not met (memory lists unreadable)", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void TheTrimRecordsAreClearedWhenTheSessionEnds()
+    {
+        BackgroundYield y = RunningSession(Lists(1000, 0));
+        TickAt(y, 2, 260, Lists(1000, 600)); // 되찬 대상으로 표시됨
+        Assert.Single(_w.Trimmed);
 
         y.End();
+        _w.Procs[50].Ws = 500 * Mib;
         _w.Now += TimeSpan.FromMinutes(1);
         y.Tick(_w.Snapshot()); // 쉬는 표본을 쌓아 쓰는 프로세스로 가려지지 않게 함
         _w.Now += TimeSpan.FromMinutes(1);
         y.Tick(_w.Snapshot());
         y.Begin("game started", settle: false);
-        Assert.Equal(3, _w.Trimmed.Count); // 다음 플레이에서는 다시 비움 (50 과 51)
-    }
 
-    [Fact]
-    public void TheTrimEffectIsJudgedOnceRightAfterTheTrimSoLaterDropsInAvailableMemoryDoNotFreezeTrimming()
-    {
-        BackgroundYield y = RunningSession(Lists(1000, 0), 2000);
-        TickAt(y, 2, 400, Lists(1000, 0)); // 비운 직후 첫 유지: 가용이 올랐으므로 효과 있음 (캐시 재사용이 없어 다시 비우지는 않음)
-        Assert.Single(_w.Trimmed);
-
-        _w.Avail = () => 1000; // 그 뒤 게임이 가용 메모리를 가져감
-        TickAt(y, 4, 400, Lists(1000, 600));
-
-        Assert.Equal([50, 50], _w.Trimmed); // 옛 기준점과 비교해 효과 없음으로 굳지 않음
-        Assert.DoesNotContain(_log.Lines, l => l.Contains("no more trimming", StringComparison.Ordinal));
-    }
-
-    [Fact]
-    public void ATrimWhoseMemoryWentToTheGameCountsAsEffectiveEvenThoughAvailableMemoryDidNotRise()
-    {
-        _w.Avail = () => 10000;
-        BackgroundYield y = RunningSession(Lists(1000, 0), 2000);
-        _w.Procs[10].UsageWs = 3000 * Mib; // 비운 뒤 게임 작업 집합이 비운 양 (2000 MiB) 의 절반 이상 늘어남
-
-        TickAt(y, 2, 400, Lists(1000, 600));
-
-        Assert.Equal([50, 50], _w.Trimmed);
-        Assert.DoesNotContain(_log.Lines, l => l.Contains("no more trimming", StringComparison.Ordinal));
+        Assert.Equal([50, 50], _w.Trimmed); // 다음 세션에서는 다시 비움
     }
 
     [Fact]

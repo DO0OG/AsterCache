@@ -97,14 +97,21 @@ public sealed partial class BackgroundYield
             return (0, 0, 0);
         }
 
+        return ApplyPlan(plan, tally, durable);
+    }
+
+    // 원래 값을 기록한 계획 (plan 은 이미 _lowered 에 들어 있음) 을 적용합니다: 기록을 먼저 쓰고, 쓰지 못하면 이번에는 낮추지 않습니다 (복구 근거를 남기지 못함, 물려받은 항목은 이미 낮으므로 기록에 남겨 되돌림).
+    // 처음 적용·늦은 CPU 적용·보류된 메모리 적용이 같이 쓰는 경로입니다. 쓰기는 같은 핸들에서 생성 시각을 대조해 그 사이 번호를 이어받은 다른 프로세스에는 쓰지 않고, 못 낮춘 쪽은 사유별로 tally 에 세고 기록에서 지웁니다 (되돌릴 것도 없음).
+    private (int Memory, int Io, int Cpu) ApplyPlan(List<LoweredProcess> plan, YieldTally tally, bool durable)
+    {
         if (!SaveState(durable))
         {
             foreach (LoweredProcess p in plan)
             {
-                DropParts(p.Pid, p.Priority != NotLowered, p.Io != NotLowered, p.Cpu != NotLowered); // 복구 근거를 남기지 못하면 새로 낮추려던 것은 낮추지 않음 (비우기는 계속). 물려받은 항목은 이미 낮으므로 기록에 남겨 되돌림
+                DropParts(p.Pid, p.Priority != NotLowered, p.Io != NotLowered, p.Cpu != NotLowered);
             }
 
-            tally.Failed += plan.Count;
+            tally.Other += plan.Count;
             return (0, 0, 0);
         }
 
@@ -114,24 +121,26 @@ public sealed partial class BackgroundYield
         bool failed = false;
         foreach (LoweredProcess p in plan)
         {
-            bool memoryOk = p.Priority == NotLowered || env.SetMemoryPriority(p.Pid, p.Applied);
-            bool ioOk = p.Io == NotLowered || env.SetIoPriority(p.Pid, ProcessMemory.IoPriorityLow);
-            bool cpuOk = p.Cpu == NotLowered || env.SetCpuClass(p.Pid, ProcessMemory.CpuClassBelowNormal);
-            bool memoryDone = p.Priority != NotLowered && memoryOk;
+            WriteResult memory = p.Priority == NotLowered ? WriteResult.Done : env.SetMemoryPriority(p.Pid, p.Created, p.Applied);
+            WriteResult io = p.Io == NotLowered ? WriteResult.Done : env.SetIoPriority(p.Pid, p.Created, ProcessMemory.IoPriorityLow);
+            WriteResult cpu = p.Cpu == NotLowered ? WriteResult.Done : env.SetCpuClass(p.Pid, p.Created, ProcessMemory.CpuClassBelowNormal);
+            bool memoryDone = p.Priority != NotLowered && memory == WriteResult.Done;
             lowered += memoryDone && p.Applied == ProcessMemory.PriorityVeryLow ? 1 : 0;
             tally.InUse += memoryDone && p.Applied != ProcessMemory.PriorityVeryLow ? 1 : 0;
-            ioLowered += p.Io != NotLowered && ioOk ? 1 : 0;
-            cpuLowered += p.Cpu != NotLowered && cpuOk ? 1 : 0;
-            tally.Failed += (memoryOk ? 0 : 1) + (ioOk ? 0 : 1) + (cpuOk ? 0 : 1);
-            if (memoryDone || (p.Io != NotLowered && ioOk) || (p.Cpu != NotLowered && cpuOk))
+            ioLowered += p.Io != NotLowered && io == WriteResult.Done ? 1 : 0;
+            cpuLowered += p.Cpu != NotLowered && cpu == WriteResult.Done ? 1 : 0;
+            tally.Count(memory);
+            tally.Count(io);
+            tally.Count(cpu);
+            if (memoryDone || (p.Io != NotLowered && io == WriteResult.Done) || (p.Cpu != NotLowered && cpu == WriteResult.Done))
             {
                 _ = Interlocked.Increment(ref _appliedTotal); // 초 단위 기록의 "그 초에 새로 적용한 수"
             }
 
-            if (!memoryOk || !ioOk || !cpuOk)
+            if (memory != WriteResult.Done || io != WriteResult.Done || cpu != WriteResult.Done)
             {
                 failed = true;
-                DropParts(p.Pid, !memoryOk, !ioOk, !cpuOk); // 못 낮췄으면 되돌릴 것도 없음
+                DropParts(p.Pid, memory != WriteResult.Done, io != WriteResult.Done, cpu != WriteResult.Done); // 못 낮췄으면 되돌릴 것도 없음
             }
         }
 

@@ -1,8 +1,9 @@
 using AsterCache.Core.Logging;
+using AsterCache.Windows;
 
 namespace AsterCache.Service;
 
-/// 우선순위를 적용한 수의 집계 (로그 한 줄과 판단용 기록을 만드는 데만 씁니다).
+/// 우선순위를 적용한 수의 집계 (로그 한 줄과 판단용 기록을 만드는 데만 씁니다). 적용·복원·비우기 어디서든 쓰기에 실패한 것은 사유별로 같은 칸에 셉니다.
 internal sealed class YieldTally
 {
     public int Seen; // 빠른 경로가 확인한 새 프로세스
@@ -12,9 +13,36 @@ internal sealed class YieldTally
     public int Io;
     public int Cpu;
     public int Switched; // 쓰고 있다가 쉬게 됐거나 그 반대라 메모리 우선순위 값을 바꾼 수
-    public int Failed; // 쓰기에 실패한 우선순위 수 (그 사이 끝났거나 접근 거부)
+    public int Denied; // 쓰기 실패 사유: 접근 거부
+    public int Ended; // 그 사이 끝났거나 번호를 다른 프로세스가 이어받아 쓰지 않은 것
+    public int Other; // 그 밖의 쓰기 실패 (상태 파일을 쓰지 못해 낮추지 않은 것 포함)
+    public int Pending; // 되돌리지 못하고 기록에 남겨 다시 시도할 항목 (조회 불명·접근 거부 등)
+    public int Changed; // 되돌릴 때 현재 값이 서비스가 적용한 값이 아니라 (프로그램이 스스로 바꿈) 건드리지 않은 수
 
-    public bool Any => Seen + Excluded + Memory + InUse + Io + Cpu + Switched + Failed > 0;
+    public int Failed => Denied + Ended + Other;
+
+    public bool Any => Seen + Excluded + Memory + InUse + Io + Cpu + Switched + Failed + Pending + Changed > 0;
+
+    public string FailureText => $"{Failed} failed ({Denied} access denied, {Ended} ended, {Other} other)";
+
+    /// 되돌리기 한 줄에 덧붙일 말 (할 말이 없으면 빈 문자열).
+    public string RestoreText => Failed + Pending + Changed == 0 ? string.Empty : $", {Pending} left pending for a retry, {Changed} left alone because the program changed them, {FailureText}";
+
+    public void Count(WriteResult result)
+    {
+        switch (result)
+        {
+            case WriteResult.Denied:
+                Denied++;
+                break;
+            case WriteResult.Ended:
+                Ended++;
+                break;
+            case WriteResult.Failed:
+                Other++;
+                break;
+        }
+    }
 
     public void Add(YieldTally other)
     {
@@ -25,10 +53,14 @@ internal sealed class YieldTally
         Io += other.Io;
         Cpu += other.Cpu;
         Switched += other.Switched;
-        Failed += other.Failed;
+        Denied += other.Denied;
+        Ended += other.Ended;
+        Other += other.Other;
+        Pending += other.Pending;
+        Changed += other.Changed;
     }
 
-    public void Clear() => (Seen, Excluded, Memory, InUse, Io, Cpu, Switched, Failed) = (0, 0, 0, 0, 0, 0, 0, 0);
+    public void Clear() => (Seen, Excluded, Memory, InUse, Io, Cpu, Switched, Denied, Ended, Other, Pending, Changed) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 }
 
 /// BackgroundYield 의 빠른 경로: 등록 게임이 도는 동안 새로 뜬 프로세스를 약 3 초 안에 알아채 기존 Select·Lower 를 그 프로세스들에만 돌립니다 (설정 memory.background_yield_fast).
@@ -44,7 +76,7 @@ public sealed partial class BackgroundYield
 
     private HashSet<int> _seen = []; // 이미 처리했거나 세션 시작 때 떠 있던 프로세스 번호
     private HashSet<int> _pending = []; // 직전 점검에서 처음 보인 번호 (이번에도 있으면 처리)
-    private readonly YieldTally _fastTally = new(); // 다음 유지 로그에 실을 빠른 경로의 집계
+    private readonly YieldTally _fastTally = new(); // 다음 유지 로그에 실을 집계: 빠른 경로와 그 밖의 곳 (작업 집합 비우기, 세션 중 되돌리기) 이 모은 것
     private bool _gameRunning; // 마지막으로 본 등록 게임 실행 여부 (세션 시작과 30 초 틱에서 갱신)
     private volatile bool _fastOn;
     private volatile TaskCompletionSource _fastSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -178,7 +210,7 @@ public sealed partial class BackgroundYield
         if (round.Any)
         {
             string within = span is { } s ? $" in {(int)s.TotalSeconds} s" : string.Empty;
-            log.Info($"background yield maintenance{within}: fast path saw {round.Seen} new processes ({round.Excluded} not eligible), memory priority lowered for {round.Memory}, set below normal for {round.InUse} in-use, switched for {round.Switched}, I/O priority lowered for {round.Io}, CPU priority lowered for {round.Cpu}, {round.Failed} failed");
+            log.Info($"background yield maintenance{within}: fast path saw {round.Seen} new processes ({round.Excluded} not eligible), memory priority lowered for {round.Memory}, set below normal for {round.InUse} in-use, switched for {round.Switched}, I/O priority lowered for {round.Io}, CPU priority lowered for {round.Cpu}, {round.FailureText}" + (round.Pending + round.Changed > 0 ? $", {round.Pending} restores left pending, {round.Changed} left alone because the program changed them" : string.Empty));
         }
     }
 }

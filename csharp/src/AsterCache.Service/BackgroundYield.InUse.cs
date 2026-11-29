@@ -67,15 +67,19 @@ public sealed partial class BackgroundYield
                 continue;
             }
 
-            if (env.SetMemoryPriority(p.Pid, goal))
+            WriteResult result = env.SetMemoryPriority(p.Pid, p.Created, goal);
+            tally.Count(result);
+            if (result == WriteResult.Done)
             {
                 _lowered[p.Pid] = p with { Applied = goal };
                 tally.Switched++;
                 changed = true;
             }
-            else
+            else if (result == WriteResult.Ended)
             {
-                tally.Failed++;
+                _ = _targets.Remove(p.Pid); // 쓰려는 사이 끝났거나 번호를 다른 프로세스가 이어받음: 되돌릴 프로세스가 아님
+                _ = _lowered.Remove(p.Pid);
+                changed = true;
             }
         }
 
@@ -86,7 +90,7 @@ public sealed partial class BackgroundYield
     }
 
     // 빠른 경로가 고른 프로세스 가운데 그때 쓰고 있는 것으로 보여 (사용 기록에 없는 새 프로세스) 메모리 쪽을 건너뛴 것은, 2분 유지에서 쉬는 것으로 판정되면 그때 낮춥니다 (유지가 처음 고르는 프로세스와 같은 결과).
-    // Lower 와 같은 순서 (원래 값을 상태 파일에 먼저 적고 낮춤) 이고, 쓰기 전에 같은 프로세스인지 확인합니다. 아직 쓰고 있으면 다음 유지로 넘깁니다.
+    // Lower 와 같은 경로 (ApplyPlan: 원래 값을 상태 파일에 먼저 적고 낮춤) 이고, 쓰기 전에 같은 프로세스인지 확인합니다. 아직 쓰고 있으면 다음 유지로 넘깁니다.
     private void LowerDeferredMemory(IReadOnlyList<(int Pid, string Exe)> processes, YieldTally tally)
     {
         if (_deferred.Count == 0)
@@ -130,50 +134,14 @@ public sealed partial class BackgroundYield
                 continue;
             }
 
-            plan.Add(known ? entry with { Priority = m, Applied = goal } : new LoweredProcess(pid, t.Exe, t.Path, created, m, at, Applied: goal));
+            LoweredProcess delta = known ? entry with { Priority = m, Applied = goal, Io = NotLowered, Cpu = NotLowered } : new LoweredProcess(pid, t.Exe, t.Path, created, m, at, Applied: goal);
+            _lowered[pid] = known ? entry with { Priority = m, Applied = goal } : delta;
+            plan.Add(delta); // 계획에는 이번에 낮출 메모리 쪽만 담음 (이미 낮춘 I/O·CPU 는 다시 쓰지 않음)
         }
 
-        foreach (LoweredProcess p in plan)
+        if (plan.Count > 0)
         {
-            _lowered[p.Pid] = p;
-        }
-
-        if (plan.Count == 0)
-        {
-            return;
-        }
-
-        if (!SaveState())
-        {
-            foreach (LoweredProcess p in plan)
-            {
-                DropParts(p.Pid, true, false, false); // 복구 근거를 남기지 못하면 낮추지 않음
-            }
-
-            tally.Failed += plan.Count;
-            return;
-        }
-
-        bool failed = false;
-        foreach (LoweredProcess p in plan)
-        {
-            if (env.SetMemoryPriority(p.Pid, p.Applied))
-            {
-                tally.Memory += p.Applied == ProcessMemory.PriorityVeryLow ? 1 : 0;
-                tally.InUse += p.Applied == ProcessMemory.PriorityVeryLow ? 0 : 1;
-                _ = Interlocked.Increment(ref _appliedTotal);
-            }
-            else
-            {
-                failed = true;
-                tally.Failed++;
-                DropParts(p.Pid, true, false, false);
-            }
-        }
-
-        if (failed)
-        {
-            _ = SaveState();
+            _ = ApplyPlan(plan, tally, durable: true);
         }
     }
 

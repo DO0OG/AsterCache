@@ -8,12 +8,11 @@ namespace AsterCache.Service;
 public sealed partial class BackgroundYield
 {
     // 같은 프로세스 (pid 와 생성 시각이 같음) 일 때만 원래 값으로 되돌립니다. 열기 전에 현재 프로세스 목록에서 pid 의 이름을 확인해
-    // 없거나 (끝남), 기록한 이름과 다르거나, 기록이 없는 옛 항목이 이름 제외 규칙에 걸리거나, 세션 0·모름이면 열지 않고 버립니다 (pid 재사용).
-    // 메모리와 I/O 는 각각 되돌리고, 같은 프로세스인데 쓰기에 실패한 쪽만 kept 에 담아 (성공한 쪽은 NotLowered 로 지움) 다음에 다시 시도하게 합니다. ioOnly 면 I/O 만 되돌립니다.
-    // CPU 등급은 지금 값이 우리가 내린 보통보다 낮음일 때만 원래 값으로 되돌립니다 (아니면 그 사이 사용자나 그 프로그램이 바꾼 것이라 건드리지 않고 기록만 지움).
-    // 되돌린 수와 그 가운데 물려받은 항목의 수 (메모리 기준), I/O·CPU 를 되돌린 수를 돌려줍니다.
-    // cpuOnly 면 CPU 등급만 되돌립니다.
-    private (int Restored, int Inherited, int IoRestored, int CpuRestored) Restore(IEnumerable<LoweredProcess> entries, IReadOnlyList<(int Pid, string Exe)> processes, List<LoweredProcess> kept, bool ioOnly = false, bool cpuOnly = false)
+    // 없거나 (끝남), 기록한 이름과 다르거나, 기록이 없는 옛 항목이 이름 제외 규칙에 걸리거나, 세션 0 이면 열지 않고 버립니다 (pid 재사용).
+    // 세션이나 프로세스 설명을 읽지 못하면 (일시 실패일 수 있음) 같은 프로세스인지 알 수 없어 쓰지 않고 기록을 남겨 다시 시도하게 합니다 (버리면 원래 값을 잃음).
+    // 메모리·I/O·CPU 는 각각 되돌리고, 현재 값이 서비스가 적용한 값일 때만 원래 값을 씁니다 (RestorePart). 쓰기에 실패한 쪽만 kept 에 담아 (성공한 쪽은 NotLowered 로 지움) 다음에 다시 시도하게 합니다. ioOnly 면 I/O 만, cpuOnly 면 CPU 등급만 되돌립니다.
+    // 되돌린 수와 그 가운데 물려받은 항목의 수 (메모리 기준), I/O·CPU 를 되돌린 수를 돌려주고, 쓰기 실패 사유·남긴 수·건드리지 않은 수는 tally 에 더합니다.
+    private (int Restored, int Inherited, int IoRestored, int CpuRestored) Restore(IEnumerable<LoweredProcess> entries, IReadOnlyList<(int Pid, string Exe)> processes, List<LoweredProcess> kept, YieldTally tally, bool ioOnly = false, bool cpuOnly = false)
     {
         Dictionary<int, string> names = NamesOf(processes);
         HashSet<string> gameExes = BackgroundProcessRules.GameExes(settings().Games);
@@ -24,34 +23,118 @@ public sealed partial class BackgroundYield
         foreach (LoweredProcess p in entries)
         {
             if (!names.TryGetValue(p.Pid, out string? current)
-                || (p.Exe is null ? BackgroundProcessRules.ExcludedByName(current, p.Pid, env.SelfPid, gameExes) : !string.Equals(current, p.Exe, StringComparison.OrdinalIgnoreCase))
-                || env.SessionId(p.Pid) is null or 0)
+                || (p.Exe is null ? BackgroundProcessRules.ExcludedByName(current, p.Pid, env.SelfPid, gameExes) : !string.Equals(current, p.Exe, StringComparison.OrdinalIgnoreCase)))
             {
                 continue;
             }
 
-            if (env.Describe(p.Pid) is not { } info || info.Created != p.Created)
+            uint? session = env.SessionId(p.Pid);
+            if (session is 0)
             {
                 continue;
             }
 
             bool memory = !ioOnly && !cpuOnly && p.Priority != NotLowered;
             bool io = !cpuOnly && p.Io != NotLowered;
-            bool memoryOk = !memory || env.SetMemoryPriority(p.Pid, p.Priority);
-            bool ioOk = !io || env.SetIoPriority(p.Pid, p.Io);
-            bool cpu = !ioOnly && p.Cpu != NotLowered && env.CpuClass(p.Pid) is ProcessMemory.CpuClassBelowNormal;
-            bool cpuOk = !cpu || env.SetCpuClass(p.Pid, p.Cpu);
-            restored += memory && memoryOk ? 1 : 0;
-            inherited += memory && memoryOk && p.Inherited ? 1 : 0;
-            ioRestored += io && ioOk ? 1 : 0;
-            cpuRestored += cpu && cpuOk ? 1 : 0;
-            if (!memoryOk || !ioOk || !cpuOk)
+            bool cpu = !ioOnly && p.Cpu != NotLowered;
+            if (session is null || env.Describe(p.Pid) is not { } info)
             {
-                kept.Add(p with { Priority = memoryOk ? NotLowered : p.Priority, Io = ioOk ? NotLowered : p.Io, Cpu = cpuOk ? NotLowered : p.Cpu });
+                kept.Add(p with { Priority = memory ? p.Priority : NotLowered, Io = io ? p.Io : NotLowered, Cpu = cpu ? p.Cpu : NotLowered });
+                tally.Pending++;
+                continue;
+            }
+
+            if (info.Created != p.Created)
+            {
+                continue;
+            }
+
+            bool memoryKeep = false;
+            bool ioKeep = false;
+            bool cpuKeep = false;
+            bool memoryDone = memory && RestorePart(p, env.MemoryPriority(p.Pid), p.Applied, p.Priority, env.SetMemoryPriority, tally, out memoryKeep);
+            bool ioDone = io && RestorePart(p, env.IoPriority(p.Pid), ProcessMemory.IoPriorityLow, p.Io, env.SetIoPriority, tally, out ioKeep);
+            bool cpuDone = cpu && RestorePart(p, env.CpuClass(p.Pid), ProcessMemory.CpuClassBelowNormal, p.Cpu, env.SetCpuClass, tally, out cpuKeep);
+            restored += memoryDone ? 1 : 0;
+            inherited += memoryDone && p.Inherited ? 1 : 0;
+            ioRestored += ioDone ? 1 : 0;
+            cpuRestored += cpuDone ? 1 : 0;
+            if (memoryKeep || ioKeep || cpuKeep)
+            {
+                kept.Add(p with { Priority = memoryKeep ? p.Priority : NotLowered, Io = ioKeep ? p.Io : NotLowered, Cpu = cpuKeep ? p.Cpu : NotLowered });
+                tally.Pending++;
             }
         }
 
         return (restored, inherited, ioRestored, cpuRestored);
+    }
+
+    // 한 쪽 (메모리·I/O·CPU) 을 되돌립니다. 현재 값이 서비스가 적용한 값 (applied) 일 때만 원래 값을 쓰고, 다르면 그 사이 프로그램이나 사용자가 바꾼 것이라 덮지 않고 기록만 지웁니다 (tally.Changed).
+    // 현재 값을 읽지 못하면 (null) 쓰지 않고 남깁니다. 쓰기는 같은 핸들에서 생성 시각을 대조하므로 그 사이 끝났거나 번호를 이어받았으면 Ended 라 기록을 지우고, 접근 거부·그 밖의 실패는 남겨 다시 시도합니다.
+    // 되돌렸으면 true, keep 이 참이면 기록에 남깁니다.
+    private static bool RestorePart(LoweredProcess p, int? current, int applied, int original, Func<int, long, int, WriteResult> write, YieldTally tally, out bool keep)
+    {
+        keep = false;
+        if (current is null)
+        {
+            keep = true;
+            return false;
+        }
+
+        if (current != applied)
+        {
+            tally.Changed++;
+            return false;
+        }
+
+        WriteResult result = write(p.Pid, p.Created, original);
+        tally.Count(result);
+        keep = result is WriteResult.Denied or WriteResult.Failed;
+        return result == WriteResult.Done;
+    }
+
+    // 세션이 끝난 뒤 (또는 서비스 시작 때) 되돌리지 못하고 남은 항목을 상한 안에서 30초 틱마다 다시 시도합니다: 횟수 RestoreRetryTries·기간 RestoreRetryMax 중 먼저 닿는 쪽에서 멈추고, 그 뒤 남은 항목은 상태 파일에 두어 다음 시작의 복구가 다시 시도합니다.
+    // 상태 파일은 항목이 바뀐 때만 씁니다.
+    private void RetryRestore()
+    {
+        DateTimeOffset now = env.Now();
+        if (_lowered.Count == 0 || _restoreTries >= RestoreRetryTries || now < _restoreNext)
+        {
+            return;
+        }
+
+        _restoreTries++;
+        _restoreNext = now + RestoreRetryEvery;
+        List<LoweredProcess> before = [.. _lowered.Values];
+        var kept = new List<LoweredProcess>();
+        var tally = new YieldTally();
+        (int restored, _, int ioRestored, int cpuRestored) = Restore(before, env.Processes(), kept, tally); // 틱이 받은 목록은 등록 게임이 없으면 비어 있어 쓰지 않고 새로 읽음 (비면 모두 끝난 것으로 보고 버림)
+        _lowered.Clear();
+        foreach (LoweredProcess k in kept)
+        {
+            _lowered[k.Pid] = k;
+        }
+
+        if (!kept.ToHashSet().SetEquals(before))
+        {
+            _ = SaveState();
+        }
+
+        bool giveUp = kept.Count > 0 && (_restoreTries >= RestoreRetryTries || now - _restoreFirst >= RestoreRetryMax);
+        if (giveUp)
+        {
+            _restoreTries = RestoreRetryTries;
+        }
+
+        log.Info($"background yield: retried restoring after the session ended ({_restoreTries}/{RestoreRetryTries}): memory priority restored for {restored} processes, I/O priority for {ioRestored}, CPU priority for {cpuRestored}{tally.RestoreText}"
+            + (giveUp ? $", giving up with {kept.Count} left in the state file for the next start" : string.Empty));
+    }
+
+    // 되돌리고 남은 항목이 있으면 세션이 끝난 뒤 재시도를 처음부터 셉니다 (EndLocked·Recover 가 부름).
+    private void ScheduleRestoreRetry()
+    {
+        DateTimeOffset now = env.Now();
+        (_restoreTries, _restoreFirst, _restoreNext) = (0, now, now + RestoreRetryEvery);
     }
 
     // 마지막 점검 뒤에 생긴 자식도 되돌리도록, 되돌리기 전에 물려받은 것만 한 번 더 찾습니다 (새로 낮추지는 않음).
@@ -85,7 +168,7 @@ public sealed partial class BackgroundYield
         CatchInherited(processes);
         List<LoweredProcess> held = [.. _lowered.Values.Where(l => l.Io != NotLowered)];
         var kept = new List<LoweredProcess>();
-        (_, _, int ioRestored, _) = Restore(held, processes, kept, ioOnly: true);
+        (_, _, int ioRestored, _) = Restore(held, processes, kept, _fastTally, ioOnly: true);
         foreach (LoweredProcess h in held)
         {
             LoweredProcess left = h with { Io = kept.Any(k => k.Pid == h.Pid) ? h.Io : NotLowered };
@@ -122,7 +205,7 @@ public sealed partial class BackgroundYield
         CatchInherited(processes);
         List<LoweredProcess> held = [.. _lowered.Values.Where(l => l.Cpu != NotLowered)];
         var kept = new List<LoweredProcess>();
-        (_, _, _, int cpuRestored) = Restore(held, processes, kept, cpuOnly: true);
+        (_, _, _, int cpuRestored) = Restore(held, processes, kept, _fastTally, cpuOnly: true);
         foreach (LoweredProcess h in held)
         {
             LoweredProcess left = h with { Cpu = kept.Any(k => k.Pid == h.Pid) ? h.Cpu : NotLowered };
@@ -140,7 +223,7 @@ public sealed partial class BackgroundYield
         log.Info($"background yield: CPU priority restored for {cpuRestored} processes (setting turned off)");
     }
 
-    // 트리거로 시작한 세션에서 게임이 뜬 뒤 한 번: 이미 고른 대상 가운데 CPU 등급이 보통인 것을 낮춥니다 (메모리·I/O 기록이 이미 있으면 거기에 CPU 값만 더함). 기록을 먼저 쓰고, 쓰지 못하면 낮추지 않습니다.
+    // 트리거로 시작한 세션에서 게임이 뜬 뒤 한 번: 이미 고른 대상 가운데 CPU 등급이 보통인 것을 낮춥니다 (메모리·I/O 기록이 이미 있으면 거기에 CPU 값만 더함). 기록을 먼저 쓰고, 쓰지 못하면 낮추지 않습니다 (ApplyPlan: 처음 적용과 같은 경로).
     private void LowerCpuLate()
     {
         _cpuApplied = true;
@@ -155,17 +238,15 @@ public sealed partial class BackgroundYield
 
             if (!_lowered.TryGetValue(t.Pid, out LoweredProcess known) || known.Created != t.Created)
             {
-                plan.Add(new LoweredProcess(t.Pid, t.Exe, t.Path, t.Created, NotLowered, at, Cpu: ProcessMemory.CpuClassNormal));
+                LoweredProcess fresh = new(t.Pid, t.Exe, t.Path, t.Created, NotLowered, at, Cpu: ProcessMemory.CpuClassNormal);
+                _lowered[t.Pid] = fresh;
+                plan.Add(fresh);
             }
             else if (known.Cpu == NotLowered)
             {
-                plan.Add(known with { Cpu = ProcessMemory.CpuClassNormal });
+                _lowered[t.Pid] = known with { Cpu = ProcessMemory.CpuClassNormal };
+                plan.Add(known with { Priority = NotLowered, Io = NotLowered, Cpu = ProcessMemory.CpuClassNormal }); // 계획에는 CPU 쪽만 담음 (이미 낮춘 메모리·I/O 는 다시 쓰지 않음)
             }
-        }
-
-        foreach (LoweredProcess p in plan)
-        {
-            _lowered[p.Pid] = p;
         }
 
         if (plan.Count == 0)
@@ -173,31 +254,9 @@ public sealed partial class BackgroundYield
             return;
         }
 
-        if (!SaveState())
-        {
-            foreach (LoweredProcess p in plan)
-            {
-                DropParts(p.Pid, false, false, true);
-            }
-
-            return;
-        }
-
-        int cpuLowered = 0;
-        foreach (LoweredProcess p in plan)
-        {
-            if (env.SetCpuClass(p.Pid, ProcessMemory.CpuClassBelowNormal))
-            {
-                cpuLowered++;
-            }
-            else
-            {
-                DropParts(p.Pid, false, false, true);
-            }
-        }
-
-        _ = SaveState();
-        log.Info($"background yield: CPU priority lowered for {cpuLowered} processes (game started)");
+        var late = new YieldTally();
+        _ = ApplyPlan(plan, late, durable: true);
+        log.Info($"background yield: CPU priority lowered for {late.Cpu} processes (game started)" + (late.Failed > 0 ? $", {late.FailureText}" : string.Empty));
     }
 
     private static Dictionary<int, string> NamesOf(IReadOnlyList<(int Pid, string Exe)> processes)
@@ -230,7 +289,7 @@ public sealed partial class BackgroundYield
         }
 
         var kept = new List<LoweredProcess>();
-        _ = Restore(released, processes, kept);
+        _ = Restore(released, processes, kept, _fastTally);
         foreach (LoweredProcess r in released)
         {
             _ = _lowered.Remove(r.Pid);

@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using AsterCache.Windows.Native;
 using Microsoft.Win32.SafeHandles;
 
@@ -6,10 +7,23 @@ namespace AsterCache.Windows;
 /// 다른 프로세스의 경로·작업 집합·생성 시각 (FILETIME)·부모 pid (모르면 0). 읽을 수 없으면 Describe 가 null.
 public readonly record struct ProcessInfo(string Path, long WorkingSetBytes, long Created, int Parent = 0);
 
+/// 다른 프로세스에 쓴 결과. Ended 는 그 번호의 프로세스가 없거나 (끝남) 생성 시각이 달라진 것 (번호를 다른 프로세스가 이어받음) 이라 쓰지 않았고, Denied 는 열 권한이 없음, Failed 는 그 밖의 실패입니다.
+public enum WriteResult
+{
+    Done,
+    Ended,
+    Denied,
+    Failed,
+}
+
 /// 배경 프로세스의 메모리 양보에 쓰는 프로세스 단위 호출. 다른 프로세스에 하는 일은 작업 집합 비우기와 메모리·I/O·CPU 우선순위 변경 네 가지뿐입니다.
-/// 실패 (접근 거부, 이미 종료) 는 예외가 아니라 null/false 이며 핸들은 항상 닫습니다. 열기 권한은 호출마다 필요한 최소: 조회 0x1000, 비우기 0x1100, 우선순위 쓰기 0x0200.
+/// 실패 (접근 거부, 이미 종료) 는 예외가 아니라 null 이거나 WriteResult 이며 핸들은 항상 닫습니다. 열기 권한은 호출마다 필요한 최소: 조회 0x1000, 비우기 0x1100, 우선순위 쓰기 0x0200 에 같은 핸들로 생성 시각을 읽는 조회 0x1000 을 더함.
+/// 쓰는 함수는 모두 고른 때 읽어 둔 생성 시각을 받아, 열고 난 같은 핸들에서 대조한 뒤에만 씁니다 (그 사이 번호를 다른 프로세스가 이어받았으면 쓰지 않음).
 public static unsafe class ProcessMemory
 {
+    private const int ErrorAccessDenied = 5;
+    private const int ErrorInvalidParameter = 87;
+
     public const int PriorityVeryLow = 1;
 
     /// 쓰고 있는 배경 프로세스에 주는 메모리 우선순위: 보통 (5) 보다 한 단계 낮음. 서비스가 예열로 만진 페이지는 우선순위 5 대기 목록에 들어가므로 (서비스의 메모리 우선순위는 보통), 4 인 페이지가 그보다 먼저 재사용됩니다.
@@ -56,10 +70,13 @@ public static unsafe class ProcessMemory
     }
 
     /// 작업 집합을 비웁니다 (페이지는 대기 목록으로 가고, 프로세스가 다시 만지면 소프트 폴트로 돌아옴).
-    public static bool Trim(int pid)
+    public static WriteResult Trim(int pid, long created)
     {
-        using SafeProcessHandle h = Open(pid, Win32.ProcessQueryLimitedInformation | Win32.ProcessSetQuota);
-        return !h.IsInvalid && NativeMethods.EmptyWorkingSet(h);
+        WriteResult opened = OpenSame(pid, created, Win32.ProcessSetQuota, out SafeProcessHandle h);
+        using (h)
+        {
+            return opened != WriteResult.Done ? opened : Done(NativeMethods.EmptyWorkingSet(h));
+        }
     }
 
     /// 메모리 우선순위 (0~7, 보통 5).
@@ -75,11 +92,14 @@ public static unsafe class ProcessMemory
         return NativeMethods.GetProcessInformation(h, Win32.ProcessMemoryPriorityClass, (byte*)&value, sizeof(uint)) ? (int)value : null;
     }
 
-    public static bool SetMemoryPriority(int pid, int priority)
+    public static WriteResult SetMemoryPriority(int pid, long created, int priority)
     {
-        using SafeProcessHandle h = Open(pid, Win32.ProcessSetInformation);
-        uint value = (uint)priority;
-        return !h.IsInvalid && NativeMethods.SetProcessInformation(h, Win32.ProcessMemoryPriorityClass, (byte*)&value, sizeof(uint));
+        WriteResult opened = OpenSame(pid, created, Win32.ProcessSetInformation, out SafeProcessHandle h);
+        using (h)
+        {
+            uint value = (uint)priority;
+            return opened != WriteResult.Done ? opened : Done(NativeMethods.SetProcessInformation(h, Win32.ProcessMemoryPriorityClass, (byte*)&value, sizeof(uint)));
+        }
     }
 
     /// 프로세스 I/O 우선순위 (0~3, 보통 2).
@@ -95,11 +115,14 @@ public static unsafe class ProcessMemory
         return NativeMethods.NtQueryInformationProcess(h, Win32.ProcessIoPriorityClass, (nuint*)&value, sizeof(uint), out _) >= 0 ? (int)value : null;
     }
 
-    public static bool SetIoPriority(int pid, int priority)
+    public static WriteResult SetIoPriority(int pid, long created, int priority)
     {
-        using SafeProcessHandle h = Open(pid, Win32.ProcessSetInformation);
-        uint value = (uint)priority;
-        return !h.IsInvalid && NativeMethods.NtSetInformationProcess(h, Win32.ProcessIoPriorityClass, &value, sizeof(uint)) >= 0;
+        WriteResult opened = OpenSame(pid, created, Win32.ProcessSetInformation, out SafeProcessHandle h);
+        using (h)
+        {
+            uint value = (uint)priority;
+            return opened != WriteResult.Done ? opened : Done(NativeMethods.NtSetInformationProcess(h, Win32.ProcessIoPriorityClass, &value, sizeof(uint)) >= 0);
+        }
     }
 
     /// CPU 우선순위 등급 (GetPriorityClass 값 그대로, 못 읽으면 null).
@@ -115,11 +138,35 @@ public static unsafe class ProcessMemory
         return value == 0 ? null : (int)value;
     }
 
-    public static bool SetCpuPriorityClass(int pid, int priorityClass)
+    public static WriteResult SetCpuPriorityClass(int pid, long created, int priorityClass)
     {
-        using SafeProcessHandle h = Open(pid, Win32.ProcessSetInformation);
-        return !h.IsInvalid && NativeMethods.SetPriorityClass(h, (uint)priorityClass);
+        WriteResult opened = OpenSame(pid, created, Win32.ProcessSetInformation, out SafeProcessHandle h);
+        using (h)
+        {
+            return opened != WriteResult.Done ? opened : Done(NativeMethods.SetPriorityClass(h, (uint)priorityClass));
+        }
     }
 
     private static SafeProcessHandle Open(int pid, uint access) => NativeMethods.OpenProcess(access, false, (uint)pid);
+
+    private static WriteResult Done(bool ok) => ok ? WriteResult.Done : WriteResult.Failed;
+
+    // 쓰기용으로 열고 같은 핸들에서 생성 시각을 읽어 고른 때와 같은 프로세스인지 대조합니다. Done 이 아니면 핸들은 쓰지 않고 (호출자가 닫음): 열기 오류 5 는 접근 거부, 87 은 그 번호의 프로세스가 없음.
+    private static WriteResult OpenSame(int pid, long created, uint access, out SafeProcessHandle h)
+    {
+        h = Open(pid, access | Win32.ProcessQueryLimitedInformation);
+        if (h.IsInvalid)
+        {
+            return Marshal.GetLastWin32Error() switch
+            {
+                ErrorAccessDenied => WriteResult.Denied,
+                ErrorInvalidParameter => WriteResult.Ended,
+                _ => WriteResult.Failed,
+            };
+        }
+
+        long now = 0;
+        long unused = 0;
+        return !NativeMethods.GetProcessTimes(h, &now, &unused, &unused, &unused) ? WriteResult.Failed : now == created ? WriteResult.Done : WriteResult.Ended;
+    }
 }

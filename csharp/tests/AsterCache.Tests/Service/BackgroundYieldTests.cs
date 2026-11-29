@@ -57,6 +57,18 @@ internal sealed class YieldWorld
     /// 조회 권한으로 경로를 읽지 못하는 pid.
     public HashSet<int> DescribeFails { get; } = [];
 
+    /// 조회가 실제 생성 시각 대신 알려 주는 값 (그 사이 번호를 다른 프로세스가 이어받아 쓰기 때는 생성 시각이 달라진 경우를 흉내).
+    public Dictionary<int, long> DescribedCreated { get; } = [];
+
+    /// 우선순위·I/O·CPU 등급의 현재 값을 읽지 못하는 pid (일시 실패를 흉내).
+    public HashSet<int> ReadsFail { get; } = [];
+
+    /// 세션 id 를 읽지 못하는 pid (일시 실패를 흉내).
+    public HashSet<int> SessionUnknown { get; } = [];
+
+    /// 쓰기가 접근 거부로 실패하는 pid (같은 프로세스인데 권한이 없음을 흉내).
+    public HashSet<int> DeniedPids { get; } = [];
+
     public DateTimeOffset Boot { get; set; } = DateTimeOffset.UnixEpoch;
 
     public int ProcessListCalls;
@@ -120,6 +132,35 @@ internal sealed class YieldWorld
         return yielder;
     }
 
+    // 쓰기: 번호를 다른 프로세스가 이어받았으면 (생성 시각이 다름) 쓰지 않고 기록도 남기지 않으며, 그 밖의 시도는 기록에 남깁니다.
+    private WriteResult Write(int pid, long created, int value, HashSet<int> fails, List<(int, int)> attempts, Action<Proc, int> apply)
+    {
+        bool exists = Procs.TryGetValue(pid, out Proc? p);
+        if (exists && p!.Created != created)
+        {
+            return WriteResult.Ended;
+        }
+
+        attempts.Add((pid, value));
+        if (!exists)
+        {
+            return WriteResult.Ended;
+        }
+
+        if (DeniedPids.Contains(pid))
+        {
+            return WriteResult.Denied;
+        }
+
+        if (fails.Contains(pid))
+        {
+            return WriteResult.Failed;
+        }
+
+        apply(p!, value);
+        return WriteResult.Done;
+    }
+
     public BackgroundYieldEnv Env() => new()
     {
         Processes = () =>
@@ -132,74 +173,44 @@ internal sealed class YieldWorld
             ProcessIdCalls++;
             return [.. Procs.Keys];
         },
-        SessionId = pid => Procs.TryGetValue(pid, out Proc? p) ? p.Session : null,
+        SessionId = pid => !SessionUnknown.Contains(pid) && Procs.TryGetValue(pid, out Proc? p) ? p.Session : null,
         Describe = pid =>
         {
             Described.Add(pid);
-            return !DescribeFails.Contains(pid) && Procs.TryGetValue(pid, out Proc? p) ? new ProcessInfo(p.Path, p.Ws, p.Created, p.Parent) : null;
+            return !DescribeFails.Contains(pid) && Procs.TryGetValue(pid, out Proc? p) ? new ProcessInfo(p.Path, p.Ws, DescribedCreated.TryGetValue(pid, out long created) ? created : p.Created, p.Parent) : null;
         },
-        Trim = pid =>
+        Trim = (pid, created) =>
         {
             Trimmed.Add(pid);
-            if (!Procs.TryGetValue(pid, out Proc? p))
+            if (!Procs.TryGetValue(pid, out Proc? p) || p.Created != created)
             {
-                return false;
+                return WriteResult.Ended;
             }
 
             long before = p.Ws;
             p.Ws = Math.Min(p.Ws, 20 * Mib); // 비우면 작업 집합이 줄어듦
             FreedMib += (before - p.Ws) / Mib;
             Now += TrimCost;
-            return true;
+            return WriteResult.Done;
         },
         MemoryPriority = pid =>
         {
             PriorityReads.Add(pid);
-            return Procs.TryGetValue(pid, out Proc? p) ? p.Priority : null;
+            return !ReadsFail.Contains(pid) && Procs.TryGetValue(pid, out Proc? p) ? p.Priority : null;
         },
-        SetMemoryPriority = (pid, value) =>
-        {
-            Sets.Add((pid, value));
-            if (SetFails.Contains(pid) || !Procs.TryGetValue(pid, out Proc? p))
-            {
-                return false;
-            }
-
-            p.Priority = value;
-            return true;
-        },
+        SetMemoryPriority = (pid, created, value) => Write(pid, created, value, SetFails, Sets, (p, v) => p.Priority = v),
         IoPriority = pid =>
         {
             IoReads.Add(pid);
-            return Procs.TryGetValue(pid, out Proc? p) ? p.Io : null;
+            return !ReadsFail.Contains(pid) && Procs.TryGetValue(pid, out Proc? p) ? p.Io : null;
         },
-        SetIoPriority = (pid, value) =>
-        {
-            IoSets.Add((pid, value));
-            if (IoSetFails.Contains(pid) || !Procs.TryGetValue(pid, out Proc? p))
-            {
-                return false;
-            }
-
-            p.Io = value;
-            return true;
-        },
+        SetIoPriority = (pid, created, value) => Write(pid, created, value, IoSetFails, IoSets, (p, v) => p.Io = v),
         CpuClass = pid =>
         {
             CpuReads.Add(pid);
-            return Procs.TryGetValue(pid, out Proc? p) ? p.Cpu : null;
+            return !ReadsFail.Contains(pid) && Procs.TryGetValue(pid, out Proc? p) ? p.Cpu : null;
         },
-        SetCpuClass = (pid, value) =>
-        {
-            CpuSets.Add((pid, value));
-            if (CpuSetFails.Contains(pid) || !Procs.TryGetValue(pid, out Proc? p))
-            {
-                return false;
-            }
-
-            p.Cpu = value;
-            return true;
-        },
+        SetCpuClass = (pid, created, value) => Write(pid, created, value, CpuSetFails, CpuSets, (p, v) => p.Cpu = v),
         AvailableMib = () => Avail(),
         Lists = () => ListsNow,
         PhysicalBytes = () => PhysicalRam,
@@ -235,6 +246,20 @@ internal sealed class YieldWorld
         WindowsDir = @"C:\Windows",
         SelfPid = SelfPid,
     };
+}
+
+/// 실제 Windows 쓰기 호출을 시험이 직접 만든 프로세스에 하되, 지금 읽은 생성 시각을 같이 넘겨 성공 여부만 돌려줍니다 (없는 프로세스는 생성 시각 0 이라 쓰지 않음).
+internal static class LiveWrite
+{
+    private static long Created(int pid) => ProcessMemory.Describe(pid)?.Created ?? 0;
+
+    public static bool MemoryPriority(int pid, int value) => ProcessMemory.SetMemoryPriority(pid, Created(pid), value) == WriteResult.Done;
+
+    public static bool IoPriority(int pid, int value) => ProcessMemory.SetIoPriority(pid, Created(pid), value) == WriteResult.Done;
+
+    public static bool CpuClass(int pid, int value) => ProcessMemory.SetCpuPriorityClass(pid, Created(pid), value) == WriteResult.Done;
+
+    public static bool Trim(int pid) => ProcessMemory.Trim(pid, Created(pid)) == WriteResult.Done;
 }
 
 /// 배경 메모리 양보: 대상 선택, 세션 수명, 상태 파일, 설정, 서비스 연결.
@@ -2259,11 +2284,11 @@ public sealed class ProcessMemoryLiveTests
 
             int? original = ProcessMemory.MemoryPriority(pid);
             Assert.NotNull(original);
-            Assert.True(ProcessMemory.SetMemoryPriority(pid, ProcessMemory.PriorityVeryLow));
+            Assert.True(LiveWrite.MemoryPriority(pid, ProcessMemory.PriorityVeryLow));
             Assert.Equal(ProcessMemory.PriorityVeryLow, ProcessMemory.MemoryPriority(pid));
-            Assert.True(ProcessMemory.SetMemoryPriority(pid, original.Value));
+            Assert.True(LiveWrite.MemoryPriority(pid, original.Value));
             Assert.Equal(original, ProcessMemory.MemoryPriority(pid));
-            Assert.True(ProcessMemory.Trim(pid));
+            Assert.True(LiveWrite.Trim(pid));
         }
         finally
         {
@@ -2272,7 +2297,41 @@ public sealed class ProcessMemoryLiveTests
 
         child.WaitForExit();
         Assert.Null(ProcessMemory.Describe(pid)); // 끝난 프로세스는 예외 없이 null
-        Assert.False(ProcessMemory.Trim(pid));
+        Assert.False(LiveWrite.Trim(pid));
+    }
+}
+
+/// 실제 Windows 호출: 시험이 직접 띄운 자식 프로세스에만 쓰기를 시도합니다. 생성 시각이 다르면 (번호를 다른 프로세스가 이어받은 경우) 쓰지 않고 Ended 로 돌려주는지.
+[Trait("Category", "Live")]
+public sealed class ProcessWriteGuardLiveTests
+{
+    [Fact]
+    public void AWriteWithAStaleCreationTimeIsRefusedAsEndedAndLeavesTheChildUntouchedWhileTheRightOneIsWritten()
+    {
+        using Process child = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "ping.exe"), "-n 30 127.0.0.1") { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true })!;
+        try
+        {
+            int pid = child.Id;
+            long created = ProcessMemory.Describe(pid)!.Value.Created;
+            int? memory = ProcessMemory.MemoryPriority(pid);
+            int? io = ProcessMemory.IoPriority(pid);
+            int? cpu = ProcessMemory.CpuPriorityClass(pid);
+
+            Assert.Equal(WriteResult.Ended, ProcessMemory.SetMemoryPriority(pid, created + 1, ProcessMemory.PriorityVeryLow));
+            Assert.Equal(WriteResult.Ended, ProcessMemory.SetIoPriority(pid, created + 1, ProcessMemory.IoPriorityLow));
+            Assert.Equal(WriteResult.Ended, ProcessMemory.SetCpuPriorityClass(pid, created + 1, ProcessMemory.CpuClassBelowNormal));
+            Assert.Equal(WriteResult.Ended, ProcessMemory.Trim(pid, created + 1));
+            Assert.Equal((memory, io, cpu), (ProcessMemory.MemoryPriority(pid), ProcessMemory.IoPriority(pid), ProcessMemory.CpuPriorityClass(pid)));
+
+            Assert.Equal(WriteResult.Done, ProcessMemory.SetMemoryPriority(pid, created, ProcessMemory.PriorityVeryLow));
+            Assert.Equal(ProcessMemory.PriorityVeryLow, ProcessMemory.MemoryPriority(pid));
+            Assert.Equal(WriteResult.Done, ProcessMemory.SetMemoryPriority(pid, created, memory!.Value));
+            Assert.Equal(WriteResult.Ended, ProcessMemory.SetMemoryPriority(1 << 30, created, ProcessMemory.PriorityVeryLow)); // 없는 번호
+        }
+        finally
+        {
+            child.Kill();
+        }
     }
 }
 
@@ -2289,13 +2348,13 @@ public sealed class ProcessCpuClassLiveTests
         try
         {
             Assert.Equal(ProcessMemory.CpuClassNormal, ProcessMemory.CpuPriorityClass(child.Id));
-            Assert.True(ProcessMemory.SetCpuPriorityClass(child.Id, ProcessMemory.CpuClassBelowNormal));
+            Assert.True(LiveWrite.CpuClass(child.Id, ProcessMemory.CpuClassBelowNormal));
             Assert.Equal(ProcessMemory.CpuClassBelowNormal, ProcessMemory.CpuPriorityClass(child.Id));
-            Assert.True(ProcessMemory.SetCpuPriorityClass(child.Id, ProcessMemory.CpuClassNormal));
+            Assert.True(LiveWrite.CpuClass(child.Id, ProcessMemory.CpuClassNormal));
             Assert.Equal(ProcessMemory.CpuClassNormal, ProcessMemory.CpuPriorityClass(child.Id));
 
             Assert.Equal(ProcessMemory.CpuClassNormal, selfOriginal);
-            Assert.True(ProcessMemory.SetCpuPriorityClass(self, ProcessMemory.CpuClassBelowNormal));
+            Assert.True(LiveWrite.CpuClass(self, ProcessMemory.CpuClassBelowNormal));
             using Process grandchild = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "ping.exe"), "-n 30 127.0.0.1") { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true })!;
             try
             {
@@ -2308,14 +2367,14 @@ public sealed class ProcessCpuClassLiveTests
         }
         finally
         {
-            _ = ProcessMemory.SetCpuPriorityClass(self, selfOriginal ?? ProcessMemory.CpuClassNormal);
+            _ = LiveWrite.CpuClass(self, selfOriginal ?? ProcessMemory.CpuClassNormal);
             child.Kill();
         }
 
         Assert.Equal(selfOriginal, ProcessMemory.CpuPriorityClass(self));
         child.WaitForExit();
         Assert.Null(ProcessMemory.CpuPriorityClass(1 << 30)); // 없는 프로세스는 예외 없이 null/false
-        Assert.False(ProcessMemory.SetCpuPriorityClass(1 << 30, ProcessMemory.CpuClassBelowNormal));
+        Assert.False(LiveWrite.CpuClass(1 << 30, ProcessMemory.CpuClassBelowNormal));
     }
 
     /// 실제 호출로 배경 양보 전체 경로를 돕니다: 처리 대상 목록만 시험이 띄운 자식 프로세스로 좁히고 (다른 프로그램은 건드리지 않음), 나머지는 실제 Windows 호출입니다.
@@ -2336,7 +2395,7 @@ public sealed class ProcessCpuClassLiveTests
             }
 
             int[] pids = [.. children.Select(c => c.Id)];
-            Assert.True(ProcessMemory.SetCpuPriorityClass(pids[2], 0x80)); // 셋째는 사용자가 높음으로 정한 프로세스
+            Assert.True(LiveWrite.CpuClass(pids[2], 0x80)); // 셋째는 사용자가 높음으로 정한 프로세스
             var env = new BackgroundYieldEnv
             {
                 Processes = () => [.. ProcessSnapshot.Take().Where(p => pids.Contains(p.Pid)), (1 << 29, "cod.exe")], // 게임이 떠 있는 것으로 보이게 함 (이름 단계에서 걸러져 열지 않음)
@@ -2362,7 +2421,7 @@ public sealed class ProcessCpuClassLiveTests
             yielder.Begin("test", settle: false);
 
             Assert.Equal([ProcessMemory.CpuClassBelowNormal, ProcessMemory.CpuClassBelowNormal, 0x80], pids.Select(p => ProcessMemory.CpuPriorityClass(p)!.Value));
-            Assert.Contains("\"cpu_priority\": 32", state, StringComparison.Ordinal);
+            Assert.True(state!.Contains("\"cpu_priority\": 32", StringComparison.Ordinal), state + string.Join("|", log.Lines));
             Assert.Contains(log.Lines, l => l.Contains("CPU priority lowered for 2", StringComparison.Ordinal));
 
             yielder.End();
@@ -2395,7 +2454,7 @@ public sealed class ProcessIoPriorityLiveTests
         int self = Environment.ProcessId;
         int? original = ProcessMemory.IoPriority(self);
         Assert.NotNull(original);
-        Assert.True(ProcessMemory.SetIoPriority(self, ProcessMemory.IoPriorityLow));
+        Assert.True(LiveWrite.IoPriority(self, ProcessMemory.IoPriorityLow));
         try
         {
             Assert.Equal(ProcessMemory.IoPriorityLow, ProcessMemory.IoPriority(self));
@@ -2403,7 +2462,7 @@ public sealed class ProcessIoPriorityLiveTests
             try
             {
                 Assert.Equal(ProcessMemory.IoPriorityLow, ProcessMemory.IoPriority(child.Id)); // 낮춘 부모가 띄운 자식은 낮음으로 시작
-                Assert.True(ProcessMemory.SetIoPriority(child.Id, ProcessMemory.IoPriorityNormal));
+                Assert.True(LiveWrite.IoPriority(child.Id, ProcessMemory.IoPriorityNormal));
                 Assert.Equal(ProcessMemory.IoPriorityNormal, ProcessMemory.IoPriority(child.Id));
             }
             finally
@@ -2413,11 +2472,11 @@ public sealed class ProcessIoPriorityLiveTests
             }
 
             Assert.Null(ProcessMemory.IoPriority(1 << 30)); // 없는 프로세스는 예외 없이 null/false
-            Assert.False(ProcessMemory.SetIoPriority(1 << 30, ProcessMemory.IoPriorityLow));
+            Assert.False(LiveWrite.IoPriority(1 << 30, ProcessMemory.IoPriorityLow));
         }
         finally
         {
-            Assert.True(ProcessMemory.SetIoPriority(self, original.Value));
+            Assert.True(LiveWrite.IoPriority(self, original.Value));
         }
 
         Assert.Equal(original, ProcessMemory.IoPriority(self));
@@ -2429,7 +2488,7 @@ public sealed class ProcessIoPriorityLiveTests
         int self = Environment.ProcessId;
         int? original = ProcessMemory.IoPriority(self);
         Assert.NotNull(original);
-        Assert.True(ProcessMemory.SetIoPriority(self, ProcessMemory.IoPriorityLow));
+        Assert.True(LiveWrite.IoPriority(self, ProcessMemory.IoPriorityLow));
         try
         {
             using Process shell = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/c ping -n 30 127.0.0.1 >nul") { CreateNoWindow = true, UseShellExecute = false })!;
@@ -2452,7 +2511,7 @@ public sealed class ProcessIoPriorityLiveTests
 
                 Assert.NotNull(grandchild);
                 Assert.Equal(ProcessMemory.IoPriorityLow, ProcessMemory.IoPriority(grandchild.Value)); // 낮은 값을 물려받은 손자
-                Assert.True(ProcessMemory.SetIoPriority(shell.Id, ProcessMemory.IoPriorityNormal));
+                Assert.True(LiveWrite.IoPriority(shell.Id, ProcessMemory.IoPriorityNormal));
                 Assert.Equal(ProcessMemory.IoPriorityNormal, ProcessMemory.IoPriority(shell.Id));
             }
             finally
@@ -2468,7 +2527,7 @@ public sealed class ProcessIoPriorityLiveTests
         }
         finally
         {
-            Assert.True(ProcessMemory.SetIoPriority(self, original.Value));
+            Assert.True(LiveWrite.IoPriority(self, original.Value));
         }
     }
 }

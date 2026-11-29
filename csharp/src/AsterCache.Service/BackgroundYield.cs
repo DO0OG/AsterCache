@@ -21,21 +21,22 @@ public sealed class BackgroundYieldEnv
     /// 조회 권한만으로 경로·작업 집합·생성 시각을 읽습니다 (못 읽으면 null).
     public required Func<int, ProcessInfo?> Describe { get; init; }
 
-    public required Func<int, bool> Trim { get; init; }
+    /// 쓰는 함수는 모두 고른 때 읽어 둔 생성 시각을 받아 (같은 프로세스일 때만 쓰고) 결과를 돌려줍니다.
+    public required Func<int, long, WriteResult> Trim { get; init; }
 
     public required Func<int, int?> MemoryPriority { get; init; }
 
-    public required Func<int, int, bool> SetMemoryPriority { get; init; }
+    public required Func<int, long, int, WriteResult> SetMemoryPriority { get; init; }
 
     /// 프로세스 I/O 우선순위 (읽지 못하면 null). 기본값은 읽을 수 없음이라 I/O 쪽은 아무것도 하지 않습니다.
     public Func<int, int?> IoPriority { get; init; } = _ => null;
 
-    public Func<int, int, bool> SetIoPriority { get; init; } = (_, _) => false;
+    public Func<int, long, int, WriteResult> SetIoPriority { get; init; } = (_, _, _) => WriteResult.Failed;
 
     /// 프로세스 CPU 우선순위 등급 (GetPriorityClass 값, 읽지 못하면 null). 기본값은 읽을 수 없음이라 CPU 쪽은 아무것도 하지 않습니다.
     public Func<int, int?> CpuClass { get; init; } = _ => null;
 
-    public Func<int, int, bool> SetCpuClass { get; init; } = (_, _) => false;
+    public Func<int, long, int, WriteResult> SetCpuClass { get; init; } = (_, _, _) => WriteResult.Failed;
 
     public required Func<long> AvailableMib { get; init; }
 
@@ -136,6 +137,9 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
     public const long SettleCalmMib = 64;
     public const int RetrimGrowthFactor = 2; // 같은 프로세스를 다시 비우려면 작업 집합이 직전에 비운 뒤 값의 이 배수 이상이고
     public const long RetrimGrowthMinBytes = 256L << 20; // 이만큼 이상 늘어야 함 (그보다 덜 늘었으면 비워도 얻을 것이 적고 그 프로그램만 계속 작업 집합을 빼앗김)
+    public static readonly TimeSpan RestoreRetryEvery = TimeSpan.FromSeconds(30); // 세션이 끝난 뒤 못 되돌린 항목의 재시도 간격 (30초 틱마다 한 번)
+    public static readonly TimeSpan RestoreRetryMax = TimeSpan.FromMinutes(10); // 재시도 기간 상한
+    public const int RestoreRetryTries = 10; // 재시도 횟수 상한 (둘 중 먼저 닿는 쪽에서 멈추고, 남은 항목은 상태 파일에 두어 다음 시작의 복구가 다시 시도)
     public const int TrimGainMinPercent = 50; // 비운 뒤 가용 메모리가 비운 양의 이 비율만큼은 올라야 효과가 있는 것으로 봄 (아니면 그 플레이는 더 비우지 않음)
     internal const int NotLowered = -1; // 그쪽 우선순위는 낮추지 않았음 (되돌릴 것 없음)
 
@@ -161,6 +165,9 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
     private long _startAvailableMib; // 마지막 세션 시작 때의 가용 메모리 (그 뒤 줄어든 만큼은 게임이 이미 가져간 것으로 봄)
     private (long AvailableMib, long Bytes, long GameMib)? _lastTrimResult; // 마지막으로 실제 비운 때의 (비우기 직전 가용 메모리, 비운 작업 집합 양, 그때 게임 작업 집합): 다음 유지에서 한 번만 효과를 판정하고 지움
     private bool _trimIneffective; // 직전 비우기가 가용 메모리를 올리지 못해 세션이 끝날 때까지 다시 비우지 않음
+    private int _restoreTries; // 세션이 끝난 뒤 남은 항목을 다시 되돌려 본 횟수
+    private DateTimeOffset _restoreFirst; // 그 재시도를 시작한 (세션이 끝난) 시각
+    private DateTimeOffset _restoreNext; // 다음 재시도 시각
 
     /// 게임이 실행 뒤 잡는 메모리 (플레이 기록의 최근 중앙값, 기록이 없거나 연결되지 않았으면 null).
     public Func<string, (long Mib, int Plays)?>? Footprint { get; set; }
@@ -299,6 +306,7 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
 
             if (!_active)
             {
+                RetryRestore(); // 세션이 끝난 뒤에도 못 되돌린 항목은 설정과 상관없이 상한 안에서 다시 시도
                 return;
             }
 
@@ -384,7 +392,8 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
         }
 
         var kept = new List<LoweredProcess>();
-        (int restored, int inherited, int ioRestored, int cpuRestored) = Restore([.. _lowered.Values], processes, kept);
+        var tally = new YieldTally();
+        (int restored, int inherited, int ioRestored, int cpuRestored) = Restore([.. _lowered.Values], processes, kept, tally);
         (_active, _lastBegin) = (false, null); // 끝난 세션은 60초 제한에 걸리지 않음
         _lowered.Clear();
         foreach (LoweredProcess k in kept)
@@ -399,7 +408,8 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
         (_cpuReleaseDone, _cpuApplied) = (false, false);
         (_lastTrimResult, _trimIneffective) = (null, false);
         _ = SaveState();
-        log.Info($"background yield ended: memory priority restored for {restored} processes ({inherited} inherited), I/O priority restored for {ioRestored} processes, CPU priority restored for {cpuRestored} processes");
+        ScheduleRestoreRetry();
+        log.Info($"background yield ended: memory priority restored for {restored} processes ({inherited} inherited), I/O priority restored for {ioRestored} processes, CPU priority restored for {cpuRestored} processes{tally.RestoreText}");
     }
 
     // 비운 페이지는 변경 목록을 거쳐 대기 목록으로 가는 중이라 (2초 +2.1 GiB, 5초 +3.0, 10초 +3.7) 가용 메모리가 가라앉을 때까지 500ms 간격으로 잽니다:

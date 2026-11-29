@@ -36,7 +36,8 @@ public sealed partial class BackgroundYield
                 }
 
                 var kept = new List<LoweredProcess>();
-                (int restored, _, int ioRestored, int cpuRestored) = Restore([.. _lowered.Values], processes, kept);
+                var tally = new YieldTally();
+                (int restored, _, int ioRestored, int cpuRestored) = Restore([.. _lowered.Values], processes, kept, tally);
                 _lowered.Clear();
                 _targets.Clear();
                 _skipped.Clear();
@@ -46,9 +47,10 @@ public sealed partial class BackgroundYield
                 }
 
                 _ = SaveState();
-                if (restored > 0 || ioRestored > 0 || cpuRestored > 0)
+                ScheduleRestoreRetry();
+                if (restored > 0 || ioRestored > 0 || cpuRestored > 0 || tally.RestoreText.Length > 0)
                 {
-                    log.Info($"background yield: restored memory priority for {restored} processes left by the previous run, I/O priority for {ioRestored}, CPU priority for {cpuRestored}");
+                    log.Info($"background yield: restored memory priority for {restored} processes left by the previous run, I/O priority for {ioRestored}, CPU priority for {cpuRestored}{tally.RestoreText}");
                 }
             }
             catch (Exception e) when (e is not OperationCanceledException)

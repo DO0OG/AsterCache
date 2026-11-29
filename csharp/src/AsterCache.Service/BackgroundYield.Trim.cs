@@ -83,10 +83,15 @@ public sealed partial class BackgroundYield
             {
                 active++; // 비운 뒤 뚜렷이 늘지 않은 프로세스는 다시 비우지 않음
             }
-            else if (env.Trim(t.Pid))
+            else
             {
-                (count, bytes) = (count + 1, bytes + t.WorkingSetBytes);
-                _trimMemo[t.Pid] = new TrimMemo(t.Created, t.WorkingSetBytes, false, env.Describe(t.Pid)?.WorkingSetBytes ?? 0);
+                WriteResult result = env.Trim(t.Pid, t.Created);
+                _fastTally.Count(result); // 실패 사유는 다음 유지 로그의 집계에 실림
+                if (result == WriteResult.Done)
+                {
+                    (count, bytes) = (count + 1, bytes + t.WorkingSetBytes);
+                    _trimMemo[t.Pid] = new TrimMemo(t.Created, t.WorkingSetBytes, false, env.Describe(t.Pid)?.WorkingSetBytes ?? 0);
+                }
             }
         }
 

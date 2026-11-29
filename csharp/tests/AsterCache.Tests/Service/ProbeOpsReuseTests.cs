@@ -133,12 +133,12 @@ public sealed class ProbeOpsReuseTests
         using var fx = new Fixture("probe_reuse_resume");
         _ = PrefetchStreamer.PartialProbeSamples(fx.Game, 0, reuse: true);
         int builds = PrefetchStreamer.ProbeOpsBuildsOf(fx.Game.Name);
-        (int count, long bytes) = PrefetchStreamer.ProbeOpsHeld;
+        (int count, long bytes) = PrefetchStreamer.ProbeOpsHeld(fx.Game.Name);
 
         _ = PrefetchStreamer.ProbeScheduledHead(fx.Game, 2 * Mib); // 이어 읽기 판정은 순서가 맞아야 하므로 항상 새로 만든 목록
 
         Assert.Equal(builds, PrefetchStreamer.ProbeOpsBuildsOf(fx.Game.Name));
-        Assert.Equal((count, bytes), PrefetchStreamer.ProbeOpsHeld);
+        Assert.Equal((count, bytes), PrefetchStreamer.ProbeOpsHeld(fx.Game.Name));
     }
 
     [Fact]
@@ -169,43 +169,45 @@ public sealed class ProbeOpsReuseTests
     {
         using var one = new Fixture("probe_reuse_cap1");
         using var two = new Fixture("probe_reuse_cap2");
+        string n1 = one.Game.Name, n2 = two.Game.Name;
         long now = 5_000_000;
         Func<long> savedClock = PrefetchStreamer.ProbeOpsClock;
         long savedCap = PrefetchStreamer.ProbeOpsMaxBytes;
         PrefetchStreamer.ProbeOpsClock = () => now;
         try
         {
-            PrefetchStreamer.ForgetProbeOps(one.Game.Name);
-            PrefetchStreamer.ForgetProbeOps(two.Game.Name);
-            long beforeBytes = PrefetchStreamer.ProbeOpsHeld.Bytes;
+            PrefetchStreamer.ForgetProbeOps(n1);
+            PrefetchStreamer.ForgetProbeOps(n2);
             _ = PrefetchStreamer.PartialProbeSamples(one.Game, 0, reuse: true);
-            long oneBytes = PrefetchStreamer.ProbeOpsHeld.Bytes - beforeBytes;
+            long oneBytes = PrefetchStreamer.ProbeOpsHeld(n1).Bytes;
             Assert.True(oneBytes > 0);
 
-            PrefetchStreamer.ProbeOpsMaxBytes = beforeBytes + oneBytes + oneBytes / 2; // 하나는 들어가지만 둘은 안 들어감
+            PrefetchStreamer.ProbeOpsMaxBytes = oneBytes + oneBytes / 2; // 하나는 들어가지만 둘은 안 들어감
             now += 1000;
             _ = PrefetchStreamer.PartialProbeSamples(two.Game, 0, reuse: true);
-            Assert.True(PrefetchStreamer.ProbeOpsHeld.Bytes <= PrefetchStreamer.ProbeOpsMaxBytes); // 상한 안: 오래된 것이 빠짐
+            Assert.True(PrefetchStreamer.ProbeOpsHeld(n1, n2).Bytes <= PrefetchStreamer.ProbeOpsMaxBytes); // 상한 안: 오래된 것이 빠짐
             Assert.Equal(1, Rebuilds(one, () => PrefetchStreamer.PartialProbeSamples(one.Game, 0, reuse: true))); // 빠진 쪽은 다시 만듦
 
             PrefetchStreamer.ProbeOpsMaxBytes = savedCap;
-            now += (long)PrefetchStreamer.ProbeOpsMaxAge.TotalMilliseconds;
-            long heldBefore = PrefetchStreamer.ProbeOpsHeld.Count;
-            _ = PrefetchStreamer.PartialProbeSamples(two.Game, 0, reuse: true); // 만료된 항목을 다시 만들며 저장하는 때 다른 만료 항목도 치움
-            Assert.True(PrefetchStreamer.ProbeOpsHeld.Count <= heldBefore);
+            PrefetchStreamer.ForgetProbeOps(n1);
+            PrefetchStreamer.ForgetProbeOps(n2);
+            _ = PrefetchStreamer.PartialProbeSamples(one.Game, 0, reuse: true);
+            Assert.Equal(1, PrefetchStreamer.ProbeOpsHeld(n1).Count);
+            now += (long)PrefetchStreamer.ProbeOpsMaxAge.TotalMilliseconds + 1;
+            _ = PrefetchStreamer.PartialProbeSamples(two.Game, 0, reuse: true); // 다른 게임을 저장할 때 만료된 항목이 치워짐
+            Assert.Equal((0, 1), (PrefetchStreamer.ProbeOpsHeld(n1).Count, PrefetchStreamer.ProbeOpsHeld(n2).Count));
 
             PrefetchStreamer.ProbeOpsMaxBytes = 1; // 하나도 못 들어가는 상한: 저장하지 않음
-            PrefetchStreamer.ForgetProbeOps(two.Game.Name);
-            int held = PrefetchStreamer.ProbeOpsHeld.Count;
+            PrefetchStreamer.ForgetProbeOps(n2);
             _ = PrefetchStreamer.PartialProbeSamples(two.Game, 0, reuse: true);
-            Assert.Equal(held, PrefetchStreamer.ProbeOpsHeld.Count);
+            Assert.Equal(0, PrefetchStreamer.ProbeOpsHeld(n2).Count);
         }
         finally
         {
             PrefetchStreamer.ProbeOpsClock = savedClock;
             PrefetchStreamer.ProbeOpsMaxBytes = savedCap;
-            PrefetchStreamer.ForgetProbeOps(one.Game.Name);
-            PrefetchStreamer.ForgetProbeOps(two.Game.Name);
+            PrefetchStreamer.ForgetProbeOps(n1);
+            PrefetchStreamer.ForgetProbeOps(n2);
         }
     }
 

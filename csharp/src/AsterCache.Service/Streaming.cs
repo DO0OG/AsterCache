@@ -1141,15 +1141,13 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         }
     }
 
-    /// 기억한 표본용 목록의 수와 대략 크기 합 (시험용).
-    internal static (int Count, long Bytes) ProbeOpsHeld
+    /// 그 게임들의 기억한 표본용 목록의 수와 대략 크기 합 (시험용).
+    internal static (int Count, long Bytes) ProbeOpsHeld(params string[] games)
     {
-        get
+        lock (ProbeOpsCache)
         {
-            lock (ProbeOpsCache)
-            {
-                return (ProbeOpsCache.Count, ProbeOpsCache.Values.Sum(e => e.Bytes));
-            }
+            ProbeOpsEntry[] held = [.. games.Where(ProbeOpsCache.ContainsKey).Select(g => ProbeOpsCache[g])];
+            return (held.Length, held.Sum(e => e.Bytes));
         }
     }
 

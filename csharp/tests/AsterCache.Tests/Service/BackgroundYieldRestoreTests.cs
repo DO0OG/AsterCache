@@ -1,6 +1,5 @@
 using AsterCache.Core.Settings;
 using AsterCache.Service;
-using AsterCache.Windows;
 using Xunit;
 
 namespace AsterCache.Tests.Service;

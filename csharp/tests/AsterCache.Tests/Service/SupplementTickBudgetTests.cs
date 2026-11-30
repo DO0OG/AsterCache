@@ -64,7 +64,10 @@ public sealed class SupplementTickBudgetTests : IDisposable
             },
             TraceExists = _ => true,
             DiskBytesPerSecond = _ => 0,
-        }, new ListLog(), path, () => _now) { WarmRank = list => list };
+        }, new ListLog(), path, () => _now)
+        {
+            WarmRank = list => list,
+        };
         Assert.All(games, g => Assert.True(p.SupplementPending(g.Name)));
         return (p, streamer, games);
     }

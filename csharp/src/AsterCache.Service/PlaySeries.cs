@@ -610,18 +610,28 @@ internal sealed class PlaySeriesRecorder(IPlaySeriesProbe probe, PlaySeriesFile 
     public const int ListsEverySeconds = 30;
 
     private readonly PlaySeriesBuilder _builder = new();
+    private readonly object _probeGate = new(); // 조회 (그래픽 카운터를 포함) 와 그래픽 닫기를 직렬화함: 닫은 뒤에는 어느 조회도 그래픽을 읽지 않음
     private long _nextLists;
 
     private PlaySeriesSystemRaw? _wide;
 
     /// 지금 값에 가장 최근에 읽어 둔 시스템 전체 값 (RefreshWide) 을 붙임: 표본 처리 앞에서 느린 조회를 기다리지 않음 (그 값은 한 표본 주기 앞선 시점).
-    public PlaySeriesRaw Read(IReadOnlyCollection<int> gamePids) => probe.Read(gamePids) with { SystemWide = _wide };
+    public PlaySeriesRaw Read(IReadOnlyCollection<int> gamePids)
+    {
+        lock (_probeGate)
+        {
+            return probe.Read(gamePids) with { SystemWide = _wide };
+        }
+    }
 
     /// 시스템 전체 값을 새로 읽어 둡니다 (표본 루프가 그 초의 처리를 마친 뒤). 읽다가 실패하면 앞 값을 다시 쓰지 않고 비움.
     public void RefreshWide()
     {
-        _wide = null;
-        _wide = probe.ReadWide();
+        lock (_probeGate)
+        {
+            _wide = null;
+            _wide = probe.ReadWide();
+        }
     }
 
     public PlaySeriesPoint Point(PlaySeriesRaw raw, IReadOnlyCollection<int> gamePids, IReadOnlyList<PlayDiskCounters> previousDisk, IReadOnlyList<PlayDiskCounters> currentDisk, LoadState load = LoadState.Unknown) =>
@@ -629,7 +639,13 @@ internal sealed class PlaySeriesRecorder(IPlaySeriesProbe probe, PlaySeriesFile 
 
     public void Reset() => _builder.Reset();
 
-    public void StopGraphics() => probe.StopGraphics();
+    public void StopGraphics()
+    {
+        lock (_probeGate)
+        {
+            probe.StopGraphics();
+        }
+    }
 
     public void AddSecond(long second, FrameSecond frame, PlaySeriesPoint? point, bool withFrames = true) => file.AddRow(PlaySeriesFormat.Line(second, frame, point, withFrames));
 

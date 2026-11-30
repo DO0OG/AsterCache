@@ -434,7 +434,6 @@ public sealed class PlayRecorder : IDisposable
     private async Task SampleSessionAsync(Session session)
     {
         IPlayDiskCounter? counter = null;
-        IPlaySystemProbe? system = null;
         PlaySeriesRecorder? series = null;
         bool seriesTried = false;
         IReadOnlyList<PlayDiskCounters> previous = [];
@@ -456,7 +455,7 @@ public sealed class PlayRecorder : IDisposable
             hasBaseline = true;
             session.SetPhysicalDisk(counter.PhysicalDisk);
             OpenFrames(session);
-            system = session.HasFrames ? OpenSystem() : null; // 프레임이 막힌 게임은 열지 않음 (이 조회는 그래픽 메모리 카운터를 엶)
+            session.AttachSystem(session.HasFrames ? OpenSystem() : null); // 프레임이 막힌 게임은 열지 않음 (이 조회는 그래픽 메모리 카운터를 엶)
 
             long due = previousTick;
             long intervalTicks = Math.Max(1, (long)(_sampleInterval.TotalSeconds * Stopwatch.Frequency));
@@ -480,7 +479,7 @@ public sealed class PlayRecorder : IDisposable
 
                 PlaySeriesRaw? raw = session.SeriesAllowed && session.HasSeries ? ReadSeries(series, session) : null;
                 load = NoteLoad(loadFeed, session, previous, current, tick, raw);
-                foreach (PlayWindowSummary checkpoint in session.AddSample(previous, current, previousTick, tick, ReadSystem(session.FramesBlocked ? null : system), raw, load, loadFeed.Last))
+                foreach (PlayWindowSummary checkpoint in session.AddSample(previous, current, previousTick, tick, session.ReadSystemSample(), raw, load, loadFeed.Last))
                 {
                     PlaySampleRecord record = session.Snapshot(tick);
                     _store.Upsert(record);
@@ -524,7 +523,7 @@ public sealed class PlayRecorder : IDisposable
                     if (final is { Count: > 0 })
                     {
                         long tick = _timestamp();
-                        foreach (PlayWindowSummary checkpoint in session.AddSample(previous, final, previousTick, tick, ReadSystem(session.FramesBlocked ? null : system), session.SeriesAllowed && session.HasSeries ? ReadSeries(series, session) : null, load))
+                        foreach (PlayWindowSummary checkpoint in session.AddSample(previous, final, previousTick, tick, session.ReadSystemSample(), session.SeriesAllowed && session.HasSeries ? ReadSeries(series, session) : null, load))
                         {
                             PlaySampleRecord record = session.Snapshot(tick);
                             _store.Upsert(record);
@@ -550,7 +549,7 @@ public sealed class PlayRecorder : IDisposable
             try
             {
                 counter?.Dispose();
-                system?.Dispose();
+                session.CloseSystem(); // 시스템 조회 (그래픽 메모리 카운터) 를 닫음 (초 단위 기록의 카운터는 CloseSeries 가 닫음)
             }
             catch (Exception e) when (e is not (StackOverflowException or OutOfMemoryException))
             {
@@ -573,7 +572,7 @@ public sealed class PlayRecorder : IDisposable
         IPlaySeriesProbe? probe = null;
         try
         {
-            probe = _openSeries(!session.FramesBlocked);
+            probe = _openSeries(!session.GraphicsClosed);
             if (probe is null)
             {
                 return null;
@@ -613,12 +612,12 @@ public sealed class PlayRecorder : IDisposable
     {
         try
         {
-            if (session.FramesBlocked)
+            if (session.GraphicsClosed)
             {
-                series?.StopGraphics(); // 플레이 도중 막힌 경우에도 이미 연 그래픽 카운터를 닫음 (처음부터 막혔으면 열지도 않았음)
+                series?.StopGraphics(); // 처음부터 막혔으면 열지도 않았고, 플레이 도중 막히면 CloseGraphics 가 이미 닫았음 (여기는 되풀이해도 되는 안전망)
             }
 
-            return series?.Read(session.FramesBlocked ? [] : session.PidsSnapshot()); // 프레임이 막힌 게임의 번호는 조회 인자로 넘기지 않음 (그래픽 메모리 몫을 고르는 조회가 이 번호를 씀)
+            return series?.Read(session.GraphicsClosed ? [] : session.PidsSnapshot()); // 프레임이 막힌 게임의 번호는 조회 인자로 넘기지 않음 (그래픽 메모리 몫을 고르는 조회가 이 번호를 씀)
         }
         catch (Exception e) when (e is not (StackOverflowException or OutOfMemoryException))
         {
@@ -724,6 +723,11 @@ public sealed class PlayRecorder : IDisposable
     /// 프레임 세션을 닫습니다 (이미 닫혔으면 아무것도 안 함). blocked 면 그 뒤를 blocked 로 기록하고, atExit 면 게임이 다시 뜰 때 다시 열 수 있게 표시합니다.
     private void CloseFramesNow(Session session, bool blocked, bool atExit)
     {
+        if (blocked)
+        {
+            session.CloseGraphics(); // 다른 조회가 더 읽기 전에 그래픽 카운터를 모두 닫음 (표본 루프가 읽는 중이면 그 읽기가 끝난 뒤에 닫힘)
+        }
+
         IFrameSource? source = null;
         int slot = -1;
         try
@@ -1009,6 +1013,81 @@ public sealed class PlayRecorder : IDisposable
         public bool HasFrames { get { lock (_gate) { return _frames is not null; } } }
 
         /// 프레임 세션이 안티치트 게이트에 막혀 (지금 열려 있지 않고 막힌 채) 프레임 값 없이 도는 중인가.
+        private readonly object _graphicsGate = new(); // 그래픽 카운터를 읽는 쪽과 닫는 쪽을 직렬화함 (_gate 와는 따로 쥠)
+        private bool _graphicsClosed;
+        private IPlaySystemProbe? _system;
+
+        /// 이 플레이에서 그래픽 카운터를 닫았거나 처음부터 열지 않았는가 (한 번 닫으면 그 플레이가 끝날 때까지 다시 열지 않음).
+        public bool GraphicsClosed => Volatile.Read(ref _graphicsClosed) || FramesBlocked;
+
+        /// 표본 루프가 연 시스템 조회 (CPU 사용률과 그래픽 메모리) 를 맡깁니다: 이미 그래픽을 닫았으면 바로 닫습니다.
+        public void AttachSystem(IPlaySystemProbe? system)
+        {
+            lock (_graphicsGate)
+            {
+                if (_graphicsClosed)
+                {
+                    system?.Dispose();
+                    return;
+                }
+
+                _system = system;
+            }
+        }
+
+        /// 시스템 조회를 읽습니다 (닫혔으면 빈 값). 닫는 쪽과 같은 잠금이라 닫힌 뒤에는 읽지 않습니다.
+        public PlaySystemSample ReadSystemSample()
+        {
+            lock (_graphicsGate)
+            {
+                return _graphicsClosed || _system is null ? default : ReadSystem(_system);
+            }
+        }
+
+        /// 그래픽 카운터를 모두 닫습니다 (플레이 도중 프레임이 막혔을 때와 표본 루프가 끝날 때): 초 단위 기록의 카운터를 먼저 닫아 (읽는 중이면 기다림) 두 경로 모두 이 호출 뒤에는 읽지 않습니다.
+        public void CloseGraphics()
+        {
+            PlaySeriesRecorder? series;
+            lock (_gate)
+            {
+                series = _series;
+            }
+
+            try
+            {
+                series?.StopGraphics();
+            }
+            catch (Exception e) when (e is not (StackOverflowException or OutOfMemoryException))
+            {
+                // 카운터 정리 실패는 세션이나 서비스를 중단시키지 않습니다.
+            }
+
+            lock (_graphicsGate)
+            {
+                _graphicsClosed = true;
+            }
+
+            CloseSystem();
+        }
+
+        /// 시스템 조회를 닫습니다 (읽는 중이면 기다림, 이미 닫았으면 아무것도 안 함).
+        public void CloseSystem()
+        {
+            lock (_graphicsGate)
+            {
+                IPlaySystemProbe? system = _system;
+                _system = null;
+                try
+                {
+                    system?.Dispose();
+                }
+                catch (Exception e) when (e is not (StackOverflowException or OutOfMemoryException))
+                {
+                    // 카운터 정리 실패는 세션이나 서비스를 중단시키지 않습니다.
+                }
+            }
+        }
+
         public bool FramesBlocked { get { lock (_gate) { return _frames is null && _seriesWithoutFrames; } } }
 
         /// 초 단위 기록을 열고 읽어도 되는 플레이인가: 프레임 세션이 열려 있거나 게이트에 막힌 경우 (막힌 쪽은 프레임·그래픽 열이 비고 그래픽 카운터를 열지 않으며 그 밖의 시스템 전체 값만 읽음). 설정이 꺼졌거나 열기에 실패한 플레이는 아님.
@@ -1331,7 +1410,7 @@ public sealed class PlayRecorder : IDisposable
                 {
                     try
                     {
-                        if (_seriesWithoutFrames && _series is not null && series is not null)
+                        if (_seriesWithoutFrames && _series is not null && series is not null && !(_goneAt is not null && tick > _goneTick)) // 종료 유예 중 (게임 프로세스가 사라진 시각 뒤) 의 표본은 줄도 게임 밖 CPU 합계도 더하지 않음 (기록의 끝 시각과 같게)
                         {
                             // 게이트에 막힌 게임: 프레임을 기다릴 필요가 없어 그 초의 줄을 바로 적고 프레임 열은 비움
                             PlaySeriesPoint point = _series.Point(series with { GpuMib = null, GpuGameMib = null, ServiceReads = serviceReads, SystemWide = series.SystemWide is { } wide ? wide with { GpuSharedMib = null, Gpu3dPct = null } : null }, _pids, previous, current, load); // 그래픽 값은 읽지 않았더라도 한 번 더 비움

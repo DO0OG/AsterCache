@@ -261,6 +261,24 @@ public sealed class PlaySeriesTests
     }
 
     [Fact]
+    public void WithoutFramesTheSixFrameCellsAreEmptyAndTheOtherCellsAndTheCellCountAreTheSame()
+    {
+        int columns = PlaySeriesFormat.Header.Split(',').Length;
+        var point = new PlaySeriesPoint(86.04, 55.5, 0.26, ("chrome.exe", 12.34), null, 5738, 512.26, 1234, 6852, 3000, new PlaySeriesDisk(17, 1_048_576, 2.5, 3, 4096, 0.126, 4), "backup.exe", 987654, "keep");
+
+        string with = PlaySeriesFormat.Line(7, default, point);
+        string without = PlaySeriesFormat.Line(7, default, point, withFrames: false);
+        string noPoint = PlaySeriesFormat.Line(8, default, null, withFrames: false);
+
+        Assert.Equal(columns, without.Split(',').Length);
+        Assert.Equal(columns, noPoint.Split(',').Length);
+        Assert.Equal(("7", "0"), (Cell(with, "t_s"), Cell(with, "frames"))); // 프레임 0 개는 0, 프레임을 못 잼은 빈 칸
+        Assert.All(["frames", "max_frame_ms", "over50_n", "over100_n", "pauses_n", "pause_max_ms"], c => Assert.Equal(string.Empty, Cell(without, c)));
+        Assert.Equal(with.Split(',')[7..], without.Split(',')[7..]); // 프레임 칸 뒤는 그대로
+        Assert.Equal("7", Cell(without, "t_s"));
+    }
+
+    [Fact]
     public void TheGameReadBytesWorkingSetAndLoadPhaseColumnsComeLastSoTheOtherColumnsStayInPlaceAndAFirstSecondLeavesTheDifferenceEmpty()
     {
         var builder = new PlaySeriesBuilder();
@@ -666,18 +684,18 @@ public sealed class PlaySeriesTests
 
     private static PlayRecorder Recorder(TempDir dir, ListLog log, DiskCounter counter, FakeFrames frames, Func<IPlaySeriesProbe?> openSeries, Func<bool>? enabled = null, Func<GameSettings, string?>? blocker = null, Func<IPlaySystemProbe?>? openSystem = null) =>
         new(dir.Combine("play_samples.json"), log, _ => counter, () => 8192, TimeSpan.FromMilliseconds(10), openFrames: (_, _) => frames, frameBlocker: blocker ?? (_ => null), openSystem: openSystem,
-            openSeries: openSeries, seriesDirectory: dir.Combine("play_series"), seriesEnabled: enabled);
+            openSeries: _ => openSeries(), seriesDirectory: dir.Combine("play_series"), seriesEnabled: enabled);
 
-    private static async Task<GameSettings> Play(PlayRecorder recorder, DiskCounter counter, string name, int pid)
+    private static async Task<GameSettings> Play(PlayRecorder recorder, DiskCounter counter, string name, int pid, int reads = 4, bool paused = false)
     {
-        GameSettings game = Games.Make(name, name + ".exe");
+        GameSettings game = Games.Make(name, name + ".exe") with { Paused = paused };
         Assert.True(recorder.ObserveStart(game, new ProcessStart(pid, game.ExeNames[0], Stopwatch.GetTimestamp()), null));
-        for (int i = 0; i < 400 && counter.Reads <= 4; i++)
+        for (int i = 0; i < 1000 && counter.Reads <= reads; i++)
         {
             await Task.Delay(5);
         }
 
-        Assert.True(counter.Reads > 4, "the sampling loop did not run");
+        Assert.True(counter.Reads > reads, "the sampling loop did not run");
         recorder.EndSession(game.Name);
         return game;
     }
@@ -697,6 +715,7 @@ public sealed class PlaySeriesTests
         PlayRecorder recorder = Recorder(dir, log, counter, frames, () => probe, openSystem: () => new FakeSystem());
 
         GameSettings game = await Play(recorder, counter, "Series Game", 34);
+        Assert.False(probe.GraphicsStopped); // 프레임이 막히지 않은 게임은 그래픽 카운터를 그대로 씀
 
         string[] files = SeriesFiles(dir, ".csv");
         string main = Assert.Single(files, f => !f.EndsWith(".lists.csv", StringComparison.Ordinal));
@@ -764,7 +783,7 @@ public sealed class PlaySeriesTests
     }
 
     [Fact]
-    public async Task ASwitchedOffSeriesOrAGateThatBlocksFrameTimesOpensNothingAndWritesNothing()
+    public async Task ASwitchedOffSeriesOpensNothingAndWritesNothingEvenWhenTheGateBlocksFrameTimes()
     {
         using var off = new TempDir();
         using var offCounter = new DiskCounter();
@@ -782,12 +801,192 @@ public sealed class PlaySeriesTests
         {
             opened++;
             return new FakeSeries();
-        }, blocker: _ => "anti-cheat"); // 프레임 세션이 안티치트 게이트에 막힘: 초 단위 기록도 열지 않음
+        }, enabled: () => false, blocker: _ => "anti-cheat"); // play.series 가 꺼지면 게이트에 막힌 게임도 열지 않음
         _ = await Play(gated, blockedCounter, "gated", 37);
+
+        using var frameOff = new TempDir();
+        using var frameOffCounter = new DiskCounter();
+        PlayRecorder framesOff = new(frameOff.Combine("play_samples.json"), new ListLog(), _ => frameOffCounter, () => 8192, TimeSpan.FromMilliseconds(10), openFrames: (_, _) => new FakeFrames(), frameEnabled: () => false,
+            openSeries: _ =>
+            {
+                opened++;
+                return new FakeSeries();
+            }, seriesDirectory: frameOff.Combine("play_series")); // 프레임 설정이 꺼진 플레이는 전과 같이 초 단위 기록도 없음 (게이트에 막힌 게임만 프레임 없이 이어 감)
+        _ = await Play(framesOff, frameOffCounter, "frames off", 43);
 
         Assert.Equal(0, opened);
         Assert.False(Directory.Exists(off.Combine("play_series")));
         Assert.False(Directory.Exists(blocked.Combine("play_series")));
+        Assert.False(Directory.Exists(frameOff.Combine("play_series")));
+    }
+
+    [Fact]
+    public async Task AGameWhoseFrameTimesTheGateBlocksStillGetsOneLineEverySecondWithEmptyFrameCellsAndOnlySystemWideValues()
+    {
+        using var dir = new TempDir();
+        var log = new ListLog();
+        using var counter = new DiskCounter();
+        var probe = new FakeSeries { Wide = new PlaySeriesSystemRaw(1, 70, null, 4096, 55.0, null) };
+        List<bool> graphicsAllowed = [];
+        int framesOpened = 0;
+        int systemOpened = 0;
+        var recorder = new PlayRecorder(dir.Combine("play_samples.json"), log, _ => counter, () => 8192, TimeSpan.FromMilliseconds(10),
+            openFrames: (_, _) =>
+            {
+                framesOpened++;
+                return new FakeFrames();
+            }, frameBlocker: _ => "anti-cheat", openSystem: () =>
+            {
+                systemOpened++;
+                return new FakeSystem();
+            }, openSeries: graphics =>
+            {
+                graphicsAllowed.Add(graphics);
+                return probe;
+            }, seriesDirectory: dir.Combine("play_series"));
+
+        GameSettings game = await Play(recorder, counter, "Series Game", 34, reads: 150);
+
+        string main = Assert.Single(SeriesFiles(dir, ".csv"), f => !f.EndsWith(".lists.csv", StringComparison.Ordinal));
+        string[] lines = Lines(main);
+        Assert.Equal(PlaySeriesFormat.Header, lines[0]); // 열 순서와 이름은 그대로
+        string[] rows = lines[1..];
+        Assert.True(rows.Length >= 2, "expected one row per second");
+        Assert.Equal(rows.Length, rows.Select(r => r.Split(',')[0]).Distinct().Count()); // 초마다 한 줄
+        Assert.All(rows, r => Assert.All(["frames", "max_frame_ms", "over50_n", "over100_n", "pauses_n", "pause_max_ms"], c => Assert.Equal(string.Empty, Cell(r, c))));
+        string later = rows.Last(r => !r.StartsWith("0,", StringComparison.Ordinal));
+        Assert.Equal(("50.0", "20.0", "1.0", "obs.exe"), (Cell(later, "cpu_sys_pct"), Cell(later, "cpu_game_pct"), Cell(later, "cpu_service_pct"), Cell(later, "cpu_other1_name")));
+        Assert.Equal(("7000", "5", "1024", "70"), (Cell(later, "avail_mib"), Cell(later, "disk_read_n"), Cell(later, "disk_read_bytes"), Cell(later, "modified_mib")));
+        Assert.All(rows, r => Assert.All(["gpu_mib", "gpu_game_mib", "gpu_shared_mib", "gpu_3d_pct"], c => Assert.Equal(string.Empty, Cell(r, c)))); // 그래픽 칸은 모두 빔
+        Assert.Equal([false], graphicsAllowed); // 그래픽 성능 카운터를 열어도 된다고 알리지 않음
+        Assert.True(probe.GraphicsStopped); // 읽는 쪽도 그래픽을 멈춤 (플레이 도중 막힌 경우를 위한 경로)
+        Assert.Equal(0, systemOpened); // 그래픽 메모리를 읽는 시스템 조회도 열지 않음
+        Assert.Equal(0, framesOpened); // 프레임 조회는 열리지 않음
+        Assert.Empty(probe.Pids); // 게임 프로세스 번호는 조회 인자로 넘기지 않음 (그래픽 메모리 몫 조회가 쓰는 번호)
+        Assert.True(probe.Disposed);
+        Assert.Single(log.Lines, l => l.Contains("Series Game: play record series without frame values", StringComparison.Ordinal));
+        Assert.Single(log.Lines, l => l.Contains("Series Game: CPU outside the game and the service over this play (core-seconds): obs.exe", StringComparison.Ordinal)); // 종료 줄의 게임 밖 CPU 상위 목록
+
+        using JsonDocument json = JsonDocument.Parse(File.ReadAllText(dir.Combine("play_samples.json")));
+        JsonElement sample = json.RootElement.GetProperty("games").GetProperty(game.Name).EnumerateArray().Last();
+        Assert.Equal("blocked", sample.GetProperty("frameStatus").GetString()); // 기존 기록은 전과 같음
+        Assert.False(sample.TryGetProperty("frameSeconds", out JsonElement seconds) && seconds.ValueKind == JsonValueKind.Array && seconds.GetArrayLength() > 0);
+    }
+
+    [Fact]
+    public async Task WhenAGuardedGameStartsMidPlayEveryOpenGraphicsCounterIsClosedAndNothingGraphicalIsReadAfterwards()
+    {
+        using var dir = new TempDir();
+        using var counter = new DiskCounter();
+        var probe = new FakeSeries();
+        var system = new CountingSystem();
+        var recorder = new PlayRecorder(dir.Combine("play_samples.json"), new ListLog(), _ => counter, () => 8192, TimeSpan.FromMilliseconds(10),
+            openFrames: (_, _) => new FakeFrames(), frameBlocker: g => g.Name == "Guarded" ? "vanguard" : null, isTraceBlocked: g => g.Name == "Guarded",
+            openSystem: () => system, openSeries: _ => probe, seriesDirectory: dir.Combine("play_series"));
+        GameSettings game = Games.Make("Mid Game", "Mid Game.exe");
+        GameSettings guarded = Games.Make("Guarded", "Guarded.exe");
+        Assert.True(recorder.ObserveStart(game, new ProcessStart(34, game.ExeNames[0], Stopwatch.GetTimestamp()), null));
+        for (int i = 0; i < 1000 && (counter.Reads <= 30 || system.Reads < 3); i++)
+        {
+            await Task.Delay(5);
+        }
+
+        Assert.True(system.Reads >= 3, "the system probe was not read while frames were open");
+        Assert.False(probe.GraphicsStopped);
+
+        Assert.True(recorder.ObserveStart(guarded, new ProcessStart(92, guarded.ExeNames[0], Stopwatch.GetTimestamp()), null)); // 막는 게임이 시작함: 이 호출이 돌아온 뒤에는 그래픽을 읽지 않아야 함
+        int systemReads = system.Reads;
+        int pidsBefore = probe.PidsAfterStop.Count;
+        Assert.True(probe.GraphicsStopped); // 초 단위 기록의 그래픽 카운터가 닫힘
+        Assert.Equal(1, system.DisposeCount); // 시스템 조회 (그래픽 메모리) 도 닫힘
+        int reads = counter.Reads;
+        for (int i = 0; i < 1000 && counter.Reads < reads + 40; i++)
+        {
+            await Task.Delay(5);
+        }
+
+        Assert.True(counter.Reads >= reads + 40, "the sampling loop stopped");
+        Assert.Equal(systemReads, system.Reads); // 그 뒤 시스템 조회는 한 번도 읽히지 않음
+        Assert.Equal(pidsBefore, probe.PidsAfterStop.Count); // 닫힌 뒤에는 게임 번호를 넘기는 그래픽 읽기가 없음
+
+        recorder.EndSession(game.Name);
+        recorder.EndSession(guarded.Name);
+        Assert.Equal(1, system.DisposeCount); // 끝날 때 다시 닫지 않음
+        Assert.True(probe.Disposed);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AfterTheGameProcessIsGoneNoRowAndNoOutsideCpuIsAddedWhetherOrNotFramesWereBlocked(bool blocked)
+    {
+        using var dir = new TempDir();
+        var log = new ListLog();
+        using var counter = new DiskCounter();
+        var probe = new FakeSeries { ObsTicksPerRead = 10_000_000 }; // 읽을 때마다 obs.exe 가 1.0 코어-초
+        PlayRecorder recorder = Recorder(dir, log, counter, new FakeFrames(), () => probe, blocker: blocked ? _ => "anti-cheat" : null);
+        GameSettings game = Games.Make("Series Game", "Series Game.exe");
+        long start = Stopwatch.GetTimestamp();
+        Assert.True(recorder.ObserveStart(game, new ProcessStart(34, game.ExeNames[0], start), null));
+        for (int i = 0; i < 1000 && counter.Reads <= 100; i++)
+        {
+            await Task.Delay(5);
+        }
+
+        int readsAtGone = probe.Reads;
+        recorder.NoteGone(new Dictionary<string, DateTimeOffset> { [game.Name] = DateTimeOffset.UtcNow });
+        double goneSeconds = Stopwatch.GetElapsedTime(start).TotalSeconds;
+        int target = counter.Reads + 100;
+        for (int i = 0; i < 1000 && counter.Reads <= target; i++)
+        {
+            await Task.Delay(5);
+        }
+
+        recorder.EndSession(game.Name);
+
+        long maxT = Lines(Assert.Single(SeriesFiles(dir, ".csv"), f => !f.EndsWith(".lists.csv", StringComparison.Ordinal))).Skip(1).Max(r => long.Parse(r.Split(',')[0], System.Globalization.CultureInfo.InvariantCulture));
+        Assert.True(maxT <= (long)Math.Floor(goneSeconds), $"row {maxT} is after the gone second {goneSeconds}"); // 종료 시각 뒤의 초는 줄이 없음
+        string line = Assert.Single(log.Lines, l => l.Contains("Series Game: CPU outside the game and the service over this play (core-seconds): obs.exe ", StringComparison.Ordinal));
+        double cpu = double.Parse(System.Text.RegularExpressions.Regex.Match(line, @"obs\.exe (\d+\.\d)").Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+        Assert.InRange(cpu, 10, readsAtGone + 1); // 종료 시각 앞의 표본만 셈
+        if (blocked)
+        {
+            Assert.True(probe.Reads > readsAtGone + 20, "the series probe stopped being read, so the test does not show the cut"); // 막힌 플레이는 유예 중에도 표본을 읽지만 더하지 않음
+        }
+    }
+
+    [Fact]
+    public async Task APausedGameOpensNoSeriesEvenThoughItsFrameTimesAreBlocked()
+    {
+        using var dir = new TempDir();
+        using var counter = new DiskCounter();
+        int opened = 0;
+        PlayRecorder recorder = Recorder(dir, new ListLog(), counter, new FakeFrames(), () =>
+        {
+            opened++;
+            return new FakeSeries();
+        }, blocker: _ => "policy"); // 끄거나 일시 중지한 게임은 추적을 하지 않으므로 프레임 없이도 열지 않음
+
+        _ = await Play(recorder, counter, "Paused Game", 46, paused: true);
+
+        Assert.Equal(0, opened);
+        Assert.False(Directory.Exists(dir.Combine("play_series")));
+    }
+
+    [Fact]
+    public async Task AFailureWhileBuildingSecondsOfAGateBlockedPlayStopsOnlyItsSeriesAndTheRecordIsKept()
+    {
+        using var dir = new TempDir();
+        var log = new ListLog();
+        using var counter = new DiskCounter();
+        var probe = new FakeSeries { BadRaw = true };
+        PlayRecorder recorder = Recorder(dir, log, counter, new FakeFrames(), () => probe, blocker: _ => "anti-cheat");
+
+        GameSettings game = await Play(recorder, counter, "Gated Bad", 45);
+
+        using JsonDocument json = JsonDocument.Parse(File.ReadAllText(dir.Combine("play_samples.json")));
+        Assert.Equal("complete", json.RootElement.GetProperty("games").GetProperty(game.Name).EnumerateArray().Last().GetProperty("status").GetString());
+        Assert.Single(log.Lines, l => l.Contains("play series stopped (NullReferenceException)", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -821,13 +1020,15 @@ public sealed class PlaySeriesTests
         using var blocked = new TempDir();
         var blockedLog = new ListLog();
         using var blockedCounter = new DiskCounter();
-        PlayRecorder gated = Recorder(blocked, blockedLog, blockedCounter, new FakeFrames(), () => new FakeSeries(), blocker: _ => "anti-cheat");
+        var gatedProbe = new FakeSeries();
+        PlayRecorder gated = Recorder(blocked, blockedLog, blockedCounter, new FakeFrames(), () => gatedProbe, blocker: _ => "anti-cheat");
         _ = await Play(gated, blockedCounter, "Gated Game", 42);
+        Assert.Empty(gatedProbe.Pids);
 
         Assert.Single(offLog.Lines, l => l.Contains("Off Game: loading phase started (executable started)", StringComparison.Ordinal));
         Assert.Single(blockedLog.Lines, l => l.Contains("Gated Game: loading phase started (executable started)", StringComparison.Ordinal));
         Assert.False(Directory.Exists(off.Combine("play_series"))); // 기록은 없어도 판정은 돎
-        Assert.False(Directory.Exists(blocked.Combine("play_series")));
+        Assert.True(Directory.Exists(blocked.Combine("play_series"))); // 게이트에 막힌 게임은 프레임 없이 기록하고, 판정은 디스크 규칙만 씀 (게임의 그래픽 값은 읽지 않음)
     }
 
     // ---- 가짜 ----
@@ -839,7 +1040,16 @@ public sealed class PlaySeriesTests
         public bool Throw { get; init; }
         public bool BadRaw { get; init; }
         public bool Disposed { get; private set; }
+        public bool GraphicsStopped { get; private set; }
+        public PlaySeriesSystemRaw? Wide { get; init; }
+        public long ObsTicksPerRead { get; init; } = 1000;
+        public int Reads => Volatile.Read(ref _reads);
         public List<int> Pids { get; } = [];
+        public List<int> PidsAfterStop { get; } = [];
+
+        public PlaySeriesSystemRaw? ReadWide() => Wide;
+
+        public void StopGraphics() => GraphicsStopped = true;
 
         // 읽을 때마다 같은 양씩 늘어 (시스템 틱 10000 중 유휴 5000, 게임 2000, 서비스 100, obs.exe 1000, obs.exe 쓰기 4096) 초마다 값이 같음
         public PlaySeriesRaw Read(IReadOnlyCollection<int> gamePids)
@@ -847,6 +1057,10 @@ public sealed class PlaySeriesTests
             lock (Pids)
             {
                 Pids.AddRange(gamePids);
+                if (GraphicsStopped)
+                {
+                    PidsAfterStop.AddRange(gamePids); // 닫힌 뒤에도 게임 번호를 받으면 그래픽 몫을 읽을 수 있음
+                }
             }
 
             if (Throw)
@@ -861,7 +1075,7 @@ public sealed class PlaySeriesTests
             }
 
             return new PlaySeriesRaw(n * 5000, n * 10_000,
-                [new(0, "Idle", n * 5000, 0), new(34, "Series Game.exe", n * 2000, 0), new(Environment.ProcessId, "testhost.exe", n * 100, 0), new(999, "obs.exe", n * 1000, n * 4096)],
+                [new(0, "Idle", n * 5000, 0), new(34, "Series Game.exe", n * 2000, 0), new(Environment.ProcessId, "testhost.exe", n * 100, 0), new(999, "obs.exe", n * ObsTicksPerRead, n * 4096)],
                 Environment.ProcessId, 7000, n * Mib, (uint)(n * 10), 6500, 3000, "keep");
         }
 
@@ -883,6 +1097,23 @@ public sealed class PlaySeriesTests
         public void Dispose()
         {
         }
+    }
+
+    private sealed class CountingSystem : IPlaySystemProbe
+    {
+        private int _reads;
+        private int _disposed;
+
+        public int Reads => Volatile.Read(ref _reads);
+        public int DisposeCount => Volatile.Read(ref _disposed);
+
+        public PlaySystemSample Read()
+        {
+            _ = Interlocked.Increment(ref _reads);
+            return new(12.5, 6128);
+        }
+
+        public void Dispose() => _ = Interlocked.Increment(ref _disposed);
     }
 
     private sealed class FakeSystem : IPlaySystemProbe

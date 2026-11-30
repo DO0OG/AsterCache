@@ -34,6 +34,11 @@ internal interface IPlaySeriesProbe : IDisposable
 
     /// 시스템 전체 값 (PlaySeriesSystemRaw): 성능 카운터·디스크 조회처럼 오래 걸릴 수 있어 Read 와 따로, 그 초의 표본을 다 처리한 뒤에 부릅니다. 조회마다 실패는 그 값만 null.
     PlaySeriesSystemRaw? ReadWide() => null;
+
+    /// 그래픽 성능 카운터를 닫고 더는 읽지 않습니다 (플레이 도중 프레임이 안티치트 게이트에 막혔을 때). 그 값들은 이후 비게 됩니다.
+    void StopGraphics()
+    {
+    }
 }
 
 /// 게임이 설치된 디스크의 한 초 동안의 읽기·쓰기 (디스크가 여럿이면 합).
@@ -331,12 +336,22 @@ internal static class PlaySeriesFormat
     public const string ListsHeader = "t_s,free_zero_mib,standby_mib_p0,standby_mib_p1,standby_mib_p2,standby_mib_p3,standby_mib_p4,standby_mib_p5,standby_mib_p6,standby_mib_p7,"
         + "reused_mib_p0,reused_mib_p1,reused_mib_p2,reused_mib_p3,reused_mib_p4,reused_mib_p5,reused_mib_p6,reused_mib_p7";
 
-    public static string Line(long second, FrameSecond frame, PlaySeriesPoint? p)
+    /// withFrames 가 거짓이면 (프레임 기록이 안티치트 게이트에 막힌 플레이) 프레임 여섯 칸을 비웁니다: 0 프레임과 구분됩니다.
+    public static string Line(long second, FrameSecond frame, PlaySeriesPoint? p, bool withFrames = true)
     {
         var sb = new StringBuilder(256);
-        sb.Append(second.ToString(CultureInfo.InvariantCulture)).Append(',').Append(frame.Frames.ToString(CultureInfo.InvariantCulture)).Append(',').Append(Num(frame.MaxMs, "F1"))
-            .Append(',').Append(frame.Over50Ms.ToString(CultureInfo.InvariantCulture)).Append(',').Append(frame.Over100Ms.ToString(CultureInfo.InvariantCulture))
-            .Append(',').Append(frame.Pauses.ToString(CultureInfo.InvariantCulture)).Append(',').Append(Num(frame.PauseMaxMs, "F1"));
+        sb.Append(second.ToString(CultureInfo.InvariantCulture));
+        if (withFrames)
+        {
+            sb.Append(',').Append(frame.Frames.ToString(CultureInfo.InvariantCulture)).Append(',').Append(Num(frame.MaxMs, "F1"))
+                .Append(',').Append(frame.Over50Ms.ToString(CultureInfo.InvariantCulture)).Append(',').Append(frame.Over100Ms.ToString(CultureInfo.InvariantCulture))
+                .Append(',').Append(frame.Pauses.ToString(CultureInfo.InvariantCulture)).Append(',').Append(Num(frame.PauseMaxMs, "F1"));
+        }
+        else
+        {
+            sb.Append(",,,,,,");
+        }
+
         if (p is null)
         {
             sb.Append(new string(',', Header.Count(c => c == ',') - 6)); // 시스템 값이 없는 초: 나머지 칸을 모두 비움
@@ -595,18 +610,28 @@ internal sealed class PlaySeriesRecorder(IPlaySeriesProbe probe, PlaySeriesFile 
     public const int ListsEverySeconds = 30;
 
     private readonly PlaySeriesBuilder _builder = new();
+    private readonly object _probeGate = new(); // 조회 (그래픽 카운터를 포함) 와 그래픽 닫기를 직렬화함: 닫은 뒤에는 어느 조회도 그래픽을 읽지 않음
     private long _nextLists;
 
     private PlaySeriesSystemRaw? _wide;
 
     /// 지금 값에 가장 최근에 읽어 둔 시스템 전체 값 (RefreshWide) 을 붙임: 표본 처리 앞에서 느린 조회를 기다리지 않음 (그 값은 한 표본 주기 앞선 시점).
-    public PlaySeriesRaw Read(IReadOnlyCollection<int> gamePids) => probe.Read(gamePids) with { SystemWide = _wide };
+    public PlaySeriesRaw Read(IReadOnlyCollection<int> gamePids)
+    {
+        lock (_probeGate)
+        {
+            return probe.Read(gamePids) with { SystemWide = _wide };
+        }
+    }
 
     /// 시스템 전체 값을 새로 읽어 둡니다 (표본 루프가 그 초의 처리를 마친 뒤). 읽다가 실패하면 앞 값을 다시 쓰지 않고 비움.
     public void RefreshWide()
     {
-        _wide = null;
-        _wide = probe.ReadWide();
+        lock (_probeGate)
+        {
+            _wide = null;
+            _wide = probe.ReadWide();
+        }
     }
 
     public PlaySeriesPoint Point(PlaySeriesRaw raw, IReadOnlyCollection<int> gamePids, IReadOnlyList<PlayDiskCounters> previousDisk, IReadOnlyList<PlayDiskCounters> currentDisk, LoadState load = LoadState.Unknown) =>
@@ -614,7 +639,15 @@ internal sealed class PlaySeriesRecorder(IPlaySeriesProbe probe, PlaySeriesFile 
 
     public void Reset() => _builder.Reset();
 
-    public void AddSecond(long second, FrameSecond frame, PlaySeriesPoint? point) => file.AddRow(PlaySeriesFormat.Line(second, frame, point));
+    public void StopGraphics()
+    {
+        lock (_probeGate)
+        {
+            probe.StopGraphics();
+        }
+    }
+
+    public void AddSecond(long second, FrameSecond frame, PlaySeriesPoint? point, bool withFrames = true) => file.AddRow(PlaySeriesFormat.Line(second, frame, point, withFrames));
 
     /// 시작 뒤 elapsedSeconds 초에 부르면 ListsEverySeconds 마다 한 줄 (처음 부를 때 한 줄) 남깁니다.
     public void SampleLists(double elapsedSeconds)
@@ -662,16 +695,18 @@ internal sealed class PlaySeriesWarning(ILog? log)
 
 /// 초 단위 기록의 시스템 값 읽기: 프로세스를 열지 않는 조회만 씁니다 (프로세스별 CPU 시간·쓰기 바이트는 SystemProcessInformation 한 번, 그래픽 메모리·3D 엔진은 성능 카운터).
 /// 끝의 열들 (PlaySeriesSystemRaw) 은 시스템 전체 값만 읽습니다: 페이지 파일 쓰기·논리 프로세서별 시간·메모리 목록은 NtQuerySystemInformation, 시스템 드라이브는 디스크 성능 조회. 카운터와 디스크 핸들은 플레이 시작 때 한 번 열어 재사용합니다.
-internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, ILog? log = null) : IPlaySeriesProbe
+internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, ILog? log = null, bool graphics = true) : IPlaySeriesProbe
 {
     private readonly List<ProcessUsage> _processes = [];
     private readonly PlaySeriesWarning _warning = new(log);
-    private readonly DiskActivity.GpuProcessMemory? _gpuProcesses = Open(DiskActivity.GpuProcessMemory.Open);
-    private readonly DiskActivity.GpuSystemLoad? _gpuLoad = Open(DiskActivity.GpuSystemLoad.Open);
+    private DiskActivity.GpuProcessMemory? _gpuProcesses; // 게임 프로세스 번호가 처음 넘어올 때만 엶: 번호를 받지 않는 플레이 (프레임이 막힌 게임) 는 이 카운터를 열지도 읽지도 않음
+    private bool _gpuProcessesOpened;
+    private DiskActivity.GpuSystemLoad? _gpuLoad = graphics ? Open(DiskActivity.GpuSystemLoad.Open) : null; // graphics 가 거짓이면 (프레임이 막힌 게임) 그래픽 카운터를 하나도 열지 않음
+    private bool _graphics = graphics;
     private readonly DiskPerformanceMonitor? _systemDisk = Open(() => PagefileRoot() is { } root ? DiskInfo.OpenPerformanceMonitor(root, keepEnabled: true) : null);
 
     /// yieldApplied: 배경 양보가 새로 우선순위를 적용한 프로세스 수의 누계 (없으면 그 열은 빈 칸). log: 읽지 못한 값을 플레이당 한 번 알릴 곳.
-    public static IPlaySeriesProbe Open(Func<long>? yieldApplied = null, ILog? log = null) => new WindowsPlaySeriesProbe(yieldApplied, log);
+    public static IPlaySeriesProbe Open(Func<long>? yieldApplied = null, ILog? log = null, bool graphics = true) => new WindowsPlaySeriesProbe(yieldApplied, log, graphics);
 
     public PlaySeriesRaw Read(IReadOnlyCollection<int> gamePids)
     {
@@ -679,10 +714,29 @@ internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, IL
         _ = ProcessFaults.Snapshot(_processes); // 못 읽으면 목록이 비어 프로세스 값만 빠짐
         long available = SystemMemory.AvailableMib();
         return new PlaySeriesRaw(times ? idle : null, times ? total : null, _processes, Environment.ProcessId, available > 0 ? available : null,
-            MemoryListInfo.Query()?.CacheRepurposedBytes, SystemPageReads.Query(), null, gamePids.Count == 0 ? null : _gpuProcesses?.Mib(gamePids), ServiceActivity.Take(), yieldApplied?.Invoke());
+            MemoryListInfo.Query()?.CacheRepurposedBytes, SystemPageReads.Query(), null, gamePids.Count == 0 ? null : GpuProcesses()?.Mib(gamePids), ServiceActivity.Take(), yieldApplied?.Invoke());
+    }
+
+    private DiskActivity.GpuProcessMemory? GpuProcesses()
+    {
+        if (!_gpuProcessesOpened && _graphics)
+        {
+            (_gpuProcessesOpened, _gpuProcesses) = (true, Open(DiskActivity.GpuProcessMemory.Open));
+        }
+
+        return _gpuProcesses;
     }
 
     public MemoryPriorityLists? ReadLists() => MemoryListInfo.QueryPriorities();
+
+    public void StopGraphics()
+    {
+        _graphics = false;
+        _gpuProcesses?.Dispose();
+        _gpuProcesses = null;
+        _gpuLoad?.Dispose();
+        _gpuLoad = null;
+    }
 
     public void Dispose()
     {
@@ -702,8 +756,8 @@ internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, IL
         NoteMissing(writes is null, "the page file write count");
         NoteMissing(modified is null, "the modified page list size");
         NoteMissing(cores is null, "the per-processor times (all processors cannot be read at once on a PC with several processor groups)");
-        NoteMissing(sharedMib is null, "the graphics shared memory");
-        NoteMissing(engine3d is null, "the 3D engine usage");
+        NoteMissing(_graphics && sharedMib is null, "the graphics shared memory");
+        NoteMissing(_graphics && engine3d is null, "the 3D engine usage");
         NoteMissing(disk is null, "the disk counters of the page file drive");
         return new PlaySeriesSystemRaw(writes, modified, cores, sharedMib, engine3d, disk);
     }

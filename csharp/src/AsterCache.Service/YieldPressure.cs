@@ -14,9 +14,6 @@ public static class YieldPressure
     public static bool ShouldRetrim(TimeSpan sinceLastTrim, long? cacheRepurposedBytes, TimeSpan? every = null) =>
         sinceLastTrim >= (every ?? BackgroundYield.RetrimEvery) && cacheRepurposedBytes >= BackgroundYield.RetrimCacheBytes;
 
-    /// 세션 시작 (Begin) 뒤 지난 시간으로 본 다시 비우기 사이의 최소 간격: 처음 EarlyRetrimWindow 동안은 EarlyRetrimEvery, 그 뒤는 RetrimEvery.
-    public static TimeSpan RetrimInterval(TimeSpan sinceBegin) => sinceBegin < BackgroundYield.EarlyRetrimWindow ? BackgroundYield.EarlyRetrimEvery : BackgroundYield.RetrimEvery;
-
     /// 비운 직후보다 RetrimGrowthFactor 배 이상이고 RetrimGrowthMinBytes 이상 늘었을 때만 같은 프로세스를 다시 비웁니다.
     public static bool GrewMarkedly(long current, long afterTrim) =>
         current >= afterTrim * BackgroundYield.RetrimGrowthFactor && current - afterTrim >= BackgroundYield.RetrimGrowthMinBytes;

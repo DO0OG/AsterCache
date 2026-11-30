@@ -13,12 +13,13 @@ public sealed partial class BackgroundYield
     private readonly Dictionary<string, long> _sparedPeak = new(StringComparer.OrdinalIgnoreCase); // 이름별 (같은 이름의 프로세스를 합친) 작업 집합의 이 세션 최댓값
     private bool _sparedOverflow; // 상한 때문에 기억하지 못한 이름이 있음
 
-    // 쓰고 있어 건드리지 않는 대상 (InheritOnly 가 아니고 쓰고 있는 것으로 판정된) 의 수와 그 작업 집합 합 (바이트): 표본에 없거나 생성 시각이 다르면 수에는 세고 합에는 더하지 않습니다.
-    private (int Count, long Bytes) Spared(IEnumerable<YieldTarget> targets)
+    // 쓰고 있어 건드리지 않는 대상 (InheritOnly 가 아니고 쓰고 있는 것으로 판정된) 의 수와 그 작업 집합 합 (바이트), 합에 넣지 못한 수: 표본에 없거나 생성 시각이 다르면 수에는 세고 합에는 더하지 않고 Unread 로 셉니다 (로그가 부분합임을 보이려고).
+    private (int Count, long Bytes, int Unread) Spared(IEnumerable<YieldTarget> targets)
     {
         Dictionary<int, ProcessUsage>? sample = null;
         Dictionary<string, long>? byName = null;
         int count = 0;
+        int unread = 0;
         long bytes = 0;
         foreach (YieldTarget t in targets)
         {
@@ -43,6 +44,10 @@ public sealed partial class BackgroundYield
                 bytes += found.WorkingSetBytes;
                 byName![t.Exe] = byName.GetValueOrDefault(t.Exe) + found.WorkingSetBytes;
             }
+            else
+            {
+                unread++;
+            }
         }
 
         if (byName is not null)
@@ -50,8 +55,14 @@ public sealed partial class BackgroundYield
             NoteSpared(byName);
         }
 
-        return (count, bytes);
+        return (count, bytes, unread);
     }
+
+    // 로그 괄호 안의 말: 작업 집합 합 (일부만 읽었으면 읽지 못한 수를, 하나도 못 읽었으면 읽지 못함을 적어 0 MiB 로 보이지 않게).
+    private static string SparedDetail(int count, long bytes, int unread) =>
+        count > 0 && unread == count ? "working set unreadable" : $"{bytes >> 20} MiB working set" + (unread > 0 ? $", {unread} without a reading" : string.Empty);
+
+    private static string SparedText(int count, long bytes, int unread) => $"{count} in-use processes spared ({SparedDetail(count, bytes, unread)})";
 
     // 이름별 합의 세션 최댓값을 갱신합니다. 기억하는 이름이 상한이면 새 이름은 기억하지 않습니다 (이미 기억한 이름의 최댓값은 계속 갱신).
     private void NoteSpared(Dictionary<string, long> byName)

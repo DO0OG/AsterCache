@@ -6,7 +6,6 @@ using AsterCache.Core.Prefetch;
 using AsterCache.Core.Settings;
 using AsterCache.Prefetch;
 using AsterCache.Windows;
-using WarmBudgetInfo = (System.Collections.Generic.HashSet<string> In, long CapMib, long UsedMib, System.Collections.Generic.Dictionary<string, long> AllocMib);
 
 namespace AsterCache.Service;
 
@@ -430,28 +429,8 @@ public sealed partial class Prewarmer
         _tickProfile.Mark("pending warm retry");
     }
 
-    // 한 틱의 보충 순회가 게임마다 같은 입력의 예산 계산 (WarmBudget) 을 되풀이하지 않게 결과를 나눠 씁니다. 보충이 읽기에 들어가면 (상태가 바뀜) 버리고 다음 게임이 다시 계산합니다.
-    private sealed class BudgetShare
-    {
-        private bool _has;
-        private WarmBudgetInfo? _value;
-
-        public WarmBudgetInfo? Get(Func<WarmBudgetInfo?> compute)
-        {
-            if (!_has)
-            {
-                (_value, _has) = (compute(), true);
-            }
-
-            return _value;
-        }
-
-        public void Reset() => _has = false;
-    }
-
     private void SupplementPending(string[] pending, HashSet<string> pendingPartial, CancellationToken ct)
     {
-        BudgetShare share = new();
         foreach (string name in pending)
         {
             if (ct.IsCancellationRequested)
@@ -486,29 +465,27 @@ public sealed partial class Prewarmer
                 pendingPartial.Add(name);
             }
 
-            SupplementWhenIdle(g, ct, share);
+            SupplementWhenIdle(g, ct);
         }
     }
 
     /// 보충 예열 대기 게임이 IdleNeeded 동안 연속으로 한가했을 때만 Supplement 를 부릅니다 (SupplementTick 과 재예열 점검이 같은 판정을 씀). 유휴가 막 시작됐거나 아직 모자라면 읽지 않고 false.
-    public bool SupplementWhenIdle(GameSettings g, CancellationToken ct) => SupplementWhenIdle(g, ct, null);
-
-    private bool SupplementWhenIdle(GameSettings g, CancellationToken ct, BudgetShare? share)
+    public bool SupplementWhenIdle(GameSettings g, CancellationToken ct)
     {
-        using ParseScope parsed = ParseScope.Begin(); // 하루 상한과 예산 계산이 같은 게임의 트레이스를 되풀이해 풀지 않게 (읽기 전에 닫음)
         if (!HeavyWorkAllowed(g) || PolicyBlocksPrewarm(g))
         {
             return false;
         }
 
-        if (DiskReadLedger.Current == ReadPurpose.Idle && IdleReadsExhausted(g))
+        bool exhausted = DiskReadLedger.Current == ReadPurpose.Idle && IdleReadsExhausted(g);
+        _tickProfile.Mark("supplement read limit"); // 틱 단계 기록: 하루 읽기 상한 판정 (드라이브 게임들의 목록 크기 추정 포함), 상한에 걸려 돌아가는 경우도 이 단계에 잡힘
+        if (exhausted)
         {
             return false; // 계기 없는 읽기만 쉼: 게임 종료 뒤 점검 (Trigger 범위) 의 보충은 그대로 읽음
         }
 
-        _tickProfile.Mark("supplement read limit"); // 틱 단계 기록: 하루 읽기 상한 판정 (드라이브 게임들의 목록 크기 추정 포함)
         long? allocatedMib = null;
-        WarmBudgetInfo? shared = share is null ? WarmBudget() : share.Get(WarmBudget);
+        var shared = WarmBudget();
         _tickProfile.Mark("supplement budget"); // 예산 계산 (후보 게임의 추정 재계산 포함)
         if (shared is { } budget)
         {
@@ -547,8 +524,6 @@ public sealed partial class Prewarmer
             return false;
         }
 
-        parsed.Dispose(); // 읽는 동안 풀어 둔 행을 붙들지 않음
-        share?.Reset(); // 읽기에 들어가면 예산의 입력이 바뀜
         bool done = Supplement(g, ct, allocatedMib);
         lock (_gate)
         {

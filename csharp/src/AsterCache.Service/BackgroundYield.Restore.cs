@@ -406,12 +406,18 @@ public sealed partial class BackgroundYield
         || (path is not null && BackgroundProcessRules.ExcludedByPath(path, windowsAllowed ? string.Empty : env.WindowsDir, games, knownFolders));
 
     // 대상들의 작업 집합을 다시 읽어 갱신합니다. 열기 전에 현재 목록의 이름·세션을 확인해, 끝났거나 이름이 다르거나 세션 0 인 pid 와 생성 시각이 달라진 것은 대상에서 뺍니다.
-    private List<YieldTarget> Measure(IReadOnlyList<(int Pid, string Exe)> processes)
+    // skip: 읽지도 대상에서 빼지도 않을 번호 (30초 점검이 새로 제외된 대상을 건너뛰는 데 씀, 정리는 2분 유지의 Revalidate 가 함).
+    private List<YieldTarget> Measure(IReadOnlyList<(int Pid, string Exe)> processes, HashSet<int>? skip = null)
     {
         Dictionary<int, string> names = NamesOf(processes);
         var result = new List<YieldTarget>();
         foreach (YieldTarget t in _targets.Values.ToList())
         {
+            if (skip?.Contains(t.Pid) == true)
+            {
+                continue;
+            }
+
             if (MeasureOne(t, names) is { } updated)
             {
                 result.Add(updated);

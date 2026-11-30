@@ -702,7 +702,18 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         LoadRows(game, withWarmOnly, out _, cancellationToken, allowSourceRead);
 
     // warmOnlyStart: 반환 목록에서 예열 전용 행이 시작하는 위치 (없으면 행 수).
+    // 예산 추정 한 번 (ParseScope) 안에서는 같은 인자의 결과를 한 번만 만듭니다 (호출마다 사본).
     private static List<TraceEvent> LoadRows(GameSettings game, bool withWarmOnly, out int warmOnlyStart, CancellationToken cancellationToken, bool allowSourceRead)
+    {
+        (List<TraceEvent> rows, warmOnlyStart) = ParseScope.Loaded($"{game.Trace}|{game.OriginRoot}|{withWarmOnly}|{allowSourceRead}", () =>
+        {
+            List<TraceEvent> built = BuildRows(game, withWarmOnly, out int start, cancellationToken, allowSourceRead);
+            return (built, start);
+        });
+        return rows;
+    }
+
+    private static List<TraceEvent> BuildRows(GameSettings game, bool withWarmOnly, out int warmOnlyStart, CancellationToken cancellationToken, bool allowSourceRead)
     {
         cancellationToken.ThrowIfCancellationRequested();
         Func<string, long?> size = p =>
@@ -716,7 +727,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
             cancellationToken.ThrowIfCancellationRequested();
             return new FileInfo(p).Length;
         };
-        List<TraceEvent> rows = TraceLoader.LoadRanges(game.Trace, game.OriginRoot, RealPaths.Resolve, size, cancellationToken);
+        List<TraceEvent> rows = ParseScope.Ranges(game.Trace + "|" + game.OriginRoot, () => TraceLoader.LoadRanges(game.Trace, game.OriginRoot, RealPaths.Resolve, size, cancellationToken)); // 출처 복원 방식이 달라도 파일은 한 번만 풂
         IReadOnlyList<TraceEvent>? sourceRows = null;
         if (NeedsSourceRestore(rows))
         {
@@ -732,7 +743,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         cancellationToken.ThrowIfCancellationRequested();
         if (withWarmOnly && File.Exists(side))
         {
-            List<TraceEvent> warmOnly = TraceLoader.LoadRanges(side, game.OriginRoot, RealPaths.Resolve, size, cancellationToken);
+            List<TraceEvent> warmOnly = ParseScope.Ranges(side + "|" + game.OriginRoot, () => TraceLoader.LoadRanges(side, game.OriginRoot, RealPaths.Resolve, size, cancellationToken));
             if (NeedsSourceRestore(warmOnly))
             {
                 sourceRows ??= LoadSourceTraceRows(game, size, cancellationToken, allowSourceRead);

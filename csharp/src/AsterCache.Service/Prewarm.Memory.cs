@@ -278,8 +278,12 @@ public sealed partial class Prewarmer
             .OrderBy(g => string.Equals(g.Name, triggered, StringComparison.OrdinalIgnoreCase) ? 0 : 1)];
         var totalMib = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         var observedMib = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, bool> runningMemo = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, bool> idleMemo = new(StringComparer.OrdinalIgnoreCase);
+        bool running(GameSettings g) => runningMemo.TryGetValue(g.Name, out bool r) ? r : runningMemo[g.Name] = _env.GameRunning(g); // 후보마다 같은 디스크 게임 전체를 다시 묻지 않고 게임마다 한 번만
         foreach (GameSettings g in ordered)
         {
+            using ParseScope parsed = ParseScope.Begin(); // 이 게임의 두 추정 (목록 크기·관찰량) 이 같은 트레이스를 되풀이해 풀지 않게
             long total = ZoneMib(g, estimate: true);
             bool hasZoneList = total > 0;
             long coldHeld;
@@ -304,7 +308,7 @@ public sealed partial class Prewarmer
             total = Math.Min(total, cap);
             long observed = unknownPendingSize ? 0 : total <= 0 || !hasZoneList
                 ? total
-                : ObservedMib(g, total, allowSourceRead: !DriveHasRunningGame(g), estimate: true); // 같은 디스크에서 게임이 실행 중이면 출처를 읽지 않고, 출처를 모르면 전부 관찰된 것으로 셈
+                : ObservedMib(g, total, allowSourceRead: !DriveHasRunningGame(g, running, idleMemo), estimate: true); // 같은 디스크에서 게임이 실행 중이면 출처를 읽지 않고, 출처를 모르면 전부 관찰된 것으로 셈
             totalMib[g.Name] = total;
             observedMib[g.Name] = observed;
         }

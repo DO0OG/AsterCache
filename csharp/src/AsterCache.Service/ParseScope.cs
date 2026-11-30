@@ -1,0 +1,74 @@
+using AsterCache.Core.Trace;
+
+namespace AsterCache.Service;
+
+/// 예산 추정 (목록 크기, 관찰량) 을 계산하는 동안만 쓰는 임시 보관함: 같은 트레이스 파일을 추정마다 다시 풀지 않고 한 번만 풉니다.
+/// 가장 바깥 범위가 닫히면 비워지므로 풀어 낸 행을 틱 사이에 붙잡지 않습니다 (안쪽 범위는 바깥 보관함을 같이 씀). 같은 스레드에서만 보이고, 돌려주는 목록은 호출마다 사본입니다 (호출 쪽이 목록을 고쳐도 다른 호출에 섞이지 않음).
+internal sealed class ParseScope : IDisposable
+{
+    [ThreadStatic]
+    private static ParseScope? _current;
+
+    private readonly ParseScope? _outer = _current;
+    private readonly Dictionary<string, List<TraceEvent>> _ranges;
+    private readonly Dictionary<string, (List<TraceEvent> Rows, int WarmOnlyStart)> _loaded;
+    private bool _disposed;
+
+    private ParseScope()
+    {
+        _ranges = _outer?._ranges ?? new(StringComparer.OrdinalIgnoreCase);
+        _loaded = _outer?._loaded ?? new(StringComparer.OrdinalIgnoreCase);
+        _current = this;
+    }
+
+    public static ParseScope Begin() => new();
+
+    /// 범위 안이면 key 의 행을 한 번만 compute 로 풀고 사본을 돌려주고, 범위 밖이면 늘 compute 를 부릅니다. compute 가 던지면 저장하지 않습니다.
+    public static List<TraceEvent> Ranges(string key, Func<List<TraceEvent>> compute)
+    {
+        if (_current is not { } scope)
+        {
+            return compute();
+        }
+
+        if (!scope._ranges.TryGetValue(key, out List<TraceEvent>? rows))
+        {
+            scope._ranges[key] = rows = compute();
+        }
+
+        return [.. rows];
+    }
+
+    /// Ranges 와 같되 파일을 푼 뒤 출처 복원까지 마친 예열 행 (LoadRows 의 결과와 예열 전용 행의 시작 위치) 입니다.
+    public static (List<TraceEvent> Rows, int WarmOnlyStart) Loaded(string key, Func<(List<TraceEvent> Rows, int WarmOnlyStart)> compute)
+    {
+        if (_current is not { } scope)
+        {
+            return compute();
+        }
+
+        if (!scope._loaded.TryGetValue(key, out (List<TraceEvent> Rows, int WarmOnlyStart) hit))
+        {
+            scope._loaded[key] = hit = compute();
+        }
+
+        return ([.. hit.Rows], hit.WarmOnlyStart);
+    }
+
+    /// 두 번 불러도 안전합니다 (읽기 전에 미리 닫고 using 이 다시 닫는 경우).
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _current = _outer;
+        if (_outer is null)
+        {
+            _ranges.Clear();
+            _loaded.Clear();
+        }
+    }
+}

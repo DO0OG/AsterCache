@@ -229,14 +229,18 @@ public sealed partial class Prewarmer
 
     // 이 게임이나 같은 디스크의 다른 등록 게임이 돌고 있는가 (다른 게임은 한가하지 않을 때만): 돌면 그 디스크에 새 읽기를 내지 않습니다.
     // running: 이미 찍은 스냅샷으로 판정하는 함수 (묶음 경계 점검이 한 번만 찍어 나눠 씀), 없으면 env.GameRunning.
-    private bool DriveHasRunningGame(GameSettings game, Func<GameSettings, bool>? running = null) => (running ?? _env.GameRunning)(game) || BusyOthers(game, running).Count > 0;
+    // idleMemo: 한 번의 계산 안에서 같은 게임의 한가함 판정 (읽기 카운터 조회) 을 한 번만 하게 하는 보관함, 없으면 호출마다 판정.
+    private bool DriveHasRunningGame(GameSettings game, Func<GameSettings, bool>? running = null, Dictionary<string, bool>? idleMemo = null) => (running ?? _env.GameRunning)(game) || BusyOthers(game, running, idleMemo).Count > 0;
 
     // 같은 디스크에서 돌고 있으면서 한가하지 않은 다른 등록 게임 (재예열 점검도 씀).
-    internal List<GameSettings> BusyOthers(GameSettings game, Func<GameSettings, bool>? running = null)
+    internal List<GameSettings> BusyOthers(GameSettings game, Func<GameSettings, bool>? running = null, Dictionary<string, bool>? idleMemo = null)
     {
         running ??= _env.GameRunning;
-        return [.. AutoRelocator.SameDriveGames(_games, [game], _env.SameDisk).Where(x => !string.Equals(x.Name, game.Name, StringComparison.OrdinalIgnoreCase) && running(x) && !OtherGameIdle(x))];
+        return [.. AutoRelocator.SameDriveGames(_games, [game], _env.SameDisk).Where(x => !string.Equals(x.Name, game.Name, StringComparison.OrdinalIgnoreCase) && running(x) && !OtherGameIdle(x, idleMemo))];
     }
+
+    private bool OtherGameIdle(GameSettings other, Dictionary<string, bool>? memo) =>
+        memo is null ? OtherGameIdle(other) : memo.TryGetValue(other.Name, out bool idle) ? idle : memo[other.Name] = OtherGameIdle(other);
 
     // 같은 디스크에서 우리 읽기가 도는 중인가: 그동안의 디스크 처리량에는 우리 읽기가 섞임 (우리 읽기량은 물리 읽기가 아니라 PVM 힌트 바이트라 빼서 보정할 수도 없음).
     private bool SelfReadingOn(GameSettings other) =>

@@ -10,9 +10,9 @@ public static class YieldPressure
     /// 하한 + 게임이 앞으로 가져갈 양 - 지금 가용 메모리: 이만큼을 비워 만들어야 합니다 (0 이면 모자라지 않음).
     public static long ShortfallBytes(long availableBytes, long gameBytesLeft, long floorBytes) => Math.Max(0, floorBytes + gameBytesLeft - availableBytes);
 
-    /// 마지막 비우기 뒤 RetrimEvery 가 지났고 그사이 캐시가 충분히 재사용됐을 때만. 증가분을 모르면 (조회 실패·기준점 없음) 비우지 않습니다.
-    public static bool ShouldRetrim(TimeSpan sinceLastTrim, long? cacheRepurposedBytes) =>
-        sinceLastTrim >= BackgroundYield.RetrimEvery && cacheRepurposedBytes >= BackgroundYield.RetrimCacheBytes;
+    /// 마지막 비우기 뒤 every (기본 RetrimEvery) 가 지났고 그사이 캐시가 충분히 재사용됐을 때만. 증가분을 모르면 (조회 실패·기준점 없음) 비우지 않습니다.
+    public static bool ShouldRetrim(TimeSpan sinceLastTrim, long? cacheRepurposedBytes, TimeSpan? every = null) =>
+        sinceLastTrim >= (every ?? BackgroundYield.RetrimEvery) && cacheRepurposedBytes >= BackgroundYield.RetrimCacheBytes;
 
     /// 비운 직후보다 RetrimGrowthFactor 배 이상이고 RetrimGrowthMinBytes 이상 늘었을 때만 같은 프로세스를 다시 비웁니다.
     public static bool GrewMarkedly(long current, long afterTrim) =>

@@ -146,6 +146,8 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
     public static readonly TimeSpan IdleEnd = TimeSpan.FromMinutes(10);
     public static readonly TimeSpan MaintainEvery = TimeSpan.FromMinutes(2);
     public static readonly TimeSpan RetrimEvery = TimeSpan.FromMinutes(2);
+    public static readonly TimeSpan EarlyRetrimWindow = TimeSpan.FromMinutes(5); // 세션 시작 (Begin) 뒤 이 동안은 다시 비우기를 2분 유지 말고 30초 틱마다도 판단함 (Begin 이 다시 돌면 이 구간도 그때부터 다시 셈)
+    public static readonly TimeSpan EarlyRetrimEvery = TimeSpan.FromSeconds(28); // 그 구간의 마지막 비우기 뒤 최소 간격: 30초 틱이 몇 ms 일찍 와도 한 틱을 건너뛰지 않게 2초 여유
     public static readonly TimeSpan SettleStep = TimeSpan.FromMilliseconds(500);
     public static readonly TimeSpan SettleMax = TimeSpan.FromSeconds(3);
     public const long TrimMinBytes = 32L << 20;
@@ -173,6 +175,7 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
     private DateTimeOffset _lastMaintain;
     private DateTimeOffset _lastTrim; // 마지막 비우기 (비우지 않았다면 세션 시작)
     private long? _lastRepurposed; // 직전 조회의 캐시 재사용 누계 (조회가 안 됐으면 null)
+    private DateTimeOffset _repurposedAt; // 위 기준점을 잡은 시각 (30초 점검의 로그가 재사용 기간을 적는 데만 씀)
     private bool _beginTrimmed; // 마지막 세션 시작이 비웠는지
     private bool _listsWarned;
     private bool _ioReleaseDone; // 세션 중 I/O 설정만 끈 뒤 되돌리기를 이미 한 번 시도함 (실패한 것은 세션 끝에 맡기고 틱마다 되풀이하지 않음)
@@ -299,9 +302,9 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
             return;
         }
 
-        string lowered = $"memory priority lowered for {started.Lowered}, I/O priority lowered for {started.IoLowered}, CPU priority lowered for {started.CpuLowered}{KeptText(started.CpuKept)}, {started.Spared} in-use processes spared"
-            + (started.InUseLowered > 0 ? $" (memory priority set below normal for {started.InUseLowered} of them)" : string.Empty)
-            + started.Failures;
+        string lowered = $"memory priority lowered for {started.Lowered}, I/O priority lowered for {started.IoLowered}, CPU priority lowered for {started.CpuLowered}{KeptText(started.CpuKept)}, {started.Spared} in-use processes spared ({started.SparedBytes >> 20} MiB working set"
+            + (started.InUseLowered > 0 ? $", memory priority set below normal for {started.InUseLowered} of them" : string.Empty)
+            + ")" + started.Failures;
         if (!started.DidTrim)
         {
             log.Info($"background yield ({reason}): {lowered}, no trim needed (available {started.Before} MiB, expected game use {started.ExpectedMib} MiB, floor {started.FloorMib} MiB)");
@@ -363,6 +366,10 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
             if (running && now - _lastMaintain >= MaintainEvery)
             {
                 Maintain(processes, now);
+            }
+            else if (running && InEarlyRetrimWindow(now))
+            {
+                EarlyRetrim(processes, now); // 낮추기·대상 고르기는 2분 유지에 맡기고 다시 비우기 판단만 앞당김
             }
         }
         catch (Exception e) when (e is not OperationCanceledException)
@@ -438,9 +445,16 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
         }
 
         (_lastTrimSkip, _trimmedTotal) = (null, 0);
+        string? sparedLine = SparedSummary(_sparedPeak, _sparedOverflow);
+        _sparedPeak.Clear();
+        _sparedOverflow = false;
         _ = SaveState();
         ScheduleRestoreRetry();
         log.Info($"background yield ended: memory priority restored for {restored} processes ({inherited} inherited), I/O priority restored for {ioRestored} processes, CPU priority restored for {cpuRestored} processes{tally.RestoreText}");
+        if (sparedLine is not null)
+        {
+            log.Info(sparedLine);
+        }
     }
 
     // 비운 페이지는 변경 목록을 거쳐 대기 목록으로 가는 중이라 (2초 +2.1 GiB, 5초 +3.0, 10초 +3.7) 가용 메모리가 가라앉을 때까지 500ms 간격으로 잽니다:
@@ -468,11 +482,11 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
     // 로그 한 줄 끝에 붙일 쓰기 실패 사유 (없으면 빈 문자열): 세션 시작의 적용과 비우기, 유지의 다시 비우기가 같은 모양으로 남김.
     private static string FailureSuffix(YieldTally tally) => tally.Failed > 0 ? $", {tally.FailureText}" : string.Empty;
 
-    private sealed record YieldStart(long Before, int Trimmed, long TrimmedBytes, int Lowered, int IoLowered, int CpuLowered, bool DidTrim, int Spared, long NeedMib, long ExpectedMib, long FloorMib, int InUseLowered = 0, string Failures = "", long TrimmedBefore = 0, int TrimAttempted = 0, int CpuKept = 0);
+    private sealed record YieldStart(long Before, int Trimmed, long TrimmedBytes, int Lowered, int IoLowered, int CpuLowered, bool DidTrim, int Spared, long NeedMib, long ExpectedMib, long FloorMib, int InUseLowered = 0, string Failures = "", long TrimmedBefore = 0, int TrimAttempted = 0, int CpuKept = 0, long SparedBytes = 0);
 }
 
-/// 비운 대상이 비우기 직전에 쓰던 작업 집합 (After 는 비운 직후 값, Count 는 이 세션에서 비운 횟수). Busy 는 다음 유지에서 비운 직후보다 회수량의 절반 이상 되찾은 것으로 판정돼 이 세션에서 다시 비우지 않는 대상, Judged 는 마지막 비우기의 되참을 이미 판정함 (pid 재사용은 생성 시각으로 거름).
-internal readonly record struct TrimMemo(long Created, long Before, bool Busy, long After = 0, int Count = 1, bool Judged = false)
+/// 비운 대상이 비우기 직전에 쓰던 작업 집합 (After 는 비운 직후 값, Count 는 이 세션에서 비운 횟수). Busy 는 다음 유지에서 비운 직후보다 회수량의 절반 이상 되찾은 것으로 판정돼 이 세션에서 다시 비우지 않는 대상, Judged 는 마지막 비우기의 되참을 이미 판정함, TrimmedAt 은 마지막으로 비운 시각 (pid 재사용은 생성 시각으로 거름).
+internal readonly record struct TrimMemo(long Created, long Before, bool Busy, long After = 0, int Count = 1, bool Judged = false, DateTimeOffset TrimmedAt = default)
 {
     /// 실제 회수량: 비우기 전 − 직후 (직후 값을 못 읽었으면 0).
     public long Reclaimed => Math.Max(0, Before - After);

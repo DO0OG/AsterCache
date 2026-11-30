@@ -32,13 +32,13 @@ public sealed partial class BackgroundYield
         StartFast(processes);
         var begun = new YieldTally();
         (int lowered, int ioLowered, int cpuLowered) = Lower(found, processes, tally: begun);
-        int spared = found.Count(t => !t.InheritOnly && _usage.IsInUse(t.Pid));
-        _lastRepurposed = QueryLists()?.CacheRepurposedBytes;
+        (int spared, long sparedBytes) = Spared(found);
+        (_lastRepurposed, _repurposedAt) = (QueryLists()?.CacheRepurposedBytes, now);
         (long need, long expectedMib, long floorMib) = Shortfall(processes, before);
         _beginTrimmed = need > 0;
         if (!_beginTrimmed)
         {
-            return new YieldStart(before, 0, 0, lowered, ioLowered, cpuLowered, false, spared, 0, expectedMib, floorMib, begun.InUse, FailureSuffix(begun), CpuKept: begun.CpuKept);
+            return new YieldStart(before, 0, 0, lowered, ioLowered, cpuLowered, false, spared, 0, expectedMib, floorMib, begun.InUse, FailureSuffix(begun), CpuKept: begun.CpuKept, SparedBytes: sparedBytes);
         }
 
         if (_trimMemo.Count > 0)
@@ -47,7 +47,7 @@ public sealed partial class BackgroundYield
         }
 
         TrimRound trimmed = TrimAll(found, now, need, begun);
-        return new YieldStart(before, trimmed.Count, trimmed.Reclaimed, lowered, ioLowered, cpuLowered, true, spared, need >> 20, expectedMib, floorMib, begun.InUse, FailureSuffix(begun), trimmed.Before, trimmed.Attempted, CpuKept: begun.CpuKept);
+        return new YieldStart(before, trimmed.Count, trimmed.Reclaimed, lowered, ioLowered, cpuLowered, true, spared, need >> 20, expectedMib, floorMib, begun.InUse, FailureSuffix(begun), trimmed.Before, trimmed.Attempted, CpuKept: begun.CpuKept, SparedBytes: sparedBytes);
     }
 
     // 조회 실패는 세션당 한 번만 알립니다.
@@ -65,8 +65,9 @@ public sealed partial class BackgroundYield
 
     // 쓰고 있지 않은 대상 가운데 작업 집합이 TrimMinBytes 이상인 것을 큰 것부터, 비우기 전 작업 집합 (표본) 의 합이 needBytes 가 될 때까지만 비웁니다 (부족분을 채웠는지는 예전과 같은 기준이라 같은 압박에서 비우는 대상 수가 늘지 않음).
     // 실제 회수량은 비우는 핸들에서 읽은 직전·직후 작업 집합의 차이로 재서 TrimMemo 와 로그·되참 판정에만 씁니다. 세션 누적 상한 (TrimSessionLimitDivisor): 이 세션에서 비운 대상의 비우기 전 작업 집합 합이 물리 메모리의 절반에 닿으면 더 비우지 않습니다.
-    // 비운 대상을 건너뛰는 경우 (후보에서 빼는 사유별로 센 값을 돌려줌): 되찬 것으로 판정된 대상 (Regained), 이 세션에서 TrimMaxPerTarget 번 비운 대상 (AtLimit), 비운 뒤 뚜렷이 늘지 않은 대상 (NotGrown).
-    private TrimRound TrimAll(IEnumerable<YieldTarget> targets, DateTimeOffset now, long needBytes, YieldTally tally)
+    // 비운 대상을 건너뛰는 경우 (후보에서 빼는 사유별로 센 값을 돌려줌): 되찬 것으로 판정된 대상 (Regained), 이 세션에서 TrimMaxPerTarget 번 비운 대상 (AtLimit), 마지막으로 비운 지 retrimAfter 가 안 된 대상 (TooSoon), 비운 뒤 뚜렷이 늘지 않은 대상 (NotGrown).
+    // retrimAfter: 같은 대상을 다시 비우기까지의 최소 간격 (30초 점검이 2분 유지보다 짧은 간격으로 돌아도 되참 판정에 2분을 주려고 RetrimEvery 를 줌, 기본 0 = 제한 없음).
+    private TrimRound TrimAll(IEnumerable<YieldTarget> targets, DateTimeOffset now, long needBytes, YieldTally tally, TimeSpan retrimAfter = default)
     {
         using var activity = ServiceActivity.Begin(ServiceOp.Trim); // 초 단위 기록의 동작 표시
         TrimRound round = default;
@@ -86,6 +87,10 @@ public sealed partial class BackgroundYield
             else if (known && memo.Count >= TrimMaxPerTarget)
             {
                 round.AtLimit++;
+            }
+            else if (known && now - memo.TrimmedAt < retrimAfter)
+            {
+                round.TooSoon++;
             }
             else if (known && !YieldPressure.GrewMarkedly(t.WorkingSetBytes, memo.After))
             {
@@ -107,7 +112,7 @@ public sealed partial class BackgroundYield
                     long afterWs = outcome.After ?? beforeWs;
                     (round.Count, round.Reclaimed, round.Before) = (round.Count + 1, round.Reclaimed + Math.Max(0, beforeWs - afterWs), round.Before + t.WorkingSetBytes);
                     _trimmedTotal += t.WorkingSetBytes;
-                    _trimMemo[t.Pid] = new TrimMemo(t.Created, beforeWs, false, afterWs, (known ? memo.Count : 0) + 1);
+                    _trimMemo[t.Pid] = new TrimMemo(t.Created, beforeWs, false, afterWs, (known ? memo.Count : 0) + 1, TrimmedAt: now);
                 }
             }
         }
@@ -179,7 +184,18 @@ public sealed partial class BackgroundYield
     private static string TrimText(TrimRound round) =>
         $"{round.Count} processes ({round.Reclaimed >> 20} MiB reclaimed of {round.Before >> 20} MiB working set)";
 
-    // 유지 (2분마다, 등록 게임이 실행 중일 때): 새로 뜬 대상에 우선순위를 낮추고, 마지막 비우기 뒤 RetrimEvery 가 지났고 직전 유지 이후 캐시가 RetrimCacheBytes 이상 재사용됐고 가용 메모리가 시작 때와 같은 조건으로 모자랄 때만 그 모자라는 만큼 다시 비웁니다.
+    // 세션 시작 뒤 처음 EarlyRetrimWindow 안인지 (이 동안은 30초 틱마다 다시 비우기를 판단).
+    private bool InEarlyRetrimWindow(DateTimeOffset now) => _lastBegin is { } begin && now - begin < EarlyRetrimWindow;
+
+    // 시작 뒤 처음 5분의 30초 점검 (2분 유지가 도는 틱을 뺀 틱마다): 아래 유지의 다시 비우기 판단만 앞당겨 같은 조건으로 합니다. 우선순위 낮추기·새 대상 고르기·낮춘 기록 정리는 하지 않습니다 (2분 유지의 일).
+    // 추가되는 조회는 대기 목록 통계 한 번과, 비운 대상의 되참 판정에 쓰는 대상별 조회 권한 읽기뿐입니다 (프로세스 표본은 틱마다 이미 뜸). 판단이 비우기까지 가면 대상 전체를 다시 읽는 것은 2분 유지와 같습니다.
+    private void EarlyRetrim(IReadOnlyList<(int Pid, string Exe)> processes, DateTimeOffset now)
+    {
+        Revalidate(processes); // 세션 중 등록된 게임·바뀐 설정으로 새로 제외되는 대상은 비우기 전에 거름
+        RetrimCheck(now, now - _repurposedAt, NamesOf(processes), processes, early: true);
+    }
+
+    // 유지 (2분마다, 등록 게임이 실행 중일 때): 새로 뜬 대상에 우선순위를 낮추고, 마지막 비우기 뒤 RetrimInterval (처음 5분은 30초 틱 간격, 그 뒤 RetrimEvery) 가 지났고 직전 유지 이후 캐시가 RetrimCacheBytes 이상 재사용됐고 가용 메모리가 시작 때와 같은 조건으로 모자랄 때만 그 모자라는 만큼 다시 비웁니다.
     // 비운 대상마다 되참을 먼저 판정하고 (JudgeMemos), 후보가 남지 않으면 그 회차는 건너뜁니다. 전역 중단은 없습니다: 한 번 효과가 작았다고 이 플레이의 비우기를 끝내지 않고 대상별 판정과 횟수 상한, 세션 누적 상한만 씁니다.
     // 대기 목록은 매 유지마다 한 번 읽어 기준점을 갱신합니다 (틱마다가 아님).
     private void Maintain(IReadOnlyList<(int Pid, string Exe)> processes, DateTimeOffset now)
@@ -208,22 +224,39 @@ public sealed partial class BackgroundYield
         ReleaseRealtimeCpu(processes); // 낮춘 뒤 실시간 스레드가 보인 프로세스는 CPU 등급만 되돌림
         PruneEnded(names);
         LogTally(round, span);
+        RetrimCheck(now, span, names, processes, early: false);
+    }
+
+    // 다시 비우기 판단과 실행 (2분 유지와 처음 5분의 30초 점검이 같이 씀): 같은 조건·같은 대상 고르기·같은 상한입니다. 바뀌는 것은 처음 5분 동안의 최소 간격 (RetrimInterval) 뿐이고, 같은 대상은 이번 판단이 30초 점검이어도 RetrimEvery 안에 다시 비우지 않습니다.
+    // 캐시 재사용 기준점은 2분 유지가 읽을 때마다 새로 잡고, 30초 점검은 간격·재사용 조건을 지나 비우기 판단 (부족분 확인) 까지 간 때만 새로 잡습니다 (그 사이 재사용이 쌓여 2분 유지와 같은 기준으로 비교됨).
+    private void RetrimCheck(DateTimeOffset now, TimeSpan span, Dictionary<int, string> names, IReadOnlyList<(int Pid, string Exe)> processes, bool early)
+    {
         long? repurposed = QueryLists()?.CacheRepurposedBytes;
         long? previous = _lastRepurposed;
         long? delta = repurposed - previous;
-        _lastRepurposed = repurposed;
+        if (!early || previous is null)
+        {
+            (_lastRepurposed, _repurposedAt) = (repurposed, now);
+        }
+
         long availableMib = env.AvailableMib();
         (int regainedCount, long regainedBytes, int checkedFirst) = JudgeMemos(names);
         bool judged = regainedCount > 0 || checkedFirst > 0;
         string judgedText = judged ? $", regain check: {checkedFirst} processes checked for the first time, {regainedCount} newly marked as regained half or more of what was reclaimed ({regainedBytes >> 20} MiB regained)" : string.Empty;
-        if (!YieldPressure.ShouldRetrim(now - _lastTrim, delta))
+        TimeSpan every = YieldPressure.RetrimInterval(_lastBegin is { } begin ? now - begin : TimeSpan.MaxValue);
+        if (!YieldPressure.ShouldRetrim(now - _lastTrim, delta, every))
         {
             (string kind, string why) = repurposed is null ? ("lists", "memory lists unreadable")
                 : previous is null ? ("baseline", "no earlier reading of the memory lists to compare with, the reading is kept for the next check")
-                : now - _lastTrim < RetrimEvery ? ("interval", $"{(int)(now - _lastTrim).TotalSeconds} s since the last trim, less than {(int)RetrimEvery.TotalSeconds} s")
+                : now - _lastTrim < every ? ("interval", $"{(int)(now - _lastTrim).TotalSeconds} s since the last trim, less than {(int)every.TotalSeconds} s")
                 : ("cache", $"cache repurposed {delta!.Value >> 20} MiB since the last check, less than {RetrimCacheBytes >> 20} MiB");
             LogTrimSkip("condition " + kind, $"background yield: not trimmed, condition not met ({why}){judgedText}", judged);
             return;
+        }
+
+        if (early)
+        {
+            (_lastRepurposed, _repurposedAt) = (repurposed, now);
         }
 
         (long need, long expectedMib, long floorMib) = Shortfall(processes, availableMib);
@@ -235,15 +268,16 @@ public sealed partial class BackgroundYield
         }
 
         List<YieldTarget> measured = Measure(processes);
-        int spared = measured.Count(t => !t.InheritOnly && _usage.IsInUse(t.Pid));
+        (int spared, long sparedBytes) = Spared(measured);
+        string sparedText = $"{spared} in-use processes spared ({sparedBytes >> 20} MiB working set)";
         var trimTally = new YieldTally();
-        TrimRound trimmed = TrimAll(measured, now, need, trimTally);
+        TrimRound trimmed = TrimAll(measured, now, need, trimTally, RetrimEvery);
         if (trimmed.Attempted == 0)
         {
             string reason = trimmed.BudgetHit
                 ? $"session limit reached ({_trimmedTotal >> 20} MiB of working sets emptied in this session, limit {env.PhysicalBytes() / TrimSessionLimitDivisor >> 20} MiB)"
-                : $"no candidates ({trimmed.Regained} regained processes, {trimmed.AtLimit} at the limit of {TrimMaxPerTarget} trims, {trimmed.NotGrown} not grown since the last trim, {spared} in-use processes spared)";
-            string kind = trimmed.BudgetHit ? "budget" : $"candidates {trimmed.Regained}/{trimmed.AtLimit}/{trimmed.NotGrown}/{spared}"; // 사유별 수가 바뀌면 다시 남김
+                : $"no candidates ({trimmed.Regained} regained processes, {trimmed.AtLimit} at the limit of {TrimMaxPerTarget} trims, {trimmed.NotGrown} not grown since the last trim{TooSoonText(trimmed)}, {sparedText})";
+            string kind = trimmed.BudgetHit ? "budget" : $"candidates {trimmed.Regained}/{trimmed.AtLimit}/{trimmed.NotGrown}/{trimmed.TooSoon}/{spared}"; // 사유별 수가 바뀌면 다시 남김
             LogTrimSkip(kind, $"background yield: not trimmed, {reason}; shortfall {need >> 20} MiB, {facts}{judgedText}", judged);
             return;
         }
@@ -255,8 +289,11 @@ public sealed partial class BackgroundYield
             return;
         }
 
-        log.Info($"background yield: trimmed again {TrimText(trimmed)}, shortfall {need >> 20} MiB, cache repurposed {delta!.Value >> 20} MiB in {(int)span.TotalSeconds} s, {trimmed.Regained} regained and {trimmed.AtLimit} at the limit of {TrimMaxPerTarget} trims and {trimmed.NotGrown} not grown skipped, {spared} in-use processes spared, {facts}{judgedText}{FailureSuffix(trimTally)}");
+        log.Info($"background yield: trimmed again {TrimText(trimmed)}, shortfall {need >> 20} MiB, cache repurposed {delta!.Value >> 20} MiB in {(int)span.TotalSeconds} s, {trimmed.Regained} regained and {trimmed.AtLimit} at the limit of {TrimMaxPerTarget} trims and {trimmed.NotGrown} not grown skipped{TooSoonText(trimmed)}, {sparedText}, {facts}{judgedText}{FailureSuffix(trimTally)}");
     }
+
+    // 같은 대상을 RetrimEvery 안에 다시 비우지 않아 뺀 수 (없으면 빈 문자열: 2분 유지만 도는 때는 지금까지와 같은 줄).
+    private static string TooSoonText(TrimRound round) => round.TooSoon > 0 ? $", {round.TooSoon} trimmed less than {(int)RetrimEvery.TotalSeconds} s ago" : string.Empty;
 
     // 건너뛴 사유의 줄은 사유 종류가 바뀔 때 (또는 되참 판정 결과를 실을 때) 만 남깁니다: 2분마다 같은 줄이 쌓이지 않게.
     private void LogTrimSkip(string kind, string line, bool force)
@@ -280,4 +317,5 @@ internal struct TrimRound
     public int Regained;
     public int AtLimit;
     public int NotGrown;
+    public int TooSoon;
 }

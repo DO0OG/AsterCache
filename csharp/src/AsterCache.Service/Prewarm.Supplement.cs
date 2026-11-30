@@ -477,13 +477,17 @@ public sealed partial class Prewarmer
             return false;
         }
 
-        if (DiskReadLedger.Current == ReadPurpose.Idle && IdleReadsExhausted(g))
+        bool exhausted = DiskReadLedger.Current == ReadPurpose.Idle && IdleReadsExhausted(g);
+        _tickProfile.Mark("supplement read limit"); // 틱 단계 기록: 하루 읽기 상한 판정 (드라이브 게임들의 목록 크기 추정 포함), 상한에 걸려 돌아가는 경우도 이 단계에 잡힘
+        if (exhausted)
         {
             return false; // 계기 없는 읽기만 쉼: 게임 종료 뒤 점검 (Trigger 범위) 의 보충은 그대로 읽음
         }
 
         long? allocatedMib = null;
-        if (WarmBudget() is { } budget)
+        var shared = WarmBudget();
+        _tickProfile.Mark("supplement budget"); // 예산 계산 (후보 게임의 추정 재계산 포함)
+        if (shared is { } budget)
         {
             if (!budget.In.Contains(g.Name))
             {
@@ -495,8 +499,10 @@ public sealed partial class Prewarmer
         }
 
         allocatedMib = IdleReadRoom(g, allocatedMib); // 계기 없는 읽기는 하루 상한에 남은 양까지만 읽음
+        _tickProfile.Mark("supplement read limit");
 
         bool idle = !DriveHasRunningGame(g) && !_games.Any(x => Relocating(x.Name)) && _env.DiskBytesPerSecond(g) is { } bps && bps < DiskActivity.BusyBytesPerSecond;
+        _tickProfile.Mark("supplement idle check");
         DateTimeOffset now = _now();
         DateTimeOffset since;
         lock (_gate)

@@ -280,6 +280,7 @@ public sealed partial class Prewarmer
         var observedMib = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         foreach (GameSettings g in ordered)
         {
+            using ParseScope parsed = ParseScope.Begin(); // 이 게임의 두 추정 (목록 크기·관찰량) 이 같은 트레이스를 되풀이해 풀지 않게: 게임 하나가 끝나면 풀어 둔 행을 버림
             long total = ZoneMib(g, estimate: true);
             bool hasZoneList = total > 0;
             long coldHeld;

@@ -331,12 +331,22 @@ internal static class PlaySeriesFormat
     public const string ListsHeader = "t_s,free_zero_mib,standby_mib_p0,standby_mib_p1,standby_mib_p2,standby_mib_p3,standby_mib_p4,standby_mib_p5,standby_mib_p6,standby_mib_p7,"
         + "reused_mib_p0,reused_mib_p1,reused_mib_p2,reused_mib_p3,reused_mib_p4,reused_mib_p5,reused_mib_p6,reused_mib_p7";
 
-    public static string Line(long second, FrameSecond frame, PlaySeriesPoint? p)
+    /// withFrames 가 거짓이면 (프레임 기록이 안티치트 게이트에 막힌 플레이) 프레임 여섯 칸을 비웁니다: 0 프레임과 구분됩니다.
+    public static string Line(long second, FrameSecond frame, PlaySeriesPoint? p, bool withFrames = true)
     {
         var sb = new StringBuilder(256);
-        sb.Append(second.ToString(CultureInfo.InvariantCulture)).Append(',').Append(frame.Frames.ToString(CultureInfo.InvariantCulture)).Append(',').Append(Num(frame.MaxMs, "F1"))
-            .Append(',').Append(frame.Over50Ms.ToString(CultureInfo.InvariantCulture)).Append(',').Append(frame.Over100Ms.ToString(CultureInfo.InvariantCulture))
-            .Append(',').Append(frame.Pauses.ToString(CultureInfo.InvariantCulture)).Append(',').Append(Num(frame.PauseMaxMs, "F1"));
+        sb.Append(second.ToString(CultureInfo.InvariantCulture));
+        if (withFrames)
+        {
+            sb.Append(',').Append(frame.Frames.ToString(CultureInfo.InvariantCulture)).Append(',').Append(Num(frame.MaxMs, "F1"))
+                .Append(',').Append(frame.Over50Ms.ToString(CultureInfo.InvariantCulture)).Append(',').Append(frame.Over100Ms.ToString(CultureInfo.InvariantCulture))
+                .Append(',').Append(frame.Pauses.ToString(CultureInfo.InvariantCulture)).Append(',').Append(Num(frame.PauseMaxMs, "F1"));
+        }
+        else
+        {
+            sb.Append(",,,,,,");
+        }
+
         if (p is null)
         {
             sb.Append(new string(',', Header.Count(c => c == ',') - 6)); // 시스템 값이 없는 초: 나머지 칸을 모두 비움
@@ -614,7 +624,7 @@ internal sealed class PlaySeriesRecorder(IPlaySeriesProbe probe, PlaySeriesFile 
 
     public void Reset() => _builder.Reset();
 
-    public void AddSecond(long second, FrameSecond frame, PlaySeriesPoint? point) => file.AddRow(PlaySeriesFormat.Line(second, frame, point));
+    public void AddSecond(long second, FrameSecond frame, PlaySeriesPoint? point, bool withFrames = true) => file.AddRow(PlaySeriesFormat.Line(second, frame, point, withFrames));
 
     /// 시작 뒤 elapsedSeconds 초에 부르면 ListsEverySeconds 마다 한 줄 (처음 부를 때 한 줄) 남깁니다.
     public void SampleLists(double elapsedSeconds)
@@ -666,7 +676,8 @@ internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, IL
 {
     private readonly List<ProcessUsage> _processes = [];
     private readonly PlaySeriesWarning _warning = new(log);
-    private readonly DiskActivity.GpuProcessMemory? _gpuProcesses = Open(DiskActivity.GpuProcessMemory.Open);
+    private DiskActivity.GpuProcessMemory? _gpuProcesses; // 게임 프로세스 번호가 처음 넘어올 때만 엶: 번호를 받지 않는 플레이 (프레임이 막힌 게임) 는 이 카운터를 열지도 읽지도 않음
+    private bool _gpuProcessesOpened;
     private readonly DiskActivity.GpuSystemLoad? _gpuLoad = Open(DiskActivity.GpuSystemLoad.Open);
     private readonly DiskPerformanceMonitor? _systemDisk = Open(() => PagefileRoot() is { } root ? DiskInfo.OpenPerformanceMonitor(root, keepEnabled: true) : null);
 
@@ -679,7 +690,17 @@ internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, IL
         _ = ProcessFaults.Snapshot(_processes); // 못 읽으면 목록이 비어 프로세스 값만 빠짐
         long available = SystemMemory.AvailableMib();
         return new PlaySeriesRaw(times ? idle : null, times ? total : null, _processes, Environment.ProcessId, available > 0 ? available : null,
-            MemoryListInfo.Query()?.CacheRepurposedBytes, SystemPageReads.Query(), null, gamePids.Count == 0 ? null : _gpuProcesses?.Mib(gamePids), ServiceActivity.Take(), yieldApplied?.Invoke());
+            MemoryListInfo.Query()?.CacheRepurposedBytes, SystemPageReads.Query(), null, gamePids.Count == 0 ? null : GpuProcesses()?.Mib(gamePids), ServiceActivity.Take(), yieldApplied?.Invoke());
+    }
+
+    private DiskActivity.GpuProcessMemory? GpuProcesses()
+    {
+        if (!_gpuProcessesOpened)
+        {
+            (_gpuProcessesOpened, _gpuProcesses) = (true, Open(DiskActivity.GpuProcessMemory.Open));
+        }
+
+        return _gpuProcesses;
     }
 
     public MemoryPriorityLists? ReadLists() => MemoryListInfo.QueryPriorities();

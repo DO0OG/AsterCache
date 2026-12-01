@@ -10,7 +10,7 @@ public sealed class BackgroundYieldFastQueryTests
 {
     private readonly ListLog _log = new();
     private readonly YieldWorld _w = new();
-    private readonly AsterSettings _settings = new(1000, [Games.Make("cod", "cod.exe")]);
+    private AsterSettings _settings = new(1000, [Games.Make("cod", "cod.exe")]);
 
     // 게임이 떠 있는 채 시작한 세션: big.exe (50) 가 낮춰지고 빠른 경로의 기준 점검까지 끝난 상태.
     private BackgroundYield Running(YieldWorld? world = null)
@@ -35,7 +35,7 @@ public sealed class BackgroundYieldFastQueryTests
 
         y.FastTick();
 
-        Assert.Equal(reads + 1, _w.UsageReads);
+        Assert.Equal(reads + 2, _w.UsageReads); // 앞의 조회 (바로 판정할 자식을 고름) 와 열기 직전의 새 조회
         Assert.Equal(snapshots, _w.ProcessListCalls); // 스냅숏 0번
         Assert.Contains("\"pid\": 70", _w.State, StringComparison.Ordinal);
     }
@@ -88,5 +88,95 @@ public sealed class BackgroundYieldFastQueryTests
         y.FastTick();
 
         Assert.Equal(calls + 2, _w.ProcessIdCalls);
+        Assert.Single(_w.IdSets); // 점검마다 새 집합을 만들지 않고 같은 인스턴스를 비우고 채움
+    }
+
+    [Fact]
+    public void WithNothingLoweredYetOneSystemQueryIsReadAtTheMomentOfSelectionAndNoSnapshot()
+    {
+        _ = _w.Add(10, "cod.exe"); // 낮출 대상이 없는 세션: 낮춘 기록이 비어 앞의 조회를 건너뜀
+        BackgroundYield y = _w.Yielder(() => _settings, _log);
+        y.Begin("game started", settle: false);
+        y.FastTick();
+        _ = _w.Add(80, "tool.exe", wsMib: 300);
+        y.FastTick(); // 처음 보임: 기다림
+        int reads = _w.UsageReads;
+        int snapshots = _w.ProcessListCalls;
+
+        y.FastTick(); // 두 번째: 처리
+
+        Assert.Equal(reads + 1, _w.UsageReads);
+        Assert.Equal(snapshots, _w.ProcessListCalls);
+        Assert.Contains(_w.Sets, s => s.Pid == 80);
+    }
+
+    [Fact]
+    public void ANumberThatBecomesAGameBetweenTheTwoQueriesIsNotOpened()
+    {
+        BackgroundYield y = Running();
+        _ = _w.Add(80, "tool.exe", wsMib: 300);
+        y.FastTick(); // 처음 보임
+        int firstRead = _w.UsageReads + 1; // 다음 점검의 앞의 조회
+        _w.BeforeUsageRead = n =>
+        {
+            if (n == firstRead + 1)
+            {
+                _w.Procs[80].Exe = "cod.exe"; // 두 조회 사이에 같은 번호를 게임이 이어받음 (새 조회는 이 이름을 봄)
+            }
+        };
+
+        y.FastTick();
+
+        Assert.DoesNotContain(80, _w.Described);
+        Assert.DoesNotContain(_w.Sets, s => s.Pid == 80);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheCpuClassFollowsTheGameCheckOfTheSecondQuery(bool gameEnds)
+    {
+        _settings = _settings with { Memory = new MemorySettings(BackgroundCpuPriority: true) };
+        BackgroundYield y = Running();
+        _ = _w.Add(80, "tool.exe", wsMib: 300);
+        y.FastTick();
+        int firstRead = _w.UsageReads + 1;
+        _w.BeforeUsageRead = n =>
+        {
+            if (gameEnds && n == firstRead + 1)
+            {
+                _ = _w.Procs.Remove(10); // 두 조회 사이에 마지막 게임이 끝남
+            }
+        };
+
+        y.FastTick();
+
+        Assert.Contains(_w.Sets, s => s.Pid == 80); // 메모리 쪽은 그대로 판정
+        Assert.Equal(!gameEnds, _w.CpuSets.Any(s => s.Pid == 80)); // 게임 실행 확인도 같은 (새) 조회로: 게임이 없으면 CPU 등급은 낮추지 않음 (수정 전 스냅숏과 같은 자리)
+    }
+
+    [Fact]
+    public void ANumberMissingFromTheSecondQueryIsNotOpenedAndIsNotRevisited()
+    {
+        BackgroundYield y = Running();
+        _ = _w.Add(80, "tool.exe", wsMib: 300);
+        y.FastTick();
+        int firstRead = _w.UsageReads + 1;
+        _w.BeforeUsageRead = n =>
+        {
+            if (n == firstRead + 1)
+            {
+                _ = _w.Procs.Remove(80); // 두 조회 사이에 끝남
+            }
+        };
+
+        y.FastTick();
+        _w.BeforeUsageRead = null;
+        _ = _w.Add(80, "tool.exe", wsMib: 300); // 같은 번호의 다른 프로세스가 다시 생김 (수정 전에도 이미 처리한 번호로 셈)
+        int described = _w.Described.Count(p => p == 80);
+        y.FastTick();
+
+        Assert.Equal(0, described);
+        Assert.Equal(0, _w.Described.Count(p => p == 80)); // 수정 전과 같은 처리: 처리한 번호로 남아 같은 점검에서 다시 열지 않음
     }
 }

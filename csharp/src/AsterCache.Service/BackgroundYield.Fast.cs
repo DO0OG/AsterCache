@@ -83,6 +83,7 @@ public sealed partial class BackgroundYield
     private readonly List<ProcessUsage> _scan = []; // 점검 한 번에 한 번 읽는 시스템 조회 결과 (부모 번호와 생성 시각 포함, 프로세스를 열지 않음): 처음 보인 번호의 부모 확인과 물려받은 자식 판정이 함께 씀
     private Dictionary<int, ProcessUsage>? _scanByPid;
     private bool _scanRead;
+    private bool _scanOk; // 읽은 조회가 성공했는가
     private readonly HashSet<int> _runningIds = []; // 점검마다 읽는 실행 중 번호 (집합을 재사용)
     private readonly Dictionary<int, YieldTarget> _undecided = []; // 부모 확인을 하지 못해 (조회 실패, 생성 시각 모름) 물려받았는지 정하지 못한 대상: 유지·세션 끝·재시도가 다시 판정
     private const int MaxUndecided = 256;
@@ -183,8 +184,19 @@ public sealed partial class BackgroundYield
                 return;
             }
 
-            IReadOnlyList<(int Pid, string Exe)> processes = ProcessesFromScan() ?? env.Processes();
-            List<(int Pid, string Exe)> arrivals = [.. processes.Where(p => ready.Contains(p.Pid))];
+            _scanRead = false; // 대상 선택은 열기 직전의 그 자리에서 새로 읽은 조회 하나로 함 (앞의 조회는 바로 판정할 자식을 고르는 데만 씀): 이름을 읽고 여는 사이의 간격이 스냅숏 때보다 길어지지 않게
+            IReadOnlyList<(int Pid, string Exe)>? processes = null; // 전체 목록은 대상을 고른 뒤에 만듦: 조회를 읽고 첫 열기까지의 간격에 들어가지 않게
+            List<(int Pid, string Exe)> arrivals;
+            if (ReadScan())
+            {
+                arrivals = [.. _scan.Where(u => ready.Contains(u.Pid)).Select(u => (u.Pid, u.Name))];
+            }
+            else
+            {
+                processes = env.Processes(); // 조회가 실패했으면 수정 전처럼 스냅숏
+                arrivals = [.. processes.Where(p => ready.Contains(p.Pid))];
+            }
+
             int known = arrivals.Count(p => _targets.ContainsKey(p.Pid) || _skipped.Contains(p.Pid)); // 그 사이 2분 유지가 먼저 고른 것
             List<YieldTarget> found = Select(arrivals, pid => _targets.ContainsKey(pid) || _skipped.Contains(pid));
             foreach (YieldTarget t in found)
@@ -194,7 +206,8 @@ public sealed partial class BackgroundYield
 
             _fastTally.Seen += ready.Count;
             _fastTally.Excluded += ready.Count - known - found.Count;
-            _ = Lower(found, processes, inheritOnly: !_gameRunning, tally: _fastTally, durable: false); // 유예 중에는 새로 낮추지 않고 물려받은 값만 기록. 잦은 쓰기라 디스크 쓰기 캐시를 비우지 않음 (복구에 지장 없음: WriteStateCached 주석)
+            processes ??= ProcessesFromScan();
+            _ = Lower(found, processes!, inheritOnly: !_gameRunning, tally: _fastTally, durable: false); // 유예 중에는 새로 낮추지 않고 물려받은 값만 기록. 잦은 쓰기라 디스크 쓰기 캐시를 비우지 않음 (복구에 지장 없음: WriteStateCached 주석)
             foreach (YieldTarget t in found.Where(t => !t.InheritOnly && !(_lowered.TryGetValue(t.Pid, out LoweredProcess entry) && entry.Created == t.Created && entry.Priority != NotLowered)))
             {
                 _deferred[t.Pid] = t.Created; // 메모리 쪽을 아직 안 낮춘 것 (쓰고 있는 것으로 보임): 2분 유지에서 다시 판정
@@ -216,34 +229,45 @@ public sealed partial class BackgroundYield
         }
     }
 
-    // 이번 점검에서 한 번만 읽는 시스템 프로세스 조회 (열지 않음, 약 4 ms): 번호별 부모 번호와 생성 시각. 조회가 실패하면 null (모름).
-    private Dictionary<int, ProcessUsage>? ScanByPid()
+    // 이번 점검에서 읽는 시스템 프로세스 조회 (열지 않음, 약 4 ms, 점검당 많아야 두 번: 바로 판정할 자식을 고르는 앞의 조회와 대상 선택 직전의 새 조회): 번호별 부모 번호와 생성 시각. 조회가 실패하면 null (모름).
+    private bool ReadScan()
     {
-        if (_scanRead)
+        if (!_scanRead)
         {
-            return _scanByPid;
+            _scanRead = true;
+            _scanByPid = null;
+            _scanOk = env.Usage(_scan);
         }
 
-        _scanRead = true;
-        _scanByPid = null;
-        if (!env.Usage(_scan))
+        return _scanOk;
+    }
+
+    // 번호별 색인은 필요할 때만 만듭니다: 조회를 읽은 뒤 대상을 열기까지의 간격에 색인 만들기가 들어가지 않게.
+    private Dictionary<int, ProcessUsage>? ScanByPid()
+    {
+        if (!ReadScan())
         {
             return null;
         }
 
-        Dictionary<int, ProcessUsage> byPid = [];
-        foreach (ProcessUsage u in _scan)
+        if (_scanByPid is null)
         {
-            _ = byPid.TryAdd(u.Pid, u);
+            Dictionary<int, ProcessUsage> byPid = [];
+            foreach (ProcessUsage u in _scan)
+            {
+                _ = byPid.TryAdd(u.Pid, u);
+            }
+
+            _scanByPid = byPid;
         }
 
-        return _scanByPid = byPid;
+        return _scanByPid;
     }
 
-    // 같은 점검의 시스템 조회 결과로 (번호, 이름) 목록을 만듭니다: 프로세스 스냅숏을 따로 찍지 않음 (두 조회가 돌려주는 이름은 같음). 조회가 실패했으면 null: 수정 전처럼 스냅숏을 씁니다.
+    // 방금 새로 읽은 시스템 조회 결과로 (번호, 이름) 목록을 만듭니다: 프로세스 스냅숏을 따로 찍지 않음 (이 PC 의 대조에서 두 조회의 이름은 같았음). 조회가 실패했으면 null: 수정 전처럼 스냅숏을 씁니다.
     private List<(int Pid, string Exe)>? ProcessesFromScan()
     {
-        if (ScanByPid() is null)
+        if (!ReadScan())
         {
             return null;
         }

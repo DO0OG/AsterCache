@@ -128,9 +128,16 @@ internal sealed class YieldWorld
     /// 프로세스별 CPU·I/O 누계 조회를 부른 횟수.
     public int UsageReads { get; private set; }
 
+    /// 시스템 조회를 읽기 직전에 부릅니다 (읽는 차례 번호, 1부터): 두 조회 사이에 세계가 바뀌는 경우를 흉내.
+    public Action<int>? BeforeUsageRead { get; set; }
+
+    /// 번호 목록을 받은 집합들 (같은 인스턴스를 재사용하는지 확인).
+    public HashSet<HashSet<int>> IdSets { get; } = new(ReferenceEqualityComparer.Instance);
+
     private bool ReadUsage(List<ProcessUsage> list, bool threads)
     {
         UsageReads++;
+        BeforeUsageRead?.Invoke(UsageReads);
         list.Clear();
         if (UsageFails)
         {
@@ -240,6 +247,7 @@ internal sealed class YieldWorld
         ProcessIds = ids =>
         {
             ProcessIdCalls++;
+            _ = IdSets.Add(ids);
             ids.Clear();
             ids.UnionWith(Procs.Keys);
         },

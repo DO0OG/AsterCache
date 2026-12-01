@@ -21,28 +21,43 @@ public static class FileLayout
     private const int MaxIterations = 100000; // ERROR_MORE_DATA 반복 상한
 
     /// 파일이 놓인 볼륨의 클러스터 바이트 수, 실패하면 null.
-    public static unsafe int? ClusterBytes(string path)
+    public static int? ClusterBytes(string path) => ClusterBytes(path, null);
+
+    // scope 가 있으면 같은 폴더 파일의 볼륨 루트 조회 (GetVolumePathNameW, 조회 하나가 1 ms 안팎으로 가장 비쌈) 와 같은 볼륨 루트의 클러스터 조회를 그 범위 안에서 한 번만 함
+    private static unsafe int? ClusterBytes(string path, ClusterScope? scope)
     {
         try
         {
-            char* root = stackalloc char[1024];
-            if (!NativeMethods.GetVolumePathNameW(Path.GetFullPath(path), root, 1024))
+            string full = Path.GetFullPath(path);
+            string? rootName = scope is not null && IsPlainFile(full) && Path.GetDirectoryName(full) is { Length: > 0 } dir
+                ? scope.RootOf(dir, () => VolumeRoot(dir)) // 폴더가 같으면 볼륨도 같음: 파일 자체가 링크일 때만 파일 경로로 따로 물음
+                : VolumeRoot(full);
+            if (rootName is null)
             {
                 return null;
             }
 
-            if (!NativeMethods.GetDiskFreeSpaceW(new string(root), out uint spc, out uint bps, out _, out _))
-            {
-                return null;
-            }
-
-            return checked((int)(spc * bps));
+            return scope is null ? QueryClusterBytes(rootName) : scope.Get(rootName, () => QueryClusterBytes(rootName));
         }
         catch (Exception e) when (IsExpected(e))
         {
             return null;
         }
     }
+
+    private static unsafe string? VolumeRoot(string path)
+    {
+        char* root = stackalloc char[1024];
+        return NativeMethods.GetVolumePathNameW(path, root, 1024) ? new string(root) : null;
+    }
+
+    // 속성을 읽었고 파일 자체가 링크 (0x400) 가 아닐 때만 폴더로 대신함: 링크이거나 속성을 못 읽으면 볼륨 판정이 폴더와 다를 수 있어 파일 경로로 직접 물음
+    private static bool IsPlainFile(string path) => IsPlainAttributes(NativeMethods.GetFileAttributesW(path));
+
+    internal static bool IsPlainAttributes(uint attributes) => attributes != 0xFFFFFFFF && (attributes & 0x400) == 0;
+
+    private static int? QueryClusterBytes(string root) =>
+        NativeMethods.GetDiskFreeSpaceW(root, out uint spc, out uint bps, out _, out _) ? checked((int)(spc * bps)) : null;
 
     /// VCN 순 extent 목록. 실패하거나 스파스 구멍이 있으면 null, 빈 목록은 디스크 extent 없음 (MFT 상주·빈 파일).
     public static IReadOnlyList<Extent>? Extents(string path)
@@ -89,7 +104,7 @@ public static class FileLayout
     public static FileLayoutInfo? Get(string path)
     {
         IReadOnlyList<Extent>? ext = Extents(path);
-        int? cs = ext is null ? null : ClusterBytes(path);
+        int? cs = ext is null ? null : ClusterBytes(path, ClusterScope.Current);
         return ext is not null && cs is > 0 ? new FileLayoutInfo(ext, cs.Value) : null;
     }
 

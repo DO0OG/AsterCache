@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
@@ -56,7 +57,9 @@ public static partial class RealPaths
     private const uint OpenExisting = 3;
     private const int BufferChars = 32768;
 
-    public static string? Resolve(string path)
+    private const int StackChars = 1024; // 대부분의 경로가 들어가는 크기: 호출마다 64 KiB 배열을 만들지 않음
+
+    public static unsafe string? Resolve(string path)
     {
         using SafeFileHandle h = CreateFileW(path, 0, ShareAll, 0, OpenExisting, BackupSemantics, 0);
         if (h.IsInvalid)
@@ -64,16 +67,44 @@ public static partial class RealPaths
             return null;
         }
 
-        char[] buf = new char[BufferChars];
-        uint n = GetFinalPathNameByHandleW(h, buf, (uint)buf.Length, 0);
-        if (n == 0 || n >= buf.Length)
+        char* stack = stackalloc char[StackChars];
+        uint n = GetFinalPathNameByHandleW(h, stack, StackChars, 0);
+        if (n == 0)
         {
             return null;
         }
 
-        string s = new(buf, 0, (int)n);
-        return s.StartsWith(@"\\?\UNC\", StringComparison.Ordinal) ? @"\\" + s[8..] : s.StartsWith(@"\\?\", StringComparison.Ordinal) ? s[4..] : s;
+        if (n < StackChars)
+        {
+            return Plain(new string(stack, 0, (int)n));
+        }
+
+        if (TooLong(n))
+        {
+            return null;
+        }
+
+        char[] big = ArrayPool<char>.Shared.Rent(BufferChars); // 긴 경로만: 필요한 크기가 알려졌으므로 한 번 더 부름
+        try
+        {
+            fixed (char* p = big)
+            {
+                n = GetFinalPathNameByHandleW(h, p, BufferChars, 0);
+            }
+
+            return n == 0 || n >= BufferChars ? null : Plain(new string(big, 0, (int)n));
+        }
+        finally
+        {
+            ArrayPool<char>.Shared.Return(big);
+        }
     }
+
+    // 첫 호출이 돌려주는 값은 종료 문자를 포함한 필요 길이: 정확히 BufferChars 인 경로는 수정 전 (32768 버퍼) 에도 들어가 성공했음
+    internal static bool TooLong(uint required) => required > BufferChars;
+
+    private static string Plain(string s) =>
+        s.StartsWith(@"\\?\UNC\", StringComparison.Ordinal) ? @"\\" + s[8..] : s.StartsWith(@"\\?\", StringComparison.Ordinal) ? s[4..] : s;
 
     /// ApplyHooks.RealPath 용: 풀 수 없으면 (아직 없는 경로 등) 정규화만.
     public static string Real(string path) => Resolve(path) ?? Path.GetFullPath(path);
@@ -82,7 +113,7 @@ public static partial class RealPaths
     private static partial SafeFileHandle CreateFileW(string fileName, uint access, uint share, nint security, uint disposition, uint flags, nint template);
 
     [LibraryImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
-    private static partial uint GetFinalPathNameByHandleW(SafeFileHandle file, [Out] char[] filePath, uint filePathSize, uint flags);
+    private static unsafe partial uint GetFinalPathNameByHandleW(SafeFileHandle file, char* filePath, uint filePathSize, uint flags);
 }
 
 /// 볼륨이 놓인 물리 디스크의 처리량 (PhysicalDisk(N 문자들)\Disk Bytes/sec, PDH 영어 카운터 이름이라 한국어 Windows 에서도 동작).

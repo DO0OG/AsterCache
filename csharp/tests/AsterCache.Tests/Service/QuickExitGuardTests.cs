@@ -321,9 +321,11 @@ public sealed class QuickExitGuardTests
     {
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? background = null;
         var env = new QuickExitEnv
         {
             Now = () => _now,
+            Background = action => background = Task.Factory.StartNew(action, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default), // 스레드 풀 밖: 풀이 붐비는 전체 실행에서 도착이 늦어지지 않게
             Drivers = () =>
             {
                 entered.TrySetResult();
@@ -333,10 +335,26 @@ public sealed class QuickExitGuardTests
         };
         QuickExitGuard guard = new(env, _log);
 
-        _ = guard.BeginSession(Game);
-        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Task<bool> backingOff = Task.Run(() => guard.IsBackingOff(Game));
-        Assert.False(await backingOff.WaitAsync(TimeSpan.FromSeconds(1)));
-        release.TrySetResult();
+        Task<bool>? backingOff = null;
+        try
+        {
+            _ = guard.BeginSession(Game);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            backingOff = Task.Factory.StartNew(() => guard.IsBackingOff(Game), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            Assert.False(await backingOff.WaitAsync(TimeSpan.FromSeconds(30))); // 잠금을 쥐고 있으면 끝나지 않음: 시간 한도는 그 결함을 알리는 용도일 뿐 통과 조건에 걸리는 시간은 없음
+        }
+        finally
+        {
+            release.TrySetResult(); // 어디서 실패해도 막힌 드라이버 조회를 풀어 주고, 늦게 시작한 조회까지 끝나는 것을 확인
+            if (backingOff is not null)
+            {
+                _ = await backingOff.WaitAsync(TimeSpan.FromSeconds(30));
+            }
+
+            if (background is not null)
+            {
+                await background.WaitAsync(TimeSpan.FromSeconds(30));
+            }
+        }
     }
 }

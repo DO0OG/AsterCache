@@ -734,6 +734,25 @@ public sealed class ViewHoldTests : IDisposable
     }
 
     [Fact]
+    public void WithoutRefillTheCheckDropsASegmentEvenWhenOnlyOnePageLeftTheWorkingSetAndReadsNothing()
+    {
+        string a = Make("a.bin", 8);
+        nint missing = 0; // 붙든 뒤에 정함: 구간의 쪽 하나만 작업 집합에서 빠진 것으로 주입 (운영체제의 줄이기에 기대지 않음)
+        using var hold = new ViewHold(Counter(0), Counter(0), minFileBytes: 0, pageMissing: address => address == missing);
+        hold.Rebase();
+        _ = hold.Hold([new ReadOp(a, 0, 8L * Mib)], CancellationToken.None);
+        missing = hold.LiveRanges().Single().Address + (3 * 4096);
+
+        HoldCheckResult r = hold.Recheck(Prewarm32Mib, CancellationToken.None, refill: false);
+
+        Assert.Equal(8L * Mib, r.DroppedBytes); // 쪽 하나만 빠져도 구간 전체를 목록에서 뺌
+        Assert.Equal(4096, r.TrimmedBytes);
+        Assert.Equal(0, r.RefilledBytes); // 다시 읽지 않음
+        Assert.Equal(0, hold.HeldBytes);
+    }
+
+    [Fact]
+    [Trait("Category", "Live")] // 실제 EmptyWorkingSet 이 줄이는 양은 운영체제의 메모리 관리자에 달려 있어 CI 에서는 빼고 (위 시험이 같은 분기를 고정), 이 PC 에서만 따로 돌림
     public void WithoutRefillTheCheckDropsTheSegmentsTheMemoryManagerReducedInsteadOfReadingThemBack()
     {
         string a = Make("a.bin", 8);

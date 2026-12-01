@@ -393,7 +393,7 @@ public sealed class KeepHoldTests
         Assert.Equal(48, heldInside); // 붙든 동안 플레이 기록이 가용 메모리에 더해 기록할 양
         Assert.Equal(0, p.KeepHeldMib);
         Assert.True(_hold.Disposed >= 1);
-        Assert.Contains("a: cache hold ended after 0 checks (a.exe): 48 MiB released at the end, peak 48 MiB of 5120 MiB target", _log.Lines.Last());
+        Assert.Contains("a: cache hold ended after 0 checks (a.exe): 48 MiB released at the end, peak 48 MiB of 5120 MiB target", _log.Lines.Last(l => l.Contains("cache hold ended"))); // 끝 줄이 맨 마지막 줄이라고 보지 않음: 감시 스레드와 시작 만지기가 따로 돌아 시작 만지기의 완료 줄이 뒤에 올 수 있음
         Assert.DoesNotContain(_log.Lines, l => l.Contains("cache kept while playing")); // 붙든 동안 대기 목록 다시 만지기는 돌지 않음
         Assert.True(_hold.Rebases >= 1);
     }

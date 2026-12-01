@@ -46,9 +46,10 @@ internal sealed class UsageWindow
         }
     }
 
-    /// 판정할 수 없으면 (표본이 모자라거나 간격이 짧음 (표본이 오래 끊겼다 다시 쌓이는 중 포함), 가장 최근 표본에 이 프로세스가 없음) true: 확실히 쉬는 프로세스만 양보시킵니다.
+    /// 판정할 수 없으면 (표본이 모자라거나 간격이 짧음 (표본이 오래 끊겼다 다시 쌓이는 중 포함), 가장 최근 표본에 이 프로세스가 없음, 묻는 대상과 최근 표본의 생성 시각이 다르거나 한쪽이 0) true: 확실히 쉬는 프로세스만 양보시킵니다.
+    /// created 는 묻는 대상의 생성 시각입니다: 표본을 뜬 뒤 번호를 이어받은 다른 프로세스를 같은 프로세스로 셈하지 않으려고 최근 표본의 생성 시각과 대조하며, 한쪽이라도 0 (조회되지 않음) 이면 같은 프로세스인지 모르므로 쓰고 있는 것으로 봅니다 (작업 집합을 비우지 않는 안전한 쪽).
     /// 기준 표본에 없던 프로세스는 구간 안에 뜬 것이라 누계 전체를 구간의 사용량으로 봅니다. 번호를 이어받은 새 프로세스도 같습니다: 번호가 같아도 생성 시각이 다르면 기준 표본에 없던 것으로 셉니다 (누계가 우연히 더 커도 옛 프로세스의 누계를 빼지 않음).
-    public bool IsInUse(int pid)
+    public bool IsInUse(int pid, long created)
     {
         if (_samples.Count < 2)
         {
@@ -58,7 +59,7 @@ internal sealed class UsageWindow
         (TimeSpan from, Dictionary<int, (long Cpu, long Io, long Created)> old) = _samples[0];
         (TimeSpan to, Dictionary<int, (long Cpu, long Io, long Created)> latest) = _samples[^1];
         double seconds = (to - from).TotalSeconds;
-        if (seconds < MinSpan.TotalSeconds || !latest.TryGetValue(pid, out (long Cpu, long Io, long Created) now))
+        if (seconds < MinSpan.TotalSeconds || !latest.TryGetValue(pid, out (long Cpu, long Io, long Created) now) || created == 0 || now.Created == 0 || created != now.Created)
         {
             return true;
         }

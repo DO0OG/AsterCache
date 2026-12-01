@@ -89,7 +89,7 @@ public sealed partial class BackgroundYield
                 continue;
             }
 
-            int goal = MemoryGoal(t.Pid); // 쓰고 있는 프로세스는 매우 낮음 (1) 으로 낮추지 않음 (I/O 는 낮춤: 게임 디스크 경합에서 실측된 효과)
+            int goal = MemoryGoal(t.Pid, t.Created); // 쓰고 있는 프로세스는 매우 낮음 (1) 으로 낮추지 않음 (I/O 는 낮춤: 게임 디스크 경합에서 실측된 효과)
             int memory = goal != NotLowered && env.MemoryPriority(t.Pid) is { } m && m > goal ? m : NotLowered;
             int io = ioOn && env.IoPriority(t.Pid) is { } d && d == ProcessMemory.IoPriorityNormal ? d : NotLowered;
             bool cpuLowerable = cpuOn && env.CpuClass(t.Pid) is ProcessMemory.CpuClassNormal;
@@ -174,9 +174,33 @@ public sealed partial class BackgroundYield
     // 부모는 낮춘 기록에서 찾고, 세션 끝 때 자식을 가리지 못해 되돌린 뒤에도 재시도가 찾을 수 있게 남겨 둔 기록에서도 찾습니다.
     private bool TryParent(int pid, out LoweredProcess parent) => _lowered.TryGetValue(pid, out parent) || _pendingParents.TryGetValue(pid, out parent) || _releasedParents.TryGetValue(pid, out parent);
 
-    // 낮춘 기록 (이전 세션에서 넘어온 것과 이번 세션이 기록한 것 모두) 을 부모의 근거로 쓰려면 그 번호의 프로세스가 지금 살아 있고 생성 시각이 기록과 같다고 확인돼야 합니다 (부모가 목록에 없다는 이유만으로 옛 기록을 받아들이면, 번호를 이어받은 무관한 프로세스의 자식에게 쓰일 수 있음). 부모가 살아 있을 때 자식과 함께 보인 관계는 그때 이미 기록되므로 (빠른 경로, ChildrenOfRecorded) 부모가 끝난 뒤에 처음 판정되는 자식은 확인할 수 없어 건드리지 않습니다.
-    private bool StillTheSameProcess(int pid, LoweredProcess recorded, Dictionary<int, string> names) =>
-        recorded.Exe is not null && IsSameProcess(pid, recorded.Exe, recorded.Created, names) is true;
+    // 부모 기록 (낮춘 기록, 되돌린 뒤 재시도가 쓰려고 남긴 기록 모두) 을 근거로 쓰려면 그 번호의 프로세스가 같은 시스템 조회 결과에서 살아 있고 생성 시각이 기록과 같다고 확인돼야 합니다. 프로세스를 열지 않는 조회 (ScanByPid) 의 결과만 씁니다: 목록을 읽은 뒤 여는 사이에 그 번호를 게임·안티치트가 이어받을 수 있어서입니다.
+    // 부모가 목록에 없다는 이유만으로 옛 기록을 받아들이면 번호를 이어받은 무관한 프로세스의 자식에게 쓰일 수 있으므로 아님 (false) 입니다. 부모가 살아 있을 때 자식과 함께 보인 관계는 그때 이미 기록되므로 (빠른 경로, ChildrenOfRecorded) 부모가 끝난 뒤에 처음 판정되는 자식은 확인할 수 없어 건드리지 않습니다.
+    // 조회가 실패했거나 생성 시각이 0 (조회되지 않음) 이면 모름 (null): 아님으로 확정하지 않습니다.
+    private bool? ParentConfirmed(int pid, LoweredProcess recorded)
+    {
+        Dictionary<int, ProcessUsage>? scan = ScanByPid();
+        if (scan is null || recorded.Created == 0)
+        {
+            return null;
+        }
+
+        if (!scan.TryGetValue(pid, out ProcessUsage parent))
+        {
+            return false;
+        }
+
+        return parent.CreateTime == 0 ? null : parent.CreateTime == recorded.Created;
+    }
+
+    // 확인하지 못한 자식을 다음 판정 때 다시 보도록 기억합니다 (개수 상한 안에서만: 넘으면 기억하지 못해 확인 못 한 부모 줄에 세어질 뿐).
+    private void Defer(YieldTarget t)
+    {
+        if (_undecided.Count < MaxUndecided || _undecided.ContainsKey(t.Pid))
+        {
+            _undecided[t.Pid] = t;
+        }
+    }
 
     private bool IsAnotherProcess(int pid, LoweredProcess recorded, Dictionary<int, string> names)
     {
@@ -217,7 +241,20 @@ public sealed partial class BackgroundYield
             foreach (YieldTarget t in candidates.ToList())
             {
                 // 부모 pid 가 지금 살아 있으면 대상 목록에 같은 생성 시각·같은 이름으로 있어야 부모입니다 (대상이 아닌 프로세스나 이름이 다른 프로세스가 끝난 부모의 pid 를 다시 쓴 경우를 가름, 열지 않고 이미 가진 목록만 봄).
-                if (!TryParent(t.Parent, out LoweredProcess parent) || t.Created <= parent.LoweredAt || IsAnotherProcess(t.Parent, parent, names) || (_lowered.ContainsKey(t.Parent) && !StillTheSameProcess(t.Parent, parent, names)))
+                if (!TryParent(t.Parent, out LoweredProcess parent) || t.Created <= parent.LoweredAt || IsAnotherProcess(t.Parent, parent, names))
+                {
+                    continue;
+                }
+
+                bool? confirmed = ParentConfirmed(t.Parent, parent);
+                if (confirmed is null)
+                {
+                    Defer(t); // 시스템 조회가 실패했거나 생성 시각을 몰라 부모를 확인하지 못함: 물려받지 않음으로 확정하지 않고 다음 판정 (유지, 세션 끝, 재시도) 에서 다시 봄
+                    continue;
+                }
+
+                _ = _undecided.Remove(t.Pid);
+                if (confirmed is false)
                 {
                     continue;
                 }

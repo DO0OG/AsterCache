@@ -15,6 +15,7 @@ public sealed partial class BackgroundYield
     {
         lock (_lock)
         {
+            _scanRead = false;
             try
             {
                 if (env.ReadState() is not { } text)

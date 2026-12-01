@@ -3114,7 +3114,7 @@ public sealed class UsageWindowTests
 {
     private static readonly TimeSpan T0 = TimeSpan.Zero; // 단조 시계 값
 
-    private static ProcessUsage U(int pid, long cpuTicks, long ioBytes = 0) => new(pid, "p.exe", cpuTicks, 0, ioBytes);
+    private static ProcessUsage U(int pid, long cpuTicks, long ioBytes = 0) => new(pid, "p.exe", cpuTicks, 0, ioBytes, 0, 1); // 생성 시각 1 (조회된 값)
 
     private static UsageWindow Two(ProcessUsage before, ProcessUsage after, int seconds = 60)
     {
@@ -3128,13 +3128,13 @@ public sealed class UsageWindowTests
     public void WithoutTwoSamplesFarEnoughApartItCannotJudgeAndCountsAsInUse()
     {
         var w = new UsageWindow();
-        Assert.True(w.IsInUse(1));
+        Assert.True(w.IsInUse(1, 1));
         w.Add(T0, [U(1, 0)]);
-        Assert.True(w.IsInUse(1));
+        Assert.True(w.IsInUse(1, 1));
         w.Add(T0 + TimeSpan.FromSeconds(9), [U(1, 0)]);
-        Assert.True(w.IsInUse(1)); // 간격 10초 미만
+        Assert.True(w.IsInUse(1, 1)); // 간격 10초 미만
         w.Add(T0 + TimeSpan.FromSeconds(10), [U(1, 0)]);
-        Assert.False(w.IsInUse(1));
+        Assert.False(w.IsInUse(1, 1));
     }
 
     [Fact]
@@ -3143,15 +3143,15 @@ public sealed class UsageWindowTests
         var w = new UsageWindow();
         w.Add(T0, [U(1, 0), U(2, 0)]);
         w.Add(T0 + TimeSpan.FromSeconds(60), [U(1, 0), U(2, 0)]);
-        Assert.False(w.IsInUse(1)); // 정상 간격: 쉬는 프로세스는 쉬는 것으로
+        Assert.False(w.IsInUse(1, 1)); // 정상 간격: 쉬는 프로세스는 쉬는 것으로
 
         TimeSpan wake = T0 + TimeSpan.FromSeconds(60) + UsageWindow.MaxGap + TimeSpan.FromSeconds(1); // 절전에서 깨어남
         w.Add(wake, [U(1, 0), U(2, 0)]);
-        Assert.True(w.IsInUse(1));
-        Assert.True(w.IsInUse(2)); // 옛 표본과 비교하지 않음
+        Assert.True(w.IsInUse(1, 1));
+        Assert.True(w.IsInUse(2, 1)); // 옛 표본과 비교하지 않음
         w.Add(wake + TimeSpan.FromSeconds(30), [U(1, 0), U(2, 100_000_000)]);
-        Assert.False(w.IsInUse(1)); // 새로 쌓인 표본 둘로 다시 판정
-        Assert.True(w.IsInUse(2));
+        Assert.False(w.IsInUse(1, 1)); // 새로 쌓인 표본 둘로 다시 판정
+        Assert.True(w.IsInUse(2, 1));
     }
 
     [Fact]
@@ -3160,23 +3160,23 @@ public sealed class UsageWindowTests
         var w = new UsageWindow();
         w.Add(T0, [U(1, 0)]);
         w.Add(T0 + UsageWindow.MaxGap, [U(1, 0)]); // 정확히 MaxGap: 판정에 씀
-        Assert.False(w.IsInUse(1));
+        Assert.False(w.IsInUse(1, 1));
         w.Add(T0, [U(1, 0)]); // 시계가 되돌아감: 버리고 새로 쌓음
-        Assert.True(w.IsInUse(1));
+        Assert.True(w.IsInUse(1, 1));
     }
 
     [Fact]
     public void CpuAtHalfAPercentOfACoreOrMoreIsInUse()
     {
-        Assert.True(Two(U(1, 0), U(1, 3_000_000)).IsInUse(1)); // 60초에 0.3초 = 0.5%
-        Assert.False(Two(U(1, 0), U(1, 2_999_999)).IsInUse(1));
+        Assert.True(Two(U(1, 0), U(1, 3_000_000)).IsInUse(1, 1)); // 60초에 0.3초 = 0.5%
+        Assert.False(Two(U(1, 0), U(1, 2_999_999)).IsInUse(1, 1));
     }
 
     [Fact]
     public void ReadPlusWriteTransferAt32KibPerSecondOrMoreIsInUse()
     {
-        Assert.True(Two(U(1, 0, 0), U(1, 0, 60L * 32 * 1024)).IsInUse(1));
-        Assert.False(Two(U(1, 0, 0), U(1, 0, (60L * 32 * 1024) - 1)).IsInUse(1));
+        Assert.True(Two(U(1, 0, 0), U(1, 0, 60L * 32 * 1024)).IsInUse(1, 1));
+        Assert.False(Two(U(1, 0, 0), U(1, 0, (60L * 32 * 1024) - 1)).IsInUse(1, 1));
     }
 
     [Fact]
@@ -3185,15 +3185,15 @@ public sealed class UsageWindowTests
         var w = new UsageWindow();
         w.Add(T0, [U(9, 0)]);
         w.Add(T0 + TimeSpan.FromSeconds(60), [U(1, 3_000_000), U(2, 100)]);
-        Assert.True(w.IsInUse(1)); // 구간 안에 떠서 누계 전체가 사용량
-        Assert.False(w.IsInUse(2));
-        Assert.True(w.IsInUse(3)); // 최근 표본에 없음: 모름
+        Assert.True(w.IsInUse(1, 1)); // 구간 안에 떠서 누계 전체가 사용량
+        Assert.False(w.IsInUse(2, 1));
+        Assert.True(w.IsInUse(3, 1)); // 최근 표본에 없음: 모름
     }
 
     [Fact]
     public void AReusedPidWhoseTotalsAreSmallerThanTheBaselineIsJudgedByItsOwnTotals()
     {
-        Assert.False(Two(U(1, 900_000_000, 900_000_000), U(1, 100, 100)).IsInUse(1));
+        Assert.False(Two(U(1, 900_000_000, 900_000_000), U(1, 100, 100)).IsInUse(1, 1));
     }
 
     [Fact]
@@ -3203,9 +3203,9 @@ public sealed class UsageWindowTests
         w.Add(T0, [U(1, 0)]);
         w.Add(T0 + TimeSpan.FromSeconds(30), [U(1, 100_000_000)]); // 10초 분량의 CPU 를 쓴 뒤
         w.Add(T0 + TimeSpan.FromSeconds(60), [U(1, 100_000_000)]);
-        Assert.True(w.IsInUse(1)); // 기준은 0초 표본: 구간 안에 있음
+        Assert.True(w.IsInUse(1, 1)); // 기준은 0초 표본: 구간 안에 있음
         w.Add(T0 + TimeSpan.FromSeconds(90), [U(1, 100_000_000)]);
-        Assert.False(w.IsInUse(1)); // 기준이 30초 표본으로 옮겨 가 그 뒤로는 쉼
+        Assert.False(w.IsInUse(1, 1)); // 기준이 30초 표본으로 옮겨 가 그 뒤로는 쉼
     }
 }
 

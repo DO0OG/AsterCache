@@ -316,12 +316,14 @@ public sealed class BackgroundYieldFastTests
         int described = _w.Described.Count;
 
         _w.Now = _w.Start + TimeSpan.FromMinutes(2);
-        y.Tick(_w.Snapshot()); // 이어받은 프로세스는 쉼: 전환 대상이지만 쓰기 전에 생성 시각이 다름을 확인
+        y.Tick(_w.Snapshot()); // 사용 표본의 생성 시각이 기록과 달라 옛 프로세스의 표본으로 판정하지 않고 (쓰는 중으로 봄) 전환할 것이 없음
 
         Assert.Equal(sets, _w.Sets.Count); // 쓰기 호출 0
         Assert.Equal(5, taker.Priority);
-        Assert.True(_w.Described.Count > described); // 확인은 조회 권한으로만
-        Assert.DoesNotContain("\"pid\": 50", _w.State ?? string.Empty, StringComparison.Ordinal); // 그 항목은 버림
+        Assert.Equal(described, _w.Described.Count); // 이어받은 프로세스를 새로 열지도 않음
+        y.End(); // 되돌릴 때도 생성 시각이 달라 쓰지 않음
+        Assert.Equal(sets, _w.Sets.Count);
+        Assert.Equal(5, taker.Priority);
     }
 
     [Fact]

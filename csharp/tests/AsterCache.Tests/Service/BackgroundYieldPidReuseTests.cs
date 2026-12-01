@@ -98,6 +98,98 @@ public sealed class BackgroundYieldPidReuseTests
         Assert.True(Logged("memory priority restored for 2 processes (1 inherited)"), string.Join(" | ", _log.Lines));
     }
 
+    [Fact]
+    public void WhenTheSystemQueryFailsTheParentIsUnknownSoTheChildIsDeferredAndJudgedAtTheNextMaintenance()
+    {
+        BackgroundYield y = Running();
+        YieldWorld.Proc kid = Low(60, "kid.exe", parent: 50, after: 20);
+        _w.UsageFails = true; // 시스템 조회가 실패함
+
+        _w.Now = _w.Start.AddMinutes(2);
+        y.Tick(_w.Snapshot());
+        Assert.DoesNotContain("\"pid\": 60", _w.State ?? string.Empty, StringComparison.Ordinal); // 아님으로 확정하지도 되돌리지도 않음
+
+        _w.UsageFails = false;
+        _w.Now = _w.Start.AddMinutes(4);
+        y.Tick(_w.Snapshot()); // 다음 유지가 다시 판정
+
+        Assert.Contains("\"pid\": 60", _w.State, StringComparison.Ordinal);
+        Finish(y);
+        Assert.Equal([5, 2], new[] { kid.Priority, kid.Io });
+    }
+
+    [Fact]
+    public void AChildDeferredByAFailedQueryIsJudgedAtTheEndOfTheSessionToo()
+    {
+        BackgroundYield y = Running();
+        YieldWorld.Proc kid = Low(60, "kid.exe", parent: 50, after: 20);
+        _w.UsageFails = true;
+        _w.Now = _w.Start.AddMinutes(2);
+        y.Tick(_w.Snapshot());
+        _w.UsageFails = false;
+
+        Finish(y);
+
+        Assert.Equal([5, 2], new[] { kid.Priority, kid.Io });
+    }
+
+    [Fact]
+    public void ARetryAfterTheEndDoesNotUseAParentRecordForANumberThatNoLongerBelongsToIt()
+    {
+        BackgroundYield y = Running();
+        YieldWorld.Proc kid = Low(60, "kid.exe", parent: 50, after: 20);
+        _ = _w.DescribeFails.Add(60); // 끝날 때 자식을 읽지 못해 부모 기록을 재시도용으로 남김
+        Finish(y);
+        Assert.Equal(5, _w.Procs[50].Priority);
+
+        _ = _w.Procs.Remove(50); // 부모가 끝나고 그 번호를 무관한 프로세스가 이어받아 자식 (이 프로세스) 을 남긴 뒤 끝남
+        _ = _w.DescribeFails.Remove(60);
+        _w.Now += BackgroundYield.RestoreRetryEvery;
+        y.Tick(_w.Snapshot());
+
+        Assert.Equal([1, 1], new[] { kid.Priority, kid.Io });
+    }
+
+    [Fact]
+    public void ARetryAfterTheEndStillRestoresAChildWhoseParentRecordIsTheSameLiveProcess()
+    {
+        BackgroundYield y = Running();
+        YieldWorld.Proc kid = Low(60, "kid.exe", parent: 50, after: 20);
+        _ = _w.DescribeFails.Add(60);
+        Finish(y);
+
+        _ = _w.DescribeFails.Remove(60);
+        _w.Now += BackgroundYield.RestoreRetryEvery;
+        y.Tick(_w.Snapshot()); // 부모는 살아 있고 생성 시각이 기록과 같음
+
+        Assert.Equal([5, 2], new[] { kid.Priority, kid.Io });
+    }
+
+    [Fact]
+    public void ACreationTimeOfZeroOrADifferentOneMeansUnknownAndCountsAsInUse()
+    {
+        var w = new UsageWindow();
+        w.Add(TimeSpan.Zero, [U(1, 0, created: 100), U(2, 0, created: 0)]);
+        w.Add(TimeSpan.FromSeconds(60), [U(1, 0, created: 100), U(2, 0, created: 0)]);
+
+        Assert.False(w.IsInUse(1, 100)); // 같은 프로세스이고 쉼
+        Assert.True(w.IsInUse(1, 300)); // 표본 이후 번호를 이어받은 대상
+        Assert.True(w.IsInUse(1, 0)); // 대상의 생성 시각을 모름
+        Assert.True(w.IsInUse(2, 100)); // 표본의 생성 시각을 모름
+    }
+
+    [Fact]
+    public void TheSystemQueryCreationTimeOfThisProcessEqualsTheOpenedProcessCreationTime()
+    {
+        var all = new List<ProcessUsage>();
+
+        Assert.True(ProcessFaults.Snapshot(all));
+
+        ProcessUsage self = all.Single(u => u.Pid == Environment.ProcessId);
+        Assert.NotEqual(0, self.CreateTime); // 이 PC 의 518개 프로세스에서 0 인 것은 없었음
+        Assert.Equal(ProcessMemory.Describe(Environment.ProcessId)?.Created, self.CreateTime); // 열지 않는 조회와 연 프로세스의 생성 시각이 같아야 부모 확인에 쓸 수 있음
+    }
+
     private static ProcessUsage U(int pid, long cpuTicks, long created) => new(pid, "p.exe", cpuTicks, 0, 0, 0, created);
 
     [Fact]
@@ -107,7 +199,7 @@ public sealed class BackgroundYieldPidReuseTests
         w.Add(TimeSpan.Zero, [U(1, 29_000_000, created: 100)]);
         w.Add(TimeSpan.FromSeconds(60), [U(1, 30_000_000, created: 200)]); // 번호를 이어받은 새 프로세스: 누계가 우연히 더 큼
 
-        Assert.True(w.IsInUse(1)); // 새 프로세스가 구간 안에 CPU 3 초를 썼음
+        Assert.True(w.IsInUse(1, 200)); // 새 프로세스가 구간 안에 CPU 3 초를 썼음
     }
 
     [Fact]
@@ -117,6 +209,6 @@ public sealed class BackgroundYieldPidReuseTests
         w.Add(TimeSpan.Zero, [U(1, 29_000_000, created: 100)]);
         w.Add(TimeSpan.FromSeconds(60), [U(1, 30_000_000, created: 100)]); // 같은 프로세스: 구간 동안 0.1 초
 
-        Assert.False(w.IsInUse(1));
+        Assert.False(w.IsInUse(1, 100));
     }
 }

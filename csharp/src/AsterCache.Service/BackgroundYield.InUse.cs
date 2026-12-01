@@ -12,8 +12,8 @@ public sealed partial class BackgroundYield
     private bool InUseMemoryEnabled => Enabled && settings().Memory.BackgroundInUseMemoryPriority;
 
     // 메모리 우선순위로 낮출 값: 쉬는 프로세스는 매우 낮음 (1), 쓰고 있는 프로세스는 설정이 켜져 있을 때만 보통보다 낮음 (4), 아니면 낮추지 않음.
-    private int MemoryGoal(int pid) =>
-        !_usage.IsInUse(pid) ? ProcessMemory.PriorityVeryLow : InUseMemoryEnabled ? ProcessMemory.PriorityBelowNormal : NotLowered;
+    private int MemoryGoal(int pid, long created) =>
+        !_usage.IsInUse(pid, created) ? ProcessMemory.PriorityVeryLow : InUseMemoryEnabled ? ProcessMemory.PriorityBelowNormal : NotLowered;
 
     // 쓰기 직전에 지금 그 번호를 쓰는 프로세스가 고른 때와 같은 프로세스인지 확인합니다 (Measure·Restore 와 같은 확인): 지금 목록의 이름, 세션 0 이 아님, 조회로 지금 읽은 생성 시각.
     // 번호를 같은 이름의 다른 프로세스가 이어받았으면 거짓이라, 고른 적 없는 프로세스 (경로로만 걸러지는 보호 대상일 수 있음) 에 쓰지 않습니다.
@@ -46,7 +46,7 @@ public sealed partial class BackgroundYield
                 continue;
             }
 
-            int goal = !_usage.IsInUse(p.Pid) ? ProcessMemory.PriorityVeryLow : InUseMemoryEnabled ? Math.Min(ProcessMemory.PriorityBelowNormal, p.Priority) : p.Applied;
+            int goal = !_usage.IsInUse(p.Pid, p.Created) ? ProcessMemory.PriorityVeryLow : InUseMemoryEnabled ? Math.Min(ProcessMemory.PriorityBelowNormal, p.Priority) : p.Applied;
             if (goal == p.Applied)
             {
                 continue;
@@ -109,7 +109,7 @@ public sealed partial class BackgroundYield
                 continue;
             }
 
-            int goal = MemoryGoal(pid);
+            int goal = MemoryGoal(pid, created);
             if (goal == NotLowered)
             {
                 continue; // 아직 쓰고 있음: 다음 유지에서 다시 판정
@@ -145,6 +145,20 @@ public sealed partial class BackgroundYield
         }
     }
 
+    // 부모를 확인하지 못해 미룬 자식을 다시 판정합니다 (유지마다): 끝난 것은 잊고, 나머지는 물려받은 자식 판정만 다시 돌립니다 (새로 낮추지는 않음).
+    private void RejudgeUndecided(IReadOnlyList<(int Pid, string Exe)> processes, Dictionary<int, string> names)
+    {
+        foreach (int pid in _undecided.Keys.Where(pid => !names.ContainsKey(pid)).ToList())
+        {
+            _ = _undecided.Remove(pid);
+        }
+
+        if (_undecided.Count > 0)
+        {
+            _ = Lower([.. _undecided.Values], processes, inheritOnly: true);
+        }
+    }
+
     // 끝났거나 다른 이름의 프로세스가 이어받은 번호의 기록을 치웁니다 (이름만 보고 프로세스는 열지 않음): 되돌릴 수 없는 항목이라 상태 파일이 세션 내내 커지지 않게.
     // 같은 이름으로 이어받은 번호는 쓰기 전의 확인이 거릅니다. 파일은 다음에 쓸 때 (새 항목이 있을 때) 함께 줄어들고, 치우기만으로는 쓰지 않습니다.
     // 이번 세션이 직접 기록한 항목만, 목록이 끝까지 읽혔다고 확인될 때만 치웁니다: 이전 세션에서 넘어온 되돌리기 대기 항목 (IsCarried) 은 되돌리기 경로만 다루고, 끝까지 읽지 못한 목록에 이름이 없다고 끝난 것이 아닙니다.
@@ -171,7 +185,8 @@ public sealed partial class BackgroundYield
         }
 
         // 넘어온 항목은 이름이 같아도 번호를 같은 이름의 다른 프로세스가 이어받았을 수 있어 생성 시각까지 확인합니다 (읽지 못하면 남김).
-        foreach (LoweredProcess e in carriedHere.Where(e => Present(e, confirmed) && IsSameProcess(e.Pid, e.Exe!, e.Created, confirmed) is false))
+        Dictionary<int, ProcessUsage>? scan = carriedHere.Count > 0 ? ScanByPid() : null; // 프로세스를 열지 않는 조회 (읽지 못하면 남김)
+        foreach (LoweredProcess e in carriedHere.Where(e => scan is not null && scan.TryGetValue(e.Pid, out ProcessUsage u) && u.CreateTime != 0 && e.Created != 0 && u.CreateTime != e.Created))
         {
             _ = _lowered.Remove(e.Pid);
         }

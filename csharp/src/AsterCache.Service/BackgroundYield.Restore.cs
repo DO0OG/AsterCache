@@ -202,7 +202,12 @@ public sealed partial class BackgroundYield
             _targets[t.Pid] = t;
         }
 
-        _ = Lower(fresh, processes, inheritOnly: true);
+        List<YieldTarget> judge = [.. fresh, .. _undecided.Values.Where(u => !fresh.Any(f => f.Pid == u.Pid))]; // 앞서 부모를 확인하지 못해 미룬 대상도 함께
+        _ = Lower(judge, processes, inheritOnly: true);
+        foreach (int pid in _undecided.Keys)
+        {
+            _ = unreadable?.Add(pid); // 이번에도 확인하지 못했으면 세션 끝의 재시도가 이어서 다시 판정
+        }
     }
 
     // 세션 끝·시작 복구에서: 자식을 찾고, 가리지 못한 후보가 있으면 그 부모의 되돌리기 전 기록을 메모리에 두어 재시도가 자식을 다시 찾게 합니다.

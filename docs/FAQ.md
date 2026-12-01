@@ -72,6 +72,9 @@ Yes. On the **Games** tab, select the game, click **Game options**, and tick **P
 **Does it optimize programs that stay running, such as Wallpaper Engine?**
 No. Desktop utilities that are not games and stay running once started, such as Wallpaper Engine, YoloMouse, Lossless Scaling, OBS Studio, and SteamVR, are left out of automatic registration, and one already registered is unregistered once after the service starts. For any other program, remove it on the Games tab; it is then not registered again.
 
+**Are benchmarks or programs under development registered as games?**
+A program inside a git working tree (its folder, or one of the 8 levels above it, holds `.git`) is not registered automatically by the read-volume heuristic. The service does not remove an entry that was registered wrongly before, so remove it in the management window; its exe name then goes into `auto.ignore_exes` and it is not registered again. A game under development can be registered by hand on the Games tab; this rule does not apply to entries you registered yourself. A game kept in a store library under a git repository is left out of heuristic registration, but launcher discovery still finds it.
+
 **Can my files get damaged?**
 Every move is verified with a SHA-256 check and written to a journal that can be reverted. Still, AsterCache moves real data: back up important drives first. See [Safety measures](DEVELOPMENT.md#safety-measures).
 

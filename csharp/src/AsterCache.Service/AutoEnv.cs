@@ -108,6 +108,26 @@ public sealed class AutoEnv
     /// 폴더가 게임처럼 보이는가 (휴리스틱 등록 전 확인: 큰 파일이나 런처 매니페스트 흔적). 시험 기본값은 항상 참.
     public Func<string, bool> LooksLikeGame { get; init; } = _ => true;
 
+    /// 경로 (`<폴더>\.git`) 가 있는가 (속성 조회 한 번): 폴더 (저장소) 이거나 파일 (작업 트리) 이면 true, 없음이 확인되면 false, 접근 거부·입출력 오류 등이면 null (모름). 시험 기본값은 항상 false.
+    public Func<string, bool?> GitMarker { get; init; } = _ => false;
+
+    internal static bool? ReadGitMarker(string path)
+    {
+        try
+        {
+            File.GetAttributes(path);
+            return true;
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return false;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
     /// 설치 폴더 아래의 exe 와 크기 (제거 목록 exe 재평가, exe 지문). 읽을 수 없으면 빈 목록, 시험 기본값도 빈 목록.
     public Func<string, IReadOnlyList<(string Path, long Size)>> ExeFiles { get; init; } = _ => [];
 
@@ -377,6 +397,7 @@ public sealed class AutoEnv
             Now = () => DateTimeOffset.UtcNow,
             Scan = () => LauncherScan.Scan(),
             LooksLikeGame = dir => LauncherScan.LooksLikeGame(dir),
+            GitMarker = ReadGitMarker,
             ExeFiles = dir => LauncherScan.InstalledExes(dir),
             ReadText = ReadSmallText,
             VolumeLabel = VolumeInfo.Label,

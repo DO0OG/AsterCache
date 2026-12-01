@@ -150,20 +150,28 @@ public sealed partial class BackgroundYield
     // 이번 세션이 직접 기록한 항목만, 목록이 끝까지 읽혔다고 확인될 때만 치웁니다: 이전 세션에서 넘어온 되돌리기 대기 항목 (IsCarried) 은 되돌리기 경로만 다루고, 끝까지 읽지 못한 목록에 이름이 없다고 끝난 것이 아닙니다.
     private void PruneEnded(Dictionary<int, string> names)
     {
-        List<LoweredProcess> ended = [.. _lowered.Values.Where(e => e.Exe is not null && !IsCarried(e) && !(names.TryGetValue(e.Pid, out string? current) && string.Equals(current, e.Exe, StringComparison.OrdinalIgnoreCase)))];
-        if (ended.Count == 0)
+        bool Present(LoweredProcess e, Dictionary<int, string> list) => list.TryGetValue(e.Pid, out string? current) && string.Equals(current, e.Exe, StringComparison.OrdinalIgnoreCase);
+        List<LoweredProcess> ended = [.. _lowered.Values.Where(e => e.Exe is not null && !Present(e, names))];
+        List<LoweredProcess> carriedHere = [.. _lowered.Values.Where(e => e.Exe is not null && IsCarried(e) && Present(e, names))];
+        if (ended.Count == 0 && carriedHere.Count == 0)
         {
             return;
         }
 
-        (IReadOnlyList<(int Pid, string Exe)> checkedList, bool complete) = ListProcesses();
+        (IReadOnlyList<(int Pid, string Exe)> checkedList, bool complete) = CheckedList([.. names.Select(n => (n.Key, n.Value))]);
         if (!complete)
         {
             return; // 다음 유지에서 다시 봄
         }
 
         Dictionary<int, string> confirmed = NamesOf(checkedList);
-        foreach (LoweredProcess e in ended.Where(e => !(confirmed.TryGetValue(e.Pid, out string? current) && string.Equals(current, e.Exe, StringComparison.OrdinalIgnoreCase))))
+        foreach (LoweredProcess e in ended.Where(e => !Present(e, confirmed)))
+        {
+            _ = _lowered.Remove(e.Pid);
+        }
+
+        // 넘어온 항목은 이름이 같아도 번호를 같은 이름의 다른 프로세스가 이어받았을 수 있어 생성 시각까지 확인합니다 (읽지 못하면 남김).
+        foreach (LoweredProcess e in carriedHere.Where(e => Present(e, confirmed) && IsSameProcess(e.Pid, e.Exe!, e.Created, confirmed) is false))
         {
             _ = _lowered.Remove(e.Pid);
         }

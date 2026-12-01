@@ -116,6 +116,9 @@ internal sealed class YieldWorld
     /// 상태 파일을 읽지 못함 (다른 프로세스가 잠근 경우를 흉내).
     public bool ReadStateFails { get; set; }
 
+    /// 프로세스 열거가 예외를 던짐 (되돌리기 경로가 쓰는 확인 조회만).
+    public bool ListThrows { get; set; }
+
     /// 프로세스별 CPU·I/O 누계 조회가 실패함.
     public bool UsageFails { get; set; }
 
@@ -225,7 +228,7 @@ internal sealed class YieldWorld
 
     public BackgroundYieldEnv Env() => new()
     {
-        ProcessesChecked = () => ([.. Snapshot().Where(p => !HiddenFromEnumeration.Contains(p.Pid))], HiddenFromEnumeration.Count == 0),
+        ProcessesChecked = () => ListThrows ? throw new InvalidOperationException("enumeration failed") : ([.. Snapshot().Where(p => !HiddenFromEnumeration.Contains(p.Pid))], HiddenFromEnumeration.Count == 0),
         RestoreMemoryPriority = (pid, created, original) => RestoreWrite(pid, created, original, p => p.Priority, ProcessMemory.IsServiceMemoryPriority, SetFails, Sets, (p, v) => p.Priority = v),
         RestoreIoPriority = (pid, created, original) => RestoreWrite(pid, created, original, p => p.Io, v => v == ProcessMemory.IoPriorityLow, IoSetFails, IoSets, (p, v) => p.Io = v),
         RestoreCpuClass = (pid, created, original) => RestoreWrite(pid, created, original, p => p.Cpu, v => v == ProcessMemory.CpuClassBelowNormal, CpuSetFails, CpuSets, (p, v) => p.Cpu = v),

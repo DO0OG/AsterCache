@@ -10,6 +10,8 @@ public sealed partial class BackgroundYield
     private YieldStart StartSession(DateTimeOffset now)
     {
         _sessionOpenedAt = _active ? _sessionOpenedAt : now;
+        _carried = _active ? _carried : [.. _lowered.Values.Select(l => (l.Pid, l.Created))];
+        _tickList = null;
         _lastBegin = now;
         (_active, _lastActivity, _lastMaintain, _lastTrim) = (true, now, now, now);
         long before = env.AvailableMib();

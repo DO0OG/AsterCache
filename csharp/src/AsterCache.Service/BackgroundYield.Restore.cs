@@ -89,6 +89,27 @@ public sealed partial class BackgroundYield
         return result == WriteResult.Done;
     }
 
+    // 점검 한 번 안에서 되돌리기·정리가 함께 쓰는 프로세스 목록: 처음 부를 때 한 번만 열거를 확인하고 (치울 항목이 있을 때만 부름), 열거가 예외를 던지면 받은 목록을 끝까지 읽지 못한 것으로 둡니다 (빠진 번호는 끝난 것이 아니라 모름: 기록을 지키고 그 회차의 나머지 유지는 계속).
+    private (IReadOnlyList<(int Pid, string Exe)> Processes, bool Complete) CheckedList(IReadOnlyList<(int Pid, string Exe)> fallback)
+    {
+        if (_tickList is { } cached)
+        {
+            return cached;
+        }
+
+        try
+        {
+            _tickList = ListProcesses();
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log.Warn("background yield: the process list could not be read, records are kept (" + e.GetType().Name + ")");
+            _tickList = (fallback, false);
+        }
+
+        return _tickList.Value;
+    }
+
     // 프로세스 목록과 열거가 끝까지 갔는지 (되돌리기 경로가 목록에 없는 프로세스를 끝난 것으로 볼 수 있는지).
     private (IReadOnlyList<(int Pid, string Exe)> Processes, bool Complete) ListProcesses() =>
         env.ProcessesChecked is { } checkedList ? checkedList() : (env.Processes(), true);
@@ -281,7 +302,8 @@ public sealed partial class BackgroundYield
         CatchInherited(processes);
         List<LoweredProcess> held = [.. _lowered.Values.Where(l => l.Io != NotLowered)];
         var kept = new List<LoweredProcess>();
-        (_, _, int ioRestored, _) = Restore(held, processes, kept, _fastTally, ioOnly: true);
+        (IReadOnlyList<(int Pid, string Exe)> listed, bool complete) = CheckedList(processes);
+        (_, _, int ioRestored, _) = Restore(held, listed, kept, _fastTally, ioOnly: true, complete: complete);
         foreach (LoweredProcess h in held)
         {
             LoweredProcess left = h with { Io = kept.Any(k => k.Pid == h.Pid) ? h.Io : NotLowered };
@@ -325,7 +347,8 @@ public sealed partial class BackgroundYield
         CatchInherited(processes);
         List<LoweredProcess> held = [.. _lowered.Values.Where(l => l.Cpu != NotLowered && pick(l))];
         var kept = new List<LoweredProcess>();
-        (_, _, _, int cpuRestored) = Restore(held, processes, kept, _fastTally, cpuOnly: true);
+        (IReadOnlyList<(int Pid, string Exe)> listed, bool complete) = CheckedList(processes);
+        (_, _, _, int cpuRestored) = Restore(held, listed, kept, _fastTally, cpuOnly: true, complete: complete);
         foreach (LoweredProcess h in held)
         {
             bool stays = kept.Any(k => k.Pid == h.Pid);
@@ -358,6 +381,11 @@ public sealed partial class BackgroundYield
         int kept = 0;
         foreach (YieldTarget t in _targets.Values.Where(t => !t.InheritOnly))
         {
+            if (_lowered.TryGetValue(t.Pid, out LoweredProcess carried) && carried.Created == t.Created && IsCarried(carried))
+            {
+                continue; // 이전 세션에서 넘어온 되돌리기 대기 항목에는 새로 낮추지 않음
+            }
+
             if (env.CpuClass(t.Pid) is not ProcessMemory.CpuClassNormal)
             {
                 continue;
@@ -426,7 +454,8 @@ public sealed partial class BackgroundYield
         }
 
         var kept = new List<LoweredProcess>();
-        _ = Restore(released, processes, kept, _fastTally);
+        (IReadOnlyList<(int Pid, string Exe)> listed, bool complete) = CheckedList(processes);
+        _ = Restore(released, listed, kept, _fastTally, complete: complete);
         foreach (LoweredProcess r in released)
         {
             _ = _lowered.Remove(r.Pid);

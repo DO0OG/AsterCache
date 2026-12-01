@@ -155,10 +155,12 @@ public sealed unsafe class ViewHold : IKeepHold
     public const long MinFileBytes = 16L << 20;
 
     private readonly long _minFileBytes;
+    private readonly Func<nint, bool>? _pageMissing; // 시험용: 이 주소의 쪽을 (조회 결과와 상관없이) 작업 집합에서 빠진 것으로 봄
 
-    public ViewHold(Func<uint?>? hardFaults = null, Func<uint?>? pageReads = null, Func<string, uint>? attributes = null, long minFileBytes = MinFileBytes)
+    public ViewHold(Func<uint?>? hardFaults = null, Func<uint?>? pageReads = null, Func<string, uint>? attributes = null, long minFileBytes = MinFileBytes, Func<nint, bool>? pageMissing = null)
     {
         _minFileBytes = minFileBytes;
+        _pageMissing = pageMissing;
         _hardFaults = hardFaults ?? ProcessFaults.Query;
         _pageReads = pageReads ?? SystemPageReads.Query;
         _attributes = attributes ?? FileGuards.FileAttributes;
@@ -859,12 +861,12 @@ public sealed unsafe class ViewHold : IKeepHold
             queried += pages * PageBytes;
             for (int i = 0; i < pages; i++)
             {
-                if ((info[(2 * i) + 1] & 1) != 0)
+                long address = at + (i * PageBytes);
+                if ((info[(2 * i) + 1] & 1) != 0 && _pageMissing?.Invoke((nint)address) != true)
                 {
                     continue; // Valid: 작업 집합에 있음
                 }
 
-                long address = at + (i * PageBytes);
                 if (runs.Count > 0 && runs[^1].Item1 + runs[^1].Item2 == address)
                 {
                     runs[^1] = (runs[^1].Item1, runs[^1].Item2 + PageBytes);

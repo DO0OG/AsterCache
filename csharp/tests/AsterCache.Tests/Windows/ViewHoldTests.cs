@@ -733,36 +733,34 @@ public sealed class ViewHoldTests : IDisposable
         Assert.Equal(16L << 20, ViewHold.MinFileBytes);
     }
 
-    // 메모리 관리자가 작업 집합을 줄이는 것을 흉내 냅니다: 한 번 비워도 운영체제가 일부만 (또는 아직 하나도) 빼는 때가 있어, 조회로 대부분 빠진 것을 확인할 때까지 몇 번 비웁니다.
-    private static (int Valid, int Total) TrimUntilOut(nint address, long length)
+    [Fact]
+    public void WithoutRefillTheCheckDropsASegmentEvenWhenOnlyOnePageLeftTheWorkingSetAndReadsNothing()
     {
-        using Process me = Process.GetCurrentProcess();
-        (int valid, int total) = (0, 0);
-        for (int attempt = 0; attempt < 10; attempt++)
-        {
-            Assert.True(EmptyWorkingSet(me.Handle));
-            (valid, total) = Resident(address, length);
-            if (valid <= total / 4)
-            {
-                break;
-            }
+        string a = Make("a.bin", 8);
+        nint missing = 0; // 붙든 뒤에 정함: 구간의 쪽 하나만 작업 집합에서 빠진 것으로 주입 (운영체제의 줄이기에 기대지 않음)
+        using var hold = new ViewHold(Counter(0), Counter(0), minFileBytes: 0, pageMissing: address => address == missing);
+        hold.Rebase();
+        _ = hold.Hold([new ReadOp(a, 0, 8L * Mib)], CancellationToken.None);
+        missing = hold.LiveRanges().Single().Address + (3 * 4096);
 
-            Thread.Yield();
-        }
+        HoldCheckResult r = hold.Recheck(Prewarm32Mib, CancellationToken.None, refill: false);
 
-        return (valid, total);
+        Assert.Equal(8L * Mib, r.DroppedBytes); // 쪽 하나만 빠져도 구간 전체를 목록에서 뺌
+        Assert.Equal(4096, r.TrimmedBytes);
+        Assert.Equal(0, r.RefilledBytes); // 다시 읽지 않음
+        Assert.Equal(0, hold.HeldBytes);
     }
 
     [Fact]
+    [Trait("Category", "Live")] // 실제 EmptyWorkingSet 이 줄이는 양은 운영체제의 메모리 관리자에 달려 있어 CI 에서는 빼고 (위 시험이 같은 분기를 고정), 이 PC 에서만 따로 돌림
     public void WithoutRefillTheCheckDropsTheSegmentsTheMemoryManagerReducedInsteadOfReadingThemBack()
     {
         string a = Make("a.bin", 8);
         using var hold = new ViewHold(Counter(0), Counter(0), minFileBytes: 0);
         hold.Rebase();
         _ = hold.Hold([new ReadOp(a, 0, 8L * Mib)], CancellationToken.None);
-        (nint address, long length) = hold.LiveRanges().Single();
-        (int valid, int total) = TrimUntilOut(address, length);
-        Assert.True(valid <= total / 4, $"the OS left {valid} of {total} pages in the working set"); // 점검이 아니라 이 시험의 전제 (메모리 관리자가 줄여 감) 가 운영체제에서 이뤄지지 않은 경우를 가림
+        using Process me = Process.GetCurrentProcess();
+        Assert.True(EmptyWorkingSet(me.Handle));
 
         HoldCheckResult r = hold.Recheck(Prewarm32Mib, CancellationToken.None, refill: false);
 

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using AsterCache.Core.Settings;
 using AsterCache.Service;
@@ -425,7 +426,7 @@ public sealed class PlayRecorderTests
     {
         using var dir = new TempDir();
         int opened = 0;
-        var recorder = new PlayRecorder(dir.Combine("play_samples.json"), new ListLog(), _ =>
+        using var recorder = new PlayRecorder(dir.Combine("play_samples.json"), new ListLog(), _ =>
         {
             Interlocked.Increment(ref opened);
             return new FakeCounter();
@@ -492,7 +493,7 @@ public sealed class PlayRecorderTests
         Assert.Equal("50", records[^1].GetProperty("sessionId").GetString());
     }
 
-    private static async Task WaitUntil(Func<bool> condition)
+    private static async Task WaitUntil(Func<bool> condition, [CallerArgumentExpression(nameof(condition))] string? what = null)
     {
         // 조건이 참이 되면 바로 돌아옴: 한도는 실제 시계로 한 초가 걸리는 구간 (checkpoints: [1]) 이 붐비는 실행에서 늦어져도 실패하지 않게 넉넉히, 조건이 영영 오지 않을 때만 쓰임
         long start = Stopwatch.GetTimestamp();
@@ -501,7 +502,7 @@ public sealed class PlayRecorderTests
             await Task.Delay(5);
         }
 
-        Assert.True(condition(), "condition was not met before the timeout");
+        Assert.True(condition(), $"condition was not met before the timeout: {what}");
     }
 
     [Fact]
@@ -510,7 +511,7 @@ public sealed class PlayRecorderTests
         using var dir = new TempDir();
         var log = new ListLog();
         using var counter = new FakeCounter();
-        var recorder = new PlayRecorder(dir.Combine("play_samples.json"), log, _ => counter, () => 8192, TimeSpan.FromMilliseconds(10),
+        using var recorder = new PlayRecorder(dir.Combine("play_samples.json"), log, _ => counter, () => 8192, TimeSpan.FromMilliseconds(10),
             checkpoints: [1], stageCheckpoints: [1], periodSeconds: 1);
         GameSettings game = Games.Make("stagegame", "launcher-game.exe", "main-game.exe");
         ProcessStart first = new(31, game.ExeNames[0], Stopwatch.GetTimestamp());

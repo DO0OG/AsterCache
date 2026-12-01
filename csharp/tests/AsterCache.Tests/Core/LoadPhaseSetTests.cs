@@ -19,7 +19,7 @@ public sealed class LoadPhaseSetTests
     [Fact]
     public void SplitEndsAtTheLastLoadingStartedWithinTheWindowAndFindsTheBulkReadStart()
     {
-        LoadPhaseSpan span = LoadPhaseSet.Split(Series(), 0.3)!;
+        LoadPhaseSpan span = LoadPhaseSet.Split(Series(), 0)!;
 
         Assert.Equal(0, span.StartS);
         Assert.Equal(158, span.WindowS); // 200 초에 시작한 로딩은 180 초 창 밖
@@ -27,15 +27,25 @@ public sealed class LoadPhaseSetTests
     }
 
     [Fact]
-    public void SplitStartsAtTheLoadingThatContainsTheObservedPointAndCountsOnlyItsOwnReads()
+    public void SplitCountsFromTheExecutableStartEvenWhenTheLoadingStartedEarlier()
     {
-        List<PlaySecond> secs = [.. Enumerable.Range(0, 400).Select(t => Sec(t, t is >= 100 and <= 260, t == 99 ? 500 : t >= 108 ? 30 : 0))];
+        // 로딩 판정은 100 초에 시작했고 실행 파일은 105 초에 뜸. 99 초의 500 MiB 와 로딩 안이어도 실행 파일 앞의 읽기는 세지 않음
+        List<PlaySecond> secs = [.. Enumerable.Range(0, 400).Select(t => Sec(t, t is >= 100 and <= 260, t == 99 ? 500 : t == 103 ? 500 : t >= 108 ? 30 : 0))];
 
-        LoadPhaseSpan span = LoadPhaseSet.Split(secs, 130)!;
+        LoadPhaseSpan span = LoadPhaseSet.Split(secs, 105)!;
 
-        Assert.Equal(100, span.StartS);
-        Assert.Equal(160, span.WindowS);
-        Assert.Equal(10, span.GapS); // 시작 앞 99 초의 500 MiB 는 세지 않음, 108~110 초에 90 MiB
+        Assert.Equal(105, span.StartS);
+        Assert.Equal(155, span.WindowS); // 구간은 실행 파일 시각부터 로딩이 끝나는 260 초까지
+        Assert.Equal(5, span.GapS); // 108~110 초에 90 MiB, 실행 파일 시각 105 초 기준
+    }
+
+    [Fact]
+    public void SplitMeasuresTheBulkReadWindowInRecordedSecondsNotRows()
+    {
+        // 30, 31, 40, 41 초에 30 MiB 씩: 행 다섯 개로 재면 120 MiB 지만 5초 창에는 60 MiB 뿐
+        List<PlaySecond> secs = [.. Enumerable.Range(0, 61).Where(t => t is < 32 or > 39).Select(t => Sec(t, true, t is 30 or 31 or 40 or 41 ? 30 : 0))];
+
+        Assert.Null(LoadPhaseSet.Split(secs, 0)!.GapS);
     }
 
     [Fact]

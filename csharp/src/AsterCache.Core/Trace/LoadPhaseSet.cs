@@ -23,8 +23,18 @@ public static class LoadPhaseRules
     public const int BulkWindowSeconds = 5;
     public const double MaxGapSeconds = 120;
 
-    /// 구간을 시작한 로딩이 관찰 시작 뒤 이 시간 안에 시작되면 그 구간으로 봅니다.
+    /// 실행 파일이 뜬 뒤 이 시간 안에 시작되는 로딩도 그 구간의 로딩으로 봅니다.
     public const double LaunchSlackSeconds = 90;
+
+    /// 필요 블록의 첫 논리 읽기 시각 a 에 대응하는 디스크 읽기: 그 블록의 첫 디스크 읽기가 a - 1초 ~ a + 10초 안에 있으면 게임이 그 읽기를 디스크에서 기다린 것으로 봅니다.
+    /// 근거 (Call of Duty 일곱 플레이 가운데 집계가 있는 네 플레이): 디스크 읽기가 있는 필요 블록의 93.3~99.0% 가 이 안이고 (중앙값 0.07~0.15초, 95% 지점 0.62~1.86초),
+    /// 이보다 앞선 읽기 (최대 62초 앞, 서비스 예열 등) 는 게임이 읽을 때 이미 메모리에 있던 것이고, 이보다 뒤의 읽기 (0.1~0.2%) 는 첫 읽기가 아닌 다시 읽기입니다.
+    public const double MatchLeadSeconds = 1;
+    public const double MatchLagSeconds = 10;
+
+    /// 틈 예산은 같은 열쇠의 앞선 틈 관측 가운데 최근 이만큼의 아래 사분위이고, 관측이 MinGapObservations 개 미만이면 판정을 보류합니다.
+    public const int GapObservations = 8;
+    public const int MinGapObservations = 3;
 
     /// 이웃 블록 사이 빈 곳이 이 이하이면 이어서 한 덩어리로 읽습니다 (빈 곳도 함께 읽음).
     public const long ChunkMergeBytes = 1L << 20;
@@ -63,9 +73,10 @@ public static class LoadPhaseSet
 {
     public static long KeyOf(int fileId, long block) => ((long)fileId << 32) | (uint)block;
 
-    /// 초 단위 기록에서 관찰 시점 pointS (기록 시간축) 가 든 로딩, 없으면 그 뒤 LaunchSlackSeconds 안에 시작하는 로딩을 구간의 시작으로 잡고,
-    /// 시작 뒤 PhaseSeconds 안에 시작된 로딩이 모두 끝난 초를 구간 끝으로 합니다. 큰 읽기 시작은 구간 시작 이후의 읽기만 셉니다.
-    public static LoadPhaseSpan? Split(IReadOnlyList<PlaySecond> secs, double pointS)
+    /// 초 단위 기록에서 구간을 가릅니다. startS 는 구간을 연 실행 파일이 뜬 시각 (기록 시간축) 이고 구간의 0초입니다.
+    /// 구간 끝은 시작 뒤 PhaseSeconds 안에 시작된 로딩 (실행 파일보다 먼저 시작해 이어지는 로딩 포함) 이 모두 끝나는 초로, 로딩 판정의 끝에 정숙 판정의 꼬리가 붙어 있으며 구간을 닫는 데만 씁니다.
+    /// 큰 읽기 시작은 실행 파일이 뜬 뒤의 행만 기록된 시각으로 센 5초 창으로 잽니다 (초를 건너뛴 기록도 행 수가 아니라 시각을 따름).
+    public static LoadPhaseSpan? Split(IReadOnlyList<PlaySecond> secs, double startS)
     {
         var segments = new List<(int First, int Last)>();
         int from = -1;
@@ -87,38 +98,43 @@ public static class LoadPhaseSet
             segments.Add((from, secs.Count - 1));
         }
 
-        int open = segments.FindIndex(s => secs[s.Last].T >= pointS);
-        if (open < 0 || secs[segments[open].First].T - pointS > LoadPhaseRules.LaunchSlackSeconds)
+        int open = segments.FindIndex(s => secs[s.Last].T >= startS);
+        if (open < 0 || secs[segments[open].First].T - startS > LoadPhaseRules.LaunchSlackSeconds)
         {
             return null;
         }
 
-        int firstIndex = segments[open].First;
-        double start = secs[firstIndex].T;
-        double end = start;
-        for (int k = open; k < segments.Count && secs[segments[k].First].T < start + LoadPhaseRules.PhaseSeconds; k++)
+        double end = startS;
+        for (int k = open; k < segments.Count && secs[segments[k].First].T < startS + LoadPhaseRules.PhaseSeconds; k++)
         {
-            end = secs[segments[k].Last].T;
+            end = Math.Max(end, secs[segments[k].Last].T);
+        }
+
+        int firstRow = 0;
+        while (firstRow < secs.Count && secs[firstRow].T < startS)
+        {
+            firstRow++;
         }
 
         double? gap = null;
         double window = 0;
-        for (int i = firstIndex; i < secs.Count && secs[i].T - start <= LoadPhaseRules.MaxGapSeconds; i++)
+        int left = firstRow;
+        for (int i = firstRow; i < secs.Count && secs[i].T - startS <= LoadPhaseRules.MaxGapSeconds; i++)
         {
             window += secs[i].GameReadBytes;
-            if (i - firstIndex >= LoadPhaseRules.BulkWindowSeconds)
+            while (secs[left].T <= secs[i].T - LoadPhaseRules.BulkWindowSeconds)
             {
-                window -= secs[i - LoadPhaseRules.BulkWindowSeconds].GameReadBytes;
+                window -= secs[left++].GameReadBytes;
             }
 
             if (window >= LoadPhaseRules.BulkBytes)
             {
-                gap = secs[i].T - start;
+                gap = secs[i].T - startS;
                 break;
             }
         }
 
-        return new LoadPhaseSpan(start, end - start, gap);
+        return new LoadPhaseSpan(startS, end - startS, gap);
     }
 
     /// 앞선 플레이들의 필요 블록 (키 → 처음 읽힌 초) 가운데 최근 HistoryPlays 개로 집합을 고릅니다: 점수 S = 나온 플레이의 가중 합 ÷ 가중 총합,

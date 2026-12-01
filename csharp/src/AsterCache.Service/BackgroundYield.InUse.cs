@@ -39,7 +39,7 @@ public sealed partial class BackgroundYield
     {
         Dictionary<int, string>? names = null;
         bool changed = false; // 값을 바꿨거나 기록을 버림: 상태 파일을 다시 써야 함
-        foreach (LoweredProcess p in _lowered.Values.Where(p => p.Priority != NotLowered && !p.Inherited).ToList())
+        foreach (LoweredProcess p in _lowered.Values.Where(p => p.Priority != NotLowered && !p.Inherited && !IsCarried(p)).ToList())
         {
             if (!_targets.TryGetValue(p.Pid, out YieldTarget t) || t.Created != p.Created)
             {
@@ -103,9 +103,9 @@ public sealed partial class BackgroundYield
         var plan = new List<LoweredProcess>();
         foreach ((int pid, long created) in _deferred.ToList())
         {
-            if (!_targets.TryGetValue(pid, out YieldTarget t) || t.Created != created || t.InheritOnly)
+            if (!_targets.TryGetValue(pid, out YieldTarget t) || t.Created != created || t.InheritOnly || (_lowered.TryGetValue(pid, out LoweredProcess carried) && carried.Created == created && IsCarried(carried)))
             {
-                _ = _deferred.Remove(pid);
+                _ = _deferred.Remove(pid); // 이전 세션에서 넘어온 되돌리기 대기 항목에는 새로 낮추지 않음
                 continue;
             }
 
@@ -147,11 +147,27 @@ public sealed partial class BackgroundYield
 
     // 끝났거나 다른 이름의 프로세스가 이어받은 번호의 기록을 치웁니다 (이름만 보고 프로세스는 열지 않음): 되돌릴 수 없는 항목이라 상태 파일이 세션 내내 커지지 않게.
     // 같은 이름으로 이어받은 번호는 쓰기 전의 확인이 거릅니다. 파일은 다음에 쓸 때 (새 항목이 있을 때) 함께 줄어들고, 치우기만으로는 쓰지 않습니다.
+    // 이번 세션이 직접 기록한 항목만, 목록이 끝까지 읽혔다고 확인될 때만 치웁니다: 이전 세션에서 넘어온 되돌리기 대기 항목 (IsCarried) 은 되돌리기 경로만 다루고, 끝까지 읽지 못한 목록에 이름이 없다고 끝난 것이 아닙니다.
     private void PruneEnded(Dictionary<int, string> names)
     {
-        foreach (LoweredProcess e in _lowered.Values.Where(e => e.Exe is not null && !(names.TryGetValue(e.Pid, out string? current) && string.Equals(current, e.Exe, StringComparison.OrdinalIgnoreCase))).ToList())
+        List<LoweredProcess> ended = [.. _lowered.Values.Where(e => e.Exe is not null && !IsCarried(e) && !(names.TryGetValue(e.Pid, out string? current) && string.Equals(current, e.Exe, StringComparison.OrdinalIgnoreCase)))];
+        if (ended.Count == 0)
+        {
+            return;
+        }
+
+        (IReadOnlyList<(int Pid, string Exe)> checkedList, bool complete) = ListProcesses();
+        if (!complete)
+        {
+            return; // 다음 유지에서 다시 봄
+        }
+
+        Dictionary<int, string> confirmed = NamesOf(checkedList);
+        foreach (LoweredProcess e in ended.Where(e => !(confirmed.TryGetValue(e.Pid, out string? current) && string.Equals(current, e.Exe, StringComparison.OrdinalIgnoreCase))))
         {
             _ = _lowered.Remove(e.Pid);
         }
     }
+
+    private bool IsCarried(LoweredProcess e) => _carried.Contains((e.Pid, e.Created));
 }

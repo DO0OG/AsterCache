@@ -358,6 +358,11 @@ public sealed partial class BackgroundYield
         int kept = 0;
         foreach (YieldTarget t in _targets.Values.Where(t => !t.InheritOnly))
         {
+            if (_lowered.TryGetValue(t.Pid, out LoweredProcess carried) && carried.Created == t.Created && IsCarried(carried))
+            {
+                continue; // 이전 세션에서 넘어온 되돌리기 대기 항목에는 새로 낮추지 않음
+            }
+
             if (env.CpuClass(t.Pid) is not ProcessMemory.CpuClassNormal)
             {
                 continue;

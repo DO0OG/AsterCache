@@ -170,6 +170,7 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
     private readonly HashSet<int> _skipped = []; // 경로 검사에서 빠졌거나 못 연 pid: 유지 때 다시 열지 않음
     private bool _active;
     private bool _shutdown;
+    private HashSet<(int Pid, long Created)> _carried = []; // 세션이 열릴 때 이미 낮춘 기록에 남아 있던 항목 (이전 세션이 못 되돌려 재시도 중이던 것): 세션 중 정리·추가 적용에서 빼고 되돌리기 경로만 다룸, 세션이 끝나면 비움
     private bool _recoverFailed; // 서비스 시작의 복구가 예외로 끝나 직전 실행의 기록을 확보하지 못했음 (서비스 재시작 경로는 이때 시작하지 않음)
     private DateTimeOffset? _lastBegin;
     private DateTimeOffset _sessionOpenedAt; // 활성 세션이 처음 열린 시각 (세션 중 다시 시작해도 유지): 세션 중에 생긴 프로세스를 가리는 기준
@@ -478,6 +479,7 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
             _lowered[k.Pid] = k;
         }
 
+        _carried = [];
         _targets.Clear();
         _skipped.Clear();
         _trimMemo.Clear();

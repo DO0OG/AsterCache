@@ -19,17 +19,21 @@ public static unsafe partial class ProcessorTimes
     private const ushort AllProcessorGroups = 0xFFFF;
 
     /// 지금의 누계, 읽을 수 없으면 null. 버퍼 크기가 프로세서 수와 정확히 맞아야 해서 틀리면 돌려받은 크기로 한 번 더 부릅니다.
-    /// 이 조회는 프로세서 그룹 하나 (그룹 0) 만 돌려주므로, 활성 프로세서 수보다 적게 읽었으면 (프로세서 그룹이 둘 이상인 PC) 일부만 반영한 값을 쓰지 않도록 null 입니다.
+    /// 이 조회는 프로세서 그룹 하나 (호출 스레드의 프로세서 그룹) 만 돌려주므로, 활성 프로세서 수보다 적게 읽었으면 (프로세서 그룹이 둘 이상인 PC) 일부만 반영한 값을 쓰지 않도록 null 입니다.
     /// shortcut: 그룹이 둘 이상이면 프로세서 세 열을 비움, 그룹별 조회가 필요해지면 그룹마다 따로 읽어 합침.
     public static ProcessorTime[]? Query()
     {
-        ProcessorTime[]? times = QueryGroupZero();
-        return times is not null && times.Length == GetActiveProcessorCount(AllProcessorGroups) ? times : null;
+        uint active = GetActiveProcessorCount(AllProcessorGroups);
+        ProcessorTime[]? times = QueryGroupZero(active);
+        return times is not null && times.Length == active ? times : null;
     }
 
-    private static ProcessorTime[]? QueryGroupZero()
+    /// 첫 버퍼 크기: 시스템 전체의 활성 프로세서 수 기준입니다. Environment.ProcessorCount 는 프로세스 선호도를 따라 줄어들어, 일부 코어에 묶인 프로세스에서는 결과 길이 확인이 어긋났습니다.
+    internal static uint BufferBytes(uint activeProcessors) => activeProcessors * EntryBytes;
+
+    private static ProcessorTime[]? QueryGroupZero(uint active)
     {
-        uint size = (uint)(Environment.ProcessorCount * EntryBytes);
+        uint size = BufferBytes(active);
         for (int attempt = 0; attempt < 2; attempt++)
         {
             byte[] buffer = new byte[size];

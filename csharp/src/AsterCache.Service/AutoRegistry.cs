@@ -13,6 +13,7 @@ public sealed class AutoRegistry
     public const int MaxExeNames = 16;
     private const int MaxLabelChars = 32;
     private const int MaxRootClimb = 3;
+    internal const int MaxGitClimb = 8; // .git 을 찾으러 폴더에서 위로 올라가는 단계 상한 (하드디스크 조회 횟수의 상한이기도 함)
 
     // 런처 보조 프로그램·도구: 많이 읽어도 게임이 아님 (런처 본체는 LauncherExes.All).
     internal static readonly HashSet<string> NotGames = new(StringComparer.OrdinalIgnoreCase)
@@ -46,8 +47,9 @@ public sealed class AutoRegistry
     private readonly Dictionary<string, bool?> _hdd = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _refusedLogged = new(StringComparer.OrdinalIgnoreCase); // 거부 이유를 이미 남긴 대상 (같은 줄이 반복되지 않게)
     private readonly Dictionary<int, DateTimeOffset> _pending = [];
+    private readonly Dictionary<string, bool> _workingTree = new(StringComparer.OrdinalIgnoreCase); // 폴더 → 위쪽에 .git 이 있는가 (폴더마다 디스크는 한 번만 조회)
     private bool _exesReviewed; // 제거 목록 게임의 exe 재평가는 서비스 시작 뒤 첫 발견 때 한 번
-    private bool _residentReviewed; // 상주 유틸리티 해제도 한 번 (실행 중이거나 재배치 중이라 미룬 항목이 있으면 다음 발견 때 다시)
+    private bool _residentReviewed; // 상주 유틸리티와 깃 작업 폴더 안 휴리스틱 항목의 해제도 한 번 (실행 중이거나 재배치 중이라 미룬 항목이 있으면 다음 발견 때 다시)
     private readonly object _lock = new(); // 발견 루프와 휴리스틱 루프가 아래 두 목록을 함께 씀
     private readonly List<GameSettings> _added = []; // 방금 쓴 등록 (설정을 다시 읽기 전까지 겹침 검사에 포함)
     private readonly HashSet<string> _addedExes = new(StringComparer.OrdinalIgnoreCase);
@@ -183,7 +185,7 @@ public sealed class AutoRegistry
         }
     }
 
-    // 이미 자동 등록된 상주 유틸리티 (ResidentUtilities) 를 서비스 시작 뒤 한 번 등록 해제함. 상주 프로그램이라 실행 중이어도 해제하고 (트레이 삭제와 같음), 파일을 옮기는 중 (Relocating) 이면 건드리지 않고 다음 발견 때로 미룸. 직접 등록한 항목은 대상이 아님.
+    // 이미 자동 등록된 상주 유틸리티 (ResidentUtilities) 와 깃 작업 폴더 안의 휴리스틱 등록 (InWorkingTree) 을 서비스 시작 뒤 한 번 등록 해제함. 상주 프로그램이라 실행 중이어도 해제하고 (트레이 삭제와 같음), 파일을 옮기는 중 (Relocating) 이면 건드리지 않고 다음 발견 때로 미룸. 직접 등록한 항목은 대상이 아님.
     private void ReviewResidentUtilities()
     {
         if (_residentReviewed)
@@ -192,7 +194,7 @@ public sealed class AutoRegistry
         }
 
         bool deferred = false;
-        foreach (GameSettings g in _settings().Games.Where(x => x.Source == "auto" && IsResident(x)))
+        foreach (GameSettings g in _settings().Games.Where(x => x.Source == "auto" && (IsResident(x) || IsHeuristicInWorkingTree(x))))
         {
             if (_status.Get(g.Name)?.Stage == AutoStage.Relocating)
             {
@@ -203,7 +205,7 @@ public sealed class AutoRegistry
             try
             {
                 _editor.Remove(g.Name, expected: g); // 최신 파일에서 아직 같은 자동 항목일 때만, 제외 목록은 건드리지 않음
-                _log.Info($"auto: unregistered {g.Name} (resident utility, not a game)");
+                _log.Info($"auto: unregistered {g.Name} ({(IsResident(g) ? "resident utility" : "inside a git working tree")}, not a game)");
             }
             catch (Exception e) when (e is SettingsException or IOException or UnauthorizedAccessException or PyValueException)
             {
@@ -213,6 +215,54 @@ public sealed class AutoRegistry
         }
 
         _residentReviewed = !deferred;
+    }
+
+    // 런처 목록이 아니라 읽기량 휴리스틱으로 등록된 항목 (상태 기록이 없는 옛 항목 포함) 이 깃 작업 폴더 안에 있는가.
+    private bool IsHeuristicInWorkingTree(GameSettings g) => _status.Get(g.Name)?.Launcher is null or "heuristic" && InWorkingTree(g.OriginRoot);
+
+    // 폴더 자신이나 위쪽 MaxGitClimb 단계 안에 .git (폴더: 저장소, 파일: 작업 트리) 이 있는가. 조회가 실패하면 거짓 (수정 전 판정대로, 기록하지 않아 다음에 다시 시도).
+    private bool InWorkingTree(string folder)
+    {
+        lock (_lock)
+        {
+            if (_workingTree.TryGetValue(folder, out bool known))
+            {
+                return known;
+            }
+        }
+
+        bool found = false;
+        try
+        {
+            string cur = folder.TrimEnd('\\');
+            for (int i = 0; i <= MaxGitClimb && cur.Length >= 2 && !found; i++)
+            {
+                found = _env.GitMarkerExists(cur + "\\.git");
+                cur = (Path.GetDirectoryName(cur) ?? string.Empty).TrimEnd('\\');
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+
+        lock (_lock)
+        {
+            _workingTree[folder] = found;
+        }
+
+        return found;
+    }
+
+    private bool SkipInWorkingTree(string exe, string folder)
+    {
+        if (!InWorkingTree(folder))
+        {
+            return false;
+        }
+
+        LogRefusedOnce("notgame|" + folder, $"auto heuristic: skipped {exe} (the folder is inside a git working tree)");
+        return true;
     }
 
     // exe 가 모두 목록의 것이거나, Steam 앱 폴더 (...\steamapps\common\<installdir>) 이고 목록 appid 의 appmanifest 가 그 installdir 을 가리킴.
@@ -368,6 +418,11 @@ public sealed class AutoRegistry
 
         if (games.FirstOrDefault(g => Under(folder, g.OriginRoot) || string.Equals(folder.TrimEnd('\\'), g.OriginRoot, StringComparison.OrdinalIgnoreCase)) is { } owner)
         {
+            if (owner.Source == "auto" && SkipInWorkingTree(exe, folder))
+            {
+                return;
+            }
+
             AddExe(owner, exe);
             return; // 수동 등록 게임이면 건드리지 않음
         }
@@ -381,6 +436,11 @@ public sealed class AutoRegistry
 
         if (!games.Any(g => Overlaps(g.OriginRoot, origin)))
         {
+            if (SkipInWorkingTree(exe, folder))
+            {
+                return; // 개발 중인 프로그램·벤치마크일 뿐 게임이 아님 (개발 중인 게임은 직접 등록할 수 있음)
+            }
+
             if (!_env.LooksLikeGame(origin))
             {
                 LogRefusedOnce("notgame|" + origin, $"auto heuristic: skipped {exe} (the folder does not look like a game: no file of 256 MiB or more and no launcher manifest)");

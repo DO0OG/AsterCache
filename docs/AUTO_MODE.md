@@ -52,7 +52,7 @@ When the first real run records a trace, the plan made from it replaces the earl
 - **Log.** `auto <launcher>: registered <name> (<exe>)`
 
 <details>
-<summary>Details: limits, skipped games, resident utilities</summary>
+<summary>Details: limits, skipped games, resident utilities, git working trees</summary>
 
 **Limits and skips**
 
@@ -69,6 +69,13 @@ When the first real run records a trace, the plan made from it replaces the earl
 - One already registered automatically is unregistered once after the service starts, even if it is running, unless files are being relocated at that moment (then at the next discovery). Entries you registered yourself are not touched.
 - Files already moved stay where they are. With the SSD assist storage (`auto.ssd_tier`), the links of a game that is no longer registered are reverted. A game that is no longer registered is not prewarmed or pinned.
 - Log line: `auto: unregistered <game> (resident utility, not a game)`.
+
+**Programs inside a git working tree**
+
+- When the program's folder, or one of the 8 levels above it, holds `.git` (a repository folder, or the file of a work tree), the read-volume heuristic does not register it as a game and does not add it to the exe list of an automatically registered game. The rule keeps a program under development, such as a benchmark or a test program, from becoming a game just because it reads a lot next to a large file.
+- The lookup is made once per folder, and when it fails the program is judged as before. Launcher discovery is not affected.
+- An entry already registered by the heuristic that this rule covers is also unregistered once after the service starts (at the next discovery if files are being relocated at that moment). Entries you registered yourself and `auto.ignore_exes` are not touched. A game under development can be registered by hand on the Games tab.
+- Log lines: `auto heuristic: skipped <exe> (the folder is inside a git working tree)` (once per folder), `auto: unregistered <game> (inside a git working tree, not a game)`.
 
 </details>
 

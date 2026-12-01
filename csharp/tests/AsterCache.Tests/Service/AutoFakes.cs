@@ -227,6 +227,13 @@ internal sealed class FakeWorld
     /// 휴리스틱 후보의 설치 폴더가 게임처럼 보이는가 (기본: 항상 참).
     public Func<string, bool> LooksLikeGame { get; set; } = _ => true;
 
+    /// `.git` 이 있다고 칠 경로 (`<폴더>\.git`, 폴더든 파일이든 구분하지 않음). GitMarkerFails 가 있으면 조회가 그 예외로 실패함.
+    public HashSet<string> GitMarkers { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public Exception? GitMarkerFails { get; set; }
+
+    public List<string> GitMarkerLookups { get; } = [];
+
     /// 설치 폴더 → 그 아래 exe 와 크기 (제거 목록 exe 재평가, exe 지문).
     public Dictionary<string, List<(string Path, long Size)>> ExeFiles { get; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -455,6 +462,11 @@ internal sealed class FakeWorld
         },
         DirectoryExists = p => DirectoryExists(p),
         LooksLikeGame = p => LooksLikeGame(p),
+        GitMarkerExists = p =>
+        {
+            GitMarkerLookups.Add(p);
+            return GitMarkerFails is null ? GitMarkers.Contains(p) : throw GitMarkerFails;
+        },
         ExeFiles = p => ExeFiles.TryGetValue(p, out List<(string Path, long Size)>? list) ? list : [],
         ReadText = p => Texts.GetValueOrDefault(p),
         StartTrace = (_, listener, roots) =>

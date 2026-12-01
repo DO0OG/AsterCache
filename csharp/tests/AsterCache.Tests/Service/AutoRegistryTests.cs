@@ -630,6 +630,154 @@ public sealed class AutoRegistryTests : IDisposable
         Assert.Equal(["Wp"], Registered());
     }
 
+    // ---- 깃 작업 폴더 안의 프로그램 ----
+
+    private const string BenchFolder = @"D:\Git\Repo\runtime\results\bench";
+
+    private static string Above(string folder, int levels)
+    {
+        for (int i = 0; i < levels; i++)
+        {
+            folder = Path.GetDirectoryName(folder)!;
+        }
+
+        return folder;
+    }
+
+    [Theory]
+    [InlineData(@"D:\Git\Repo", 0)] // 저장소 (.git 폴더) 나 작업 트리 (.git 파일) 가 위쪽에 있음
+    [InlineData(@"D:\Git\Repo\runtime\results\bench", 0)] // 실행 파일 폴더 자신
+    [InlineData(@"D:\Git", 0)]
+    [InlineData(@"D:\", 0)] // 드라이브 루트
+    [InlineData(@"D:\Other", 1)] // 위쪽에 없음: 수정 전처럼 등록
+    public void ProgramInsideAGitWorkingTreeIsNotRegisteredButOthersAre(string markerFolder, int expected)
+    {
+        World.GitMarkers.Add(markerFolder.TrimEnd('\\') + @"\.git");
+
+        Run(_rig.Registry(), 10, BenchFolder + @"\old-check.exe", 900);
+
+        Assert.Equal(expected, Registered().Count);
+    }
+
+    [Fact]
+    public void GitMarkerIsLookedForOnlyAFixedNumberOfLevelsUp()
+    {
+        string far = @"D:\L1\L2\L3\L4\L5\L6\L7\L8\L9\Far";
+        string near = @"D:\M1\M2\M3\M4\M5\M6\M7\M8\M9\Near";
+        World.GitMarkers.Add(Above(far, AutoRegistry.MaxGitClimb + 1) + @"\.git");
+        World.GitMarkers.Add(Above(near, AutoRegistry.MaxGitClimb) + @"\.git");
+        AutoRegistry reg = _rig.Registry();
+
+        Run(reg, 10, far + @"\far.exe", 900);
+        Run(reg, 11, near + @"\near.exe", 900);
+
+        Assert.Equal(["Far"], Registered()); // 상한 밖의 .git 은 보지 않고, 상한 안의 .git 은 봄
+    }
+
+    [Fact]
+    public void FailedGitLookupJudgesAsBeforeAndIsNotRemembered()
+    {
+        World.GitMarkerFails = new IOException("disk gone");
+        AutoRegistry reg = _rig.Registry();
+
+        Run(reg, 10, BenchFolder + @"\old-check.exe", 900);
+
+        Assert.Equal(["bench"], Registered());
+
+        World.GitMarkerFails = null;
+        World.GitMarkers.Add(@"D:\Git\Repo\.git");
+        Run(reg, 11, BenchFolder + @"\new-check.exe", 900);
+
+        Assert.Equal(["bench"], Registered()); // 다시 조회하면 건너뜀 (실패는 기록하지 않음)
+        Assert.Contains(_rig.Log.Lines, l => l.Contains("skipped new-check.exe", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void SkipReasonIsLoggedOnceAndTheFolderIsLookedUpOnce()
+    {
+        World.GitMarkers.Add(@"D:\Git\Repo\.git");
+        AutoRegistry reg = _rig.Registry();
+
+        Run(reg, 10, BenchFolder + @"\a.exe", 900);
+        Run(reg, 11, BenchFolder + @"\b.exe", 900);
+
+        Assert.Empty(Registered());
+        Assert.Single(_rig.Log.Lines, l => l.Contains("auto heuristic: skipped", StringComparison.Ordinal) && l.Contains("git working tree", StringComparison.Ordinal));
+        Assert.Equal(World.GitMarkerLookups.Count, World.GitMarkerLookups.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+    }
+
+    [Fact]
+    public void ExeInsideAGitWorkingTreeIsNotAddedToAnAutoGameButStillToOthers()
+    {
+        _rig.Add("auto1", "a.exe", @"D:\Games\A", "auto");
+        _rig.Add("auto2", "b.exe", @"D:\Games\B", "auto");
+        World.GitMarkers.Add(@"D:\Games\A\.git");
+        AutoRegistry reg = _rig.Registry();
+
+        Run(reg, 10, @"D:\Games\A\sub\tool.exe", 300);
+        Run(reg, 11, @"D:\Games\B\sub\other.exe", 300);
+        _rig.Reload();
+
+        Assert.Equal(["a.exe"], _rig.Settings.Games.Single(g => g.Name == "auto1").ExeNames);
+        Assert.Equal(["b.exe", "other.exe"], _rig.Settings.Games.Single(g => g.Name == "auto2").ExeNames);
+    }
+
+    [Fact]
+    public void HeuristicAutoGamesInAGitWorkingTreeAreUnregisteredOnceAndOthersStay()
+    {
+        UninstallGame("Bench", "old-check.exe", BenchFolder, launcher: "heuristic");
+        UninstallGame("NoStatus", "x.exe", @"D:\Git\Repo\x", launcher: "heuristic");
+        _rig.Status.Remove("NoStatus"); // 상태 기록이 없는 옛 항목도 휴리스틱으로 본다
+        UninstallGame("Launched", "l.exe", @"D:\Git\Repo\launched", launcher: "steam");
+        UninstallGame("Manual", "m.exe", @"D:\Git\Repo\manual", source: "manual");
+        UninstallGame("Real", "real.exe", @"D:\Games\Real", launcher: "heuristic");
+        World.GitMarkers.Add(@"D:\Git\Repo\.git");
+        _rig.Reload();
+        AutoRegistry reg = _rig.Registry();
+
+        reg.DiscoverOnce();
+        _rig.Reload();
+        reg.DiscoverOnce();
+
+        Assert.Equal(["Launched", "Manual", "Real"], Registered());
+        Assert.Empty(_rig.Settings.Auto.IgnoreExes); // 자동 정리는 사용자 제외 목록을 건드리지 않음
+        Assert.Equal(2, _rig.Log.Lines.Count(l => l.Contains("unregistered", StringComparison.Ordinal) && l.Contains("git working tree", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public void GitWorkingTreeReviewIsSkippedWhileAutoDiscoveryIsOff()
+    {
+        UninstallGame("Bench", "old-check.exe", BenchFolder, launcher: "heuristic");
+        World.GitMarkers.Add(@"D:\Git\Repo\.git");
+        _rig.Settings = _rig.Settings with { Auto = AutoSettings.Default with { Discover = false } };
+
+        _rig.Registry().DiscoverOnce();
+
+        Assert.Equal(["Bench"], Registered());
+    }
+
+    [Fact]
+    public void RealGitMarkerLookupSeesAFolderAndAFile()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "aster_gitmarker_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(root, "repo", ".git"));
+            Directory.CreateDirectory(Path.Combine(root, "tree"));
+            File.WriteAllText(Path.Combine(root, "tree", ".git"), "gitdir: elsewhere");
+            Directory.CreateDirectory(Path.Combine(root, "plain"));
+            AutoEnv env = AutoEnv.Create(Path.Combine(root, "journal"));
+
+            Assert.True(env.GitMarkerExists(Path.Combine(root, "repo", ".git")));
+            Assert.True(env.GitMarkerExists(Path.Combine(root, "tree", ".git")));
+            Assert.False(env.GitMarkerExists(Path.Combine(root, "plain", ".git")));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     [Fact]
     public void ExeAlreadyRegisteredIsSkipped()
     {

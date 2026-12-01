@@ -108,14 +108,6 @@ internal sealed class YieldWorld
 
     public string? State { get; set; }
 
-    /// 켜면 상태 파일 표지 (본문 길이와 고쳐 쓴 횟수) 를 알려 줍니다: 쓸 내용이 같으면 쓰기를 건너뛰는 경로를 시험할 때만 (끄면 알 수 없음).
-    public bool StampState { get; set; }
-
-    public int StateVersion { get; private set; }
-
-    /// 밖에서 파일을 고친 것을 흉내.
-    public void TouchState() => StateVersion++;
-
     /// 우선순위 쓰기가 실패하는 pid (같은 프로세스인데 쓰기 실패를 흉내).
     public HashSet<int> SetFails { get; } = [];
 
@@ -311,22 +303,15 @@ internal sealed class YieldWorld
         WriteState = text =>
         {
             StateWrites++;
-            StateVersion++;
             State = WriteFails ? throw new IOException("disk full") : text;
         },
         WriteStateCached = text =>
         {
             CachedStateWrites++;
             StateWrites++;
-            StateVersion++;
             State = WriteFails ? throw new IOException("disk full") : text;
         },
-        DeleteState = () =>
-        {
-            StateVersion++;
-            State = null;
-        },
-        StateStamp = () => StampState && State is not null ? $"{State.Length}:{StateVersion}" : null,
+        DeleteState = () => State = null,
         KnownGameFolders = () => KnownFolders,
         WindowsDir = @"C:\Windows",
         SelfPid = SelfPid,

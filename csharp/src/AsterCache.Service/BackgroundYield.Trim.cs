@@ -15,7 +15,6 @@ public sealed partial class BackgroundYield
         _scanRead = false;
         if (!_active)
         {
-            _lastState = null; // 세션 시작 뒤 첫 쓰기는 항상 씀
             _undecided.Clear();
         }
 

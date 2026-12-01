@@ -5,7 +5,7 @@ using Xunit;
 namespace AsterCache.Tests.Service;
 
 /// 배경 양보의 빠른 경로: 새 번호가 있는 점검은 시스템 프로세스 조회 한 번으로 이름까지 얻고 프로세스 스냅숏은 찍지 않으며 (조회가 실패하면 수정 전처럼 스냅숏),
-/// 같은 내용의 상태 파일은 다시 쓰지 않고, 번호 목록은 받은 집합에 채웁니다. 낮추는 대상·값·기록은 수정 전과 같습니다 (가짜 세계는 YieldWorld).
+/// 번호 목록은 받은 집합에 채웁니다. 낮추는 대상·값·기록은 수정 전과 같습니다 (가짜 세계는 YieldWorld).
 public sealed class BackgroundYieldFastQueryTests
 {
     private readonly ListLog _log = new();
@@ -88,69 +88,5 @@ public sealed class BackgroundYieldFastQueryTests
         y.FastTick();
 
         Assert.Equal(calls + 2, _w.ProcessIdCalls);
-    }
-
-    [Fact]
-    public void AStateFileWithTheSameContentIsNotWrittenAgainWhileTheFileIsAsItWasWritten()
-    {
-        _w.StampState = true;
-        BackgroundYield y = Running();
-        int writes = _w.StateWrites;
-
-        Assert.True(y.SaveState(durable: false)); // 쓴 그대로이고 직전 쓰기가 내구 쓰기라 건너뜀
-
-        Assert.Equal(writes, _w.StateWrites);
-    }
-
-    [Fact]
-    public void AChangedOrDeletedFileOrANewSessionOrADurableAfterACachedWriteIsWrittenAgain()
-    {
-        _w.StampState = true;
-        BackgroundYield y = Running();
-        int writes = _w.StateWrites;
-
-        _w.TouchState(); // 밖에서 고침
-        Assert.True(y.SaveState(durable: false));
-        Assert.Equal(writes + 1, _w.StateWrites);
-
-        Assert.True(y.SaveState(durable: true)); // 방금은 캐시만 쓰는 쓰기: 내구 쓰기는 같은 내용이어도 다시
-        Assert.Equal(writes + 2, _w.StateWrites);
-
-        _w.State = null; // 밖에서 지움
-        Assert.True(y.SaveState(durable: true));
-        Assert.Equal(writes + 3, _w.StateWrites);
-        Assert.NotNull(_w.State);
-
-        y.End();
-        _w.Now = _w.Start.AddMinutes(5);
-        y.Begin("game started", settle: false);
-        Assert.NotNull(_w.State); // 세션 시작 뒤 첫 쓰기는 항상 씀
-    }
-
-    [Fact]
-    public void WithoutAFileStampNothingIsSkipped()
-    {
-        BackgroundYield y = Running(); // 표지를 알 수 없는 환경 (기본)
-        int writes = _w.StateWrites;
-
-        Assert.True(y.SaveState(durable: true));
-
-        Assert.Equal(writes + 1, _w.StateWrites);
-    }
-
-    [Fact]
-    public void AFailedWriteIsNotRememberedAsWritten()
-    {
-        _w.StampState = true;
-        BackgroundYield y = Running();
-        _w.TouchState();
-        _w.WriteFails = true;
-
-        Assert.False(y.SaveState(durable: true));
-
-        _w.WriteFails = false;
-        int writes = _w.StateWrites;
-        Assert.True(y.SaveState(durable: true));
-        Assert.Equal(writes + 1, _w.StateWrites); // 실패 뒤에는 같은 내용이어도 다시 씀
     }
 }

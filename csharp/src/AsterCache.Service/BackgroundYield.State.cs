@@ -100,18 +100,13 @@ public sealed partial class BackgroundYield
     private static int? ReadPriority(JObject o, string key, int min, int max) =>
         !o.TryGetValue(key, out object? value) ? NotLowered : value is long v && v >= min && v <= max ? (int)v : null;
 
-    private string? _lastState; // 직전에 쓴 상태 파일 본문 (세션 시작·삭제·쓰기 실패 때 비움)
-    private bool _lastStateDurable; // 그 쓰기가 디스크 쓰기 캐시를 비웠는가
-    private string? _lastStateStamp; // 그 쓰기 직후의 파일 표지 (길이·수정 시각)
-
     // 낮춘 프로세스가 있으면 상태 파일에 쓰고 없으면 지웁니다. 파일 오류는 경고를 남기고 false (호출자가 낮추기를 포기할 수 있게).
-    internal bool SaveState(bool durable = true)
+    private bool SaveState(bool durable = true)
     {
         try
         {
             if (_lowered.Count == 0)
             {
-                _lastState = null;
                 env.DeleteState();
                 return true;
             }
@@ -158,16 +153,7 @@ public sealed partial class BackgroundYield
                 items.Add(item);
             }
 
-            string text = PyJson.Dumps(new JObject { { "lowered", items } }, indent: 2, ensureAscii: false) + "\n";
-            // 내용이 직전에 쓴 것과 같고 (캐시를 비운 쓰기 뒤에는 캐시만 쓰는 쓰기도 같음) 파일도 직전에 쓴 그대로일 때만 건너뜀: 밖에서 지우거나 바꿨으면 표지가 달라 다시 씀
-            if (text == _lastState && (_lastStateDurable || !durable) && _lastStateStamp is { } stamp && env.StateStamp() == stamp)
-            {
-                return true;
-            }
-
-            _lastState = null;
-            (durable ? env.WriteState : env.WriteStateCached ?? env.WriteState)(text);
-            (_lastState, _lastStateDurable, _lastStateStamp) = (text, durable || env.WriteStateCached is null, env.StateStamp());
+            (durable ? env.WriteState : env.WriteStateCached ?? env.WriteState)(PyJson.Dumps(new JObject { { "lowered", items } }, indent: 2, ensureAscii: false) + "\n");
             return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)

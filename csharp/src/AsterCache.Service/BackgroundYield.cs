@@ -84,9 +84,6 @@ public sealed class BackgroundYieldEnv
 
     public Action DeleteState { get; init; } = () => { };
 
-    /// 상태 파일이 지금 있는 그대로를 알아보는 값싼 표지 (길이와 수정 시각, 파일이 없으면 null). 기본값은 알 수 없음이라 쓸 내용이 같아도 건너뛰지 않습니다.
-    public Func<string?> StateStamp { get; init; } = () => null;
-
     /// 런처 탐색이 이미 메모리에 갖고 있는 게임 설치 폴더 (디스크를 새로 훑지 않음, 자동 모드가 꺼져 있으면 빈 목록).
     public Func<IReadOnlyList<string>> KnownGameFolders { get; init; } = () => [];
 
@@ -149,7 +146,6 @@ public sealed class BackgroundYieldEnv
             File.Move(tmp, stateFile, true);
         },
         DeleteState = () => File.Delete(stateFile),
-        StateStamp = () => new FileInfo(stateFile) is { Exists: true } f ? $"{f.Length}:{f.LastWriteTimeUtc.Ticks}" : null,
     };
 }
 

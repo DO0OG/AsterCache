@@ -72,10 +72,11 @@ When the first real run records a trace, the plan made from it replaces the earl
 
 **Programs inside a git working tree**
 
-- When the program's folder, or one of the 8 levels above it, holds `.git` (a repository folder, or the file of a work tree), the read-volume heuristic does not register it as a game and does not add it to the exe list of an automatically registered game. The rule keeps a program under development, such as a benchmark or a test program, from becoming a game just because it reads a lot next to a large file.
-- The lookup is made once per folder, and when it fails the program is judged as before. Launcher discovery is not affected.
-- An entry already registered by the heuristic that this rule covers is also unregistered once after the service starts (at the next discovery if files are being relocated at that moment). Entries you registered yourself and `auto.ignore_exes` are not touched. A game under development can be registered by hand on the Games tab.
-- Log lines: `auto heuristic: skipped <exe> (the folder is inside a git working tree)` (once per folder), `auto: unregistered <game> (inside a git working tree, not a game)`.
+- The **folder of the exe** is what counts. When that folder, or one of the 8 levels above it, holds `.git` (a repository folder, or the file of a work tree), the read-volume heuristic does not register the program as a game and does not add it to the exe list of an automatically registered game. The rule keeps a program under development, such as a benchmark or a test program, from becoming a game just because it reads a lot next to a large file.
+- The lookup is made only for a candidate that has passed every other condition (read volume, drive type, exclusion lists, folder test) and is about to be registered or have its exe added. Each level costs one attribute lookup, so a folder costs at most 9; the result per folder is remembered for at most 64 folders and for 10 minutes (folder names are compared with case). When a lookup cannot tell (access denied, an I/O error) and `.git` was not found, the program is judged as before and nothing is remembered.
+- Limit: a real game kept in a store library under a git repository is left out of heuristic registration and of adding exes. Launcher discovery and registering by hand still work. A game under development can also be registered by hand on the Games tab; this rule does not apply to entries you registered yourself.
+- The service does not unregister an entry that was registered wrongly before. Removing it in the management window puts its exe name in `auto.ignore_exes`, so it is not registered again.
+- Log line: `auto heuristic: skipped <exe> (the folder is inside a git working tree)` (once per folder).
 
 </details>
 
@@ -649,7 +650,7 @@ Steam, Epic Games Store, GOG Galaxy, Ubisoft Connect, Riot Client, the Windows u
 
 ## Heuristic detection
 
-A process that is not registered, starts from an exe on an HDD volume, and reads 256 MiB or more within 20 seconds is treated as a game and registered, if its folder looks like a game. The first trace is recorded from the next run.
+A process that is not registered and starts from an exe on an HDD volume is treated as a game and registered when its total read volume, at the first check made 20 seconds or more after the service noticed the new process, is 256 MiB or more, its folder looks like a game, and neither its folder nor the 8 levels above it holds `.git`. The first trace is recorded from the next run.
 
 <details>
 <summary>Details: exclusions and the folder test</summary>
@@ -658,6 +659,7 @@ A process that is not registered, starts from an exe on an HDD volume, and reads
 - Also excluded: exes whose path contains `\bin\Debug\`, `\bin\Release\`, `\obj\`, `\.git\`, `\node_modules\`, or `\AppData\Local\Temp\`.
 - Also excluded: the built-in tool exes `testhost*`, `dotnet`, `msbuild`, `vstest*`, `python*`, `node`, `java*`, `powershell`, `pwsh`, `cmd`, `conhost`, `explorer`, `7z*`, and `winrar`. This fixed list is separate from `auto.ignore_exes`.
 - **The folder must look like a game.** It holds a file of 256 MiB or more, or a launcher mark (`steam_appid.txt`, `.egstore`, `goggame-*.info`, or a Steam manifest). Games installed under `AppData\Local\Temp` are therefore not found.
+- **There must be no `.git`.** A program is excluded when its folder or one of the 8 levels above it holds `.git` (a folder or a file); see "Programs inside a git working tree" above.
 
 </details>
 

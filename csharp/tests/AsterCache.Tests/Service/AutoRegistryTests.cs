@@ -659,41 +659,144 @@ public sealed class AutoRegistryTests : IDisposable
         Assert.Equal(expected, Registered().Count);
     }
 
-    [Fact]
-    public void GitMarkerIsLookedForOnlyAFixedNumberOfLevelsUp()
+    [Theory]
+    [InlineData(8, 0)] // 8단계 위의 .git 은 걸림
+    [InlineData(9, 1)] // 9단계 위는 걸리지 않음
+    public void GitMarkerIsSeenUpToEightLevelsAbove(int levels, int expected)
     {
-        string far = @"D:\L1\L2\L3\L4\L5\L6\L7\L8\L9\Far";
-        string near = @"D:\M1\M2\M3\M4\M5\M6\M7\M8\M9\Near";
-        World.GitMarkers.Add(Above(far, AutoRegistry.MaxGitClimb + 1) + @"\.git");
-        World.GitMarkers.Add(Above(near, AutoRegistry.MaxGitClimb) + @"\.git");
-        AutoRegistry reg = _rig.Registry();
+        string folder = @"D:\L1\L2\L3\L4\L5\L6\L7\L8\L9\Game";
+        World.GitMarkers.Add(Above(folder, levels) + @"\.git");
 
-        Run(reg, 10, far + @"\far.exe", 900);
-        Run(reg, 11, near + @"\near.exe", 900);
+        Run(_rig.Registry(), 10, folder + @"\game.exe", 900);
 
-        Assert.Equal(["Far"], Registered()); // 상한 밖의 .git 은 보지 않고, 상한 안의 .git 은 봄
+        Assert.Equal(expected, Registered().Count);
     }
 
     [Fact]
-    public void FailedGitLookupJudgesAsBeforeAndIsNotRemembered()
+    public void AFolderCostsAtMostNineLookupsOneEachAndSiblingsDoNotShareThem()
     {
-        World.GitMarkerFails = new IOException("disk gone");
+        string a = @"D:\L1\L2\L3\L4\L5\L6\L7\L8\L9\A";
+        string b = @"D:\L1\L2\L3\L4\L5\L6\L7\L8\L9\B";
+        AutoRegistry reg = _rig.Registry();
+
+        Run(reg, 10, a + @"\a.exe", 900);
+
+        Assert.Equal(9, World.GitMarkerLookups.Count);
+        Assert.Equal(a + @"\.git", World.GitMarkerLookups[0]);
+        Assert.Equal(Above(a, 8) + @"\.git", World.GitMarkerLookups[8]);
+        Assert.Equal(9, World.GitMarkerLookups.Distinct().Count());
+
+        Run(reg, 11, b + @"\b.exe", 900);
+
+        Assert.Equal(18, World.GitMarkerLookups.Count); // 형제 폴더는 각자 최대 9 번
+    }
+
+    [Fact]
+    public void UnknownLookupJudgesAsBeforeAndIsNotRemembered()
+    {
+        World.GitMarkerUnknown.Add(@"D:\Git\Repo\runtime\.git"); // 접근 거부 등: 모름
         AutoRegistry reg = _rig.Registry();
 
         Run(reg, 10, BenchFolder + @"\old-check.exe", 900);
 
-        Assert.Equal(["bench"], Registered());
+        Assert.Equal(["bench"], Registered()); // 못 찾았고 모르는 단계가 있으면 수정 전 판정대로
+        int before = World.GitMarkerLookups.Count;
 
-        World.GitMarkerFails = null;
+        World.GitMarkerUnknown.Clear();
         World.GitMarkers.Add(@"D:\Git\Repo\.git");
+        _rig.Reload();
         Run(reg, 11, BenchFolder + @"\new-check.exe", 900);
 
-        Assert.Equal(["bench"], Registered()); // 다시 조회하면 건너뜀 (실패는 기록하지 않음)
+        Assert.True(World.GitMarkerLookups.Count > before); // 기억하지 않았으므로 다시 조회
+        Assert.Equal(["old-check.exe"], _rig.Reload().Games.Single().ExeNames);
         Assert.Contains(_rig.Log.Lines, l => l.Contains("skipped new-check.exe", StringComparison.Ordinal));
     }
 
     [Fact]
-    public void SkipReasonIsLoggedOnceAndTheFolderIsLookedUpOnce()
+    public void AFoundGitMarkerCountsEvenWhenAnotherLevelIsUnknown()
+    {
+        World.GitMarkerUnknown.Add(@"D:\Git\Repo\runtime\.git");
+        World.GitMarkers.Add(@"D:\Git\Repo\.git");
+
+        Run(_rig.Registry(), 10, BenchFolder + @"\old-check.exe", 900);
+
+        Assert.Empty(Registered());
+    }
+
+    [Fact]
+    public void ResultIsRememberedByExactFolderForTenMinutesThenLookedUpAgain()
+    {
+        World.GitMarkers.Add(@"D:\Git\Repo\.git");
+        AutoRegistry reg = _rig.Registry();
+
+        Run(reg, 10, BenchFolder + @"\a.exe", 900);
+        int first = World.GitMarkerLookups.Count;
+        Run(reg, 11, BenchFolder + @"\b.exe", 900);
+
+        Assert.Equal(first, World.GitMarkerLookups.Count); // 같은 폴더는 기억한 결과
+
+        World.Now += TimeSpan.FromMinutes(9);
+        Run(reg, 12, BenchFolder + @"\c.exe", 900);
+
+        Assert.Equal(first, World.GitMarkerLookups.Count); // 10 분 안
+
+        Run(reg, 13, BenchFolder.ToUpperInvariant() + @"\d.exe", 900);
+
+        Assert.True(World.GitMarkerLookups.Count > first); // 다른 대소문자는 다른 폴더로 셈
+        int second = World.GitMarkerLookups.Count;
+
+        World.Now += TimeSpan.FromMinutes(2);
+        World.GitMarkers.Clear(); // 저장소가 지워짐
+        Run(reg, 14, BenchFolder + @"\e.exe", 900);
+
+        Assert.True(World.GitMarkerLookups.Count > second); // 만료 뒤에는 새로 봄
+        Assert.Equal(["BENCH"], Registered()); // 대문자 폴더는 표식을 못 찾아 등록됨 (가짜 조회는 대소문자를 구분함)
+        Assert.Contains("e.exe", _rig.Reload().Games.Single().ExeNames); // 저장소가 지워진 뒤에는 그 게임에 더해짐
+    }
+
+    [Fact]
+    public void RememberedFoldersAreCappedAtSixtyFour()
+    {
+        World.GitMarkers.Add(@"D:\Git\Repo\.git");
+        AutoRegistry reg = _rig.Registry();
+
+        for (int i = 0; i < 65; i++)
+        {
+            Run(reg, 10 + i, $@"D:\Git\Repo\f{i}\a.exe", 900);
+        }
+
+        int before = World.GitMarkerLookups.Count;
+        Run(reg, 100, @"D:\Git\Repo\f64\b.exe", 900);
+        Assert.Equal(before, World.GitMarkerLookups.Count); // 가장 나중 폴더는 기억에 있음
+
+        Run(reg, 101, @"D:\Git\Repo\f0\b.exe", 900);
+        Assert.True(World.GitMarkerLookups.Count > before); // 상한을 넘어 비워졌으므로 처음 폴더는 다시 조회
+    }
+
+    [Fact]
+    public void GitLookupIsTheLastConditionAndNeverRunsForCandidatesRejectedEarlier()
+    {
+        World.Hdd["E:"] = false;
+        _rig.Settings = _rig.Settings with { Auto = AutoSettings.Default with { IgnoreExes = ["skip.exe"] } };
+        AutoRegistry reg = _rig.Registry();
+
+        Run(reg, 10, BenchFolder + @"\small.exe", 255); // 읽기량 부족
+        Run(reg, 11, @"D:\Git\Repo\obj\Debug\build.exe", 900); // 고정 제외 폴더
+        Run(reg, 12, BenchFolder + @"\skip.exe", 900); // 제외 목록
+        Run(reg, 13, @"E:\Git\Repo\a.exe", 900); // SSD
+        World.LooksLikeGame = _ => false;
+        Run(reg, 14, @"D:\Other\Tiny\tiny.exe", 900); // 게임처럼 안 보이는 폴더
+
+        Assert.Empty(World.GitMarkerLookups);
+
+        World.LooksLikeGame = _ => true;
+        Run(reg, 15, BenchFolder + @"\ok.exe", 900);
+
+        Assert.NotEmpty(World.GitMarkerLookups);
+    }
+
+    [Fact]
+    public void SkipReasonIsLoggedOnceForTheFolder()
     {
         World.GitMarkers.Add(@"D:\Git\Repo\.git");
         AutoRegistry reg = _rig.Registry();
@@ -703,7 +806,6 @@ public sealed class AutoRegistryTests : IDisposable
 
         Assert.Empty(Registered());
         Assert.Single(_rig.Log.Lines, l => l.Contains("auto heuristic: skipped", StringComparison.Ordinal) && l.Contains("git working tree", StringComparison.Ordinal));
-        Assert.Equal(World.GitMarkerLookups.Count, World.GitMarkerLookups.Distinct(StringComparer.OrdinalIgnoreCase).Count());
     }
 
     [Fact]
@@ -723,14 +825,21 @@ public sealed class AutoRegistryTests : IDisposable
     }
 
     [Fact]
-    public void HeuristicAutoGamesInAGitWorkingTreeAreUnregisteredOnceAndOthersStay()
+    public void ManualGameInAGitWorkingTreeIsNotLookedUpAndKeepsItsExeRules()
+    {
+        _rig.Add("man", "m.exe", @"D:\Git\Repo\Game");
+        World.GitMarkers.Add(@"D:\Git\Repo\.git");
+
+        Run(_rig.Registry(), 10, @"D:\Git\Repo\Game\m2.exe", 300);
+
+        Assert.Equal(["man"], Registered());
+        Assert.Empty(World.GitMarkerLookups);
+    }
+
+    [Fact]
+    public void AlreadyRegisteredHeuristicGameInAGitWorkingTreeIsLeftAlone()
     {
         UninstallGame("Bench", "old-check.exe", BenchFolder, launcher: "heuristic");
-        UninstallGame("NoStatus", "x.exe", @"D:\Git\Repo\x", launcher: "heuristic");
-        _rig.Status.Remove("NoStatus"); // 상태 기록이 없는 옛 항목도 휴리스틱으로 본다
-        UninstallGame("Launched", "l.exe", @"D:\Git\Repo\launched", launcher: "steam");
-        UninstallGame("Manual", "m.exe", @"D:\Git\Repo\manual", source: "manual");
-        UninstallGame("Real", "real.exe", @"D:\Games\Real", launcher: "heuristic");
         World.GitMarkers.Add(@"D:\Git\Repo\.git");
         _rig.Reload();
         AutoRegistry reg = _rig.Registry();
@@ -739,25 +848,13 @@ public sealed class AutoRegistryTests : IDisposable
         _rig.Reload();
         reg.DiscoverOnce();
 
-        Assert.Equal(["Launched", "Manual", "Real"], Registered());
-        Assert.Empty(_rig.Settings.Auto.IgnoreExes); // 자동 정리는 사용자 제외 목록을 건드리지 않음
-        Assert.Equal(2, _rig.Log.Lines.Count(l => l.Contains("unregistered", StringComparison.Ordinal) && l.Contains("git working tree", StringComparison.Ordinal)));
+        Assert.Equal(["Bench"], Registered()); // 이미 등록된 항목은 서비스가 스스로 지우지 않음 (관리 창에서 지움)
+        Assert.DoesNotContain(_rig.Log.Lines, l => l.Contains("unregistered", StringComparison.Ordinal));
+        Assert.Empty(World.GitMarkerLookups);
     }
 
     [Fact]
-    public void GitWorkingTreeReviewIsSkippedWhileAutoDiscoveryIsOff()
-    {
-        UninstallGame("Bench", "old-check.exe", BenchFolder, launcher: "heuristic");
-        World.GitMarkers.Add(@"D:\Git\Repo\.git");
-        _rig.Settings = _rig.Settings with { Auto = AutoSettings.Default with { Discover = false } };
-
-        _rig.Registry().DiscoverOnce();
-
-        Assert.Equal(["Bench"], Registered());
-    }
-
-    [Fact]
-    public void RealGitMarkerLookupSeesAFolderAndAFile()
+    public void RealGitMarkerLookupTellsFoundAbsentAndUnknown()
     {
         string root = Path.Combine(Path.GetTempPath(), "aster_gitmarker_" + Guid.NewGuid().ToString("N"));
         try
@@ -766,11 +863,12 @@ public sealed class AutoRegistryTests : IDisposable
             Directory.CreateDirectory(Path.Combine(root, "tree"));
             File.WriteAllText(Path.Combine(root, "tree", ".git"), "gitdir: elsewhere");
             Directory.CreateDirectory(Path.Combine(root, "plain"));
-            AutoEnv env = AutoEnv.Create(Path.Combine(root, "journal"));
 
-            Assert.True(env.GitMarkerExists(Path.Combine(root, "repo", ".git")));
-            Assert.True(env.GitMarkerExists(Path.Combine(root, "tree", ".git")));
-            Assert.False(env.GitMarkerExists(Path.Combine(root, "plain", ".git")));
+            Assert.True(AutoEnv.ReadGitMarker(Path.Combine(root, "repo", ".git")));
+            Assert.True(AutoEnv.ReadGitMarker(Path.Combine(root, "tree", ".git")));
+            Assert.False(AutoEnv.ReadGitMarker(Path.Combine(root, "plain", ".git")));
+            Assert.False(AutoEnv.ReadGitMarker(Path.Combine(root, "missing", "deeper", ".git")));
+            Assert.Null(AutoEnv.ReadGitMarker(Path.Combine(root, new string('a', 40000), ".git"))); // 조회할 수 없는 경로는 없음이 아니라 모름
         }
         finally
         {

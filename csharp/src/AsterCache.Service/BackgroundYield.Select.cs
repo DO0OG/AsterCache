@@ -174,7 +174,7 @@ public sealed partial class BackgroundYield
     // 부모는 낮춘 기록에서 찾고, 세션 끝 때 자식을 가리지 못해 되돌린 뒤에도 재시도가 찾을 수 있게 남겨 둔 기록에서도 찾습니다.
     private bool TryParent(int pid, out LoweredProcess parent) => _lowered.TryGetValue(pid, out parent) || _pendingParents.TryGetValue(pid, out parent) || _releasedParents.TryGetValue(pid, out parent);
 
-    // 이전 세션에서 넘어온 되돌리기 대기 항목을 부모의 근거로 쓰려면 그 번호의 프로세스가 지금 살아 있고 생성 시각이 기록과 같다고 확인돼야 합니다 (부모가 목록에 없다는 이유만으로 옛 기록을 받아들이면, 번호를 이어받은 무관한 프로세스의 자식에게 쓰일 수 있음).
+    // 낮춘 기록 (이전 세션에서 넘어온 것과 이번 세션이 기록한 것 모두) 을 부모의 근거로 쓰려면 그 번호의 프로세스가 지금 살아 있고 생성 시각이 기록과 같다고 확인돼야 합니다 (부모가 목록에 없다는 이유만으로 옛 기록을 받아들이면, 번호를 이어받은 무관한 프로세스의 자식에게 쓰일 수 있음). 부모가 살아 있을 때 자식과 함께 보인 관계는 그때 이미 기록되므로 (빠른 경로, ChildrenOfRecorded) 부모가 끝난 뒤에 처음 판정되는 자식은 확인할 수 없어 건드리지 않습니다.
     private bool StillTheSameProcess(int pid, LoweredProcess recorded, Dictionary<int, string> names) =>
         recorded.Exe is not null && IsSameProcess(pid, recorded.Exe, recorded.Created, names) is true;
 
@@ -217,7 +217,7 @@ public sealed partial class BackgroundYield
             foreach (YieldTarget t in candidates.ToList())
             {
                 // 부모 pid 가 지금 살아 있으면 대상 목록에 같은 생성 시각·같은 이름으로 있어야 부모입니다 (대상이 아닌 프로세스나 이름이 다른 프로세스가 끝난 부모의 pid 를 다시 쓴 경우를 가름, 열지 않고 이미 가진 목록만 봄).
-                if (!TryParent(t.Parent, out LoweredProcess parent) || t.Created <= parent.LoweredAt || IsAnotherProcess(t.Parent, parent, names) || (IsCarried(parent) && !StillTheSameProcess(t.Parent, parent, names)))
+                if (!TryParent(t.Parent, out LoweredProcess parent) || t.Created <= parent.LoweredAt || IsAnotherProcess(t.Parent, parent, names) || (_lowered.ContainsKey(t.Parent) && !StillTheSameProcess(t.Parent, parent, names)))
                 {
                     continue;
                 }

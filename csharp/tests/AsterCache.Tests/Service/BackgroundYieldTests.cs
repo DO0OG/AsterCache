@@ -2136,13 +2136,13 @@ public sealed class BackgroundYieldTests
     }
 
     [Fact]
-    public void AChildWhoseParentAlreadyEndedIsStillRecordedAndRestored()
+    public void AChildJudgedWhileItsParentWasAliveIsStillRecordedAndRestoredAfterTheParentEnded()
     {
         BackgroundYield y = RunningYield();
         _ = Spawn(60, "kid.exe", 50, 20);
-        _ = _w.Procs.Remove(50); // 부모가 먼저 끝남 (기록은 남음)
 
-        MaintainAt(y, 2);
+        MaintainAt(y, 2); // 유지가 부모가 살아 있는 동안 자식을 판정함 (부모가 먼저 끝난 뒤 처음 판정되는 자식은 BackgroundYieldPidReuseTests)
+        _ = _w.Procs.Remove(50); // 그 뒤 부모가 끝남 (기록은 남음)
 
         Assert.Contains("\"pid\": 60", _w.State, StringComparison.Ordinal);
         _ = _w.Procs.Remove(10);

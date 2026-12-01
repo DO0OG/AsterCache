@@ -144,6 +144,8 @@ public sealed partial class AutoRelocatorTests
         Assert.False(File.Exists(_game.Plan + AutoRelocator.ExtendSuffix));
         Assert.Equal(AutoStage.Done, Entry.Stage);
         Assert.DoesNotContain(_log.Lines, l => l.Contains("trace marked as rewritten by the game", StringComparison.Ordinal));
-        Assert.NotEqual(ReapplyVerdict.NotApplied, Relocator.ReapplyBlock(_game)); // 재적용이 .extend 로 막히지 않음
+        Assert.Equal(ReapplyVerdict.NotApplied, Relocator.ReapplyBlock(_game)); // 꺼져 있는 동안 재적용은 auto.relocate 가 막음
+        SetAuto(a => a with { Relocate = true });
+        Assert.NotEqual(ReapplyVerdict.NotApplied, Relocator.ReapplyBlock(_game)); // .extend 표시가 없어 켜면 재적용이 막히지 않음
     }
 }

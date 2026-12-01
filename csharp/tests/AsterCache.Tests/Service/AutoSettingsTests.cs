@@ -44,7 +44,7 @@ public sealed class AutoSettingsTests
 
         Assert.Equal(AutoSettings.Default, s.Auto);
         Assert.Equal(2048, s.MaxZoneMib);
-        Assert.Equal((true, true, true, true, 0, 3, 1800, 6144, 4), (s.Auto.Enabled, s.Auto.Discover, s.Auto.Trace, s.Auto.Relocate, s.Auto.PrewarmRecent, s.Auto.IdleMinutes, s.Auto.TraceCapSeconds, s.Auto.TraceCapMib, s.Auto.MaxRelocationsPerDay));
+        Assert.Equal((true, true, true, false, 0, 3, 1800, 6144, 4), (s.Auto.Enabled, s.Auto.Discover, s.Auto.Trace, s.Auto.Relocate, s.Auto.PrewarmRecent, s.Auto.IdleMinutes, s.Auto.TraceCapSeconds, s.Auto.TraceCapMib, s.Auto.MaxRelocationsPerDay));
         Assert.Equal((4, "low", 8), (s.Auto.RelocateChunkMib, s.Auto.RelocateIoPriority, s.Auto.MaxRelocateGibPerDay));
         Assert.Equal((3, 64), (s.Auto.TraceRuns, s.Auto.TraceMergeMinMib));
         Assert.Equal((70, 8), (s.Auto.TraceTargetCoverage, s.Auto.TraceRunsMax));
@@ -56,13 +56,23 @@ public sealed class AutoSettingsTests
     [Fact]
     public void PartialAutoKeepsTheRestAtDefault()
     {
-        AsterSettings s = ParseAuto(new JsonObject { ["relocate"] = false, ["idle_minutes"] = 10, ["ignore_exes"] = new JsonArray("a.exe", "b.exe") });
+        AsterSettings s = ParseAuto(new JsonObject { ["relocate"] = true, ["idle_minutes"] = 10, ["ignore_exes"] = new JsonArray("a.exe", "b.exe") });
 
-        Assert.False(s.Auto.Relocate);
+        Assert.True(s.Auto.Relocate);
         Assert.Equal(10, s.Auto.IdleMinutes);
         Assert.Equal(["a.exe", "b.exe"], s.Auto.IgnoreExes);
         Assert.True(s.Auto.Enabled);
         Assert.Equal(6144, s.Auto.TraceCapMib);
+    }
+
+    [Fact]
+    public void RelocateDefaultsToOffAndAWrittenValueIsFollowed()
+    {
+        Assert.False(AutoSettings.Default.Relocate); // 실제 플레이에서 이득이 확인되지 않아 자동 재배치는 기본 꺼짐
+        Assert.False(ParseAuto(new JsonObject()).Auto.Relocate);
+        Assert.False(ParseAuto(new JsonObject { ["idle_minutes"] = 10 }).Auto.Relocate);
+        Assert.True(ParseAuto(new JsonObject { ["relocate"] = true }).Auto.Relocate);
+        Assert.False(ParseAuto(new JsonObject { ["relocate"] = false }).Auto.Relocate);
     }
 
     [Fact]

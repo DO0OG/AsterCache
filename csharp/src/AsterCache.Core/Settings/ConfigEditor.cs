@@ -155,12 +155,12 @@ public sealed class ConfigEditor(string dataDir, int lockWaitMs = 5000, Action<i
     private static void WriteAuto(JObject root, AutoSettings a)
     {
         bool hadLayout = root.TryGetValue("auto", out object? previous) && previous is JObject old && old.ContainsKey("relocate_layout"); // 파일에 이미 적힌 값은 그대로 따라 씀
+        bool hadRelocate = previous is JObject oldAuto && oldAuto.ContainsKey("relocate"); // 적혀 있던 relocate 는 그대로 따라 씀 (이전 버전이 저장한 true 포함)
         var auto = new JObject
         {
             { "enabled", a.Enabled },
             { "discover", a.Discover },
             { "trace", a.Trace },
-            { "relocate", a.Relocate },
             { "prewarm_recent", (long)a.PrewarmRecent },
             { "idle_minutes", (long)a.IdleMinutes },
             { "trace_cap_seconds", (long)a.TraceCapSeconds },
@@ -199,6 +199,11 @@ public sealed class ConfigEditor(string dataDir, int lockWaitMs = 5000, Action<i
             { "shared_profiles", new JObject { { "enabled", a.SharedProfiles.Enabled }, { "url", a.SharedProfiles.Url } } },
             { "ssd_tier", new JObject { { "enabled", a.SsdTier.Enabled }, { "budget_gib", (long)a.SsdTier.BudgetGib }, { "root", a.SsdTier.Root } } },
         };
+        if (hadRelocate || a.Relocate != AutoSettings.Default.Relocate) // 사용자가 적었거나 기본값과 다른 값만 씀: 다른 항목만 저장할 때 생략돼 있던 기본값을 명시값으로 써 넣지 않음
+        {
+            auto["relocate"] = a.Relocate;
+        }
+
         if (a.MaxRelocateGibPerDaySet) // 명시되지 않은 값은 쓰지 않음 (SMR 기본값 규칙 유지)
         {
             auto["max_relocate_gib_per_day"] = (long)a.MaxRelocateGibPerDay;

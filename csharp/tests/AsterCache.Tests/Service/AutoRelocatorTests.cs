@@ -72,7 +72,7 @@ public sealed partial class AutoRelocatorTests : ApplyTestBase
         Directory.CreateDirectory(plans);
         string plan = Path.Combine(plans, "bench.plan.json");
         _game = new GameSettings("bench", ["bench.exe"], plan + ".prefetch.json", plan, Root, [Root], "GAMES", 1440) { Source = "auto" };
-        _settings = new AsterSettings(50, [_game]) with { Auto = AutoSettings.Default with { TraceRuns = 1, IdleMinutesSet = true, RelocateParallel = 1, RelocateParallelSet = true, RelocateLayout = RelocateLayouts.Ranges, PostRelocateRecovery = AutoSettings.RecoveryOff } }; // 기존 범위 시험은 방식을 명시하고, 쓰기 뒤 회복 대기는 아래 별도 시험
+        _settings = new AsterSettings(50, [_game]) with { Auto = RelocateOn with { TraceRuns = 1, IdleMinutesSet = true, RelocateParallel = 1, RelocateParallelSet = true, RelocateLayout = RelocateLayouts.Ranges, PostRelocateRecovery = AutoSettings.RecoveryOff } }; // 기존 범위 시험은 방식을 명시하고, 쓰기 뒤 회복 대기는 아래 별도 시험
         _status = new AutoStatus(Path.Combine(Root, "auto_status.json"), _log, () => _w.Now, ticks: FakeClock.Ticks(() => _w.Now));
         _w.Files.Add(AutoTracer.RawTracePath(_game));
         _w.LoadSessions = () => Sessions;
@@ -186,6 +186,9 @@ public sealed partial class AutoRelocatorTests : ApplyTestBase
     // 틱을 별도 작업에서 돌려 제한 시간 안에 돌아오는지 봅니다 (예열이 틱 스레드에서 돌면 풀어 주기 전까지 안 돌아옴).
     private void TickReturnsPromptly() => Assert.True(Task.Run(() => Relocator.Tick(_gate, CancellationToken.None)).Wait(Bound));
 
+    // 자동 재배치는 기본 꺼짐이라, 이 시험들은 켠 설정을 기준으로 함
+    private static readonly AutoSettings RelocateOn = AutoSettings.Default with { Relocate = true };
+
     private void SetAuto(Func<AutoSettings, AutoSettings> change) => _settings = _settings with { Auto = change(_settings.Auto) };
 
     // 30 초 틱을 span 만큼 돌립니다 (첫 틱은 현재 시각).
@@ -212,7 +215,7 @@ public sealed partial class AutoRelocatorTests : ApplyTestBase
     [Fact]
     public void DefaultIdleWindowIsThirtySecondsAfterTheGameStopped()
     {
-        _settings = _settings with { Auto = AutoSettings.Default }; // idle_minutes 를 명시하지 않은 설정
+        _settings = _settings with { Auto = RelocateOn }; // idle_minutes 를 명시하지 않은 설정
         Tick();
         Assert.Empty(Vol.Moves);
 
@@ -228,7 +231,7 @@ public sealed partial class AutoRelocatorTests : ApplyTestBase
     [Fact]
     public void RelocationWaitsForTheSharedPostExitHeavyWorkGrace()
     {
-        _settings = _settings with { Auto = AutoSettings.Default with { TraceRuns = 1, IdleMinutes = 0, IdleMinutesSet = true, RewarmAfterExitMin = 3 } };
+        _settings = _settings with { Auto = RelocateOn with { TraceRuns = 1, IdleMinutes = 0, IdleMinutesSet = true, RewarmAfterExitMin = 3 } };
         var exits = new GameExitTracker(() => _w.Now);
         exits.ObserveStarted(_game);
         _ = exits.Poll([_game], new HashSet<string>(StringComparer.OrdinalIgnoreCase));
@@ -256,7 +259,7 @@ public sealed partial class AutoRelocatorTests : ApplyTestBase
     [Fact]
     public void GameRestartedDuringPostExitGraceDoesNotStartHeavyRelocationWork()
     {
-        _settings = _settings with { Auto = AutoSettings.Default with { TraceRuns = 1, IdleMinutes = 0, IdleMinutesSet = true, RewarmAfterExitMin = 3 } };
+        _settings = _settings with { Auto = RelocateOn with { TraceRuns = 1, IdleMinutes = 0, IdleMinutesSet = true, RewarmAfterExitMin = 3 } };
         var exits = new GameExitTracker(() => _w.Now);
         exits.ObserveStarted(_game);
         _ = exits.Poll([_game], new HashSet<string>(StringComparer.OrdinalIgnoreCase));
@@ -279,7 +282,7 @@ public sealed partial class AutoRelocatorTests : ApplyTestBase
     [Fact]
     public void GameRunningNeverCountsAsIdleNoMatterHowLongTheWindow()
     {
-        _settings = _settings with { Auto = AutoSettings.Default };
+        _settings = _settings with { Auto = RelocateOn };
         _w.Running = true;
         _w.Files.Add(_game.Plan); // 게임이 도는 중에는 계획도 새로 만들지 않으므로 계획만 미리 둠
         Tick();
@@ -357,7 +360,7 @@ public sealed partial class AutoRelocatorTests : ApplyTestBase
     private void AddOtherGame(string originRoot)
     {
         GameSettings other = _game with { Name = "other", ExeNames = ["other.exe"], Plan = Path.Combine(Root, "plans", "other.plan.json"), OriginRoot = originRoot };
-        _settings = _settings with { Auto = AutoSettings.Default, Games = [_game, other] };
+        _settings = _settings with { Auto = RelocateOn, Games = [_game, other] };
     }
 
     [Fact]
@@ -683,7 +686,7 @@ public sealed partial class AutoRelocatorTests : ApplyTestBase
     [InlineData(87.0)]
     public void HighOrUnknownCpuDoesNotBlockRelocationWhenTheDiskIsQuiet(double? cpu)
     {
-        SetAuto(_ => AutoSettings.Default); // 유휴 창 30 초
+        SetAuto(_ => RelocateOn); // 유휴 창 30 초
         _w.Cpu = cpu;
         DateTimeOffset t0 = _w.Now;
 
@@ -971,7 +974,7 @@ public sealed partial class AutoRelocatorTests : ApplyTestBase
         Assert.Empty(Vol.Moves);
         Assert.Equal(new long[] { ZoneSize.ProbeMib, 16 }, _w.PlanZones); // 계획은 한 번만
 
-        SetAuto(_ => AutoSettings.Default);
+        SetAuto(_ => RelocateOn);
         Run(TimeSpan.FromMinutes(3));
 
         Assert.Equal(AutoStage.Done, Entry.Stage);
@@ -1427,7 +1430,7 @@ public sealed partial class AutoRelocatorTests : ApplyTestBase
     public void PlanPathsOutsideTheAllowedRootsAreRejectedBeforeApply()
     {
         _game = _game with { AllowedRoots = [Path.Combine(Root, "elsewhere")] };
-        _settings = new AsterSettings(50, [_game]);
+        _settings = new AsterSettings(50, [_game]) { Auto = RelocateOn };
 
         Run(TimeSpan.FromMinutes(3));
 
@@ -1546,7 +1549,7 @@ public sealed partial class AutoRelocatorTests : ApplyTestBase
     public void ManualGameIsPlannedAndRelocatedAutomaticallyToo()
     {
         _game = _game with { Source = "manual" };
-        _settings = new AsterSettings(50, [_game]);
+        _settings = new AsterSettings(50, [_game]) { Auto = RelocateOn };
 
         Run(TimeSpan.FromMinutes(3));
 
@@ -4119,6 +4122,16 @@ public sealed partial class AutoRelocatorTests : ApplyTestBase
     }
 
     [Fact]
+    public void ReapplyIsBlockedWhileAutoRelocateIsOffEvenForAFinishedGameUsingTheLatestSettings()
+    {
+        MarkRelocated();
+        Assert.NotEqual(ReapplyVerdict.NotApplied, Relocator.ReapplyBlock(_game));
+
+        SetAuto(a => a with { Relocate = false }); // 검사와 이동 사이에 끔
+        Assert.Equal(ReapplyVerdict.NotApplied, Relocator.ReapplyBlock(_game));
+    }
+
+    [Fact]
     public void ReapplyIsBlockedAsNotAppliedOnlyForAnUnfinishedAutoRelocationOrWhileExtending()
     {
         Assert.NotEqual(ReapplyVerdict.NotApplied, Relocator.ReapplyBlock(_game)); // 자동 상태 항목 없음 (수동 적용 게임)
@@ -4353,17 +4366,17 @@ public sealed partial class AutoRelocatorTests : ApplyTestBase
     }
 
     [Fact]
-    public void ReapplyIsNotBlockedAsNotAppliedWhenAutoRelocationIsOff()
+    public void ReapplyIsBlockedWhateverTheStateWhenAutoRelocationIsOff()
     {
         SetAuto(a => a with { Relocate = false });
         foreach (string stage in new[] { AutoStage.Discovered, AutoStage.WaitingIdle })
         {
             _status.Set(_game.Name, "auto", null, stage, "d");
-            Assert.NotEqual(ReapplyVerdict.NotApplied, Relocator.ReapplyBlock(_game));
+            Assert.Equal(ReapplyVerdict.NotApplied, Relocator.ReapplyBlock(_game)); // 꺼져 있으면 다시 놓지 않음 (이전에는 상태가 끝나지 않은 게임만 막고 나머지는 재적용이 돌았음)
         }
 
         _w.Files.Add(_game.Plan + AutoRelocator.ExtendSuffix);
-        Assert.Equal(ReapplyVerdict.NotApplied, Relocator.ReapplyBlock(_game)); // 확장 중은 그대로 막음
+        Assert.Equal(ReapplyVerdict.NotApplied, Relocator.ReapplyBlock(_game));
     }
 
     [Fact]

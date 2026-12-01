@@ -1521,19 +1521,21 @@ public sealed class KeepHoldTests
     // ---- 설정·동작 표시 ----
 
     [Fact]
-    public void TheSwitchDefaultsToOnIsReadAndRejectsBadValues()
+    public void TheSwitchesDefaultToOffAreReadAndRejectBadValues()
     {
-        Assert.True(ParseMemory("{}").KeepHold);
+        Assert.False(ParseMemory("{}").KeepHold); // 기본 꺼짐: 실제 플레이에서 이득이 확인되지 않음, 적어 둔 값은 그대로 따름
+        Assert.True(ParseMemory("""{"keep_hold":true}""").KeepHold);
         Assert.False(ParseMemory("""{"keep_hold":false}""").KeepHold);
         Assert.True(ParseMemory("""{"keep_hold":false}""").StandbyLadder);
         Assert.Throws<SettingsException>(() => ParseMemory("""{"keep_hold":"yes"}"""));
         Assert.True(ParseMemory("{}").KeepHoldWrittenFiles); // 기본 켜짐
         Assert.False(ParseMemory("""{"keep_hold_written_files":false}""").KeepHoldWrittenFiles);
-        Assert.True(ParseMemory("""{"keep_hold_written_files":false}""").KeepHold); // 서로 독립
+        Assert.False(ParseMemory("""{"keep_hold_written_files":false}""").KeepHold); // 서로 독립 (기본 꺼짐 그대로)
         Assert.Throws<SettingsException>(() => ParseMemory("""{"keep_hold_written_files":1}"""));
-        Assert.True(ParseMemory("{}").KeepSparse); // 기본 켜짐
+        Assert.False(ParseMemory("{}").KeepSparse); // 기본 꺼짐
+        Assert.True(ParseMemory("""{"keep_sparse":true}""").KeepSparse);
         Assert.False(ParseMemory("""{"keep_sparse":false}""").KeepSparse);
-        Assert.True(ParseMemory("""{"keep_sparse":false}""").KeepHold); // 서로 독립
+        Assert.False(ParseMemory("""{"keep_sparse":true}""").KeepHold); // 서로 독립
         Assert.Throws<SettingsException>(() => ParseMemory("""{"keep_sparse":"no"}"""));
     }
 

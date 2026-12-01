@@ -10,7 +10,7 @@ public sealed class BackgroundYieldPendingRestoreTests
     private const long Second = 10_000_000; // FILETIME 한 단위는 100ns
     private readonly ListLog _log = new();
     private readonly YieldWorld _w = new();
-    private AsterSettings _settings = new(1000, [Games.Make("cod", "cod.exe")]);
+    private AsterSettings _settings = new AsterSettings(1000, [Games.Make("cod", "cod.exe")]) with { Memory = new MemorySettings(BackgroundYield: true) };
 
     private bool Logged(string text) => _log.Lines.Any(l => l.Contains(text, StringComparison.Ordinal));
 
@@ -194,9 +194,9 @@ public sealed class BackgroundYieldPendingRestoreTests
     [Fact]
     public void TheLateCpuLoweringNeverWritesToThePendingEntry()
     {
-        _settings = _settings with { Memory = new MemorySettings(BackgroundCpuPriority: false) };
+        _settings = _settings with { Memory = new MemorySettings(BackgroundYield: true, BackgroundCpuPriority: false) };
         BackgroundYield y = WithPendingEntry(() => _ = _w.IoSetFails.Add(50), () => _ = _w.IoSetFails.Remove(50)); // I/O 쪽만 남음
-        _settings = _settings with { Memory = new MemorySettings(BackgroundCpuPriority: true) };
+        _settings = _settings with { Memory = new MemorySettings(BackgroundYield: true, BackgroundCpuPriority: true) };
         y.Begin("game started", settle: false);
 
         MaintainTick(y, _w.Snapshot());
@@ -247,7 +247,7 @@ public sealed class BackgroundYieldPendingRestoreTests
         _ = _w.Add(51, "own.exe", wsMib: 500);
         BackgroundYield y = _w.Yielder(() => _settings, _log);
         y.Begin("game started", settle: false);
-        _settings = new AsterSettings(1000, [Games.Make("cod", "cod.exe"), Games.Make("own", "own.exe")]); // 세션 중 그 프로그램이 게임으로 등록됨: 제외 대상이 되어 되돌려야 함
+        _settings = new AsterSettings(1000, [Games.Make("cod", "cod.exe"), Games.Make("own", "own.exe")]) with { Memory = new MemorySettings(BackgroundYield: true) }; // 세션 중 그 프로그램이 게임으로 등록됨: 제외 대상이 되어 되돌려야 함
         _ = _w.HiddenFromEnumeration.Add(51);
 
         MaintainTick(y, Without(51));
@@ -262,7 +262,7 @@ public sealed class BackgroundYieldPendingRestoreTests
         _ = _w.Add(51, "own.exe", wsMib: 500);
         BackgroundYield y = _w.Yielder(() => _settings, _log);
         y.Begin("game started", settle: false);
-        _settings = _settings with { Memory = new MemorySettings(BackgroundIoPriority: false) };
+        _settings = _settings with { Memory = new MemorySettings(BackgroundYield: true, BackgroundIoPriority: false) };
         _ = _w.HiddenFromEnumeration.Add(51);
 
         y.Tick(Without(51));
@@ -317,7 +317,7 @@ public sealed class BackgroundYieldPendingRestoreTests
     {
         _ = _w.Add(10, "cod.exe");
         _ = _w.Add(50, "big.exe", wsMib: 500);
-        _settings = _settings with { Memory = new MemorySettings(BackgroundCpuPriority: true) };
+        _settings = _settings with { Memory = new MemorySettings(BackgroundYield: true, BackgroundCpuPriority: true) };
         BackgroundYield y = _w.Yielder(() => _settings, _log);
         y.Begin("game started", settle: false);
 

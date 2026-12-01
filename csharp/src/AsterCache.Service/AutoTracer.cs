@@ -2144,12 +2144,13 @@ public sealed class AutoTracer
         }
     }
 
-    // 집계가 바뀔 때마다 플레이 전체 기록의 블록 순위 목록도 새로 만듦 (부가 정보라 실패해도 기록 저장은 계속).
+    // 집계가 바뀔 때마다 플레이 전체 기록의 블록 순위 목록도 새로 만듦 (부가 정보라 실패해도 기록 저장은 계속). 목록 구성은 붙들기 키 (keep_hold·keep_sparse) 와 무관하고, 붙들 대상 고르기만 그 키를 따름.
     private void RebuildRanked(GameSettings g, string logSuffix = "")
     {
         try
         {
-            _log.Info($"{g.Name}: {LoadRefillPlans.RebuildRanked(g, _env.Now(), _settings().Memory is { KeepHold: true, KeepHoldWrittenFiles: true }, [.. _env.PlaySessions(g.Name).Select(x => x.Session)], _settings().Memory is { KeepSparse: true, StandbyLadder: true })}{logSuffix}");
+            (bool includeWritten, bool includeSparse) = LoadRefillPlans.RankedInclusion(_settings().Memory);
+            _log.Info($"{g.Name}: {LoadRefillPlans.RebuildRanked(g, _env.Now(), includeWritten, [.. _env.PlaySessions(g.Name).Select(x => x.Session)], includeSparse)}{logSuffix}");
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {

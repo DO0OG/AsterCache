@@ -10,7 +10,7 @@ public sealed class BackgroundYieldRestoreTests
     private const long Mib = YieldWorld.Mib;
     private readonly ListLog _log = new();
     private readonly YieldWorld _w = new();
-    private readonly AsterSettings _settings = new AsterSettings(1000, [Games.Make("cod", "cod.exe")]) with { Memory = new MemorySettings(BackgroundCpuPriority: true) };
+    private readonly AsterSettings _settings = new AsterSettings(1000, [Games.Make("cod", "cod.exe")]) with { Memory = new MemorySettings(BackgroundYield: true, BackgroundCpuPriority: true) };
 
     private BackgroundYield Make() => _w.Yielder(() => _settings, _log);
 

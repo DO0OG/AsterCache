@@ -461,6 +461,8 @@ These are records of what the service did on one PC (2 TB SMR HDD, 32 GB RAM) on
 
 ### Frame-interval record (1.0.5 development builds, Call of Duty, four plays)
 
+(As of 2026-12-02: the holding and background yield described below and automatic relocation are off by default, because no gain for the game in real play has been confirmed. The replay values before and after relocation in this document read the reads in the order the layout was built from, so they are not evidence of a gain in real play.)
+
 From 1.0.5 the record also holds the frame interval of the game's processes per second (`play.frame_times`, `play.series`). In four plays of Call of Duty on this PC, the share of seconds in a match with a frame interval over 100 ms was 8.0% and 9.7% in the two plays before the service began to hold the cache (while a game runs, the service keeps the game's keep-list mapped as views in its own process so those pages are not pushed out of the standby list; `memory.keep_hold`), and 4.0% and 1.4% in the two plays after it. In the play with 1.4%, most of the held data was released right after the match began, so that play's low share cannot be credited to holding. Several other changes went in between these plays besides holding, the plays differed in free memory, in the programs running alongside, and in match length, and there are only four of them, so this is not a controlled comparison and does not establish the effect of holding. No comparison of load time exists.
 
 ### Not measured, and not in the log

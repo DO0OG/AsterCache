@@ -225,6 +225,38 @@ public sealed class LoadRefillPlansTests : IDisposable
         Assert.Contains("1 sparse files left out", line, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void TheRankedListDoesNotDependOnKeepHoldOrKeepSparseAndEqualsTheListOfTheOldDefaultSettings(bool keepHold, bool keepSparse)
+    {
+        string sparse = Path.Combine(Path.GetDirectoryName(_gameFile)!, "sparse.bin");
+        File.WriteAllBytes(sparse, new byte[4 * Block]);
+        IReadOnlyList<IoSummaryFile> files = [new(_gameFile), new(sparse)];
+        IoSummaryStore.WriteForRun(Run(1), Rows(files, Row(0, 0, 2), Row(1, 0, 2), Row(1, 1, 3)));
+
+        (bool written, bool sparseOn) = LoadRefillPlans.RankedInclusion(new MemorySettings(KeepHold: true, KeepSparse: true)); // 이전 기본 (둘 다 켬) 에서 넘기던 값
+        _ = LoadRefillPlans.RebuildRanked(_game, Started, path => path == sparse, written, null, sparseOn);
+        byte[] before = File.ReadAllBytes(LoadRefillPlans.RankedPathOf(_game));
+        Assert.Contains(sparse, LoadRefillPlans.RankedRows(_game)!.Select(r => r.Path)); // 스파스 블록이 실제로 목록에 있음
+
+        (bool written2, bool sparse2) = LoadRefillPlans.RankedInclusion(new MemorySettings(KeepHold: keepHold, KeepSparse: keepSparse));
+        Assert.Equal((written, sparseOn), (written2, sparse2));
+        _ = LoadRefillPlans.RebuildRanked(_game, Started, path => path == sparse, written2, null, sparse2);
+
+        Assert.Equal(before, File.ReadAllBytes(LoadRefillPlans.RankedPathOf(_game)));
+        Assert.Equal((true, true), LoadRefillPlans.RankedInclusion(MemorySettings.Default)); // 새 기본 (붙들기 둘 다 꺼짐) 도 같은 목록
+    }
+
+    [Fact]
+    public void TheRankedListStillFollowsTheLadderAndWrittenFilesKeys()
+    {
+        Assert.Equal((false, true), LoadRefillPlans.RankedInclusion(new MemorySettings(KeepHoldWrittenFiles: false)));
+        Assert.Equal((true, false), LoadRefillPlans.RankedInclusion(new MemorySettings(StandbyLadder: false)));
+    }
+
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool DeviceIoControl(SafeFileHandle device, uint code, nint input, uint inputSize, nint output, uint outputSize, out uint returned, nint overlapped);
 

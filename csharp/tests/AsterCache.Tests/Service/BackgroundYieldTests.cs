@@ -346,7 +346,7 @@ public sealed class BackgroundYieldTests
     private const long Mib = YieldWorld.Mib;
     private readonly ListLog _log = new();
     private readonly YieldWorld _w = new();
-    private AsterSettings _settings = new AsterSettings(1000, [Cod()]) with { Memory = new MemorySettings(BackgroundCpuPriority: true) }; // CPU 등급 낮추기는 기본이 꺼짐이라 그쪽을 시험하는 쪽에서 켬
+    private AsterSettings _settings = new AsterSettings(1000, [Cod()]) with { Memory = new MemorySettings(BackgroundYield: true, BackgroundCpuPriority: true) }; // CPU 등급 낮추기는 기본이 꺼짐이라 그쪽을 시험하는 쪽에서 켬
 
     private static GameSettings Cod() => Games.Make("cod", "cod.exe") with { Prewarm = PrewarmSettings.Default with { TriggerExes = ["codlauncher.exe"] } };
 
@@ -1736,7 +1736,7 @@ public sealed class BackgroundYieldTests
     [Fact]
     public void WithTheCpuSwitchOffARealtimeThreadChangesNothing()
     {
-        _settings = _settings with { Memory = new MemorySettings(BackgroundCpuPriority: false) };
+        _settings = _settings with { Memory = new MemorySettings(BackgroundYield: true, BackgroundCpuPriority: false) };
         _ = _w.Add(10, "cod.exe");
         _w.Add(50, "voice.exe").Realtime = true;
 
@@ -1881,7 +1881,7 @@ public sealed class BackgroundYieldTests
     [Fact]
     public void TheThreadListIsOnlyReadWhileTheCpuSettingIsOn()
     {
-        _settings = _settings with { Memory = new MemorySettings(BackgroundCpuPriority: false) };
+        _settings = _settings with { Memory = new MemorySettings(BackgroundYield: true, BackgroundCpuPriority: false) };
         _w.Add(50, "voice.exe").Realtime = true;
         _ = _w.Add(10, "cod.exe");
         BackgroundYield y = Make();
@@ -1890,7 +1890,7 @@ public sealed class BackgroundYieldTests
 
         Assert.Equal(0, _w.RealtimeReads);
 
-        _settings = _settings with { Memory = new MemorySettings(BackgroundCpuPriority: true) };
+        _settings = _settings with { Memory = new MemorySettings(BackgroundYield: true, BackgroundCpuPriority: true) };
         y.Tick(_w.Snapshot());
 
         Assert.True(_w.RealtimeReads > 0);
@@ -2275,14 +2275,14 @@ public sealed class BackgroundYieldTests
     [Fact]
     public void SettingDefaultsAreReadAndBadShapesAndUnknownKeysAreRejected()
     {
-        Assert.True(ParseMemory(null).BackgroundYield);
-        Assert.True(ParseMemory(new JsonObject()).BackgroundYield);
+        Assert.False(ParseMemory(null).BackgroundYield); // 기본 꺼짐: 실제 플레이에서 게임 쪽 이득이 확인되지 않음, 적어 둔 값은 그대로 따름
+        Assert.False(ParseMemory(new JsonObject()).BackgroundYield);
         Assert.False(ParseMemory(new JsonObject { ["background_yield"] = false }).BackgroundYield);
         Assert.True(ParseMemory(new JsonObject { ["background_yield"] = true }).BackgroundYield);
         Assert.Throws<SettingsException>(() => ParseMemory(new JsonObject { ["background_yield"] = "yes" }));
         Assert.True(ParseMemory(null).BackgroundIoPriority);
         Assert.False(ParseMemory(new JsonObject { ["background_io_priority"] = false }).BackgroundIoPriority);
-        Assert.True(ParseMemory(new JsonObject { ["background_io_priority"] = false }).BackgroundYield);
+        Assert.True(ParseMemory(new JsonObject { ["background_io_priority"] = false, ["background_yield"] = true }).BackgroundYield); // 서로 독립
         Assert.Throws<SettingsException>(() => ParseMemory(new JsonObject { ["background_io_priority"] = 1 }));
         Assert.False(ParseMemory(null).BackgroundCpuPriority); // 기본 꺼짐
         Assert.True(ParseMemory(new JsonObject { ["background_cpu_priority"] = true }).BackgroundCpuPriority);
@@ -2356,10 +2356,41 @@ public sealed class BackgroundYieldTests
     }
 
     [Fact]
+    public void WithTheDefaultOffSettingNoPathListsProcessesOrOpensAnyOneAndOnlyARecordOfAPreviousRunIsRestored()
+    {
+        _ = _w.Add(10, "cod.exe");
+        _ = _w.Add(50, "big.exe", wsMib: 500);
+        _settings = _settings with { Memory = new MemorySettings() }; // 설정에 적지 않은 기본값 (꺼짐)
+        Assert.False(_settings.Memory.BackgroundYield);
+        BackgroundYield y = Make();
+
+        y.Begin("game started", settle: false); // 세션 시작 훑기
+        y.BeginIfGameRunning("service restarted"); // 서비스가 게임이 뜬 채 시작
+        y.Tick(_w.Snapshot()); // 30초 점검
+        y.FastTick(); // 1.5초 빠른 경로
+
+        Assert.Equal((0, 0), (_w.ProcessListCalls, _w.ProcessIdCalls)); // 프로세스 목록 조회도 없음
+        Assert.Empty(_w.Touched);
+        Assert.Null(_w.State);
+        Assert.Equal(0, _w.StateWrites);
+
+        _settings = _settings with { Memory = new MemorySettings(BackgroundYield: true) };
+        BackgroundYield previous = Make();
+        previous.Begin("game started", settle: false); // 직전 실행이 낮춰 둔 기록이 남음
+        Assert.Contains((50, 1), _w.Sets);
+        _settings = _settings with { Memory = new MemorySettings() };
+
+        Make().Recover(); // 다시 시작한 서비스는 꺼져 있어도 그 기록만 되돌림
+
+        Assert.Equal(5, _w.Procs[50].Priority);
+        Assert.Null(_w.State);
+    }
+
+    [Fact]
     public async Task ALauncherStartDoesNotBeginTheYieldAndTheGameExeStartDoes()
     {
         _ = _w.Add(50, "big.exe", wsMib: 500);
-        _settings = new AsterSettings(1000, [Cod()]);
+        _settings = new AsterSettings(1000, [Cod()]) with { Memory = new MemorySettings(BackgroundYield: true) };
         var watcher = new CapturingWatcher();
         var worker = new Worker(_settings, _log, watcher, null, new FakeStreamer(), new ReapplyChecker(ReapplyTests.NoIoEnv(), _log), backgroundYield: Make());
         await worker.StartAsync(CancellationToken.None);
@@ -2388,7 +2419,7 @@ public sealed class BackgroundYieldTests
     {
         _ = _w.Add(50, "big.exe", wsMib: 500);
         GameSettings game = Cod();
-        _settings = new AsterSettings(1000, [game]);
+        _settings = new AsterSettings(1000, [game]) with { Memory = new MemorySettings(BackgroundYield: true) };
         var watcher = new CapturingWatcher();
         var worker = new Worker(_settings, _log, watcher, null, new FakeStreamer(), new ReapplyChecker(ReapplyTests.NoIoEnv(), _log), backgroundYield: Make());
         await worker.StartAsync(CancellationToken.None);
@@ -2417,7 +2448,7 @@ public sealed class BackgroundYieldTests
         y.Begin("trigger", settle: false);
         Assert.Equal([(50, 1)], _w.Sets);
 
-        _settings = new AsterSettings(1000, [Cod(), Games.Make("new", "newgame.exe")]); // 자동 등록이 세션 중에 새 게임을 등록
+        _settings = new AsterSettings(1000, [Cod(), Games.Make("new", "newgame.exe")]) with { Memory = new MemorySettings(BackgroundYield: true) }; // 자동 등록이 세션 중에 새 게임을 등록
         _w.Procs[50].Ws = 1500 * Mib;
         _w.Now += TimeSpan.FromMinutes(2);
         y.Tick(_w.Snapshot());
@@ -3059,7 +3090,7 @@ public sealed class BackgroundYieldTests
     [Fact]
     public void CpuPriorityIsOffByDefaultAndNeitherReadNorWrittenThen()
     {
-        _settings = _settings with { Memory = MemorySettings.Default };
+        _settings = _settings with { Memory = MemorySettings.Default with { BackgroundYield = true } }; // CPU 등급 기본 꺼짐만 시험하므로 배경 양보는 켬
         _ = _w.Add(50, "normal.exe");
         _ = _w.Add(10, "cod.exe");
 
@@ -3392,7 +3423,7 @@ public sealed class ProcessCpuClassLiveTests
                 DeleteState = () => state = null,
             };
             var log = new ListLog();
-            var yielder = new BackgroundYield(() => new AsterSettings(1000, [Games.Make("cod", "cod.exe")]) with { Memory = new MemorySettings(BackgroundCpuPriority: true) }, env, log);
+            var yielder = new BackgroundYield(() => new AsterSettings(1000, [Games.Make("cod", "cod.exe")]) with { Memory = new MemorySettings(BackgroundYield: true, BackgroundCpuPriority: true) }, env, log);
 
             yielder.Begin("test", settle: false);
 

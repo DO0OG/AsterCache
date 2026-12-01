@@ -9,7 +9,7 @@ public sealed class BackgroundYieldServiceRestartTests
 {
     private readonly ListLog _log = new();
     private readonly YieldWorld _w = new();
-    private readonly AsterSettings _settings = new AsterSettings(1000, [Games.Make("cod", "cod.exe"), Games.Make("lol", "lol.exe")]);
+    private readonly AsterSettings _settings = new AsterSettings(1000, [Games.Make("cod", "cod.exe"), Games.Make("lol", "lol.exe")]) with { Memory = new MemorySettings(BackgroundYield: true) };
 
     private BackgroundYield Make() => _w.Yielder(() => _settings, _log);
 

@@ -395,7 +395,7 @@ public sealed class ReapplyTests
         GameSettings serviceGame = Bench with { OriginRoot = Path.GetTempPath() };
         var coordinator = new DiskReadCoordinator(new VolumeDisks(_ => new HashSet<uint> { 1 }, () => 0), rig.Log, () => 0);
         var quiet = new BootQuiet(() => 6 * 60_000, () => true, rig.Log, () => DateTimeOffset.UtcNow, () => 6 * 60_000);
-        var worker = new Worker(new AsterSettings(50, [serviceGame]), rig.Log, new SilentWatcher(), null, new FakeStreamer(), rig.Checker,
+        var worker = new Worker(new AsterSettings(50, [serviceGame]) { Auto = AutoSettings.Default with { Relocate = true } }, rig.Log, new SilentWatcher(), null, new FakeStreamer(), rig.Checker,
             quiet: quiet, coordinator: coordinator);
         var due = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
         var resuming = new HashSet<string>(StringComparer.Ordinal);
@@ -423,7 +423,7 @@ public sealed class ReapplyTests
         GameSettings serviceGame = Bench with { OriginRoot = Path.GetTempPath() };
         var coordinator = new DiskReadCoordinator(new VolumeDisks(_ => new HashSet<uint> { 1 }, () => 0), rig.Log, () => 0);
         var quiet = new BootQuiet(() => 6 * 60_000, () => true, rig.Log, () => DateTimeOffset.UtcNow, () => 6 * 60_000);
-        var worker = new Worker(new AsterSettings(50, [serviceGame]), rig.Log, new SilentWatcher(), null, new FakeStreamer(), rig.Checker,
+        var worker = new Worker(new AsterSettings(50, [serviceGame]) { Auto = AutoSettings.Default with { Relocate = true } }, rig.Log, new SilentWatcher(), null, new FakeStreamer(), rig.Checker,
             quiet: quiet, coordinator: coordinator);
         var due = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
         var resuming = new HashSet<string>(StringComparer.Ordinal);
@@ -445,7 +445,7 @@ public sealed class ReapplyTests
         GameSettings serviceGame = Bench with { OriginRoot = Path.GetTempPath() };
         var coordinator = new DiskReadCoordinator(new VolumeDisks(_ => new HashSet<uint> { 1 }, () => 0), rig.Log, () => 0);
         var quiet = new BootQuiet(() => 6 * 60_000, () => true, rig.Log, () => DateTimeOffset.UtcNow, () => 6 * 60_000);
-        var worker = new Worker(new AsterSettings(50, [serviceGame]), rig.Log, new SilentWatcher(), null, new FakeStreamer(), rig.Checker,
+        var worker = new Worker(new AsterSettings(50, [serviceGame]) { Auto = AutoSettings.Default with { Relocate = true } }, rig.Log, new SilentWatcher(), null, new FakeStreamer(), rig.Checker,
             quiet: quiet, coordinator: coordinator);
         var due = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
         var resuming = new HashSet<string>(StringComparer.Ordinal);
@@ -466,7 +466,7 @@ public sealed class ReapplyTests
         var coordinator = new DiskReadCoordinator(new VolumeDisks(_ => new HashSet<uint> { 1 }, () => 0), rig.Log, () => 0);
         coordinator.Yield(serviceGame.OriginRoot, "game running", serviceGame.Name);
         var quiet = new BootQuiet(() => 6 * 60_000, () => true, rig.Log, () => DateTimeOffset.UtcNow, () => 6 * 60_000);
-        var worker = new Worker(new AsterSettings(50, [serviceGame]), rig.Log, new SilentWatcher(), null, new FakeStreamer(), rig.Checker,
+        var worker = new Worker(new AsterSettings(50, [serviceGame]) { Auto = AutoSettings.Default with { Relocate = true } }, rig.Log, new SilentWatcher(), null, new FakeStreamer(), rig.Checker,
             quiet: quiet, coordinator: coordinator);
         var due = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
         var resuming = new HashSet<string>(StringComparer.Ordinal);
@@ -507,7 +507,7 @@ public sealed class ReapplyTests
         var coordinator = new DiskReadCoordinator(new VolumeDisks(_ => new HashSet<uint> { 1 }, () => 0), rig.Log, () => 0);
         coordinator.Yield(serviceGame.OriginRoot, "game running", serviceGame.Name);
         var quiet = new BootQuiet(() => 6 * 60_000, () => true, rig.Log, () => DateTimeOffset.UtcNow, () => 6 * 60_000);
-        var worker = new Worker(new AsterSettings(50, [serviceGame]), rig.Log, new SilentWatcher(), null, new FakeStreamer(), rig.Checker,
+        var worker = new Worker(new AsterSettings(50, [serviceGame]) { Auto = AutoSettings.Default with { Relocate = true } }, rig.Log, new SilentWatcher(), null, new FakeStreamer(), rig.Checker,
             quiet: quiet, coordinator: coordinator);
         var due = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
         var resuming = new HashSet<string>(StringComparer.Ordinal);
@@ -527,7 +527,7 @@ public sealed class ReapplyTests
         GameSettings serviceGame = Bench with { OriginRoot = Path.GetTempPath() };
         var coordinator = new DiskReadCoordinator(new VolumeDisks(_ => new HashSet<uint> { 1 }, () => 0), rig.Log, () => 0);
         var quiet = new BootQuiet(() => 6 * 60_000, () => true, rig.Log, () => DateTimeOffset.UtcNow, () => 6 * 60_000);
-        var worker = new Worker(new AsterSettings(50, [serviceGame]), rig.Log, new SilentWatcher(), null, new FakeStreamer(), rig.Checker,
+        var worker = new Worker(new AsterSettings(50, [serviceGame]) { Auto = AutoSettings.Default with { Relocate = true } }, rig.Log, new SilentWatcher(), null, new FakeStreamer(), rig.Checker,
             quiet: quiet, coordinator: coordinator);
         var due = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
         var resuming = new HashSet<string>(StringComparer.Ordinal);
@@ -564,7 +564,7 @@ public sealed class ReapplyTests
         GameSettings serviceGame = Bench with { OriginRoot = Path.GetTempPath() };
         var coordinator = new DiskReadCoordinator(new VolumeDisks(_ => new HashSet<uint> { 1 }, () => 0), rig.Log, () => 0);
         var quiet = new BootQuiet(() => 6 * 60_000, () => true, rig.Log, () => DateTimeOffset.UtcNow, () => 6 * 60_000);
-        var worker = new Worker(new AsterSettings(50, [serviceGame]), rig.Log, new SilentWatcher(), null, new FakeStreamer(), rig.Checker,
+        var worker = new Worker(new AsterSettings(50, [serviceGame]) { Auto = AutoSettings.Default with { Relocate = true } }, rig.Log, new SilentWatcher(), null, new FakeStreamer(), rig.Checker,
             quiet: quiet, coordinator: coordinator);
         var due = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
         var resuming = new HashSet<string>(StringComparer.Ordinal);

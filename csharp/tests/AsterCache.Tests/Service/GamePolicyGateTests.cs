@@ -350,7 +350,7 @@ public sealed class GamePolicyGateTests
     [InlineData(GameMode.Inherit, true, 0)]
     public void ThePeriodicLayoutCheckAndReapplyFollowTheRelocatePolicy(GameMode mode, bool paused, int checks)
     {
-        Worker w = ReapplyWorker(Policy("g", mode, paused), AutoSettings.Default, () => _now);
+        Worker w = ReapplyWorker(Policy("g", mode, paused), AutoSettings.Default with { Relocate = true }, () => _now);
         var due = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
 
         ReapplyTick(w, due);
@@ -361,12 +361,31 @@ public sealed class GamePolicyGateTests
     }
 
     [Fact]
+    public void WithAutoRelocateOffNoLayoutCheckOrReapplyRunsEvenForAGameThatIsAlreadyPlacedAndTheReasonIsLoggedOncePerGame()
+    {
+        Worker w = ReapplyWorker(Policy("g"), AutoSettings.Default, () => _now); // 기본값: auto.relocate 꺼짐
+        var due = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
+
+        ReapplyTick(w, due);
+        ReapplyTick(w, due);
+        ReapplyTick(w, due);
+
+        Assert.Equal(0, _layoutChecks);
+        Assert.Single(_log.Lines, l => l.Contains("g: layout check and reapply skipped (auto.relocate off)", StringComparison.Ordinal)); // 틱마다 되풀이하지 않음
+        Assert.True(due["g"] <= DateTimeOffset.UtcNow); // 기한을 미루지 않아 켜지는 첫 틱에 검사
+
+        w.Apply(new AsterSettings(50, [Policy("g") with { OriginRoot = Path.GetTempPath() }]) { Auto = AutoSettings.Default with { Relocate = true } });
+        ReapplyTick(w, due);
+        Assert.Equal(1, _layoutChecks); // 켜면 지금까지와 같음
+    }
+
+    [Fact]
     public void RelocateHoursKeepTheReapplyOutsideTheWindowAndStartItInsideAnEmptyListAlwaysAllows()
     {
         DateTimeOffset at = new(2026, 11, 12, 3, 30, 0, TimeZoneInfo.Local.GetUtcOffset(new DateTime(2026, 11, 12, 3, 30, 0)));
         int hour = at.ToLocalTime().Hour;
         GameSettings g = Policy("g");
-        Worker w = ReapplyWorker(g, AutoSettings.Default with { RelocateHours = [(hour + 12) % 24] }, () => at);
+        Worker w = ReapplyWorker(g, AutoSettings.Default with { Relocate = true, RelocateHours = [(hour + 12) % 24] }, () => at);
         var due = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
 
         ReapplyTick(w, due);
@@ -376,12 +395,12 @@ public sealed class GamePolicyGateTests
         Assert.Single(_log.Lines, l => l.Contains("g: layout check and reapply skipped (outside auto.relocate_hours)", StringComparison.Ordinal));
         Assert.True(due["g"] <= DateTimeOffset.UtcNow); // 기한을 미루지 않아 시간대에 들어서는 첫 틱에 검사
 
-        w.Apply(new AsterSettings(50, [g with { OriginRoot = Path.GetTempPath() }]) { Auto = AutoSettings.Default with { RelocateHours = [hour] } });
+        w.Apply(new AsterSettings(50, [g with { OriginRoot = Path.GetTempPath() }]) { Auto = AutoSettings.Default with { Relocate = true, RelocateHours = [hour] } });
         ReapplyTick(w, due);
         Assert.Equal(1, _layoutChecks);
 
         due["g"] = DateTimeOffset.MinValue;
-        w.Apply(new AsterSettings(50, [g with { OriginRoot = Path.GetTempPath() }]) { Auto = AutoSettings.Default });
+        w.Apply(new AsterSettings(50, [g with { OriginRoot = Path.GetTempPath() }]) { Auto = AutoSettings.Default with { Relocate = true } });
         ReapplyTick(w, due);
         Assert.Equal(2, _layoutChecks); // 빈 목록은 항상 허용
     }

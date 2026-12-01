@@ -127,7 +127,7 @@ public sealed record AutoSettings(
     public const int DefaultStartStreamCapSeconds = 120;
 
     /// 기본 prewarm_recent 0 = RAM 예산 안에서 최근 순으로 가능한 만큼 (1 이상이면 그 개수 상한, -1 = 최근순 예열 끔).
-    public static AutoSettings Default { get; } = new(true, true, true, true, 0, 3, 1800, DefaultTraceCapMib, 4, []);
+    public static AutoSettings Default { get; } = new(true, true, true, false, 0, 3, 1800, DefaultTraceCapMib, 4, []);
 
     /// 거짓이면 게임 시작 때의 시작 스트림을 하지 않음 (기본 true).
     public bool StartStreamEnabled { get; init; } = true;
@@ -301,16 +301,16 @@ public sealed record RiotSettings(bool ChampSelectPrewarm = false, int ChampSele
     public static RiotSettings Default { get; } = new();
 }
 
-/// 메모리 설정 (config 의 memory 객체): background_yield 는 게임 세션 동안 게임과 무관한 배경 프로세스가 메모리를 양보하게 함 (기본 켜짐).
+/// 메모리 설정 (config 의 memory 객체): background_yield 는 게임 세션 동안 게임과 무관한 배경 프로세스가 메모리를 양보하게 함 (기본 꺼짐: 실제 플레이에서 게임 쪽 이득이 확인되지 않았고 게임 밖 프로그램에 비용을 줌).
 /// standby_ladder 는 예열한 캐시를 디스크 읽기 없이 다시 만져 중요한 것이 마지막에 밀려나게 하고 밀려나기 전에 새로 고침 (기본 켜짐).
-/// background_io_priority 는 배경 양보 동안 그 프로세스들의 디스크 I/O 우선순위도 낮춤 (기본 켜짐, background_yield 가 꺼져 있으면 하지 않음).
+/// background_io_priority 는 배경 양보 동안 그 프로세스들의 디스크 I/O 우선순위도 낮춤 (기본 켜짐이지만 background_yield 가 꺼져 있으면 하지 않음).
 /// background_cpu_priority 는 같은 프로세스 가운데 CPU 우선순위 등급이 보통인 것을 보통보다 낮음으로 낮춤 (기본 꺼짐: 실제 플레이의 초 단위 기록에서 끊긴 초와 아닌 초의 다른 프로세스 CPU 에 차이가 없었음, background_yield 가 꺼져 있으면 하지 않음).
-/// keep_hold 는 게임이 실행되는 동안 유지 목록을 서비스의 매핑 뷰로 붙들어 대기 목록에서 밀려나지 않게 함 (기본 켜짐, 꺼지면 대기 목록을 다시 만지는 지금의 동작, standby_ladder 가 꺼져 있으면 하지 않음).
-/// keep_hold_written_files 는 붙들 때 게임이 플레이 중에 쓰는 파일 (트레이스가 가변으로 표시한 xpak_cache 같은 것) 도 조건이 맞으면 붙듦 (기본 켜짐, keep_hold 가 꺼져 있으면 하지 않음): 크기가 줄어든 적이 없고 업데이트 직후가 아니며 이번 플레이에서 바뀌지 않은 파일만, 바뀌면 5 초 안에 그 파일의 뷰를 닫음. 끄면 그런 파일은 예전처럼 붙들지 않고 순위 목록에도 넣지 않음.
-/// keep_sparse 는 게임이 실행되는 동안 예열에 든 스파스 속성 파일의 블록을 버퍼드 읽기로만 주기마다 다시 읽어 메모리에 남김 (기본 켜짐, 스파스 파일은 매핑하면 캐시가 버려져 붙들지 못함, standby_ladder 가 꺼져 있으면 하지 않음).
+/// keep_hold 는 게임이 실행되는 동안 유지 목록을 서비스의 매핑 뷰로 붙들어 대기 목록에서 밀려나지 않게 함 (기본 꺼짐: 실제 플레이에서 이득이 확인되지 않았음, 꺼지면 대기 목록을 다시 만지는 동작만 함, standby_ladder 가 꺼져 있으면 하지 않음).
+/// keep_hold_written_files 는 붙들 때 게임이 플레이 중에 쓰는 파일 (트레이스가 가변으로 표시한 xpak_cache 같은 것) 도 조건이 맞으면 붙듦 (기본 켜짐이지만 keep_hold 가 꺼져 있으면 하지 않음): 크기가 줄어든 적이 없고 업데이트 직후가 아니며 이번 플레이에서 바뀌지 않은 파일만, 바뀌면 5 초 안에 그 파일의 뷰를 닫음. 끄면 그런 파일은 붙들지 않음 (순위 목록 구성에는 영향이 없음).
+/// keep_sparse 는 게임이 실행되는 동안 예열에 든 스파스 속성 파일의 블록을 버퍼드 읽기로만 주기마다 다시 읽어 메모리에 남김 (기본 꺼짐, 스파스 파일은 매핑하면 캐시가 버려져 붙들지 못함, standby_ladder 가 꺼져 있으면 하지 않음).
 /// background_yield_fast 는 게임이 실행되는 동안 새로 뜬 프로세스를 약 3 초 안에 알아채 기존 배경 양보를 적용함 (기본 켜짐, 프로세스 번호 목록만 비교하고 작업 집합은 비우지 않음, background_yield 가 꺼져 있으면 하지 않음).
 /// background_in_use_memory_priority 는 쓰고 있는 배경 프로세스의 메모리 우선순위를 보통보다 낮음 (4) 으로 낮춤 (기본 켜짐, 작업 집합은 비우지 않음, background_yield 가 꺼져 있으면 하지 않음).
-public sealed record MemorySettings(bool BackgroundYield = true, bool StandbyLadder = true, bool BackgroundIoPriority = true, bool BackgroundCpuPriority = false, bool KeepHold = true, bool KeepHoldWrittenFiles = true, bool KeepSparse = true, bool BackgroundYieldFast = true, bool BackgroundInUseMemoryPriority = true)
+public sealed record MemorySettings(bool BackgroundYield = false, bool StandbyLadder = true, bool BackgroundIoPriority = true, bool BackgroundCpuPriority = false, bool KeepHold = false, bool KeepHoldWrittenFiles = true, bool KeepSparse = false, bool BackgroundYieldFast = true, bool BackgroundInUseMemoryPriority = true)
 {
     public static MemorySettings Default { get; } = new();
 }

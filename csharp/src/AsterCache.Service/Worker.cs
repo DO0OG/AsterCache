@@ -889,10 +889,12 @@ public sealed class Worker : BackgroundService
         _tickProfile.End();
     }
 
-    // 게임별 정책이 재배치를 막았거나, 재배치 시간대 (auto.relocate_hours) 밖이면 true. 이미 시작한 미완료 배치 (resuming) 는 시간대와 상관없이 이어 끝냅니다.
+    // auto.relocate 가 꺼져 있거나 게임별 정책이 재배치를 막았거나, 재배치 시간대 (auto.relocate_hours) 밖이면 true. 이미 시작한 미완료 배치 (resuming) 는 시간대와 상관없이 이어 끝냅니다 (auto.relocate 를 끈 경우는 제외).
+    // 까닭은 게임마다 바뀔 때만 한 줄 남김 (_reapplyHold).
     private bool ReapplyHeld(GameSettings g, bool resuming)
     {
-        string? why = !GamePolicy.AllowsRelocate(g) ? $"game policy: {(g.Paused ? "paused" : GamePolicy.ModeName(g.Mode))}"
+        string? why = !_settings.Auto.Relocate ? "auto.relocate off"
+            : !GamePolicy.AllowsRelocate(g) ? $"game policy: {(g.Paused ? "paused" : GamePolicy.ModeName(g.Mode))}"
             : !resuming && !GamePolicy.AllowsRelocateAt(_settings.Auto, _now().ToLocalTime().Hour) ? "outside auto.relocate_hours" : null;
         if (why is null)
         {

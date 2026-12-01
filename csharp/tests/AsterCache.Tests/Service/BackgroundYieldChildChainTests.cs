@@ -12,7 +12,7 @@ public sealed class BackgroundYieldChildChainTests
     private const long Second = 10_000_000; // FILETIME 한 단위는 100ns
     private readonly ListLog _log = new();
     private readonly YieldWorld _w = new();
-    private readonly AsterSettings _settings = new(1000, [Games.Make("cod", "cod.exe")]);
+    private readonly AsterSettings _settings = new AsterSettings(1000, [Games.Make("cod", "cod.exe")]) with { Memory = new MemorySettings(BackgroundYield: true) };
 
     private bool Logged(string text) => _log.Lines.Any(l => l.Contains(text, StringComparison.Ordinal));
 

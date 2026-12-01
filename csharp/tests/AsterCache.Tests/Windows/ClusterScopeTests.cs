@@ -3,34 +3,37 @@ using Xunit;
 
 namespace AsterCache.Tests.Windows;
 
-/// 계획 계산 한 번 (ClusterScope) 안에서만 같은 폴더의 볼륨 루트·같은 볼륨의 클러스터 크기를 한 번만 묻고, 범위가 닫히면 기억이 남지 않습니다.
+/// 계획 계산 한 번 (ClusterScope) 안에서만 같은 폴더의 볼륨 루트·같은 볼륨의 클러스터 크기를 성공한 값에 한해 한 번만 묻고, 실패는 다시 묻고, 범위가 닫히면 기억이 남지 않습니다.
 public sealed class ClusterScopeTests
 {
     [Fact]
-    public void TheSameRootIsQueriedOnceAndDifferentRootsEachOnce()
+    public void TheSameRootIsQueriedOnceAndDifferentRootsEachOnceWithCaseSensitiveKeys()
     {
         int calls = 0;
         using ClusterScope scope = ClusterScope.Begin();
 
         Assert.Equal(4096, scope.Get(@"D:\", () => { calls++; return 4096; }));
-        Assert.Equal(4096, scope.Get(@"d:\", () => { calls++; return 1; })); // 대소문자만 다른 같은 루트
+        Assert.Equal(4096, scope.Get(@"D:\", () => { calls++; return 1; }));
+        Assert.Equal(1, scope.Get(@"d:\", () => { calls++; return 1; })); // 대소문자만 다른 문자열은 다른 열쇠 (대소문자를 구분하는 폴더에서는 다른 볼륨일 수 있음)
         Assert.Equal(512, scope.Get(@"E:\", () => { calls++; return 512; }));
 
-        Assert.Equal(2, calls);
+        Assert.Equal(3, calls);
     }
 
     [Fact]
-    public void AFailedQueryIsRememberedInsideTheScopeAndANullFolderRootToo()
+    public void AFailedQueryIsAskedAgainOnTheNextFileAndOnlyASuccessIsRemembered()
     {
         int calls = 0;
         using ClusterScope scope = ClusterScope.Begin();
 
         Assert.Null(scope.Get(@"X:\", () => { calls++; return null; }));
-        Assert.Null(scope.Get(@"X:\", () => { calls++; return 4096; }));
+        Assert.Equal(4096, scope.Get(@"X:\", () => { calls++; return 4096; })); // 실패 뒤 다시 물어 수정 전처럼 성공
+        Assert.Equal(4096, scope.Get(@"X:\", () => { calls++; return 1; })); // 성공한 값은 기억
         Assert.Null(scope.RootOf(@"X:\a", () => { calls++; return null; }));
-        Assert.Null(scope.RootOf(@"X:\a", () => { calls++; return @"X:\"; }));
+        Assert.Equal(@"X:\", scope.RootOf(@"X:\a", () => { calls++; return @"X:\"; }));
+        Assert.Equal(@"X:\", scope.RootOf(@"X:\a", () => { calls++; return null; }));
 
-        Assert.Equal(2, calls);
+        Assert.Equal(4, calls);
     }
 
     [Fact]
@@ -80,6 +83,27 @@ public sealed class ClusterScopeTests
         using ClusterScope again = ClusterScope.Begin();
         Assert.Equal(8192, again.Get(@"D:\", () => 8192)); // 닫힌 범위의 값은 남지 않음 (볼륨이 바뀌어도 낡은 값이 없음)
     }
+
+    [Fact]
+    public void ClosingOutOfOrderDoesNotBringAClosedScopeBack()
+    {
+        ClusterScope outer = ClusterScope.Begin();
+        ClusterScope inner = ClusterScope.Begin();
+
+        outer.Dispose(); // 바깥을 먼저 닫음
+        Assert.Same(inner, ClusterScope.Current);
+        inner.Dispose();
+
+        Assert.Null(ClusterScope.Current); // 닫힌 바깥 범위가 다시 현재가 되지 않음
+    }
+
+    [Theory]
+    [InlineData(0x20u, true)]
+    [InlineData(0x10u, true)]
+    [InlineData(0x420u, false)] // 파일 자체가 링크
+    [InlineData(0xFFFFFFFFu, false)] // 속성을 읽지 못함: 폴더로 대신하지 않고 파일 경로로 직접 물음
+    public void OnlyAReadableNonLinkFileMayBeAskedThroughItsFolder(uint attributes, bool plain) =>
+        Assert.Equal(plain, FileLayout.IsPlainAttributes(attributes));
 
     [Fact]
     public void ClosingTwiceIsHarmless()

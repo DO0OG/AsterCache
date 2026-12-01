@@ -29,7 +29,7 @@ public static class FileLayout
         try
         {
             string full = Path.GetFullPath(path);
-            string? rootName = scope is not null && !IsReparsePoint(full) && Path.GetDirectoryName(full) is { Length: > 0 } dir
+            string? rootName = scope is not null && IsPlainFile(full) && Path.GetDirectoryName(full) is { Length: > 0 } dir
                 ? scope.RootOf(dir, () => VolumeRoot(dir)) // 폴더가 같으면 볼륨도 같음: 파일 자체가 링크일 때만 파일 경로로 따로 물음
                 : VolumeRoot(full);
             if (rootName is null)
@@ -51,8 +51,10 @@ public static class FileLayout
         return NativeMethods.GetVolumePathNameW(path, root, 1024) ? new string(root) : null;
     }
 
-    // 파일 자체가 링크 (0x400) 면 볼륨 판정이 폴더와 다를 수 있어 범위 기억을 쓰지 않음
-    private static bool IsReparsePoint(string path) => NativeMethods.GetFileAttributesW(path) is not 0xFFFFFFFF and uint a && (a & 0x400) != 0;
+    // 속성을 읽었고 파일 자체가 링크 (0x400) 가 아닐 때만 폴더로 대신함: 링크이거나 속성을 못 읽으면 볼륨 판정이 폴더와 다를 수 있어 파일 경로로 직접 물음
+    private static bool IsPlainFile(string path) => IsPlainAttributes(NativeMethods.GetFileAttributesW(path));
+
+    internal static bool IsPlainAttributes(uint attributes) => attributes != 0xFFFFFFFF && (attributes & 0x400) == 0;
 
     private static int? QueryClusterBytes(string root) =>
         NativeMethods.GetDiskFreeSpaceW(root, out uint spc, out uint bps, out _, out _) ? checked((int)(spc * bps)) : null;

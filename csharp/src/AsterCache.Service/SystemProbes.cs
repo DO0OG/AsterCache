@@ -79,7 +79,7 @@ public static partial class RealPaths
             return Plain(new string(stack, 0, (int)n));
         }
 
-        if (n >= BufferChars)
+        if (TooLong(n))
         {
             return null;
         }
@@ -99,6 +99,9 @@ public static partial class RealPaths
             ArrayPool<char>.Shared.Return(big);
         }
     }
+
+    // 첫 호출이 돌려주는 값은 종료 문자를 포함한 필요 길이: 정확히 BufferChars 인 경로는 수정 전 (32768 버퍼) 에도 들어가 성공했음
+    internal static bool TooLong(uint required) => required > BufferChars;
 
     private static string Plain(string s) =>
         s.StartsWith(@"\\?\UNC\", StringComparison.Ordinal) ? @"\\" + s[8..] : s.StartsWith(@"\\?\", StringComparison.Ordinal) ? s[4..] : s;

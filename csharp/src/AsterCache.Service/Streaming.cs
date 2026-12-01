@@ -738,7 +738,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         }
     }
 
-    // 같은 경로를 트레이스·예열 전용 옆 파일·원시 트레이스가 각각 풀고 크기를 묻지 않도록, 이 한 번의 계산 안에서만 기억하는 함수 (호출 사이에는 남지 않음)
+    // 같은 경로를 트레이스·예열 전용 옆 파일이 각각 풀지 않도록, 이 한 번의 계산 안에서만 기억하는 함수 (호출 사이에는 남지 않음)
     internal static Func<string, T> MemoByPath<T>(Func<string, T> compute)
     {
         var known = new Dictionary<string, T>(StringComparer.Ordinal);
@@ -756,7 +756,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
     private static List<TraceEvent> BuildRows(GameSettings game, bool withWarmOnly, out int warmOnlyStart, CancellationToken cancellationToken, bool allowSourceRead, bool restoreSources = true)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        Func<string, long?> size = MemoByPath<long?>(p =>
+        Func<string, long?> size = p =>
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!File.Exists(p))
@@ -766,13 +766,13 @@ public sealed partial class PrefetchStreamer : IGameStreamer
 
             cancellationToken.ThrowIfCancellationRequested();
             return new FileInfo(p).Length;
-        });
-        Func<string, string?> resolve = MemoByPath(RealPaths.Resolve);
+        };
+        Func<string, string?> resolve = MemoByPath(RealPaths.Resolve); // 경로 풀기만 기억 (크기는 매번 조회: 계산 중 길이가 바뀌어도 낡은 값이 정적 캐시에 남지 않게)
         List<TraceEvent> rows = ParseScope.Ranges(() => $"{game.Trace}|{game.OriginRoot}|{FileMark(game.Trace)}", () => TraceLoader.LoadRanges(game.Trace, game.OriginRoot, resolve, size, cancellationToken)); // 출처 복원 방식이 달라도 파일은 한 번만 풂
         IReadOnlyList<TraceEvent>? sourceRows = null;
         if (restoreSources && NeedsSourceRestore(rows))
         {
-            sourceRows = LoadSourceTraceRows(game, resolve, size, cancellationToken, allowSourceRead);
+            sourceRows = LoadSourceTraceRows(game, size, cancellationToken, allowSourceRead);
             if (sourceRows is not null)
             {
                 rows = RestoreObservedSources(rows, sourceRows);
@@ -787,7 +787,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
             List<TraceEvent> warmOnly = ParseScope.Ranges(() => $"{side}|{game.OriginRoot}|{FileMark(side)}", () => TraceLoader.LoadRanges(side, game.OriginRoot, resolve, size, cancellationToken));
             if (restoreSources && NeedsSourceRestore(warmOnly))
             {
-                sourceRows ??= LoadSourceTraceRows(game, resolve, size, cancellationToken, allowSourceRead);
+                sourceRows ??= LoadSourceTraceRows(game, size, cancellationToken, allowSourceRead);
                 if (sourceRows is not null)
                 {
                     warmOnly = RestoreObservedSources(warmOnly, sourceRows);
@@ -802,7 +802,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
 
     private static bool NeedsSourceRestore(IReadOnlyList<TraceEvent> rows) => !rows.Any(r => !r.Observed || r.RangeGroup is not null);
 
-    private static IReadOnlyList<TraceEvent>? LoadSourceTraceRows(GameSettings game, Func<string, string?> resolve, Func<string, long?> size, CancellationToken cancellationToken, bool allowSourceRead)
+    private static IReadOnlyList<TraceEvent>? LoadSourceTraceRows(GameSettings game, Func<string, long?> size, CancellationToken cancellationToken, bool allowSourceRead)
     {
         if (!allowSourceRead)
         {
@@ -848,7 +848,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
 
             cancellationToken.ThrowIfCancellationRequested();
             SourceTraceParses.AddOrUpdate(path, 1, (_, n) => n + 1);
-            List<TraceEvent> rows = TraceLoader.LoadRanges(path, game.OriginRoot, resolve, size, cancellationToken);
+            List<TraceEvent> rows = TraceLoader.LoadRanges(path, game.OriginRoot, RealPaths.Resolve, size, cancellationToken);
             lock (TraceSourceCacheLock)
             {
                 TraceSourceCache[key] = new TraceSourceCacheEntry(length, written, rows);

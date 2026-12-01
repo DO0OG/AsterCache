@@ -81,6 +81,14 @@ public sealed class PlanRepeatedCallsTests : IDisposable
         Assert.Equal(PrefetchStreamer.ZoneBytes(game), PrefetchStreamer.WarmBytes(game));
     }
 
+    [Theory]
+    [InlineData(1025u, false)]
+    [InlineData(32767u, false)]
+    [InlineData(32768u, false)] // 종료 문자를 포함해 정확히 32768 자인 경로는 수정 전 (32768 버퍼) 에도 성공했음
+    [InlineData(32769u, true)]
+    public void OnlyARequiredLengthAboveTheOldBufferIsTooLongToResolve(uint required, bool tooLong) =>
+        Assert.Equal(tooLong, RealPaths.TooLong(required));
+
     [Fact]
     public void ResolveGivesTheSameRealPathForShortAndLongPaths()
     {

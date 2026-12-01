@@ -105,7 +105,7 @@ internal sealed class LoadFeed(string game, string root, LoadPhaseBoard board)
     public string Summary() => _frozen ?? Build();
 
     private string Build() => string.Create(CultureInfo.InvariantCulture,
-        $"{game}: service reads on the game drive in play (counted MiB, not measured), loading / outside loading: {string.Join(", ", Paths.Where(p => p != ServiceReadPath.Other || _loading[(int)p] + _outside[(int)p] > 0).Select(p => $"{Label(p)} {Mib(_loading[(int)p])}/{Mib(_outside[(int)p])}"))}");
+        $"{game}: service reads on the game drive in play (counted MiB, not measured), loading / outside loading: {string.Join(", ", Paths.Where(p => (p != ServiceReadPath.Other && p != ServiceReadPath.PhasePrewarm) || _loading[(int)p] + _outside[(int)p] > 0).Select(p => $"{Label(p)} {Mib(_loading[(int)p])}/{Mib(_outside[(int)p])}"))}");
 
     private static long[] Read(ServiceReadCounts counts, Func<ServiceReadCounts, ServiceReadPath, long> value, long[] into)
     {
@@ -126,6 +126,7 @@ internal sealed class LoadFeed(string game, string root, LoadPhaseBoard board)
         ServiceReadPath.Check => "check",
         ServiceReadPath.Sparse => "sparse keep",
         ServiceReadPath.Touch => "start touch",
+        ServiceReadPath.PhasePrewarm => "load phase prewarm",
         _ => "other",
     };
 

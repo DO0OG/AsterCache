@@ -34,6 +34,8 @@ public sealed partial class PrefetchStreamer
 
     public LoadRefillPlan? PlanLoadRefill(GameSettings game, long capBytes, CancellationToken stop) => LoadRefillPlans.Plan(game, capBytes, FileLayout.Get, stop);
 
+    public IReadOnlyList<ReadOp>? PlanLoadPhase(GameSettings game, LoadPhaseSetFile set, LoadPhaseKeySet key, CancellationToken stop) => LoadPhasePlans.Ops(game, set, key, FileLayout.Get, stop);
+
     public (StreamStats Stats, bool Complete) StreamOpsCoordinated(GameSettings game, IReadOnlyList<ReadOp> ops, CancellationToken stop, Action<long, long>? progress, Func<bool> canIssue, Action<string, long, bool>? noteIssue) =>
         StreamOpsCoordinated(game, ops, stop, progress, canIssue, noteIssue, null);
 

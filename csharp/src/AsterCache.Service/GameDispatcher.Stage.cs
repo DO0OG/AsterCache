@@ -20,10 +20,11 @@ public sealed partial class GameDispatcher
 
     /// 스트림 한 번의 구성. Ops 가 null 이면 시작 목록 전체 (IGameStreamer.StreamCoordinated), BoundaryPid 가 있으면 그 프로세스의 읽기만 경계 판정에 셉니다.
     // Planner: 목록 계획을 시계·표본·상한 취소 범위 안에서 만들게 넘김 (원본은 스트리머가 스트림 안에서 목록을 만들었음)
-    private sealed record StreamSpec(IReadOnlyList<ReadOp>? Ops, int? BoundaryPid, bool StartLow, bool MemoryGate, Func<CancellationToken, IReadOnlyList<ReadOp>?>? Planner = null, bool IgnoreBoundary = false, bool YieldToQueuedGame = false, ServiceReadPath ReadPath = ServiceReadPath.StartStream);
+    private sealed record StreamSpec(IReadOnlyList<ReadOp>? Ops, int? BoundaryPid, bool StartLow, bool MemoryGate, Func<CancellationToken, IReadOnlyList<ReadOp>?>? Planner = null, bool IgnoreBoundary = false, bool YieldToQueuedGame = false, ServiceReadPath ReadPath = ServiceReadPath.StartStream,
+        bool PhaseBudget = false, bool BulkStop = false, int? CapSeconds = null);
 
     private sealed record StreamOutcome(StreamStats Stats, double Seconds, double MbPerSecond, bool BoundaryStopped, bool CapStopped, string? OtherStop, bool Cancelled,
-        double YieldedSeconds, RuntimeLoadBoundary Boundary);
+        double YieldedSeconds, RuntimeLoadBoundary Boundary, bool BulkStopped = false, double BulkAtSeconds = 0);
 
     private bool IsLaterStart(GameSettings g, ProcessStart start) =>
         _env.StageStreamEnabled() && !LauncherExes.Is(start.ExeName) && (_env.OtherRunning(g, start) || StartedEarlierThan(g, start));
@@ -274,13 +275,16 @@ public sealed partial class GameDispatcher
     {
         using var activity = ServiceActivity.Begin(ServiceOp.Stream); // 초 단위 기록의 동작 표시
         CancellationToken streamStop = lease?.Token ?? stop;
-        int capSeconds = Math.Max(0, _env.StartStreamCapSeconds());
+        int capSeconds = Math.Max(0, spec.CapSeconds ?? _env.StartStreamCapSeconds());
         long startedAt = _env.Timestamp();
         long lastSampleAt = startedAt;
         long processReadBytes = 0;
         var previousReads = new Dictionary<int, long>();
         var boundary = new RuntimeLoadBoundary();
         int boundaryStopped = 0;
+        int bulkStopped = 0;
+        double bulkAt = 0;
+        var bulkWindow = new Queue<(long Timestamp, long Bytes)>(); // 큰 읽기 시작 판정: 최근 5초의 게임 읽기 전송
         int capStopped = 0;
         string? otherStop = null;
         int wantLow = spec.StartLow ? 1 : 0;
@@ -360,6 +364,21 @@ public sealed partial class GameDispatcher
                             previousReads[pid] = bytes;
                         }
 
+                        if (spec.BulkStop)
+                        {
+                            bulkWindow.Enqueue((timestamp, Math.Max(0, gameDelta)));
+                            while (bulkWindow.Count > 0 && Stopwatch.GetElapsedTime(bulkWindow.Peek().Timestamp, timestamp) > TimeSpan.FromSeconds(LoadPhaseRules.BulkWindowSeconds))
+                            {
+                                _ = bulkWindow.Dequeue();
+                            }
+
+                            if (bulkWindow.Sum(w => w.Bytes) >= LoadPhaseRules.BulkBytes && Interlocked.CompareExchange(ref bulkStopped, 1, 0) == 0)
+                            {
+                                bulkAt = elapsed.TotalSeconds;
+                                shouldCancel = true;
+                            }
+                        }
+
                         if (boundary.Update((long)elapsed.TotalMilliseconds, processReadBytes) && !spec.IgnoreBoundary) // 로드 구간 목록은 첫 휴지에서 멈추지 않음 (목록 끝·시간 상한에서 멈춤)
                         {
                             Volatile.Write(ref boundaryStopped, 1);
@@ -412,6 +431,18 @@ public sealed partial class GameDispatcher
 
             try
             {
+                if (spec.PhaseBudget)
+                {
+                    // 구간 읽기의 예산식: 이 구간에 낸 누계 + 다음 묶음 ≤ min(상한, 가용 - 게임이 더 가져갈 양 - 1,024 MiB)
+                    double ram = _env.PhysicalRamMib();
+                    double limit = LoadPhaseBudget.LimitMib(_env.AvailableMib(), LoadPhaseBudget.GameGrowthMib([], 0, ram), LoadPhaseRules.CapBlocks(ram) * 64d / 1024);
+                    if (!LoadPhaseBudget.CanRead(Interlocked.Read(ref requestedBytes) / 1048576d, Math.Min(StageStreamPlans.GateBatchBytes, Interlocked.Read(ref remainingBytes)) / 1048576d, limit))
+                    {
+                        StopFor("memory budget");
+                        return true;
+                    }
+                }
+
                 if (!StageStreamRule.MemoryStop(_env.AvailableMib(), StageStreamRule.ReserveMib(g), Math.Min(StageStreamPlans.GateBatchBytes, Interlocked.Read(ref remainingBytes))))
                 {
                     return false;
@@ -565,7 +596,7 @@ public sealed partial class GameDispatcher
                         ? _streamer.StreamCoordinated(g, issueStop.Token, Progress, CanIssue, Noted, spec.MemoryGate ? Admit : null)
                         : _streamer.StreamOpsCoordinated(g, streamOps, issueStop.Token, Progress, CanIssue, Noted, spec.MemoryGate ? Admit : null);
                 }
-                catch (OperationCanceledException) when (Volatile.Read(ref boundaryStopped) != 0 || Volatile.Read(ref capStopped) != 0 || Volatile.Read(ref otherStop) is not null)
+                catch (OperationCanceledException) when (Volatile.Read(ref boundaryStopped) != 0 || Volatile.Read(ref bulkStopped) != 0 || Volatile.Read(ref capStopped) != 0 || Volatile.Read(ref otherStop) is not null)
                 {
                     r = new StreamStats(Interlocked.Read(ref progressBytes), 0, 0, Stopwatch.GetElapsedTime(startedAt, _env.Timestamp()).TotalSeconds, Aborted: true);
                     complete = false;
@@ -603,6 +634,6 @@ public sealed partial class GameDispatcher
             _log.Info(StreamReadsLine(g.Name, spec.ReadPath, Interlocked.Read(ref batches), Interlocked.Read(ref requestedBytes), Interlocked.Read(ref acceptedBytes), Interlocked.Read(ref sparseBytes), elapsedSeconds, readYield?.Seconds ?? 0, board.TallyOf(g.Name).Since(tallyBefore), headroom));
         }
 
-        return new StreamOutcome(r, elapsedSeconds, mbPerSecond, boundaryA, capA, otherA, cancelled, readYield?.Seconds ?? 0, boundary);
+        return new StreamOutcome(r, elapsedSeconds, mbPerSecond, boundaryA, capA, otherA, cancelled && Volatile.Read(ref bulkStopped) == 0, readYield?.Seconds ?? 0, boundary, Volatile.Read(ref bulkStopped) != 0, bulkAt);
     }
 }

@@ -102,6 +102,9 @@ public interface IGameStreamer
     /// 앞선 플레이의 로드 구간 블록 목록 (capBytes 이하, 디스크 위치 순). 목록이 없거나 쓸 블록이 없으면 null (이후 실행 파일은 지금 동작 그대로).
     LoadRefillPlan? PlanLoadRefill(GameSettings game, long capBytes, CancellationToken stop) => null;
 
+    /// 구간별 집합 파일의 한 열쇠 (구간) 가 읽을 목록 (디스크 위치 순, 지금 파일 상태로 거른 것). 쓸 블록이 없으면 null (그 구간은 지금 동작 그대로).
+    IReadOnlyList<ReadOp>? PlanLoadPhase(GameSettings game, LoadPhaseSetFile set, LoadPhaseKeySet key, CancellationToken stop) => null;
+
     /// 주어진 목록을 StreamCoordinated 와 같은 묶음 경로로 흘립니다. 기본은 시작 목록 전체 (StreamCoordinated).
     (StreamStats Stats, bool Complete) StreamOpsCoordinated(GameSettings game, IReadOnlyList<ReadOp> ops, CancellationToken stop, Action<long, long>? progress, Func<bool> canIssue, Action<string, long, bool>? noteIssue) =>
         StreamCoordinated(game, stop, progress, canIssue, noteIssue);
@@ -148,6 +151,12 @@ public sealed partial class PrefetchStreamer : IGameStreamer
 
     private readonly ConcurrentDictionary<string, bool> _reordered = new(StringComparer.OrdinalIgnoreCase);
 
+    /// 켜진 대상 게임의 예열 목록을 로딩 구간별 집합으로 바꾸는 연결 (기본 null = 지금 동작 그대로). PhaseRows 는 구간 순서대로 이은 읽기 행, PhaseMark 는 그 입력의 서명으로
+    /// 둘 다 대상이 아닌 게임·꺼짐이면 null 입니다. 예열 목록 (withWarmOnly) 과 그 예산 추정만 바꾸고 시작 스트림·만지기·붙들기가 쓰는 시작 목록은 그대로입니다.
+    internal static Func<GameSettings, List<TraceEvent>?>? PhaseRows { get; set; }
+
+    internal static Func<GameSettings, string?>? PhaseMark { get; set; }
+
     public IReadOnlyList<ReadOp>? PlannedPrewarmReads(GameSettings game)
     {
         try
@@ -185,6 +194,11 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (withWarmOnly && view != ZoneView.Plan && PhaseMark?.Invoke(game) is not null && PhaseRows?.Invoke(game) is { } phaseRows)
+            {
+                return phaseRows.Sum(r => r.Length); // 구간별 집합이 예열 목록이면 그 크기가 예열 예산의 기준
+            }
+
             PlanFile plan = PlanFile.Load(game.Plan);
             // 통째 배치 계획은 zone 이 핫보다 길고 잔여 작업에 차가운 바이트가 들어가므로, 예열 예산은 핫 범위 (order) 합으로 셈 (예산·파일 전체 승격이 zone 길이를 따라 커지지 않게)
             long planBytes = (plan.Stats.ContainsKey(WholeFileLayout.RuleKey) ? plan.Order.Sum(o => o.Clusters) : plan.IsResidual ? plan.Tasks.Sum(t => t.Clusters) : plan.Zone.Clusters) * plan.ClusterBytes;
@@ -721,7 +735,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
     {
         string raw = AutoTracer.RawTracePath(game);
         string boot = AutoTracer.BootTracePath(game);
-        return $"{game.Trace}|{game.OriginRoot}|{withWarmOnly}|{allowSourceRead}|{restoreSources}|{raw}|{boot}|{FileMark(game.Trace)}|{FileMark(PlanOutput.WarmOnlyPath(game.Trace))}|{FileMark(raw)}|{FileMark(boot)}";
+        return $"{game.Trace}|{game.OriginRoot}|{withWarmOnly}|{allowSourceRead}|{restoreSources}|{raw}|{boot}|{FileMark(game.Trace)}|{FileMark(PlanOutput.WarmOnlyPath(game.Trace))}|{FileMark(raw)}|{FileMark(boot)}|{(withWarmOnly ? PhaseMark?.Invoke(game) : null)}";
     }
 
     // 파일의 길이와 수정 시각 (없으면 "-"), 조회에 실패하면 어느 것과도 같지 않은 값 (그 호출은 재사용하지 않음).
@@ -756,6 +770,12 @@ public sealed partial class PrefetchStreamer : IGameStreamer
     private static List<TraceEvent> BuildRows(GameSettings game, bool withWarmOnly, out int warmOnlyStart, CancellationToken cancellationToken, bool allowSourceRead, bool restoreSources = true)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (withWarmOnly && PhaseMark?.Invoke(game) is not null && PhaseRows?.Invoke(game) is { } phaseRows)
+        {
+            warmOnlyStart = phaseRows.Count;
+            return [.. phaseRows]; // 구간별 집합: 핫 집합 대신 구간 순서대로 이은 목록 (모두 관찰된 행)
+        }
+
         Func<string, long?> size = p =>
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1083,7 +1103,8 @@ public sealed partial class PrefetchStreamer : IGameStreamer
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 return new FileInfo(p).Length;
-            }, headBytes: HeadBytesOf(game, cancellationToken) + frontBytes, cancellationToken: cancellationToken); // 앞부분 가변 범위 (목록 맨 앞) 도 접근 순서로 먼저 읽음
+            }, fullFileRatio: withWarmOnly && PhaseMark?.Invoke(game) is not null ? 2 : 0.3, // 구간별 집합은 정밀한 범위라 파일 일부가 30% 를 넘어도 통째로 키우지 않음
+            headBytes: HeadBytesOf(game, cancellationToken) + frontBytes, cancellationToken: cancellationToken); // 앞부분 가변 범위 (목록 맨 앞) 도 접근 순서로 먼저 읽음
         return (SparseWarmExclusion.Without(game, UnbufferedFiles.Without(game, ops)), budget, frontBytes); // 캐시 없이만 읽히는 파일은 예열·스트림·고정 목록에서 뺌 (예산 창은 그대로라 빠진 만큼 메모리가 남음), 스파스 표시가 있는 게임 사본은 스파스 구간도 뺌
     }
 
@@ -1322,7 +1343,7 @@ internal sealed class PrewarmRun : IDisposable
 
     // 목록의 입력 (계획·트레이스·예열 전용 옆 파일·가변 표지·캐시 없이 읽는 파일 목록·블록 순위 목록) 의 (존재, 길이, 수정 시각). 메타데이터 조회뿐이며 읽지 못하면 null (재사용 안 함).
     internal static string? InputStamp(GameSettings game) =>
-        Stamp(() => [game.Plan, game.Trace, PlanOutput.WarmOnlyPath(game.Trace), AutoTracer.VolatilePath(game), UnbufferedFiles.PathOf(game), LoadRefillPlans.RankedPathOf(game)]);
+        Stamp(() => [game.Plan, game.Trace, PlanOutput.WarmOnlyPath(game.Trace), AutoTracer.VolatilePath(game), UnbufferedFiles.PathOf(game), LoadRefillPlans.RankedPathOf(game), LoadPhasePlans.PathOf(game)]);
 
     internal static string? Stamp(Func<string[]> paths)
     {
@@ -1474,6 +1495,15 @@ public sealed record DispatchEnv
     /// auto.stage_stream_enabled: 거짓이면 이후 실행 파일의 단계 스트림과 첫 스트림의 단계 구분을 하지 않음 (지금 동작 그대로).
     public Func<bool> StageStreamEnabled { get; init; } = () => AutoSettings.Default.StageStreamEnabled;
 
+    /// auto.load_phase_prewarm_enabled: 참이면 구간별 집합이 있는 게임의 실행 파일이 뜰 때 시작·단계 스트림 대신 그 구간의 집합을 다시 참조하고 빠진 것만 채움 (기본 거짓).
+    public Func<bool> LoadPhasePrewarmEnabled { get; init; } = () => false;
+
+    /// 구간별 집합 (순서대로 이은 읽기 목록) 의 표본 몇 곳을 4 KiB 씩 읽어 메모리에 남은 몫 (0~1) 을 잼 (파일 데이터 몇 KiB 만 읽음, 게임 프로세스는 열지 않음). 재지 못하면 null.
+    public Func<GameSettings, IReadOnlyList<ReadOp>, CancellationToken, double?> ResidentShare { get; init; } = (_, _, _) => null;
+
+    /// 물리 메모리 (MiB): 구간 읽기의 예산 상한과 게임이 더 가져갈 양의 추정에 씀.
+    public Func<double> PhysicalRamMib { get; init; } = () => 16384;
+
     /// 이름까지 아는 읽기 카운터 (이후 실행 파일의 단계 스트림이 새 프로세스를 가려냄).
     public Func<IReadOnlyCollection<string>, IReadOnlyList<(int Pid, string ExeName, long ReadBytes)>> ReadCountersWithExeNames { get; init; } = ProcessSnapshot.ReadCountersWithExeNames;
 
@@ -1504,7 +1534,17 @@ public sealed record DispatchEnv
         AvailableMib = SystemMemory.AvailableMib,
         Lists = MemoryListInfo.Query,
         SetReadIoLow = low => ThreadIoPriority.TrySet(low ? IoPriority.Low : IoPriority.Normal),
+        PhysicalRamMib = () => SystemMemory.TotalBytes() / 1048576d,
+        ResidentShare = SampleResident,
     };
+
+    // 구간별 집합 목록에서 앞쪽 8곳 + 고르게 56곳의 첫 4 KiB 를 버퍼드로 읽어 0.5 ms 를 넘는 (디스크에서 읽힌) 표본의 몫을 뺀 값이 메모리에 남은 몫
+    private static double? SampleResident(GameSettings game, IReadOnlyList<ReadOp> ops, CancellationToken ct)
+    {
+        List<(string Path, long Offset, int Bytes)> samples = [.. CacheProbe.PickSamples(ops, head: 8, spread: 56, round: CacheProbe.NextRound(game.Name)).Select(s => (s.Path, s.Offset, 4096))];
+        ProbeResult? result = CacheProbe.Probe(samples, slowMs: 0.5, ct: ct);
+        return result is { Samples: > 0 } ? 1 - ((double)result.Slow / result.Samples) : null;
+    }
 
     /// 등록 이름 프로세스만 (설치 폴더 아래 미등록 프로세스는 제외, 시작한 pid 와 서비스 자신도 제외).
     internal static IReadOnlyList<(int Pid, string Exe)> RegisteredOthers(GameSettings g, IReadOnlyList<(int Pid, string Exe)> processes, int startPid) =>
@@ -1719,6 +1759,11 @@ public sealed partial class GameDispatcher
             _log.Info($"{g.Name}: start stream skipped (quick exit guard: backing off)");
             ReportStream(start, "skipped", "quick exit guard", null, null, null);
             return false;
+        }
+
+        if (HandlePhase(g, start, stop) is { } phaseHandled)
+        {
+            return phaseHandled; // 켜진 대상 게임의 구간: 시작 스트림·단계 스트림 대신 구간별 집합 경로가 맡음
         }
 
         DateTimeOffset now = _now();

@@ -229,6 +229,11 @@ public sealed class ConfigEditor(string dataDir, int lockWaitMs = 5000, Action<i
             auto["stage_stream_enabled"] = false;
         }
 
+        if (a.LoadPhasePrewarmEnabled) // 기본값 (꺼짐) 이면 쓰지 않아 기존 파일이 그대로 유지됨
+        {
+            auto["load_phase_prewarm_enabled"] = true;
+        }
+
         if (!a.IoSummaryEnabled)
         {
             auto["io_summary_enabled"] = false;

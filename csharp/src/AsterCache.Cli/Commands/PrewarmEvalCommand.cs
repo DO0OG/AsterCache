@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
-using System.Text.RegularExpressions;
 using AsterCache.Core.Json;
 using AsterCache.Core.Model;
 using AsterCache.Core.Settings;
@@ -19,9 +18,6 @@ internal static class PrewarmEvalCommand
 {
     private const double Mib = 1048576;
     private const long Block = LoadBoundaries.Block;
-
-    /// <summary>한 읽기의 길이 상한: 이보다 긴 행은 깨진 기록으로 보고 그 플레이를 평가에서 뺍니다.</summary>
-    private const long MaxReadBytes = 1L << 36;
 
     /// <summary>미리 올린 핫 집합 가운데 게임이 시작될 때 남아 있던 몫: 2026-12-02 00:59:17 서비스 로그의 시작 예열 5,324/11,936 MiB (플레이 한 번의 관측).</summary>
     private const double ObservedResidentShare = 5324d / 11936;
@@ -48,49 +44,6 @@ internal static class PrewarmEvalCommand
 
     /// <summary>등록 게임이 실행 중인지 (배치 조회 단계를 거절하는 데 씀). 시험이 바꿉니다.</summary>
     internal static Func<GameSettings, bool> GameRunning { get; set; } = g => OrbitBenchCommand.GameRunning(g);
-
-    private sealed class PathTable
-    {
-        private readonly Dictionary<string, int> _ids = new(StringComparer.OrdinalIgnoreCase);
-
-        public List<string> Paths { get; } = [];
-
-        public int Id(string path)
-        {
-            if (!_ids.TryGetValue(path, out int id))
-            {
-                _ids[path] = id = Paths.Count;
-                Paths.Add(path);
-            }
-
-            return id;
-        }
-
-        public int? Find(string path) => _ids.TryGetValue(path, out int id) ? id : null;
-    }
-
-    /// <summary>플레이 하나가 연 구간 하나. Key 는 (그 플레이에서 구간을 연 순서, 실행 파일 이름) 입니다.</summary>
-    private sealed class Phase(int run, int order, string exe)
-    {
-        public int Run { get; } = run;
-        public int Order { get; } = order;
-        public string Exe { get; } = exe;
-        public string Key => $"{Order}:{Exe}";
-        public string Id => $"run{Run} {Key}";
-        public string WindowSource { get; set; } = string.Empty;
-        public double WindowS { get; set; }
-        public double? GapS { get; set; }
-        public Dictionary<long, float> Need { get; } = [];
-        public HashSet<long>? DiskWaited { get; set; }
-        public string? DiskNote { get; set; }
-        public List<PlaySecond>? Seconds { get; set; }
-        public double? ServiceReadMib { get; set; }
-        public string? FileNote { get; set; }
-    }
-
-    private sealed record PlayRead(int Run, string SessionId, DateTimeOffset ObservedAtUtc, List<Phase> Phases);
-
-    private sealed record Series(string Path, DateTimeOffset StartUtc, List<double> T, List<double> GameRead, List<double> Avail, List<double> Ws, List<bool> Loading, List<double> Service, bool HasService);
 
     private sealed record FileMeta(long Length, IReadOnlyList<Extent>? Extents, int Cluster);
 
@@ -137,10 +90,10 @@ internal static class PrewarmEvalCommand
         }
 
         LoadPhaseDisk disk = ReadDisk(a, dataDir, registered);
-        var table = new PathTable();
+        var table = new LoadPhasePaths();
         var skipped = new List<(string Id, string Reason)>();
-        List<PlayRead> plays = ReadPlays(plans, seriesDir, game, (int)maxPlays, table, skipped);
-        List<Phase> phases = [.. plays.SelectMany(p => p.Phases)];
+        List<LoadPhasePlayRecord> plays = LoadPhaseReader.Read(plans, seriesDir, game, (int)maxPlays, table, skipped);
+        List<LoadPhaseRecord> phases = [.. plays.SelectMany(p => p.Phases)];
         Func<long, IReadOnlyList<LoadPhaseSegment>> segments = key => [new LoadPhaseSegment(Synthetic(key), Block)];
         var notes = new List<string>();
         if (useLayout)
@@ -163,7 +116,7 @@ internal static class PrewarmEvalCommand
         Func<long, double> hash = key => PathHash(table.Paths[(int)(key >> 32)], key & 0xFFFFFFFFL);
         var options = new LoadPhaseEvalOptions(rule, (int)minHistory, disk, segments, ramMib, gapMode, fixedGap, [0, ObservedResidentShare, 0.5, 1], hash);
         var results = new List<LoadPhaseEvalPlay>();
-        foreach (IGrouping<string, Phase> key in phases.GroupBy(p => p.Key))
+        foreach (IGrouping<string, LoadPhaseRecord> key in phases.GroupBy(p => p.Key))
         {
             results.AddRange(LoadPhaseEval.Evaluate([.. key.Select(p => new LoadPhasePlay(p.Id, p.WindowS, p.GapS, p.Need, p.DiskWaited, p.Seconds, p.ServiceReadMib, p.DiskNote))], options));
         }
@@ -252,248 +205,11 @@ internal static class PrewarmEvalCommand
         return LoadPhaseEval.Unit((long)h ^ (block * 0x9E3779B97F4A7C1L));
     }
 
-    /// <summary>계획 폴더의 회차 트레이스 가운데 번호가 가장 새 maxPlays 개를 읽어, 집계에 든 시각과 세션 식별자로 순서를 정하고 같은 세션의 중복을 거릅니다 (오래된 순).</summary>
-    private static List<PlayRead> ReadPlays(string plans, string seriesDir, string game, int maxPlays, PathTable table, List<(string Id, string Reason)> skipped)
-    {
-        var pattern = new Regex($@"^{Regex.Escape(game)}\.trace\.run(\d+)\.json$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-        int[] runs = Directory.Exists(plans)
-            ? [.. Directory.EnumerateFiles(plans).Select(f => pattern.Match(Path.GetFileName(f))).Where(m => m.Success).Select(m => int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)).Order().TakeLast(maxPlays)]
-            : [];
-        List<Series> series = ReadSeries(seriesDir, game);
-        var plays = new List<PlayRead>();
-        foreach (int run in runs)
-        {
-            PlayRead? play = ReadPlay(run, Path.Combine(plans, $"{game}.trace.run{run}.json"), series, table, skipped, out string? reason);
-            if (play is null)
-            {
-                skipped.Add(($"run{run}", reason!));
-            }
-            else
-            {
-                plays.Add(play);
-            }
-        }
-
-        var seen = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        var kept = new List<PlayRead>();
-        foreach (PlayRead p in plays)
-        {
-            if (seen.TryGetValue(p.SessionId, out int first))
-            {
-                skipped.Add(($"run{p.Run}", $"duplicate of run{first} (same session id): not counted twice"));
-            }
-            else
-            {
-                seen[p.SessionId] = p.Run;
-                kept.Add(p);
-            }
-        }
-
-        return [.. kept.OrderBy(p => p.ObservedAtUtc).ThenBy(p => p.SessionId, StringComparer.Ordinal)];
-    }
-
-    private static PlayRead? ReadPlay(int run, string logical, List<Series> series, PathTable table, List<(string Id, string Reason)> skipped, out string? reason)
-    {
-        reason = null;
-        IoSummary? io = IoSummaryStore.Read(IoSummaryStore.RunPath(logical));
-        if (io is null)
-        {
-            reason = "no I/O summary: the play order cannot be known";
-            return null;
-        }
-
-        if (io.RawFingerprint is null || !string.Equals(io.RawFingerprint, IoSummaryStore.RawFingerprint(logical), StringComparison.OrdinalIgnoreCase))
-        {
-            reason = "the I/O summary is not of this trace (fingerprint differs): the play order cannot be known";
-            return null;
-        }
-
-        TraceFileRows trace = TraceFile.Read(logical);
-        if (trace.Rows is null || trace.RowError is not null)
-        {
-            reason = $"damaged trace ({trace.RowError?.Message ?? "not a list of reads"}): left out";
-            return null;
-        }
-
-        if (trace.Rows.FirstOrDefault(e => e.Offset < 0 || e.Length < 0 || e.Length > MaxReadBytes) is { Path: not null } bad)
-        {
-            reason = $"damaged trace (read range out of bounds at offset {bad.Offset} length {bad.Length}): left out";
-            return null;
-        }
-
-        long zeroUs = io.RawTraceZeroUs ?? 0;
-        IReadOnlyList<StageMark> marks = TraceStageIndex.ReadMarks(logical) ?? [];
-        long[] starts = io.TargetStartsUs is { Count: > 0 } ts ? [.. ts.Distinct().Order()] : [0];
-        var phases = new List<(Phase Phase, long StartUs, long WindowUs, bool Covered)>();
-        long openUntilUs = long.MinValue;
-        int order = 0;
-        foreach (long startUs in starts)
-        {
-            if (startUs < openUntilUs)
-            {
-                continue; // 열린 구간 안에서 다시 뜬 실행 파일은 새 구간을 열지 않음
-            }
-
-            order++;
-            DateTimeOffset point = io.ObservedAtUtc.AddTicks(startUs * TimeSpan.TicksPerMicrosecond);
-            Series? matched = series.LastOrDefault(s => s.StartUtc <= point && s.T.Count > 0 && (point - s.StartUtc).TotalSeconds <= s.T[^1] + 5);
-            LoadPhaseSpan? span = matched is null ? null : LoadPhaseSet.Split(matched.Rows(), (point - matched.StartUtc).TotalSeconds);
-            double windowS = span?.WindowS ?? LoadPhaseRules.PhaseSeconds;
-            string exe = marks.Where(m => Math.Abs(((m.TMs * 1000) + zeroUs) - startUs) <= 3_000_000).Select(m => m.Exe).FirstOrDefault() ?? "?";
-            var phase = new Phase(run, order, exe) { WindowS = windowS, GapS = span?.GapS, WindowSource = span is null ? "assumed 180 s" : Path.GetFileName(matched!.Path) };
-            if (span is not null && matched is not null)
-            {
-                phase.Seconds = [.. matched.Rows().Where(s => s.T >= span.StartS && s.T <= span.StartS + windowS + 5).Select(s => s with { T = s.T - span.StartS })];
-                phase.ServiceReadMib = matched.HasService ? matched.Service.Where((_, i) => matched.T[i] >= span.StartS && matched.T[i] <= span.StartS + windowS).Sum() / Mib : null;
-            }
-
-            long windowUs = (long)(windowS * 1e6);
-            openUntilUs = startUs + windowUs;
-            phases.Add((phase, startUs, windowUs, io.RawWindows.Any(w => w.StartedUs <= startUs && w.EndedUs >= startUs + windowUs)));
-        }
-
-        HashSet<string> excluded = new(NoCacheFiles(io).Concat((io.WriteFiles ?? []).Select(w => w.Path)), StringComparer.OrdinalIgnoreCase);
-        foreach (TraceEvent e in trace.Rows)
-        {
-            if (e.TMs is not { } tMs || excluded.Contains(e.Path))
-            {
-                continue;
-            }
-
-            long abs = (tMs * 1000) + zeroUs;
-            int index = phases.FindIndex(p => abs >= p.StartUs && abs < p.StartUs + p.WindowUs);
-            if (index < 0)
-            {
-                continue;
-            }
-
-            Phase phase = phases[index].Phase;
-            double t = (abs - phases[index].StartUs) / 1e6;
-            int file = table.Id(e.Path);
-            for (long b = e.Offset / Block; b <= (e.Offset + Math.Max(1, e.Length) - 1) / Block; b++)
-            {
-                long key = LoadPhaseSet.KeyOf(file, b);
-                if (!phase.Need.TryGetValue(key, out float old) || old > t)
-                {
-                    phase.Need[key] = (float)t;
-                }
-            }
-        }
-
-        int?[] fileIds = [.. io.Files.Select(f => table.Find(f.Path))];
-        var waited = phases.ToDictionary(p => p.Phase, _ => new HashSet<long>());
-        foreach (IoSummaryRow row in io.Rows)
-        {
-            if (fileIds[row.FileNumber] is not { } file)
-            {
-                continue;
-            }
-
-            long key = LoadPhaseSet.KeyOf(file, row.BlockNumber);
-            foreach ((Phase phase, long startUs, _, _) in phases)
-            {
-                // 그 블록의 첫 디스크 읽기가 첫 논리 읽기 앞뒤 일정 시간 안에 있으면 게임이 디스크를 기다린 것입니다 (그보다 앞선 읽기는 이미 메모리에 있던 것, 뒤의 읽기는 다시 읽기)
-                if (phase.Need.TryGetValue(key, out float first) && (row.FirstSessionUs - startUs) / 1e6 is { } d && d >= first - LoadPhaseRules.MatchLeadSeconds && d <= first + LoadPhaseRules.MatchLagSeconds)
-                {
-                    waited[phase].Add(key);
-                }
-            }
-        }
-
-        var result = new List<Phase>();
-        foreach ((Phase phase, long startUs, long windowUs, bool covered) in phases)
-        {
-            if (!covered || phase.Need.Count == 0)
-            {
-                skipped.Add((phase.Id, phase.Need.Count == 0 ? "no cacheable blocks read in the phase" : "the logical trace does not cover the phase"));
-                continue;
-            }
-
-            phase.DiskNote = io.Quality.EventsLost > 0 ? "disk events were lost" : io.Quality.Truncated ? "the disk summary is truncated"
-                : startUs + windowUs + 10_000_000 > (io.EndedAtUtc - io.ObservedAtUtc).Ticks / TimeSpan.TicksPerMicrosecond ? "the disk summary ends before the phase does" : null;
-            phase.DiskWaited = phase.DiskNote is null ? waited[phase] : null;
-            result.Add(phase);
-        }
-
-        return new PlayRead(run, io.SessionId, io.ObservedAtUtc, result);
-    }
-
-    /// <summary>캐시 없는 읽기 바이트가 그 파일 읽기의 절반 이상인 파일 (캐시로 미리 올려도 게임이 쓰지 못함). 이 플레이 자신의 집계만 씁니다.</summary>
-    private static IEnumerable<string> NoCacheFiles(IoSummary io) =>
-        io.ReadModes?.Where(m => m.NoCacheBytes * 2 >= m.CacheBytes + m.NoCacheBytes + m.PagingBytes && m.NoCacheBytes > 0).Select(m => m.Path) ?? [];
-
-    private static List<Series> ReadSeries(string directory, string game)
-    {
-        var all = new List<Series>();
-        if (!Directory.Exists(directory))
-        {
-            return all;
-        }
-
-        string key = new(game.Select(c => char.IsLetterOrDigit(c) || c is '-' or '.' ? c : '_').ToArray());
-        var pattern = new Regex($@"^{Regex.Escape(key)}_(\d{{8}}-\d{{6}})\.csv$", RegexOptions.CultureInvariant);
-        foreach (string path in Directory.EnumerateFiles(directory, key + "_*.csv"))
-        {
-            Match m = pattern.Match(Path.GetFileName(path));
-            if (!m.Success)
-            {
-                continue;
-            }
-
-            DateTime local = DateTime.ParseExact(m.Groups[1].Value, "yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
-            string[] lines = File.ReadAllLines(path);
-            string[] header = lines.Length > 0 ? lines[0].Split(',') : [];
-            int Col(string name) => Array.IndexOf(header, name);
-            int t = Col("t_s");
-            int phase = Col("load_phase");
-            if (t < 0 || phase < 0)
-            {
-                continue; // 구간을 가를 수 없는 옛 기록
-            }
-
-            int read = Col("game_read_bytes");
-            int avail = Col("avail_mib");
-            int ws = Col("game_ws_mib");
-            int serviceRead = Col("service_read_bytes");
-            int accepted = Col("service_stream_accepted_bytes");
-            var s = new Series(path, new DateTimeOffset(local, TimeZoneInfo.Local.GetUtcOffset(local)), [], [], [], [], [], [], serviceRead >= 0 || accepted >= 0);
-            double lastAvail = 0;
-            double lastWs = 0;
-            foreach (string line in lines.Skip(1))
-            {
-                string[] f = line.Split(',');
-                if (f.Length <= phase || !double.TryParse(f[t], NumberStyles.Float, CultureInfo.InvariantCulture, out double seconds))
-                {
-                    continue;
-                }
-
-                s.T.Add(seconds);
-                s.GameRead.Add(Cell(f, read));
-                lastAvail = Cell(f, avail, lastAvail); // 비어 있는 초는 앞 초의 값을 이어 씀 (0 으로 읽으면 가용이 없는 것으로 보임)
-                lastWs = Cell(f, ws, lastWs);
-                s.Avail.Add(lastAvail);
-                s.Ws.Add(lastWs);
-                s.Loading.Add(f[phase] == "loading");
-                s.Service.Add(Cell(f, serviceRead) + Cell(f, accepted));
-            }
-
-            all.Add(s);
-        }
-
-        return [.. all.OrderBy(s => s.StartUtc)];
-    }
-
-    private static double Cell(string[] f, int index, double blank = 0) =>
-        index >= 0 && index < f.Length && double.TryParse(f[index], NumberStyles.Float, CultureInfo.InvariantCulture, out double v) ? v : blank;
-
-    private static List<PlaySecond> Rows(this Series s) =>
-        [.. s.T.Select((t, i) => new PlaySecond(t, s.GameRead[i], s.Avail[i], s.Ws[i], s.Loading[i]))];
-
     /// <summary>
     /// 지금 파일의 속성·크기·배치를 조회해 스파스·없어진·다른 볼륨·파일 끝을 넘는 블록을 빼고 (파일 데이터는 읽지 않음), 블록마다 물리 조각을 돌려주는 함수를 만듭니다.
     /// 조회는 파일 상태에 대한 것이라 플레이 기록이 아니며 모든 구간에 같게 적용됩니다. 조회 사이사이 등록 게임이 실행 중인지 다시 확인하고 실행 중이면 GameRunningException 입니다.
     /// </summary>
-    private static Func<long, IReadOnlyList<LoadPhaseSegment>> ApplyFiles(List<Phase> phases, PathTable table, Func<string?> runningGame, List<string> notes)
+    private static Func<long, IReadOnlyList<LoadPhaseSegment>> ApplyFiles(List<LoadPhaseRecord> phases, LoadPhasePaths table, Func<string?> runningGame, List<string> notes)
     {
         int[] ids = [.. phases.SelectMany(p => p.Need.Keys).Select(k => (int)(k >> 32)).Distinct()];
         var metas = new Dictionary<int, FileMeta>();
@@ -535,7 +251,7 @@ internal static class PrewarmEvalCommand
         }
 
         notes.Add($"files queried {ids.Length}: left out {reason.Values.Count(r => r == "missing")} missing, {reason.Values.Count(r => r == "sparse")} sparse, {reason.Values.Count(r => r == "other volume")} on another volume; blocks past the current end of a file are dropped");
-        foreach (Phase p in phases)
+        foreach (LoadPhaseRecord p in phases)
         {
             var removed = new Dictionary<string, int>();
             foreach (long key in p.Need.Keys.ToList())
@@ -593,7 +309,7 @@ internal static class PrewarmEvalCommand
 
     private static string Num(double? v, string format = "0.0") => v is { } x ? x.ToString(format, CultureInfo.InvariantCulture) : "n/a";
 
-    private static string Table(string game, List<PlayRead> plays, List<Phase> phases, List<(string Id, string Reason)> skipped, LoadPhaseDisk disk, LoadPhaseEvalOptions o,
+    private static string Table(string game, List<LoadPhasePlayRecord> plays, List<LoadPhaseRecord> phases, List<(string Id, string Reason)> skipped, LoadPhaseDisk disk, LoadPhaseEvalOptions o,
         List<LoadPhaseEvalPlay> results, List<LoadPhaseMethodSummary> summary, List<string> notes, double seconds, double peakMib)
     {
         var sb = new StringBuilder();
@@ -603,7 +319,7 @@ internal static class PrewarmEvalCommand
             sb.AppendLine(CultureInfo.InvariantCulture, $"  skipped {id}: {reason}");
         }
 
-        foreach (Phase p in phases)
+        foreach (LoadPhaseRecord p in phases)
         {
             sb.AppendLine(CultureInfo.InvariantCulture, $"  {p.Id}: need {p.Need.Count * 64d / 1024:0} MiB, window {p.WindowS:0} s ({p.WindowSource}), gap {Num(p.GapS)} s, disk summary {(p.DiskWaited is null ? "not usable (" + (p.DiskNote ?? "none") + ")" : "yes")}, per-second record {(p.Seconds is null ? "none" : "yes")}{(p.FileNote is null ? string.Empty : "; " + p.FileNote)}");
         }
@@ -647,7 +363,7 @@ internal static class PrewarmEvalCommand
         "file state (sparse, missing, past end, other volume) is read from the files as they are now, not from play records",
     ];
 
-    private static JObject Json(string game, List<PlayRead> plays, List<Phase> phases, List<(string Id, string Reason)> skipped, LoadPhaseDisk disk, LoadPhaseEvalOptions o,
+    private static JObject Json(string game, List<LoadPhasePlayRecord> plays, List<LoadPhaseRecord> phases, List<(string Id, string Reason)> skipped, LoadPhaseDisk disk, LoadPhaseEvalOptions o,
         List<LoadPhaseEvalPlay> results, List<LoadPhaseMethodSummary> summary, List<string> notes, double seconds, double peakMib) => new()
         {
             { "version", 2L },

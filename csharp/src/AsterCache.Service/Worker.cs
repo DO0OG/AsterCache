@@ -112,12 +112,16 @@ public sealed class Worker : BackgroundService
             StartStreamCapSeconds = () => _settings.Auto.StartStreamCapSeconds,
             StartStreamEnabled = () => _settings.Auto.StartStreamEnabled,
             StageStreamEnabled = () => _settings.Auto.StageStreamEnabled,
+            LoadPhasePrewarmEnabled = () => _settings.Auto.LoadPhasePrewarmEnabled,
             OtherGameQueued = _queuedStarts.AnyOther,
             IsWarm = prewarm is null ? dispatch.IsWarm : prewarm.AlreadyWarm,
             RecentWarmProbeAt = prewarm is null ? dispatch.RecentWarmProbeAt : prewarm.RecentWarmProbeAt,
             RecentWarmProbeMinutes = () => _settings.Auto.RewarmMinutes,
             BackingOff = quickExit is null ? dispatch.BackingOff : quickExit.IsBackingOff,
         }, coordinator: _coordinator, streamResult: _playRecorder is null ? null : (start, result) => _playRecorder.RecordStartStream(start, result)); // 설정을 다시 읽어도 최신 값
+        _dispatcher.PhaseSets = g => _settings.Auto.LoadPhasePrewarmEnabled ? LoadPhasePlans.Load(g) : null; // 꺼져 있으면 아무 집합도 보지 않음
+        PrefetchStreamer.PhaseMark = g => _settings.Auto.LoadPhasePrewarmEnabled && LoadPhasePlans.Load(g) is { Keys.Count: > 0 } ? LoadPhasePlans.Mark(g) : null;
+        PrefetchStreamer.PhaseRows = g => _settings.Auto.LoadPhasePrewarmEnabled ? LoadPhasePlans.Rows(g) : null; // 예열 목록 (런처 신호 예열·재예열 점검·보충 예열) 을 구간별 집합으로 바꿈
         _dispatcher.LoadPhases = playRecorder?.LoadPhases; // 스트림의 읽기와 종료 로그를 플레이 기록이 이미 모은 디스크 값과 이음
         _checker = checker;
         _gate = gate ?? new ReapplyGate();

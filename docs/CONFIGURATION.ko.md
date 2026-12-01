@@ -163,6 +163,7 @@
 | `rewarm_after_exit_min` | 2 | 게임 종료를 감지하면 다음 캐시 점검을 종료 뒤 이 시간(분)으로 앞당깁니다(0~1440, 0이면 끔). |
 | `start_stream_enabled` | `true` | `false` 면 게임이 시작될 때 시작 스트림을 하지 않습니다. 설정 탭의 스위치로도 바꿉니다. |
 | `stage_stream_enabled` | `true` | `false` 면 게임이 첫 실행 파일 뒤에 띄우는 실행 파일마다 하는 단계 스트림을 하지 않고, 첫 시작 스트림도 예전처럼 시작 목록 전체를 읽고, 스트림의 메모리 여유 확인도 하지 않습니다. 설정 탭에는 스위치가 없습니다. [단계 스트림](AUTO_MODE.ko.md#6-게임-실행-중)을 보십시오. |
+| `load_phase_prewarm_enabled` | `false` | `true` 면 로딩 구간별 집합을 배울 수 있는 게임(논리 읽기 기록이 그 구간을 덮는 플레이가 같은 열쇠에 둘 이상)은 런처 신호 예열과 재예열 점검이 핫 집합 대신 그 집합을 올리고, 실행 파일이 뜨면 시작 스트림과 단계 스트림 대신 그 구간의 집합을 다시 참조하며 빠진 것만 틈 예산 안에서 읽습니다. 집합을 배울 수 없는 게임은 켜져 있어도 지금 동작 그대로입니다. 끄면(기본) 읽기·파일·로그 줄이 지금과 같습니다. |
 | `restream_cooldown_min` | 10 | 같은 게임의 시작 스트림을 이 시간(분) 안에는 다시 돌리지 않습니다(0~1440). 게임이 이미 실행 중이거나 디스크가 바쁠 때도 건너뜁니다. |
 | `start_stream_cap_seconds` | 120 | 시작 스트림의 시간 상한(초, 0~7200). 로딩 경계(10초 이동 창 읽기량이 최고치의 10% 아래로 떨어지는 시점, 최대 60초)에서도 멈춥니다. 0이면 시간 상한이 없습니다. |
 | `quick_exit_seconds` | 90 | 게임 세션이 이 시간(초, 10~600)보다 짧게 끝나면 실행 직후 종료로 셉니다. 10분 안에 그 게임을 다시 실행하면 그 실행에서는 서비스가 부가 작업을 건너뛰며, 정상 세션이 연속을 초기화할 때까지 한 번만 그렇게 합니다. [게임이 실행 직후 꺼질 때](AUTO_MODE.ko.md#6-게임-실행-중)를 보십시오. |
@@ -179,7 +180,7 @@
 
 설정 탭의 **업데이트** 카드가 `update.mode` 와 `update.prerelease` 를 정합니다.
 
-이전 버전은 `games[].mode`, `games[].paused`, `auto.start_stream_enabled`, `auto.relocate_hours`, `update`, `memory` 키를 거부하므로, 되돌리기 전에 지워야 합니다. `memory` 는 1.0.3 부터 있는 키이며, 1.0.2 이하 버전은 이 키가 파일에 있으면 값과 상관없이 설정 파일 전체를 거부합니다. `memory.standby_ladder`, `auto.stage_stream_enabled`, `auto.quick_exit_seconds` 는 1.0.4 부터 있는 키입니다. 1.0.3 이하 버전은 이 중 하나라도 든 설정 파일을 거부하므로 되돌리기 전에 지우십시오. `auto.io_summary_enabled`, `memory.background_io_priority`, `memory.background_cpu_priority`, `memory.keep_hold`, `memory.keep_hold_written_files`, `play` 객체(`play.frame_times` 와 `play.series`)는 1.0.5 부터 있는 키입니다. 1.0.4 이하 버전은 이 중 하나라도 든 설정 파일을 거부하므로 되돌리기 전에 지우십시오. `auto.relocate_layout`, `memory.keep_sparse`, `games[].layout` 은 1.0.6 부터 있는 키입니다. 1.0.5 이하 버전은 이 중 하나라도 든 설정 파일을 거부하므로 되돌리기 전에 지우십시오. `auto.idle_read_gib_per_day`, `memory.background_yield_fast`, `memory.background_in_use_memory_priority` 는 1.0.6 다음 버전부터 있는 키입니다. 1.0.6 이하 버전은 이 중 하나라도 든 설정 파일을 거부하므로 되돌리기 전에 지우십시오.
+이전 버전은 `games[].mode`, `games[].paused`, `auto.start_stream_enabled`, `auto.relocate_hours`, `update`, `memory` 키를 거부하므로, 되돌리기 전에 지워야 합니다. `memory` 는 1.0.3 부터 있는 키이며, 1.0.2 이하 버전은 이 키가 파일에 있으면 값과 상관없이 설정 파일 전체를 거부합니다. `memory.standby_ladder`, `auto.stage_stream_enabled`, `auto.quick_exit_seconds` 는 1.0.4 부터 있는 키입니다. 1.0.3 이하 버전은 이 중 하나라도 든 설정 파일을 거부하므로 되돌리기 전에 지우십시오. `auto.io_summary_enabled`, `memory.background_io_priority`, `memory.background_cpu_priority`, `memory.keep_hold`, `memory.keep_hold_written_files`, `play` 객체(`play.frame_times` 와 `play.series`)는 1.0.5 부터 있는 키입니다. 1.0.4 이하 버전은 이 중 하나라도 든 설정 파일을 거부하므로 되돌리기 전에 지우십시오. `auto.relocate_layout`, `memory.keep_sparse`, `games[].layout` 은 1.0.6 부터 있는 키입니다. 1.0.5 이하 버전은 이 중 하나라도 든 설정 파일을 거부하므로 되돌리기 전에 지우십시오. `auto.idle_read_gib_per_day`, `auto.load_phase_prewarm_enabled`, `memory.background_yield_fast`, `memory.background_in_use_memory_priority` 는 1.0.6 다음 버전부터 있는 키입니다. 1.0.6 이하 버전은 이 중 하나라도 든 설정 파일을 거부하므로 되돌리기 전에 지우십시오.
 
 ## 감시기
 

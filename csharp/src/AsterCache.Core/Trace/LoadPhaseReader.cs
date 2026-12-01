@@ -1,0 +1,307 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
+
+namespace AsterCache.Core.Trace;
+
+/// 파일 경로 (대소문자 무시) 에 평가 안에서만 쓰는 번호를 붙입니다. 블록 키 (파일 번호 << 32 | 블록 번호) 의 파일 번호입니다.
+public sealed class LoadPhasePaths
+{
+    private readonly Dictionary<string, int> _ids = new(StringComparer.OrdinalIgnoreCase);
+
+    public List<string> Paths { get; } = [];
+
+    public int Id(string path)
+    {
+        if (!_ids.TryGetValue(path, out int id))
+        {
+            _ids[path] = id = Paths.Count;
+            Paths.Add(path);
+        }
+
+        return id;
+    }
+
+    public int? Find(string path) => _ids.TryGetValue(path, out int id) ? id : null;
+}
+
+/// 플레이 하나가 연 구간 하나. Key 는 (그 플레이에서 구간을 연 순서, 실행 파일 이름) 입니다. 시각은 모두 구간을 연 실행 파일이 뜬 때를 0 으로 한 초입니다.
+public sealed class LoadPhaseRecord(int run, int order, string exe)
+{
+    public int Run { get; } = run;
+    public int Order { get; } = order;
+    public string Exe { get; } = exe;
+    public string Key => $"{Order}:{Exe}";
+    public string Id => $"run{Run} {Key}";
+    public string WindowSource { get; set; } = string.Empty;
+    public double WindowS { get; set; }
+    public double? GapS { get; set; }
+    public Dictionary<long, float> Need { get; } = [];
+    public HashSet<long>? DiskWaited { get; set; }
+    public string? DiskNote { get; set; }
+    public List<PlaySecond>? Seconds { get; set; }
+    public double? ServiceReadMib { get; set; }
+    public string? FileNote { get; set; }
+}
+
+/// 읽은 플레이 하나: 집계에 든 시각·세션 식별자와 그 플레이가 연 구간들. NoCachePaths 는 그 플레이에서 한 번이라도 캐시 없이 읽힌 파일입니다.
+public sealed record LoadPhasePlayRecord(int Run, string SessionId, DateTimeOffset ObservedAtUtc, List<LoadPhaseRecord> Phases, IReadOnlySet<string> NoCachePaths);
+
+/// 계획 폴더의 회차별 논리 트레이스와 집계, 초 단위 기록에서 플레이마다 로딩 구간 기록을 읽습니다 (파일 시스템 조회 없음, 게임 데이터 파일은 읽지 않음).
+/// 플레이는 집계에 든 시각과 세션 식별자로 순서를 정하고, 자기 트레이스의 지문과 맞는 집계가 없으면 순서를 정할 수 없어 뺍니다. 평가 명령과 서비스의 집합 계산이 같은 코드를 씁니다.
+public static class LoadPhaseReader
+{
+    private const double Mib = 1048576;
+    private const long Block = LoadBoundaries.Block;
+
+    /// 한 읽기의 길이 상한: 이보다 긴 행은 깨진 기록으로 보고 그 플레이를 뺍니다.
+    private const long MaxReadBytes = 1L << 36;
+
+    private sealed record Series(string Path, DateTimeOffset StartUtc, List<double> T, List<double> GameRead, List<double> Avail, List<double> Ws, List<bool> Loading, List<double> Service, bool HasService)
+    {
+        public List<PlaySecond> Rows() => [.. T.Select((t, i) => new PlaySecond(t, GameRead[i], Avail[i], Ws[i], Loading[i]))];
+    }
+
+    /// 번호가 가장 새 maxPlays 개의 회차를 읽어 집계의 시각 순 (오래된 순) 으로 돌려줍니다. 읽지 못한 회차와 그 까닭은 skipped 에 더합니다.
+    public static List<LoadPhasePlayRecord> Read(string plans, string seriesDir, string game, int maxPlays, LoadPhasePaths table, List<(string Id, string Reason)> skipped)
+    {
+        var pattern = new Regex($@"^{Regex.Escape(game)}\.trace\.run(\d+)\.json$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        int[] runs = Directory.Exists(plans)
+            ? [.. Directory.EnumerateFiles(plans).Select(f => pattern.Match(Path.GetFileName(f))).Where(m => m.Success).Select(m => int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)).Order().TakeLast(maxPlays)]
+            : [];
+        List<Series> series = ReadSeries(seriesDir, game);
+        var plays = new List<LoadPhasePlayRecord>();
+        foreach (int run in runs)
+        {
+            LoadPhasePlayRecord? play = ReadPlay(run, Path.Combine(plans, $"{game}.trace.run{run}.json"), series, table, skipped, out string? reason);
+            if (play is null)
+            {
+                skipped.Add(($"run{run}", reason!));
+            }
+            else
+            {
+                plays.Add(play);
+            }
+        }
+
+        var seen = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var kept = new List<LoadPhasePlayRecord>();
+        foreach (LoadPhasePlayRecord p in plays)
+        {
+            if (seen.TryGetValue(p.SessionId, out int first))
+            {
+                skipped.Add(($"run{p.Run}", $"duplicate of run{first} (same session id): not counted twice"));
+            }
+            else
+            {
+                seen[p.SessionId] = p.Run;
+                kept.Add(p);
+            }
+        }
+
+        return [.. kept.OrderBy(p => p.ObservedAtUtc).ThenBy(p => p.SessionId, StringComparer.Ordinal)];
+    }
+
+    private static LoadPhasePlayRecord? ReadPlay(int run, string logical, List<Series> series, LoadPhasePaths table, List<(string Id, string Reason)> skipped, out string? reason)
+    {
+        reason = null;
+        IoSummary? io = IoSummaryStore.Read(IoSummaryStore.RunPath(logical));
+        if (io is null)
+        {
+            reason = "no I/O summary: the play order cannot be known";
+            return null;
+        }
+
+        if (io.RawFingerprint is null || !string.Equals(io.RawFingerprint, IoSummaryStore.RawFingerprint(logical), StringComparison.OrdinalIgnoreCase))
+        {
+            reason = "the I/O summary is not of this trace (fingerprint differs): the play order cannot be known";
+            return null;
+        }
+
+        TraceFileRows trace = TraceFile.Read(logical);
+        if (trace.Rows is null || trace.RowError is not null)
+        {
+            reason = $"damaged trace ({trace.RowError?.Message ?? "not a list of reads"}): left out";
+            return null;
+        }
+
+        if (trace.Rows.FirstOrDefault(e => e.Offset < 0 || e.Length < 0 || e.Length > MaxReadBytes) is { Path: not null } bad)
+        {
+            reason = $"damaged trace (read range out of bounds at offset {bad.Offset} length {bad.Length}): left out";
+            return null;
+        }
+
+        long zeroUs = io.RawTraceZeroUs ?? 0;
+        IReadOnlyList<StageMark> marks = TraceStageIndex.ReadMarks(logical) ?? [];
+        long[] starts = io.TargetStartsUs is { Count: > 0 } ts ? [.. ts.Distinct().Order()] : [0];
+        var phases = new List<(LoadPhaseRecord Phase, long StartUs, long WindowUs, bool Covered)>();
+        long openUntilUs = long.MinValue;
+        int order = 0;
+        foreach (long startUs in starts)
+        {
+            if (startUs < openUntilUs)
+            {
+                continue; // 열린 구간 안에서 다시 뜬 실행 파일은 새 구간을 열지 않음
+            }
+
+            order++;
+            DateTimeOffset point = io.ObservedAtUtc.AddTicks(startUs * TimeSpan.TicksPerMicrosecond);
+            Series? matched = series.LastOrDefault(s => s.StartUtc <= point && s.T.Count > 0 && (point - s.StartUtc).TotalSeconds <= s.T[^1] + 5);
+            LoadPhaseSpan? span = matched is null ? null : LoadPhaseSet.Split(matched.Rows(), (point - matched.StartUtc).TotalSeconds);
+            double windowS = span?.WindowS ?? LoadPhaseRules.PhaseSeconds;
+            string exe = marks.Where(m => Math.Abs(((m.TMs * 1000) + zeroUs) - startUs) <= 3_000_000).Select(m => m.Exe).FirstOrDefault() ?? "?";
+            var phase = new LoadPhaseRecord(run, order, exe) { WindowS = windowS, GapS = span?.GapS, WindowSource = span is null ? "assumed 180 s" : Path.GetFileName(matched!.Path) };
+            if (span is not null && matched is not null)
+            {
+                phase.Seconds = [.. matched.Rows().Where(s => s.T >= span.StartS && s.T <= span.StartS + windowS + 5).Select(s => s with { T = s.T - span.StartS })];
+                phase.ServiceReadMib = matched.HasService ? matched.Service.Where((_, i) => matched.T[i] >= span.StartS && matched.T[i] <= span.StartS + windowS).Sum() / Mib : null;
+            }
+
+            long windowUs = (long)(windowS * 1e6);
+            openUntilUs = startUs + windowUs;
+            phases.Add((phase, startUs, windowUs, io.RawWindows.Any(w => w.StartedUs <= startUs && w.EndedUs >= startUs + windowUs)));
+        }
+
+        HashSet<string> excluded = new(NoCacheFiles(io).Concat((io.WriteFiles ?? []).Select(w => w.Path)), StringComparer.OrdinalIgnoreCase);
+        foreach (TraceEvent e in trace.Rows)
+        {
+            if (e.TMs is not { } tMs || excluded.Contains(e.Path))
+            {
+                continue;
+            }
+
+            long abs = (tMs * 1000) + zeroUs;
+            int index = phases.FindIndex(p => abs >= p.StartUs && abs < p.StartUs + p.WindowUs);
+            if (index < 0)
+            {
+                continue;
+            }
+
+            LoadPhaseRecord phase = phases[index].Phase;
+            double t = (abs - phases[index].StartUs) / 1e6;
+            int file = table.Id(e.Path);
+            for (long b = e.Offset / Block; b <= (e.Offset + Math.Max(1, e.Length) - 1) / Block; b++)
+            {
+                long key = LoadPhaseSet.KeyOf(file, b);
+                if (!phase.Need.TryGetValue(key, out float old) || old > t)
+                {
+                    phase.Need[key] = (float)t;
+                }
+            }
+        }
+
+        int?[] fileIds = [.. io.Files.Select(f => table.Find(f.Path))];
+        var waited = phases.ToDictionary(p => p.Phase, _ => new HashSet<long>());
+        foreach (IoSummaryRow row in io.Rows)
+        {
+            if (fileIds[row.FileNumber] is not { } file)
+            {
+                continue;
+            }
+
+            long key = LoadPhaseSet.KeyOf(file, row.BlockNumber);
+            foreach ((LoadPhaseRecord phase, long startUs, _, _) in phases)
+            {
+                // 그 블록의 첫 디스크 읽기가 첫 논리 읽기 앞뒤 일정 시간 안에 있으면 게임이 디스크를 기다린 것입니다 (그보다 앞선 읽기는 이미 메모리에 있던 것, 뒤의 읽기는 다시 읽기)
+                if (phase.Need.TryGetValue(key, out float first) && (row.FirstSessionUs - startUs) / 1e6 is { } d && d >= first - LoadPhaseRules.MatchLeadSeconds && d <= first + LoadPhaseRules.MatchLagSeconds)
+                {
+                    waited[phase].Add(key);
+                }
+            }
+        }
+
+        var result = new List<LoadPhaseRecord>();
+        foreach ((LoadPhaseRecord phase, long startUs, long windowUs, bool covered) in phases)
+        {
+            if (!covered || phase.Need.Count == 0)
+            {
+                skipped.Add((phase.Id, phase.Need.Count == 0 ? "no cacheable blocks read in the phase" : "the logical trace does not cover the phase"));
+                continue;
+            }
+
+            phase.DiskNote = io.Quality.EventsLost > 0 ? "disk events were lost" : io.Quality.Truncated ? "the disk summary is truncated"
+                : startUs + windowUs + 10_000_000 > (io.EndedAtUtc - io.ObservedAtUtc).Ticks / TimeSpan.TicksPerMicrosecond ? "the disk summary ends before the phase does" : null;
+            phase.DiskWaited = phase.DiskNote is null ? waited[phase] : null;
+            result.Add(phase);
+        }
+
+        HashSet<string> everNoCache = new((io.ReadModes ?? []).Where(m => m.NoCacheRequests > 0).Select(m => m.Path), StringComparer.OrdinalIgnoreCase);
+        return new LoadPhasePlayRecord(run, io.SessionId, io.ObservedAtUtc, result, everNoCache);
+    }
+
+    /// 캐시 없는 읽기 바이트가 그 파일 읽기의 절반 이상인 파일 (캐시로 미리 올려도 게임이 쓰지 못함). 이 플레이 자신의 집계만 씁니다.
+    private static IEnumerable<string> NoCacheFiles(IoSummary io) =>
+        io.ReadModes?.Where(m => m.NoCacheBytes * 2 >= m.CacheBytes + m.NoCacheBytes + m.PagingBytes && m.NoCacheBytes > 0).Select(m => m.Path) ?? [];
+
+    private static List<Series> ReadSeries(string directory, string game)
+    {
+        var all = new List<Series>();
+        if (!Directory.Exists(directory))
+        {
+            return all;
+        }
+
+        string key = new(game.Select(c => char.IsLetterOrDigit(c) || c is '-' or '.' ? c : '_').ToArray());
+        var pattern = new Regex($@"^{Regex.Escape(key)}_(\d{{8}}-\d{{6}})\.csv$", RegexOptions.CultureInvariant);
+        foreach (string path in Directory.EnumerateFiles(directory, key + "_*.csv"))
+        {
+            Match m = pattern.Match(Path.GetFileName(path));
+            if (!m.Success)
+            {
+                continue;
+            }
+
+            DateTime local = DateTime.ParseExact(m.Groups[1].Value, "yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+            string[] lines;
+            try
+            {
+                lines = File.ReadAllLines(path);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                continue; // 쓰는 중인 파일은 건너뜀
+            }
+
+            string[] header = lines.Length > 0 ? lines[0].Split(',') : [];
+            int Col(string name) => Array.IndexOf(header, name);
+            int t = Col("t_s");
+            int phase = Col("load_phase");
+            if (t < 0 || phase < 0)
+            {
+                continue; // 구간을 가를 수 없는 옛 기록
+            }
+
+            int read = Col("game_read_bytes");
+            int avail = Col("avail_mib");
+            int ws = Col("game_ws_mib");
+            int serviceRead = Col("service_read_bytes");
+            int accepted = Col("service_stream_accepted_bytes");
+            var s = new Series(path, new DateTimeOffset(local, TimeZoneInfo.Local.GetUtcOffset(local)), [], [], [], [], [], [], serviceRead >= 0 || accepted >= 0);
+            double lastAvail = 0;
+            double lastWs = 0;
+            foreach (string line in lines.Skip(1))
+            {
+                string[] f = line.Split(',');
+                if (f.Length <= phase || !double.TryParse(f[t], NumberStyles.Float, CultureInfo.InvariantCulture, out double seconds))
+                {
+                    continue;
+                }
+
+                s.T.Add(seconds);
+                s.GameRead.Add(Cell(f, read));
+                lastAvail = Cell(f, avail, lastAvail); // 비어 있는 초는 앞 초의 값을 이어 씀 (0 으로 읽으면 가용이 없는 것으로 보임)
+                lastWs = Cell(f, ws, lastWs);
+                s.Avail.Add(lastAvail);
+                s.Ws.Add(lastWs);
+                s.Loading.Add(f[phase] == "loading");
+                s.Service.Add(Cell(f, serviceRead) + Cell(f, accepted));
+            }
+
+            all.Add(s);
+        }
+
+        return [.. all.OrderBy(s => s.StartUtc)];
+    }
+
+    private static double Cell(string[] f, int index, double blank = 0) =>
+        index >= 0 && index < f.Length && double.TryParse(f[index], NumberStyles.Float, CultureInfo.InvariantCulture, out double v) ? v : blank;
+}

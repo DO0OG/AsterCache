@@ -1,0 +1,255 @@
+using System.Globalization;
+using AsterCache.Core.Json;
+
+namespace AsterCache.Core.Trace;
+
+/// 구간 열쇠 하나의 집합: 블록은 (경로, 블록 번호, 점수, 구간 시작 뒤 처음 읽히는 초의 중앙값), Gaps 는 같은 열쇠의 앞선 구간들에서 관측한 틈 (초, 오래된 순, 최근 GapObservations 개), Phases 는 배운 구간 수입니다.
+public sealed record LoadPhaseKeySet(string Key, IReadOnlyList<(string Path, long Block, double Score, double TauS)> Blocks, IReadOnlyList<double> Gaps, int Phases)
+{
+    /// "순서:실행 파일" 열쇠의 순서 (읽을 수 없으면 큰 값).
+    public int Order => int.TryParse(Key.AsSpan(0, Math.Max(0, Key.IndexOf(':', StringComparison.Ordinal))), NumberStyles.None, CultureInfo.InvariantCulture, out int order) ? order : int.MaxValue;
+
+    public string Exe => Key[(Key.IndexOf(':', StringComparison.Ordinal) + 1)..];
+}
+
+/// 게임 하나의 구간별 집합 파일의 내용. Files 는 집합을 만들 때의 파일 크기·수정 시각입니다 (지금 파일과 다르면 그 파일의 블록은 읽을 때 빠짐).
+public sealed record LoadPhaseSetFile(DateTimeOffset BuiltAtUtc, IReadOnlyDictionary<string, LoadRefillFileStat> Files, IReadOnlyList<LoadPhaseKeySet> Keys, int Plays)
+{
+    /// 구간 순서대로 이어 붙인 읽기 목록의 행: 열쇠마다 처음 읽히는 순서 (연속한 블록은 한 행) 로 놓습니다. 지금 파일의 크기·수정 시각이 저장한 값과 다르거나 (current 가 null) 파일이 없으면 그 파일의 블록은 뺍니다.
+    public List<TraceEvent> Rows(Func<string, LoadRefillFileStat?> current, LoadPhaseKeySet? only = null)
+    {
+        var rows = new List<TraceEvent>();
+        var seen = new HashSet<(string Path, long Block)>();
+        var valid = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        foreach (LoadPhaseKeySet key in Keys.Where(k => only is null || k == only).OrderBy(k => k.Order))
+        {
+            var runs = new List<(string Path, long First, long Last, double Tau)>();
+            foreach (IGrouping<string, (string Path, long Block, double Score, double TauS)> file in key.Blocks.GroupBy(b => b.Path, StringComparer.OrdinalIgnoreCase))
+            {
+                if (!valid.TryGetValue(file.Key, out bool ok))
+                {
+                    valid[file.Key] = ok = Files.TryGetValue(file.Key, out LoadRefillFileStat saved) && current(file.Key) is { } now && now == saved;
+                }
+
+                if (!ok)
+                {
+                    continue;
+                }
+
+                long size = Files[file.Key].Size;
+                foreach ((string path, long block, _, double tau) in file.OrderBy(b => b.Block).Where(b => b.Block * LoadBoundaries.Block < size))
+                {
+                    if (!seen.Add((path.ToUpperInvariant(), block)))
+                    {
+                        continue; // 앞선 구간이 이미 담은 블록
+                    }
+
+                    if (runs.Count > 0 && runs[^1].Path.Equals(path, StringComparison.OrdinalIgnoreCase) && runs[^1].Last + 1 == block)
+                    {
+                        runs[^1] = (path, runs[^1].First, block, Math.Min(runs[^1].Tau, tau));
+                    }
+                    else
+                    {
+                        runs.Add((path, block, block, tau));
+                    }
+                }
+            }
+
+            foreach ((string path, long first, long last, double tau) in runs.OrderBy(r => r.Tau).ThenBy(r => r.Path, StringComparer.OrdinalIgnoreCase).ThenBy(r => r.First))
+            {
+                long offset = first * LoadBoundaries.Block;
+                rows.Add(new TraceEvent(path, offset, Math.Min((last + 1) * LoadBoundaries.Block, Files[path].Size) - offset, TMs: (long)(tau * 1000)));
+            }
+        }
+
+        return rows;
+    }
+
+    /// 실행 파일이 뜬 구간의 열쇠: 정확히 같은 (순서, 실행 파일) 이 있으면 그것, 없으면 같은 순서에서 실행 파일을 모르는 ("?") 구간.
+    public LoadPhaseKeySet? ForKey(int order, string exe) =>
+        Keys.FirstOrDefault(k => k.Order == order && string.Equals(k.Exe, exe, StringComparison.OrdinalIgnoreCase)) ?? Keys.FirstOrDefault(k => k.Order == order && k.Exe == "?");
+}
+
+/// 구간별 집합 파일 (계획 폴더, 원시 트레이스 옆). 임시 파일에 쓴 뒤 바꿔 끼웁니다.
+public static class LoadPhaseSetStore
+{
+    public const int Version = 1;
+    public const string Suffix = ".loadphases.json";
+
+    public static string PathFor(string rawTracePath) => rawTracePath + Suffix;
+
+    public static void Write(string path, LoadPhaseSetFile file)
+    {
+        string[] paths = [.. file.Files.Keys.Order(StringComparer.OrdinalIgnoreCase)];
+        Dictionary<string, long> index = paths.Select((p, i) => (p, (long)i)).ToDictionary(x => x.p, x => x.Item2, StringComparer.OrdinalIgnoreCase);
+        var root = new JObject
+        {
+            { "version", (long)Version },
+            { "block_size", LoadBoundaries.Block },
+            { "built_at_utc", file.BuiltAtUtc.ToString("O", CultureInfo.InvariantCulture) },
+            { "plays", (long)file.Plays },
+            { "files", paths.Select(p => (object?)new JObject { { "path", p }, { "size", file.Files[p].Size }, { "mtime_ticks", file.Files[p].MTimeTicks } }).ToList() },
+            { "keys", file.Keys.Select(k => (object?)new JObject
+                {
+                    { "key", k.Key },
+                    { "phases", (long)k.Phases },
+                    { "gaps", k.Gaps.Select(g => (object?)g).ToList() },
+                    { "blocks", k.Blocks.Select(b => (object?)new List<object?> { index[b.Path], b.Block, (long)Math.Round(b.Score * 1000), (long)Math.Round(b.TauS * 10) }).ToList() },
+                }).ToList() },
+        };
+        string temp = path + ".tmp";
+        string text = PyJson.Dumps(root, ensureAscii: false) + "\n";
+        DurableFile.WriteAllBytes(temp, PyJson.Utf8.GetBytes(PyJson.ToCrlf(text)));
+        File.Move(temp, path, true);
+    }
+
+    /// 없거나 읽을 수 없거나 형식이 다르면 null (집합은 부가 정보라 없으면 지금 동작 그대로).
+    public static LoadPhaseSetFile? Read(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)
+                || JsonRead.ReadFile(path) is not JObject root
+                || !Long(root, "version", out long version) || version != Version
+                || !Long(root, "block_size", out long blockSize) || blockSize != LoadBoundaries.Block
+                || !Long(root, "plays", out long plays)
+                || !root.TryGetValue("built_at_utc", out object? builtText) || builtText is not string built
+                || !DateTimeOffset.TryParse(built, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset builtAt)
+                || !root.TryGetValue("files", out object? filesValue) || filesValue is not List<object?> fileRows
+                || !root.TryGetValue("keys", out object? keysValue) || keysValue is not List<object?> keyRows)
+            {
+                return null;
+            }
+
+            var paths = new List<string>();
+            var files = new Dictionary<string, LoadRefillFileStat>(StringComparer.OrdinalIgnoreCase);
+            foreach (object? row in fileRows)
+            {
+                if (row is not JObject f || !f.TryGetValue("path", out object? name) || name is not string text || text.Length == 0
+                    || !Long(f, "size", out long size) || size < 0 || !Long(f, "mtime_ticks", out long ticks))
+                {
+                    return null;
+                }
+
+                paths.Add(text);
+                files[text] = new LoadRefillFileStat(size, ticks);
+            }
+
+            var keys = new List<LoadPhaseKeySet>();
+            foreach (object? row in keyRows)
+            {
+                if (row is not JObject k || !k.TryGetValue("key", out object? keyName) || keyName is not string key || !Long(k, "phases", out long phases)
+                    || !k.TryGetValue("gaps", out object? gapsValue) || gapsValue is not List<object?> gapRows
+                    || !k.TryGetValue("blocks", out object? blocksValue) || blocksValue is not List<object?> blockRows)
+                {
+                    return null;
+                }
+
+                var gaps = new List<double>();
+                foreach (object? gap in gapRows)
+                {
+                    if (gap is long whole)
+                    {
+                        gaps.Add(whole);
+                    }
+                    else if (gap is double real && double.IsFinite(real))
+                    {
+                        gaps.Add(real);
+                    }
+                    else
+                    {
+                        return null;
+                    }
+                }
+
+                var blocks = new List<(string, long, double, double)>(blockRows.Count);
+                foreach (object? b in blockRows)
+                {
+                    if (b is not List<object?> { Count: 4 } cells || cells[0] is not long file || file < 0 || file >= paths.Count
+                        || cells[1] is not long block || block < 0 || cells[2] is not long score || cells[3] is not long tau)
+                    {
+                        return null;
+                    }
+
+                    blocks.Add((paths[(int)file], block, score / 1000d, tau / 10d));
+                }
+
+                keys.Add(new LoadPhaseKeySet(key, blocks, gaps, (int)Math.Clamp(phases, 0, int.MaxValue)));
+            }
+
+            return new LoadPhaseSetFile(builtAt, files, keys, (int)Math.Clamp(plays, 0, int.MaxValue));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or PyValueException or OverflowException or FormatException or ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    private static bool Long(JObject o, string key, out long value)
+    {
+        value = 0;
+        if (o.TryGetValue(key, out object? raw) && raw is long number)
+        {
+            value = number;
+            return true;
+        }
+
+        return false;
+    }
+}
+
+/// 플레이 기록에서 구간별 집합 파일의 내용을 만드는 순수 계산. 같은 열쇠의 구간이 minPhases 개 이상 (논리 기록이 구간을 덮는 플레이 둘 이상) 인 열쇠만 집합을 가집니다.
+public static class LoadPhaseSetBuilder
+{
+    public const int MinPhases = 2;
+
+    /// stat: 지금 있고 허용 루트 안인 파일의 크기·수정 시각 (아니면 null → 그 파일의 블록 뺌). excluded: 집합에서 뺄 파일 (캐시 없이 읽힌 적이 있거나 스파스인 파일 등).
+    /// 열쇠마다 최근 HistoryPlays 개 구간으로 LoadPhaseSet.Select 하고, 열쇠 순서대로 이어 붙여 전체가 capBlocks 를 넘지 않게 합니다 (앞 열쇠가 담은 블록은 뒤에서 다시 담지 않음).
+    public static LoadPhaseSetFile Build(IReadOnlyList<LoadPhasePlayRecord> plays, LoadPhasePaths table, Func<string, LoadRefillFileStat?> stat, Func<string, bool> excluded, long capBlocks, LoadPhaseSetRule rule, DateTimeOffset now)
+    {
+        HashSet<string> everNoCache = new(plays.SelectMany(p => p.NoCachePaths), StringComparer.OrdinalIgnoreCase);
+        var files = new Dictionary<string, LoadRefillFileStat>(StringComparer.OrdinalIgnoreCase);
+        var verdict = new Dictionary<string, LoadRefillFileStat?>(StringComparer.OrdinalIgnoreCase);
+        LoadRefillFileStat? Usable(string path)
+        {
+            if (!verdict.TryGetValue(path, out LoadRefillFileStat? v))
+            {
+                verdict[path] = v = everNoCache.Contains(path) || excluded(path) ? null : stat(path);
+            }
+
+            return v;
+        }
+
+        var keys = new List<LoadPhaseKeySet>();
+        long left = capBlocks;
+        var taken = new HashSet<long>();
+        foreach (IGrouping<string, LoadPhaseRecord> group in plays.SelectMany(p => p.Phases).GroupBy(p => p.Key).OrderBy(g => g.First().Order))
+        {
+            LoadPhaseRecord[] phases = [.. group];
+            if (phases.Length < MinPhases)
+            {
+                continue;
+            }
+
+            var chosen = new List<(string Path, long Block, double Score, double TauS)>();
+            foreach (LoadPhaseSetBlock b in LoadPhaseSet.Select([.. phases.Select(p => (IReadOnlyDictionary<long, float>)p.Need)], long.MaxValue, rule))
+            {
+                string path = table.Paths[(int)(b.Key >> 32)];
+                long block = b.Key & 0xFFFFFFFFL;
+                if (left <= 0 || Usable(path) is not { } size || block * LoadBoundaries.Block >= size.Size || !taken.Add(b.Key))
+                {
+                    continue;
+                }
+
+                files[path] = size;
+                chosen.Add((path, block, b.Score, b.TauS));
+                left--;
+            }
+
+            double[] gaps = [.. phases.Where(p => p.GapS.HasValue).TakeLast(LoadPhaseRules.GapObservations).Select(p => p.GapS!.Value)];
+            keys.Add(new LoadPhaseKeySet(group.Key, chosen, gaps, phases.Length));
+        }
+
+        return new LoadPhaseSetFile(now, files, keys, plays.Count);
+    }
+}

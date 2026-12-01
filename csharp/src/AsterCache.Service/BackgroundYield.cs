@@ -170,6 +170,7 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
     private readonly HashSet<int> _skipped = []; // 경로 검사에서 빠졌거나 못 연 pid: 유지 때 다시 열지 않음
     private bool _active;
     private bool _shutdown;
+    private bool _recoverFailed; // 서비스 시작의 복구가 예외로 끝나 직전 실행의 기록을 확보하지 못했음 (서비스 재시작 경로는 이때 시작하지 않음)
     private DateTimeOffset? _lastBegin;
     private DateTimeOffset _lastActivity;
     private DateTimeOffset _lastMaintain;
@@ -265,6 +266,44 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
         try
         {
             BeginCore(reason, settle, ct);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log.Error("background yield failed", e);
+        }
+    }
+
+    /// 서비스가 등록 게임이 이미 떠 있는 채로 시작했을 때 한 번 부릅니다 (Worker, Recover 가 끝난 뒤): 게임이 떠 있고 아래 조건이 모두 맞으면 시작 이벤트와 같은 Begin 을 부르고, 없으면 아무것도 안 함.
+    /// 시작하지 않는 경우: 시작 이벤트가 이미 세션을 열었음 (조용히), 복구가 직전 실행의 기록을 끝까지 읽지 못했음 (새 적용이 상태 파일을 덮어 원래 값을 잃을 수 있음), 되돌리기 대기 항목이 남았음 (유지가 그 항목을 지우거나 늦은 CPU 낮추기가 더 낮출 수 있음), beforeStart 가 사유를 돌려줌 (사유는 로그 한 줄).
+    /// 게임 확인과 Begin 을 한 락 안에서 해서, 그 사이 게임 종료의 End 가 끼어들어 끝난 세션이 다시 열리지 않게 합니다 (End 는 락을 기다렸다가 이어서 돎). beforeStart 는 그 락 안에서 같은 프로세스 목록으로 불립니다.
+    public void BeginIfGameRunning(string reason, Func<IReadOnlyList<(int Pid, string Exe)>, string?>? beforeStart = null, CancellationToken ct = default)
+    {
+        try
+        {
+            lock (_lock)
+            {
+                if (_shutdown || _active || !Enabled || ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                IReadOnlyList<(int Pid, string Exe)> processes = ListProcesses().Processes;
+                if (!GameRunning(processes))
+                {
+                    return;
+                }
+
+                string? skip = _recoverFailed ? "the state file of the previous run could not be read"
+                    : _lowered.Count + _childRetry.Count > 0 ? $"{_lowered.Count + _childRetry.Count} entries of the previous run are still waiting to be restored"
+                    : beforeStart?.Invoke(processes);
+                if (skip is not null)
+                {
+                    log.Info($"background yield ({reason}): not started, {skip}");
+                    return;
+                }
+
+                Begin(reason, settle: false, ct);
+            }
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {

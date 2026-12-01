@@ -113,6 +113,9 @@ internal sealed class YieldWorld
 
     public bool WriteFails { get; set; }
 
+    /// 상태 파일을 읽지 못함 (다른 프로세스가 잠근 경우를 흉내).
+    public bool ReadStateFails { get; set; }
+
     /// 프로세스별 CPU·I/O 누계 조회가 실패함.
     public bool UsageFails { get; set; }
 
@@ -288,7 +291,7 @@ internal sealed class YieldWorld
         Monotonic = () => Mono,
         BootTime = () => Boot,
         Delay = (t, _) => Now += t,
-        ReadState = () => State,
+        ReadState = () => ReadStateFails ? throw new IOException("locked") : State,
         WriteState = text =>
         {
             StateWrites++;

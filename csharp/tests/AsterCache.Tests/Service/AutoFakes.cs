@@ -469,7 +469,7 @@ internal sealed class FakeWorld
         },
         ExeFiles = p => ExeFiles.TryGetValue(p, out List<(string Path, long Size)>? list) ? list : [],
         ReadText = p => Texts.GetValueOrDefault(p),
-        StartTrace = (_, listener, roots) =>
+        StartTrace = (_, listener, roots, _) =>
         {
             TraceStarts++;
             Listener = listener;

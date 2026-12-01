@@ -17,6 +17,29 @@ public sealed class FrameTimeTests
     // ---- 초 통 집계 ----
 
     [Fact]
+    public void BucketsReturnTheStartAndEndTicksOfEachGapOver100MsAndNothingWhenThereIsNone()
+    {
+        var buckets = new FrameBuckets(0, Freq);
+        buckets.AddProcess(7);
+        long t = 1000 * Ms;
+        long[] times = [];
+        foreach (long gap in new long[] { 10, 100, 101, 10, 250 }) // 100 ms 는 넘지 않음, 101 ms 와 250 ms 가 긴 프레임
+        {
+            times = [.. times, t += gap * Ms];
+            Assert.True(buckets.Add(7, t));
+        }
+
+        FrameSecond second = Assert.Single(buckets.Take(5));
+        Assert.Equal([new LongFrame(times[1], times[2]), new LongFrame(times[3], times[4])], second.LongFrames);
+
+        var quiet = new FrameBuckets(0, Freq);
+        quiet.AddProcess(7);
+        _ = quiet.Add(7, 1000 * Ms);
+        _ = quiet.Add(7, 1050 * Ms);
+        Assert.Null(Assert.Single(quiet.Take(5)).LongFrames); // 긴 프레임이 없으면 목록도 만들지 않음
+    }
+
+    [Fact]
     public void BucketsCountFramesLongestGapAndThresholdCrossingsPerSecond()
     {
         var buckets = new FrameBuckets(0, Freq);

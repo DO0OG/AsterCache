@@ -7,7 +7,11 @@ namespace AsterCache.Service;
 
 /// 시작 뒤 한 초 (`Second`, 시작 틱 기준 정수 초) 동안의 프레임 요약: 프레임 수, 가장 긴 Present 간격 (ms), 50 ms·100 ms 를 넘은 간격 수.
 /// 1 초 이상 걸린 간격은 끊김이 아니라 멈춤 (`Pauses`, 가장 긴 것 `PauseMaxMs`) 으로 따로 셉니다.
-internal readonly record struct FrameSecond(long Second, int Frames, double MaxMs, int Over50Ms, int Over100Ms, int Pauses = 0, double PauseMaxMs = 0);
+/// 100 ms 를 넘은 프레임 간격 하나: 앞 Present 시작과 이 Present 시작의 QPC (Stopwatch) 틱.
+internal readonly record struct LongFrame(long StartTick, long EndTick);
+
+/// LongFrames: 그 초에 끝난 100 ms 넘는 간격 (끝난 시각 순서, 없으면 null: 간격 수는 Over100Ms 와 같음).
+internal readonly record struct FrameSecond(long Second, int Frames, double MaxMs, int Over50Ms, int Over100Ms, int Pauses = 0, double PauseMaxMs = 0, IReadOnlyList<LongFrame>? LongFrames = null);
 
 /// 게임 프로세스의 프레임 간격 표본 공급원. 프레임 시각을 얻는 방법 (ETW) 과 집계를 분리해 시험이 가짜로 바꿀 수 있게 합니다.
 internal interface IFrameSource : IDisposable
@@ -67,6 +71,7 @@ internal sealed class FrameBuckets(long originTick, long frequency, long startSe
         public int Over100;
         public int Pauses;
         public long PauseMaxTicks;
+        public List<LongFrame>? Long;
     }
 
     public long Accepted { get { lock (_gate) { return _accepted; } } }
@@ -183,6 +188,10 @@ internal sealed class FrameBuckets(long originTick, long frequency, long startSe
                         t.MaxTicks = Math.Max(t.MaxTicks, delta);
                         t.Over50 += delta > _over50Ticks ? 1 : 0;
                         t.Over100 += delta > _over100Ticks ? 1 : 0;
+                        if (delta > _over100Ticks)
+                        {
+                            (t.Long ??= []).Add(new LongFrame(previous, qpc)); // 긴 프레임이 있을 때만 목록을 만듦
+                        }
                     }
                 }
 
@@ -190,7 +199,7 @@ internal sealed class FrameBuckets(long originTick, long frequency, long startSe
                 _lastSettled[proc] = qpc;
             }
 
-            return [.. seconds.Select(s => new FrameSecond(s.Key, s.Value.Frames, s.Value.MaxTicks * 1000.0 / frequency, s.Value.Over50, s.Value.Over100, s.Value.Pauses, s.Value.PauseMaxTicks * 1000.0 / frequency))];
+            return [.. seconds.Select(s => new FrameSecond(s.Key, s.Value.Frames, s.Value.MaxTicks * 1000.0 / frequency, s.Value.Over50, s.Value.Over100, s.Value.Pauses, s.Value.PauseMaxTicks * 1000.0 / frequency, s.Value.Long))];
         }
     }
 }

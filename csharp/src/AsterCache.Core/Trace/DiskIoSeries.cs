@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace AsterCache.Core.Trace;
 
 /// 게임 디스크의 한 초 (관찰 시작 뒤 T 초째)의 쓰기·읽기 완료 요약. 지연은 마이크로초, 쓰기 바이트는 발행 프로세스의 종류별입니다.
@@ -41,6 +43,7 @@ public sealed class DiskIoSeries
     private readonly IReadOnlySet<uint>? _gameDisks;
     private readonly int _servicePid;
     private readonly Func<int, bool> _isGame;
+    private readonly DiskRequestRing? _ring; // 긴 프레임이 걸친 요청을 찾는 데 쓰는 최근 게임 요청 (없으면 담지 않음)
     private readonly Dictionary<int, Writer> _processes = [];
     private readonly List<DiskIoSecond> _rows = [];
     private string? _topName; // 이번 초에 '그 밖' 가운데 가장 많이 쓴 프로세스 (쓸 때마다 갱신해 목록을 두지 않음)
@@ -61,12 +64,14 @@ public sealed class DiskIoSeries
     private long _flushes;
 
     /// gameDiskNumbers: 게임 볼륨이 놓인 물리 디스크 번호들 (모르면 null: 집계하지 않음). isGame: 그 PID 가 게임 프로세스 트리에 드는가.
-    public DiskIoSeries(DateTimeOffset originUtc, IReadOnlySet<uint>? gameDiskNumbers, int servicePid, Func<int, bool> isGame)
+    public DiskIoSeries(DateTimeOffset originUtc, IReadOnlySet<uint>? gameDiskNumbers, int servicePid, Func<int, bool> isGame, DiskRequestRing? ring = null)
     {
         OriginUtc = originUtc.ToUniversalTime();
         _gameDisks = gameDiskNumbers;
         _servicePid = servicePid;
         _isGame = isGame;
+        _ring = gameDiskNumbers is null ? null : ring; // 게임의 물리 디스크를 모르면 집계하지 않으므로 고리도 관찰을 켜지 않음
+        _ring?.Begin(Stopwatch.GetTimestamp());
     }
 
     public DateTimeOffset OriginUtc { get; }
@@ -84,8 +89,8 @@ public sealed class DiskIoSeries
 
     public void StopProcess(int pid) => _processes.Remove(pid);
 
-    /// 쓰기 완료. timeUs 는 관찰 시작을 0 으로 한 마이크로초.
-    public void AddWrite(int disk, int pid, long bytes, long latencyUs, long timeUs)
+    /// 쓰기 완료. timeUs 는 관찰 시작을 0 으로 한 마이크로초, qpc 는 이벤트의 QPC 틱 (0 이면 요청 고리에 담지 않음).
+    public void AddWrite(int disk, int pid, long bytes, long latencyUs, long timeUs, long qpc = 0)
     {
         if (!Begin(disk, timeUs))
         {
@@ -110,6 +115,7 @@ public sealed class DiskIoSeries
         else if (_isGame(pid))
         {
             _game += bytes;
+            AddToRing(true, qpc, latencyUs, bytes);
         }
         else if (pid == _servicePid)
         {
@@ -139,7 +145,7 @@ public sealed class DiskIoSeries
     private static bool IsBeforeStart(Writer writer, long requestUs) => requestUs < writer.StartUs;
 
     /// 읽기 완료: 게임 프로세스의 것만 셉니다.
-    public void AddRead(int disk, int pid, long latencyUs, long timeUs)
+    public void AddRead(int disk, int pid, long latencyUs, long timeUs, long bytes = 0, long qpc = 0)
     {
         if (!_isGame(pid) || !Begin(disk, timeUs))
         {
@@ -155,6 +161,15 @@ public sealed class DiskIoSeries
         _reads++;
         _readLatencySum += latencyUs;
         _readLatencyMax = Math.Max(_readLatencyMax, latencyUs);
+        AddToRing(false, qpc, latencyUs, bytes);
+    }
+
+    private void AddToRing(bool write, long qpc, long latencyUs, long bytes)
+    {
+        if (qpc != 0)
+        {
+            _ring?.Add(write, qpc, latencyUs, bytes);
+        }
     }
 
     public void AddFlush(int disk, long timeUs)
@@ -169,6 +184,7 @@ public sealed class DiskIoSeries
     /// eventsLost 가 0 이 아니면 어느 초인지 모르는 유실이 있었다는 뜻입니다.
     public DiskIoSeriesSnapshot Snapshot(DateTimeOffset observedUntilUtc, long eventsLost)
     {
+        _ring?.Close(Stopwatch.GetTimestamp() - (long)((DateTimeOffset.UtcNow - observedUntilUtc.ToUniversalTime()).TotalSeconds * Stopwatch.Frequency)); // 관찰을 멈춘 시각의 QPC 틱
         if (_gameDisks is null)
         {
             return new DiskIoSeriesSnapshot(OriginUtc, false, false, eventsLost, []);

@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using AsterCache.Core.Prefetch;
 using AsterCache.Core.Settings;
+using AsterCache.Core.Trace;
 using AsterCache.Service;
 using AsterCache.Tests.Windows;
 using AsterCache.Windows;
@@ -682,9 +683,9 @@ public sealed class PlaySeriesTests
 
     // ---- 서비스 연결 (가짜 프레임 세션·가짜 조회) ----
 
-    private static PlayRecorder Recorder(TempDir dir, ListLog log, DiskCounter counter, FakeFrames frames, Func<IPlaySeriesProbe?> openSeries, Func<bool>? enabled = null, Func<GameSettings, string?>? blocker = null, Func<IPlaySystemProbe?>? openSystem = null) =>
+    private static PlayRecorder Recorder(TempDir dir, ListLog log, DiskCounter counter, FakeFrames frames, Func<IPlaySeriesProbe?> openSeries, Func<bool>? enabled = null, Func<GameSettings, string?>? blocker = null, Func<IPlaySystemProbe?>? openSystem = null, DiskRequestRegistry? diskRequests = null) =>
         new(dir.Combine("play_samples.json"), log, _ => counter, () => 8192, TimeSpan.FromMilliseconds(10), openFrames: (_, _) => frames, frameBlocker: blocker ?? (_ => null), openSystem: openSystem,
-            openSeries: _ => openSeries(), seriesDirectory: dir.Combine("play_series"), seriesEnabled: enabled);
+            openSeries: _ => openSeries(), seriesDirectory: dir.Combine("play_series"), seriesEnabled: enabled, diskRequests: diskRequests);
 
     private static async Task<GameSettings> Play(PlayRecorder recorder, DiskCounter counter, string name, int pid, int reads = 4, bool paused = false)
     {
@@ -741,6 +742,49 @@ public sealed class PlaySeriesTests
         Assert.Equal(62.5, sample.GetProperty("frameSeconds").EnumerateArray().First().GetProperty("maxMs").GetDouble()); // 끊긴 초 목록은 그대로
         Assert.Equal("complete", sample.GetProperty("status").GetString());
         Assert.False(sample.TryGetProperty("seriesFile", out _)); // 기존 기록의 내용은 늘리지 않음
+    }
+
+    [Fact]
+    public async Task ALongFrameOfAPlayWithADiskRecordGetsOneLongFramesRowAndTheRingIsReleasedAtTheEnd()
+    {
+        using var dir = new TempDir();
+        var log = new ListLog();
+        using var counter = new DiskCounter();
+        var frames = new FakeFrames();
+        long now = Stopwatch.GetTimestamp();
+        var registry = new DiskRequestRegistry();
+        DiskRequestRing ring = registry.Open("Long Frame Game");
+        ring.Begin(now - (2 * Stopwatch.Frequency));
+        ring.Add(true, now - (Stopwatch.Frequency * 65 / 100), 100_000, 4096); // 긴 프레임 (1 초 전부터 0.3 초) 에 걸친 쓰기
+        frames.Seconds.Add(new FrameSecond(0, 100, 300, 1, 1, LongFrames: [new LongFrame(now - Stopwatch.Frequency, now - (Stopwatch.Frequency * 7 / 10))]));
+        PlayRecorder recorder = Recorder(dir, log, counter, frames, () => new FakeSeries(), diskRequests: registry);
+
+        _ = await Play(recorder, counter, "Long Frame Game", 41);
+
+        string file = Assert.Single(SeriesFiles(dir, ".longframes.csv"));
+        string[] lines = Lines(file);
+        Assert.Equal(LongFrameLog.Header, lines[0]);
+        Assert.Equal("1", lines[1].Split(',')[7]); // write_n
+        Assert.Equal("4096", lines[1].Split(',')[8]); // write_bytes
+        Assert.Single(log.Lines, l => l.Contains("long frames (over 100 ms): 1", StringComparison.Ordinal) && l.Contains("write overlapped 1", StringComparison.Ordinal));
+        Assert.Null(registry.TryGet("Long Frame Game"));
+    }
+
+    [Fact]
+    public async Task APlayWithoutADiskRecordLeavesNoLongFramesFileAndNoLogLine()
+    {
+        using var dir = new TempDir();
+        var log = new ListLog();
+        using var counter = new DiskCounter();
+        var frames = new FakeFrames();
+        long now = Stopwatch.GetTimestamp();
+        frames.Seconds.Add(new FrameSecond(0, 100, 300, 1, 1, LongFrames: [new LongFrame(now - Stopwatch.Frequency, now - (Stopwatch.Frequency * 7 / 10))]));
+        PlayRecorder recorder = Recorder(dir, log, counter, frames, () => new FakeSeries(), diskRequests: new DiskRequestRegistry()); // 고리를 연 세션이 없음
+
+        _ = await Play(recorder, counter, "No Ring Game", 42);
+
+        Assert.Empty(SeriesFiles(dir, ".longframes.csv"));
+        Assert.DoesNotContain(log.Lines, l => l.Contains("long frames", StringComparison.Ordinal));
     }
 
     [Fact]

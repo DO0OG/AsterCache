@@ -41,8 +41,8 @@ internal sealed class KernelCollector
     private long? _rawWindowStartedUs;
 
     public KernelCollector(KernelTraceEventParser kernel, IReadOnlyCollection<string> exeNames, DevicePaths devices, LiveListener? listener = null,
-        IoSummaryCollector? ioSummary = null)
-        : this(exeNames, devices, listener, ioSummary)
+        IoSummaryCollector? ioSummary = null, DiskRequestRing? requestRing = null)
+        : this(exeNames, devices, listener, ioSummary, requestRing)
     {
         kernel.ProcessStart += d => OnProcessStart(d, alreadyRunning: false);
         kernel.ProcessDCStart += d => OnProcessStart(d, alreadyRunning: true); // 세션 시작 때 이미 떠 있던 프로세스
@@ -56,21 +56,21 @@ internal sealed class KernelCollector
         kernel.FileIOWrite += d => AddWrite(d.TimeStamp, d.ProcessID, d.FileKey, d.FileObject, d.Offset, d.IoSize, unchecked((uint)d.IoFlags));
         if (_ioSummary is not null)
         {
-            kernel.DiskIORead += d => AddDiskRead(d.DiskNumber, d.ByteOffset, d.TransferSize, d.ElapsedTimeMSec, d.TimeStamp, ((int)d.IrpFlags & IrpPagingIo) != 0, d.ProcessID);
-            kernel.DiskIOWrite += d => AddDiskWrite(d.DiskNumber, d.ProcessID, d.TransferSize, d.ElapsedTimeMSec, d.TimeStamp);
+            kernel.DiskIORead += d => AddDiskRead(d.DiskNumber, d.ByteOffset, d.TransferSize, d.ElapsedTimeMSec, d.TimeStamp, ((int)d.IrpFlags & IrpPagingIo) != 0, d.ProcessID, QpcOf(d));
+            kernel.DiskIOWrite += d => AddDiskWrite(d.DiskNumber, d.ProcessID, d.TransferSize, d.ElapsedTimeMSec, d.TimeStamp, QpcOf(d));
             kernel.DiskIOFlushBuffers += d => _diskIo?.AddFlush(d.DiskNumber, SessionTimeUs(d.TimeStamp));
         }
     }
 
     /// 이벤트 파서 없이 만드는 쪽 (시험이 이벤트 처리 메서드를 직접 부름).
-    internal KernelCollector(IReadOnlyCollection<string> exeNames, DevicePaths devices, LiveListener? listener = null, IoSummaryCollector? ioSummary = null)
+    internal KernelCollector(IReadOnlyCollection<string> exeNames, DevicePaths devices, LiveListener? listener = null, IoSummaryCollector? ioSummary = null, DiskRequestRing? requestRing = null)
     {
         _tree = new ProcessTree(exeNames);
         _devices = devices;
         _listener = listener;
         _ioSummary = ioSummary;
         _originUtc = ioSummary?.ObservedAtUtc ?? DateTimeOffset.UtcNow;
-        _diskIo = ioSummary is null ? null : new DiskIoSeries(_originUtc, ioSummary.GameDiskNumbers, Environment.ProcessId, _tree.IsTarget);
+        _diskIo = ioSummary is null ? null : new DiskIoSeries(_originUtc, ioSummary.GameDiskNumbers, Environment.ProcessId, _tree.IsTarget, requestRing);
         _rawWindowStartedUs = _ioSummary is null ? null : 0;
         _names = new FileNames((name, offset, size) => _listener?.OnLateRead?.Invoke(_devices.ToDosPath(name), offset, size));
     }
@@ -409,17 +409,22 @@ internal sealed class KernelCollector
     }
 
     /// 디스크 읽기 완료: 잠금 없이 요청 표만 갱신합니다 (이 이벤트는 처리 스레드 하나에서만 오고, 원시 기록 상태와 만나지 않음).
-    internal void AddDiskRead(int diskNumber, long byteOffset, long bytes, double elapsedMilliseconds, DateTime time, bool paging, int pid = -1)
+    internal void AddDiskRead(int diskNumber, long byteOffset, long bytes, double elapsedMilliseconds, DateTime time, bool paging, int pid = -1, long qpc = 0)
     {
         long latencyUs = ToMicroseconds(elapsedMilliseconds);
         long timeUs = SessionTimeUs(time);
         _ioSummary?.AddDiskRead(diskNumber >= 0 ? (uint)diskNumber : uint.MaxValue, byteOffset, bytes, latencyUs, timeUs, paging);
-        _diskIo?.AddRead(diskNumber, pid, latencyUs, timeUs);
+        _diskIo?.AddRead(diskNumber, pid, latencyUs, timeUs, bytes, qpc);
     }
 
     /// 디스크 쓰기 완료: 읽기와 같이 잠금 없이 초별 집계만 갱신합니다 (요청 표에는 넣지 않음).
-    internal void AddDiskWrite(int diskNumber, int pid, long bytes, double elapsedMilliseconds, DateTime time) =>
-        _diskIo?.AddWrite(diskNumber, pid, bytes, ToMicroseconds(elapsedMilliseconds), SessionTimeUs(time));
+    internal void AddDiskWrite(int diskNumber, int pid, long bytes, double elapsedMilliseconds, DateTime time, long qpc = 0) =>
+        _diskIo?.AddWrite(diskNumber, pid, bytes, ToMicroseconds(elapsedMilliseconds), SessionTimeUs(time), qpc);
+
+    // 이벤트 머리의 QPC 틱 (프레임 이벤트와 같은 틱이라 변환 없이 맞춤)
+#pragma warning disable CS0618
+    private static long QpcOf(Microsoft.Diagnostics.Tracing.TraceEvent data) => data.TimeStampQPC;
+#pragma warning restore CS0618
 
     private void CloseRawWindow(DateTimeOffset atUtc)
     {

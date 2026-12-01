@@ -4,6 +4,7 @@ using System.Text.Json;
 using AsterCache.Core;
 using AsterCache.Core.Logging;
 using AsterCache.Core.Settings;
+using AsterCache.Core.Trace;
 using AsterCache.Windows;
 
 namespace AsterCache.Service;
@@ -135,6 +136,7 @@ public sealed class PlayRecorder : IDisposable
     private readonly Func<GameSettings, bool>? _isTraceBlocked;
     private readonly Func<bool>? _blockedGameRunning;
     private readonly bool[] _frameSlots = new bool[FrameTimeSession.MaxSlots];
+    private readonly DiskRequestRegistry? _diskRequests; // 긴 프레임이 걸친 게임 디스크 요청을 찾는 고리 (없으면 긴 프레임 기록을 남기지 않음)
 
     /// 게임별 로딩 판정의 지금 상태: 표본 루프가 쓰고 서비스의 디스크 읽기 경로가 읽습니다 (게임이 도는 동안 로딩이면 그 경로의 디스크 읽기를 줄임).
     internal LoadPhaseBoard LoadPhases { get; }
@@ -144,8 +146,9 @@ public sealed class PlayRecorder : IDisposable
         IReadOnlyList<int>? stageCheckpoints = null, int periodSeconds = PlayPeriods.DefaultSeconds,
         Func<int, long, IFrameSource>? openFrames = null, Func<bool>? frameEnabled = null, Func<GameSettings, string?>? frameBlocker = null, Func<IPlaySystemProbe?>? openSystem = null,
         Func<GameSettings, bool>? isTraceBlocked = null, Func<bool>? blockedGameRunning = null,
-        Func<bool, IPlaySeriesProbe?>? openSeries = null, string? seriesDirectory = null, Func<bool>? seriesEnabled = null)
+        Func<bool, IPlaySeriesProbe?>? openSeries = null, string? seriesDirectory = null, Func<bool>? seriesEnabled = null, DiskRequestRegistry? diskRequests = null)
     {
+        _diskRequests = diskRequests;
         _openSeries = openSeries; // 플레이의 초 단위 기록: 프레임 세션이 열린 플레이와, 게이트가 프레임을 막았지만 추적이 허용된 플레이 (그래픽 카운터 없이) 에 남김
         _seriesDirectory = seriesDirectory;
         _seriesEnabled = seriesEnabled ?? (() => true);
@@ -578,7 +581,8 @@ public sealed class PlayRecorder : IDisposable
                 return null;
             }
 
-            var recorder = new PlaySeriesRecorder(probe, new PlaySeriesFile(_seriesDirectory, session.Game.Name, session.StartedAt, _log, _now));
+            var recorder = new PlaySeriesRecorder(probe, new PlaySeriesFile(_seriesDirectory, session.Game.Name, session.StartedAt, _log, _now),
+                _diskRequests is null ? null : new LongFrameLog(_seriesDirectory, session.Game.Name, session.StartedAt, session.StartedTick, _diskRequests, _log));
             session.AttachSeries(recorder, e => _log.Warn($"{session.Game.Name}: play series stopped ({e.GetType().Name})")); // 초 단위 기록의 실패는 그 플레이의 초 단위 기록만 멈춤
             if (session.FramesBlocked)
             {

@@ -38,14 +38,16 @@ public sealed class LiveSession : IDisposable
     private readonly Task _pump;
     private readonly Timer? _flusher;
     private readonly ILog? _log;
+    private readonly DiskRequestRing? _requestRing;
     private int _stopRequested;
     private int _disposeRequested;
     private int _sessionDisposed;
     private DateTimeOffset? _stoppedAtUtc; // ETW 세션을 멈춘 시각: 초별 쓰기 집계의 관찰 끝 (그 뒤 처리 스레드가 끝나기까지는 관찰이 아님)
     private int _pumpWaitTimedOut; // Stop 이 처리 스레드를 limit 만큼 기다리고도 못 끝냈음: Dispose 가 같은 시간을 또 기다리지 않고 바로 지연 해제로 넘김
 
-    private LiveSession(TraceEventSession session, KernelCollector collector, Task pump, Timer? flusher, ILog? log)
+    private LiveSession(TraceEventSession session, KernelCollector collector, Task pump, Timer? flusher, ILog? log, DiskRequestRing? requestRing)
     {
+        _requestRing = requestRing;
         _session = session;
         _collector = collector;
         _pump = pump;
@@ -72,22 +74,22 @@ public sealed class LiveSession : IDisposable
     /// 비관리자면 NotAdminException (세션을 만들기 전에 검사).
     public static LiveSession Start(IReadOnlyCollection<string> exeNames, string sessionName = DefaultSessionName, bool restartExisting = false,
         Func<bool>? isAdmin = null, DevicePaths? devices = null, int bufferMB = DefaultBufferMB, LiveListener? listener = null,
-        TimeSpan? flushInterval = null, ILog? log = null, IReadOnlyCollection<string>? ioSummaryRoots = null)
+        TimeSpan? flushInterval = null, ILog? log = null, IReadOnlyCollection<string>? ioSummaryRoots = null, DiskRequestRing? requestRing = null)
     {
         Elevation.RequireAdmin(isAdmin);
         try
         {
-            return Open(exeNames, sessionName, restartExisting, devices, bufferMB, listener, flushInterval, log, ioSummaryRoots);
+            return Open(exeNames, sessionName, restartExisting, devices, bufferMB, listener, flushInterval, log, ioSummaryRoots, requestRing);
         }
         catch (Exception) when (bufferMB > FallbackBufferMB)
         {
-            return Open(exeNames, sessionName, restartExisting, devices, FallbackBufferMB, listener, flushInterval, log, ioSummaryRoots);
+            return Open(exeNames, sessionName, restartExisting, devices, FallbackBufferMB, listener, flushInterval, log, ioSummaryRoots, requestRing);
         }
     }
 
     private static LiveSession Open(
         IReadOnlyCollection<string> exeNames, string sessionName, bool restartExisting, DevicePaths? devices, int bufferMB, LiveListener? listener,
-        TimeSpan? flushInterval, ILog? log, IReadOnlyCollection<string>? ioSummaryRoots)
+        TimeSpan? flushInterval, ILog? log, IReadOnlyCollection<string>? ioSummaryRoots, DiskRequestRing? requestRing)
     {
         IReadOnlySet<uint>? gameDisks = ioSummaryRoots is { Count: > 0 } ? GameDiskNumbers(ioSummaryRoots) : null; // 세션을 열기 전에 한 번만 조회
         var session = new TraceEventSession(sessionName,
@@ -105,11 +107,11 @@ public sealed class LiveSession : IDisposable
             IoSummaryCollector? ioSummary = ioSummaryRoots is { Count: > 0 }
                 ? new IoSummaryCollector(DateTimeOffset.UtcNow, gameDisks, readModeRoots: ioSummaryRoots)
                 : null;
-            var collector = new KernelCollector(session.Source.Kernel, exeNames, devices ?? DevicePaths.FromSystem(), listener, ioSummary);
+            var collector = new KernelCollector(session.Source.Kernel, exeNames, devices ?? DevicePaths.FromSystem(), listener, ioSummary, requestRing);
             Task pump = Task.Run(() => session.Source.Process());
             // 실시간 알림을 받는 쪽은 버퍼가 차기를 기다리지 않도록 짧은 간격으로 내려 보냄 (SessionFlush)
             Timer? flusher = flushInterval is { } every ? new Timer(_ => SessionFlush.Flush(sessionName), null, every, every) : null;
-            return new LiveSession(session, collector, pump, flusher, log);
+            return new LiveSession(session, collector, pump, flusher, log, requestRing);
         }
         catch
         {
@@ -238,6 +240,7 @@ public sealed class LiveSession : IDisposable
             return;
         }
 
+        _requestRing?.Close(System.Diagnostics.Stopwatch.GetTimestamp()); // 정상 종료 (Stop) 에서 이미 닫았으면 그 시각이 남음: 비정상 종료에서도 관찰이 끝났음을 알림
         DisposeAfterStop(_pump, PumpWaitLimit, RequestStop, DisposeSession, _log, Volatile.Read(ref _pumpWaitTimedOut) != 0);
     }
 

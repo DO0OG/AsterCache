@@ -203,4 +203,27 @@ public sealed class DiskIoSeriesTests
 
         Assert.Equal(100, End(s, 1).Rows[0].UnknownWriteBytes);
     }
+
+    [Fact]
+    public void OnlyGameRequestsWithAnEventTickGoToTheRequestRingAndUnmappedDisksDoNotObserve()
+    {
+        var ring = new DiskRequestRing();
+        var s = new DiskIoSeries(Origin, new HashSet<uint> { GameDisk }, ServicePid, pid => pid == GamePid, ring);
+        s.StartProcess(88, "other.exe");
+        long now = System.Diagnostics.Stopwatch.GetTimestamp() - System.Diagnostics.Stopwatch.Frequency;
+        s.AddWrite(3, GamePid, 1000, 2000, Us(0.1), now);
+        s.AddWrite(3, 88, 1000, 2000, Us(0.2), now);        // 게임 밖 쓰기
+        s.AddRead(3, GamePid, 3000, Us(0.3), 4096, now);
+        s.AddRead(3, 88, 3000, Us(0.4), 4096, now);         // 게임 밖 읽기
+        s.AddRead(3, GamePid, 3000, Us(0.5), 4096);         // 이벤트 틱이 없음 (0)
+        s.AddWrite(4, GamePid, 1000, 2000, Us(0.6), now);   // 다른 디스크
+
+        Assert.Equal(2, ring.Total);
+
+        var unmapped = new DiskRequestRing();
+        var u = new DiskIoSeries(Origin, null, ServicePid, pid => pid == GamePid, unmapped);
+        u.AddWrite(3, GamePid, 1000, 2000, Us(0.1), now);
+        Assert.Equal(0, unmapped.Total);
+        Assert.False(unmapped.Covers(now, now + 1));
+    }
 }

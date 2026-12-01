@@ -55,6 +55,7 @@ public sealed partial class BackgroundYield
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
+                _recoverFailed = true;
                 log.Error("background yield failed", e);
             }
         }

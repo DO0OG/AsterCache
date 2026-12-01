@@ -217,7 +217,7 @@ public sealed class Worker : BackgroundService
         Task keep = Task.Run(() => KeepAwakeLoopAsync(stoppingToken), CancellationToken.None);
         if (_backgroundYield is { } restarted)
         {
-            _ = Task.Run(() => restarted.BeginIfGameRunning("service restarted"), CancellationToken.None); // 게임이 이미 떠 있는 채 시작한 서비스: 시작 이벤트는 오지 않으므로 Recover 가 끝난 지금 한 번 시작 (감시기가 먼저 돌기 시작한 뒤라 겹치는 시작 이벤트는 60초 제한이 막음, 감시기 스레드를 막지 않게 따로)
+            _ = Task.Run(() => restarted.BeginIfGameRunning("service restarted", PrepareYieldAfterRestart, stoppingToken), CancellationToken.None); // 게임이 이미 떠 있는 채 시작한 서비스: 시작 이벤트는 오지 않으므로 Recover 가 끝난 지금 한 번 시작 (감시기가 먼저 돌기 시작한 뒤라 겹치는 시작 이벤트는 세션이 이미 열려 있어 건너뜀, 감시기 스레드를 막지 않게 따로)
         }
 
         Task yieldFast = _backgroundYield is { } yielder ? Task.Run(() => yielder.RunFastAsync(stoppingToken), CancellationToken.None) : Task.CompletedTask; // 게임 중 새로 뜬 프로세스에 배경 양보를 빨리 적용 (세션이 없으면 깨지 않음)
@@ -234,6 +234,20 @@ public sealed class Worker : BackgroundService
             _prewarm?.Shutdown();
             _backgroundYield?.Shutdown(); // 예열이 끝난 뒤: 이후 도착한 Begin 은 무시되고 낮춘 우선순위는 모두 되돌림
             _log.Info("service stopped");
+        }
+    }
+
+    // 서비스 재시작 뒤 양보를 시작하기 직전에 부릅니다 (양보 쪽 락 안, 시작 확인과 같은 프로세스 목록): 떠 있는 등록 게임을 종료 추적에 올리고, 시작하면 안 되면 사유를 돌려줍니다.
+    // 종료 추적은 틱이 하는 Poll 을 한 번 앞당긴 것입니다 (같은 이름 목록, 같은 갱신: 떠 있으면 실행 중으로 올리고 없으면 유예 시작). 첫 30초 틱 전에 게임이 끝나도 종료 처리가 End 를 부르게 합니다. 서비스 시작 직후라 유예 (60초) 가 지날 수 없어 종료 목록은 비어 있습니다.
+    // 빠른 종료 보호는 시작 이벤트와 같은 판정 (QuickExitGuard.WouldBackOff 는 세션을 열지도 횟수를 소비하지도 않음): 떠 있는 등록 게임이 모두 물러나는 실행이면 시작하지 않습니다.
+    private string? PrepareYieldAfterRestart(IReadOnlyList<(int Pid, string Exe)> processes)
+    {
+        HashSet<string> names = new(processes.Select(p => p.Exe), StringComparer.OrdinalIgnoreCase);
+        lock (_gameStateLock)
+        {
+            _ = _exits.Poll(_settings.Games, names);
+            GameSettings[] running = [.. _settings.Games.Where(g => g.ExeNames.Any(names.Contains))];
+            return _quickExit is { } quickExit && running.Length > 0 && running.All(g => quickExit.WouldBackOff(g.Name)) ? "quick exit back-off" : null;
         }
     }
 

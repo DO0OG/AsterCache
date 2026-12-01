@@ -248,6 +248,11 @@ internal sealed class FakeWorld
     /// 디스크 쓰기 요약을 남길 폴더 (없으면 남기지 않음).
     public string? SeriesDirectory { get; set; }
 
+    /// 트레이스 세션이 여는 게임별 디스크 요청 고리 보관소와, StartTrace 에 넘어온 고리들.
+    public DiskRequestRegistry DiskRequests { get; } = new();
+
+    public List<DiskRequestRing?> Rings { get; } = [];
+
     public Exception? StartTraceThrows { get; set; }
 
     public int TraceStarts { get; private set; }
@@ -411,6 +416,7 @@ internal sealed class FakeWorld
     public AutoEnv Env() => new()
     {
         SeriesDirectory = SeriesDirectory,
+        DiskRequests = DiskRequests,
         Now = () => Now,
         Ticks = Ticks ?? FakeClock.Ticks(() => Now),
         Wait = Wait,
@@ -469,11 +475,12 @@ internal sealed class FakeWorld
         },
         ExeFiles = p => ExeFiles.TryGetValue(p, out List<(string Path, long Size)>? list) ? list : [],
         ReadText = p => Texts.GetValueOrDefault(p),
-        StartTrace = (_, listener, roots, _) =>
+        StartTrace = (_, listener, roots, ring) =>
         {
             TraceStarts++;
             Listener = listener;
             IoSummaryRoots.Add(roots);
+            Rings.Add(ring);
             return StartTraceThrows is null ? StartTraceFactory?.Invoke(TraceStarts) ?? Session ?? throw new InvalidOperationException("Session") : throw StartTraceThrows;
         },
         Canonicalize = e =>

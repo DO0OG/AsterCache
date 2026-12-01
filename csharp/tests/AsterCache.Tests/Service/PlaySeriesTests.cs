@@ -745,7 +745,7 @@ public sealed class PlaySeriesTests
     }
 
     [Fact]
-    public async Task ALongFrameOfAPlayWithADiskRecordGetsOneLongFramesRowAndTheRingIsReleasedAtTheEnd()
+    public async Task ALongFrameOfAPlayWithADiskRecordGetsOneIncompleteRowWhenThePlayEndsBeforeTheDeferralAndTheRingIsReleased()
     {
         using var dir = new TempDir();
         var log = new ListLog();
@@ -755,7 +755,7 @@ public sealed class PlaySeriesTests
         var registry = new DiskRequestRegistry();
         DiskRequestRing ring = registry.Open("Long Frame Game");
         ring.Begin(now - (2 * Stopwatch.Frequency));
-        ring.Add(true, now - (Stopwatch.Frequency * 65 / 100), 100_000, 4096); // 긴 프레임 (1 초 전부터 0.3 초) 에 걸친 쓰기
+        ring.Add(true, now - (Stopwatch.Frequency * 65 / 100), Stopwatch.Frequency / 10, 4096); // 긴 프레임 (1 초 전부터 0.3 초) 에 걸친 쓰기
         frames.Seconds.Add(new FrameSecond(0, 100, 300, 1, 1, LongFrames: [new LongFrame(now - Stopwatch.Frequency, now - (Stopwatch.Frequency * 7 / 10))]));
         PlayRecorder recorder = Recorder(dir, log, counter, frames, () => new FakeSeries(), diskRequests: registry);
 
@@ -766,8 +766,36 @@ public sealed class PlaySeriesTests
         Assert.Equal(LongFrameLog.Header, lines[0]);
         Assert.Equal("1", lines[1].Split(',')[7]); // write_n
         Assert.Equal("4096", lines[1].Split(',')[8]); // write_bytes
-        Assert.Single(log.Lines, l => l.Contains("long frames (over 100 ms): 1", StringComparison.Ordinal) && l.Contains("write overlapped 1", StringComparison.Ordinal));
+        Assert.Equal("incomplete", lines[1].Split(',')[4]); // 플레이가 미룬 시간 (10 초) 안에 끝나서 확인을 마치지 못함
+        Assert.Single(log.Lines, l => l.Contains("long frames (100 ms or more): 1", StringComparison.Ordinal) && l.Contains("write overlapped 1", StringComparison.Ordinal));
         Assert.Null(registry.TryGet("Long Frame Game"));
+    }
+
+    [Fact]
+    public async Task AProcessNumberThatDisappearsFromTheRunningListIsEndedForTheFrameCountAndALaterStartOfTheSameNumberBeginsANewOne()
+    {
+        using var dir = new TempDir();
+        using var counter = new DiskCounter();
+        var frames = new FakeFrames();
+        PlayRecorder recorder = Recorder(dir, new ListLog(), counter, frames, () => new FakeSeries());
+        GameSettings game = Games.Make("Pid Game", "Pid Game.exe");
+        long first = Stopwatch.GetTimestamp();
+
+        Assert.True(recorder.ObserveStart(game, new ProcessStart(41, game.ExeNames[0], first), null));
+        for (int i = 0; i < 1000 && frames.Added.Count == 0; i++)
+        {
+            await Task.Delay(5);
+        }
+
+        Assert.Contains((41, first), frames.Added); // 프레임 세션이 열릴 때 알려진 시작 시각을 함께 넘김
+        _ = recorder.ObserveExisting(game, [42]); // 지금 실행 중인 번호는 42 뿐: 41 은 끝남
+        Assert.Contains(frames.Ended, e => e.Pid == 41);
+        Assert.DoesNotContain(frames.Ended, e => e.Pid == 42);
+
+        long second = Stopwatch.GetTimestamp();
+        Assert.True(recorder.ObserveStart(game, new ProcessStart(41, game.ExeNames[0], second), null)); // 같은 번호를 새 프로세스 (실행 파일이 바뀌는 게임) 가 씀
+        Assert.Contains((41, second), frames.Added);
+        recorder.EndSession(game.Name);
     }
 
     [Fact]
@@ -1180,8 +1208,28 @@ public sealed class PlaySeriesTests
         public long EventsLate => 0;
         public long EventsOutOfOrder => 0;
 
+        public List<(int Pid, long StartTick)> Added { get; } = [];
+
+        public List<(int Pid, long EndTick)> Ended { get; } = [];
+
         public void AddProcess(int pid)
         {
+        }
+
+        public void AddProcess(int pid, long startTick)
+        {
+            lock (_gate)
+            {
+                Added.Add((pid, startTick));
+            }
+        }
+
+        public void EndProcess(int pid, long endTick)
+        {
+            lock (_gate)
+            {
+                Ended.Add((pid, endTick));
+            }
         }
 
         public IReadOnlyList<FrameSecond> TakeSettled(long throughSecond)

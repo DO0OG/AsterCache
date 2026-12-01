@@ -17,26 +17,50 @@ public sealed class FrameTimeTests
     // ---- 초 통 집계 ----
 
     [Fact]
-    public void BucketsReturnTheStartAndEndTicksOfEachGapOver100MsAndNothingWhenThereIsNone()
+    public void BucketsReturnTheStartAndEndTicksOfEveryGapOf100MsOrMoreIncludingExactly100AndPausesAndNothingWhenThereIsNone()
     {
         var buckets = new FrameBuckets(0, Freq);
         buckets.AddProcess(7);
         long t = 1000 * Ms;
         long[] times = [];
-        foreach (long gap in new long[] { 10, 100, 101, 10, 250 }) // 100 ms 는 넘지 않음, 101 ms 와 250 ms 가 긴 프레임
+        foreach (long gap in new long[] { 10, 99, 100, 10, 101, 1200, 10 }) // 99 ms 는 아님, 정확히 100 ms 와 101 ms 와 1.2 초 멈춤은 긴 프레임
         {
             times = [.. times, t += gap * Ms];
             Assert.True(buckets.Add(7, t));
         }
 
-        FrameSecond second = Assert.Single(buckets.Take(5));
-        Assert.Equal([new LongFrame(times[1], times[2]), new LongFrame(times[3], times[4])], second.LongFrames);
+        FrameSecond[] seconds = [.. buckets.Take(5)]; // 1.2 초 멈춤이 끝난 시각은 다음 초
+        Assert.Equal([new LongFrame(times[1], times[2]), new LongFrame(times[3], times[4])], seconds[0].LongFrames);
+        Assert.Equal([new LongFrame(times[4], times[5])], seconds[1].LongFrames);
+        Assert.Equal((1, 0, 0, 1), (seconds[0].Over100Ms, seconds[0].Pauses, seconds[1].Over100Ms, seconds[1].Pauses)); // 끊김·멈춤 집계의 기준은 그대로: 정확히 100 ms 는 끊김이 아니고 1 초 이상은 멈춤
 
         var quiet = new FrameBuckets(0, Freq);
         quiet.AddProcess(7);
         _ = quiet.Add(7, 1000 * Ms);
         _ = quiet.Add(7, 1050 * Ms);
         Assert.Null(Assert.Single(quiet.Take(5)).LongFrames); // 긴 프레임이 없으면 목록도 만들지 않음
+    }
+
+    [Fact]
+    public void AReusedProcessNumberIsCountedOnlyInsideTheLifeOfTheProcessWeWereTold()
+    {
+        var buckets = new FrameBuckets(0, Freq);
+        buckets.AddProcess(7, 1000 * Ms);
+        Assert.False(buckets.Add(7, 999 * Ms));  // 시작 전의 이벤트는 앞 주인의 것
+        Assert.True(buckets.Add(7, 1100 * Ms));
+        Assert.True(buckets.Add(7, 1200 * Ms));
+
+        buckets.EndProcess(7, 1300 * Ms);        // 끝남
+        Assert.False(buckets.Add(7, 1400 * Ms)); // 같은 번호를 쓴 다른 프로세스의 이벤트: 세지 않음 (끝난 뒤 도착한 이벤트 포함)
+        Assert.True(buckets.Add(7, 1250 * Ms));  // 끝나기 전 시각의 이벤트는 늦게 도착해도 세어짐
+
+        buckets.AddProcess(7, 5000 * Ms);        // 같은 번호의 새 게임 프로세스 (실행 파일이 바뀌는 게임)
+        Assert.False(buckets.Add(7, 4000 * Ms)); // 두 수명 사이의 이벤트는 어느 쪽도 아님
+        Assert.True(buckets.Add(7, 5100 * Ms));
+
+        FrameSecond[] seconds = [.. buckets.Take(100)];
+        Assert.Equal(4, seconds.Sum(x => x.Frames));
+        Assert.Equal(0, seconds.Sum(x => x.Over100Ms)); // 서로 다른 프로세스 사이의 간격 (1200 에서 5100 ms 등) 은 간격으로 세지 않음: 새 프로세스는 첫 이벤트부터
     }
 
     [Fact]
@@ -638,7 +662,7 @@ public sealed class FrameTimeTests
 
         Assert.False(recorder.ObserveExisting(game, [96])); // 유예 중 게임이 돌아옴
         await WaitUntil(() => sources.Count == 2);
-        Assert.Equal([95, 96], sources[1].Processes);
+        Assert.Equal([96], sources[1].Processes); // 95 는 실행 중 목록에서 사라져 끝난 프로세스라 다시 열 때 세지 않음
         sources[1].Lost = 4;
         recorder.EndSession(game.Name);
         Assert.True(sources[1].Disposed);

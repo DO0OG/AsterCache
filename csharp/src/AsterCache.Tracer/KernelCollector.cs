@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using AsterCache.Core.Trace;
 using Microsoft.Diagnostics.Tracing.Parsers;
 using Microsoft.Diagnostics.Tracing.Parsers.Kernel;
@@ -414,12 +415,12 @@ internal sealed class KernelCollector
         long latencyUs = ToMicroseconds(elapsedMilliseconds);
         long timeUs = SessionTimeUs(time);
         _ioSummary?.AddDiskRead(diskNumber >= 0 ? (uint)diskNumber : uint.MaxValue, byteOffset, bytes, latencyUs, timeUs, paging);
-        _diskIo?.AddRead(diskNumber, pid, latencyUs, timeUs, bytes, qpc);
+        _diskIo?.AddRead(diskNumber, pid, latencyUs, timeUs, bytes, qpc, DiskRequestRing.TicksOf(elapsedMilliseconds, Stopwatch.Frequency)); // 요청 고리에는 반올림한 마이크로초가 아니라 전체 주파수의 틱으로 담음
     }
 
     /// 디스크 쓰기 완료: 읽기와 같이 잠금 없이 초별 집계만 갱신합니다 (요청 표에는 넣지 않음).
     internal void AddDiskWrite(int diskNumber, int pid, long bytes, double elapsedMilliseconds, DateTime time, long qpc = 0) =>
-        _diskIo?.AddWrite(diskNumber, pid, bytes, ToMicroseconds(elapsedMilliseconds), SessionTimeUs(time), qpc);
+        _diskIo?.AddWrite(diskNumber, pid, bytes, ToMicroseconds(elapsedMilliseconds), SessionTimeUs(time), qpc, DiskRequestRing.TicksOf(elapsedMilliseconds, Stopwatch.Frequency));
 
     // 이벤트 머리의 QPC 틱 (프레임 이벤트와 같은 틱이라 변환 없이 맞춤)
 #pragma warning disable CS0618

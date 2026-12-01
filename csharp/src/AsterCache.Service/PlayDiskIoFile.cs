@@ -12,11 +12,13 @@ namespace AsterCache.Service;
 /// obs 열이 0 과 구분합니다: ok = 관찰한 초, lost = 세션이 이벤트를 잃었음 (어느 초인지는 모름), no_disk = 게임의 물리 디스크를 몰라 집계하지 않음, cap = 이 행 번호부터는 행 상한이라 담지 않음.
 internal static class PlayDiskIoFile
 {
+    public const string Suffix = ".diskio.csv";
+
     public const string Header = "t_s,at_unix_ms,obs,observed_ms,game_write_bytes,service_write_bytes,system_write_bytes,other_write_bytes,unknown_write_bytes,other_top_name,other_top_bytes,"
         + "write_n,write_mean_ms,write_max_ms,game_read_n,game_read_mean_ms,game_read_max_ms,flush_n";
 
     /// 파일 이름 (게임 키와 시작 시각은 초 단위 기록 파일과 같은 규칙).
-    public static string FileName(string gameName, DateTimeOffset startedAt) => $"{PlaySeriesFile.Key(gameName)}_{PlaySeriesFile.Stamp(startedAt)}.diskio.csv";
+    public static string FileName(string gameName, DateTimeOffset startedAt) => $"{PlaySeriesFile.Key(gameName)}_{PlaySeriesFile.Stamp(startedAt)}{Suffix}";
 
     /// 한 번에 써서 (임시 파일 뒤 이동) 같은 게임의 오래된 파일을 지웁니다 (초 단위 기록과 같은 보존 개수). 쓰지 못하면 예외 (호출 쪽이 알림).
     public static void Save(string directory, string gameName, DateTimeOffset startedAt, DiskIoSeriesSnapshot series, ILog log)
@@ -44,7 +46,7 @@ internal static class PlayDiskIoFile
         }
 
         log.Info($"{gameName}: disk write series: {Path.GetFileName(path)} ({series.Rows.Count} s{(series.Capped ? ", capped" : string.Empty)}{(series.Mapped ? string.Empty : ", game disk unknown")})");
-        Prune(directory, gameName);
+        Prune(directory, gameName, Suffix);
     }
 
     public static string Format(DiskIoSeriesSnapshot series)
@@ -80,13 +82,13 @@ internal static class PlayDiskIoFile
     private static void AppendMarker(StringBuilder sb, long t, long originMs, string obs) =>
         sb.Append(Int(t)).Append(',').Append(Int(originMs + (t * 1000))).Append(',').Append(obs).Append(',', 15).Append('\n');
 
-    // 같은 게임 키의 .diskio.csv 가운데 시작 시각이 가장 늦은 KeepPerGame 개만 남깁니다. 지우지 못해도 다음 플레이에서 다시 시도합니다.
-    private static void Prune(string directory, string gameName)
+    // 같은 게임 키의 suffix (.diskio.csv, 긴 프레임 파일은 .longframes.csv) 파일 가운데 시작 시각이 가장 늦은 KeepPerGame 개만 남깁니다. 지우지 못해도 다음 플레이에서 다시 시도합니다.
+    internal static void Prune(string directory, string gameName, string suffix)
     {
         string key = PlaySeriesFile.Key(gameName);
-        var pattern = new Regex($@"^{Regex.Escape(key)}_(\d{{8}}-\d{{6}})\.diskio\.csv$", RegexOptions.CultureInvariant);
+        var pattern = new Regex($@"^{Regex.Escape(key)}_(\d{{8}}-\d{{6}}){Regex.Escape(suffix)}$", RegexOptions.CultureInvariant);
         List<(string Path, string Stamp)> files = [];
-        foreach (string path in Directory.EnumerateFiles(directory, key + "_*.diskio.csv"))
+        foreach (string path in Directory.EnumerateFiles(directory, key + "_*" + suffix))
         {
             Match m = pattern.Match(Path.GetFileName(path));
             if (m.Success)

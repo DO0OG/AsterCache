@@ -203,4 +203,61 @@ public sealed class DiskIoSeriesTests
 
         Assert.Equal(100, End(s, 1).Rows[0].UnknownWriteBytes);
     }
+
+    [Fact]
+    public void OnlyGameRequestsWithAnEventTickGoToTheRequestRingAndUnmappedDisksDoNotObserve()
+    {
+        var ring = new DiskRequestRing();
+        var s = new DiskIoSeries(Origin, new HashSet<uint> { GameDisk }, ServicePid, pid => pid == GamePid, ring);
+        s.StartProcess(88, "other.exe");
+        long now = System.Diagnostics.Stopwatch.GetTimestamp() - System.Diagnostics.Stopwatch.Frequency;
+        s.AddWrite(3, GamePid, 1000, 2000, Us(0.1), now);
+        s.AddWrite(3, 88, 1000, 2000, Us(0.2), now);        // 게임 밖 쓰기
+        s.AddRead(3, GamePid, 3000, Us(0.3), 4096, now);
+        s.AddRead(3, 88, 3000, Us(0.4), 4096, now);         // 게임 밖 읽기
+        s.AddRead(3, GamePid, 3000, Us(0.5), 4096);         // 이벤트 틱이 없음 (0)
+        s.AddWrite(4, GamePid, 1000, 2000, Us(0.6), now);   // 다른 디스크
+
+        Assert.Equal(2, ring.Total);
+
+        var unmapped = new DiskRequestRing();
+        var u = new DiskIoSeries(Origin, null, ServicePid, pid => pid == GamePid, unmapped);
+        u.AddWrite(3, GamePid, 1000, 2000, Us(0.1), now);
+        Assert.Equal(0, unmapped.Total);
+        Assert.False(unmapped.Covers(now, now + 1));
+    }
+
+    [Fact]
+    public void TheRequestRingKeepsUpdatingAfterThePerSecondRowsReachTheirCap()
+    {
+        var ring = new DiskRequestRing();
+        var s = new DiskIoSeries(Origin, new HashSet<uint> { GameDisk }, ServicePid, pid => pid == GamePid, ring);
+        long now = System.Diagnostics.Stopwatch.GetTimestamp() - System.Diagnostics.Stopwatch.Frequency;
+        s.AddWrite(3, GamePid, 1000, 2000, Us(1), now);
+        s.AddWrite(3, GamePid, 1000, 2000, Us(DiskIoSeries.MaxRows + 5), now + 10); // 행 상한 (7,200 초) 을 넘은 뒤의 요청
+        s.AddRead(3, GamePid, 3000, Us(DiskIoSeries.MaxRows + 6), 4096, now + 20);
+
+        DiskIoSeriesSnapshot snapshot = End(s, DiskIoSeries.MaxRows + 10);
+
+        Assert.True(snapshot.Capped);
+        Assert.Equal(3, ring.Total); // 초별 행은 담지 않아도 요청 고리는 플레이 끝까지 갱신
+    }
+
+    [Fact]
+    public void ARequestOfAReusedPidIsNotCountedAndNonGameEventsOnlyAdvanceTheWatermark()
+    {
+        var ring = new DiskRequestRing();
+        var s = new DiskIoSeries(Origin, new HashSet<uint> { GameDisk }, ServicePid, pid => pid == GamePid, ring);
+        s.StartProcess(GamePid, "game.exe", Us(5)); // 이 번호의 지금 프로세스는 5 초에 시작
+        s.StartProcess(88, "other.exe");
+        long now = System.Diagnostics.Stopwatch.GetTimestamp() - System.Diagnostics.Stopwatch.Frequency;
+
+        s.AddWrite(3, GamePid, 1000, Us(0.5), Us(5.1), now);       // 4.6 초에 나간 요청: 앞 주인의 것
+        s.AddRead(3, GamePid, Us(0.5), Us(5.2), 4096, now + 1);    // 같은 이유로 세지 않음
+        s.AddWrite(3, 88, 1000, 2000, Us(6), now + 5_000);          // 게임 밖: 요청이 아니라 전달 표시만
+        s.AddWrite(3, GamePid, 1000, Us(0.1), Us(6.1), now + 9_000); // 게임 프로세스 시작 뒤의 요청
+
+        Assert.Equal(1, ring.Total);
+        Assert.Equal(now + 9_000, ring.Watermark);
+    }
 }

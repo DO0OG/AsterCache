@@ -7,13 +7,25 @@ namespace AsterCache.Service;
 
 /// 시작 뒤 한 초 (`Second`, 시작 틱 기준 정수 초) 동안의 프레임 요약: 프레임 수, 가장 긴 Present 간격 (ms), 50 ms·100 ms 를 넘은 간격 수.
 /// 1 초 이상 걸린 간격은 끊김이 아니라 멈춤 (`Pauses`, 가장 긴 것 `PauseMaxMs`) 으로 따로 셉니다.
-internal readonly record struct FrameSecond(long Second, int Frames, double MaxMs, int Over50Ms, int Over100Ms, int Pauses = 0, double PauseMaxMs = 0);
+/// 100 ms 이상인 프레임 간격 하나: 앞 Present 시작과 이 Present 시작의 QPC (Stopwatch) 틱.
+internal readonly record struct LongFrame(long StartTick, long EndTick);
+
+/// LongFrames: 그 초에 끝난 100 ms 이상의 간격 (1 초 이상의 멈춤 포함, 없으면 null). 끊김 수 (Over100Ms, 100 ms 초과 1 초 미만) 와 기준이 다름.
+internal readonly record struct FrameSecond(long Second, int Frames, double MaxMs, int Over50Ms, int Over100Ms, int Pauses = 0, double PauseMaxMs = 0, IReadOnlyList<LongFrame>? LongFrames = null);
 
 /// 게임 프로세스의 프레임 간격 표본 공급원. 프레임 시각을 얻는 방법 (ETW) 과 집계를 분리해 시험이 가짜로 바꿀 수 있게 합니다.
 internal interface IFrameSource : IDisposable
 {
     /// 이 프로세스 번호의 이벤트만 셉니다. 서비스가 이미 아는 값만 넘깁니다 (프로세스를 열지 않음).
     void AddProcess(int pid);
+
+    /// 같은 번호를 쓰는 프로세스가 시작 시각 (QPC 틱) 이후의 이벤트만 세게 합니다. 이미 끝났다고 알린 번호는 새 프로세스로 다시 시작합니다. 시작 시각을 모르면 0.
+    void AddProcess(int pid, long startTick) => AddProcess(pid);
+
+    /// 이 프로세스 번호가 endTick 에 끝났음을 알립니다 (그 뒤 같은 번호를 다른 프로세스가 쓰면 그 이벤트는 세지 않음).
+    void EndProcess(int pid, long endTick)
+    {
+    }
 
     /// `throughSecond` 이하의 확정된 초를 한 번씩만 돌려줍니다 (프레임이 없던 초는 없음). 표본 루프 스레드에서만 부릅니다.
     IReadOnlyList<FrameSecond> TakeSettled(long throughSecond);
@@ -45,6 +57,8 @@ internal sealed class FrameBuckets(long originTick, long frequency, long startSe
 
     private readonly object _gate = new();
     private readonly int[] _pids = new int[MaxProcesses];
+    private readonly long[] _startTicks = new long[MaxProcesses]; // 이 시각 이전의 이벤트는 이 칸의 프로세스 것이 아님 (0 이면 제한 없음)
+    private readonly long[] _endTicks = Enumerable.Repeat(long.MaxValue, MaxProcesses).ToArray(); // 끝났다고 알린 시각, 그 뒤의 이벤트는 같은 번호를 쓴 다른 프로세스 것
     private readonly long[] _lastArrival = new long[MaxProcesses];
     private readonly long[] _lastSettled = new long[MaxProcesses];
     private readonly long[] _times = new long[MaxPending];
@@ -67,6 +81,7 @@ internal sealed class FrameBuckets(long originTick, long frequency, long startSe
         public int Over100;
         public int Pauses;
         public long PauseMaxTicks;
+        public List<LongFrame>? Long;
     }
 
     public long Accepted { get { lock (_gate) { return _accepted; } } }
@@ -77,15 +92,59 @@ internal sealed class FrameBuckets(long originTick, long frequency, long startSe
     /// 같은 프로세스의 더 늦은 시각 이벤트보다 뒤에 도착한 이벤트 수.
     public long OutOfOrder { get { lock (_gate) { return _outOfOrder; } } }
 
-    public void AddProcess(int pid)
+    public void AddProcess(int pid, long startTick = 0)
     {
         lock (_gate)
         {
-            if (_count < MaxProcesses && Array.IndexOf(_pids, pid, 0, _count) < 0)
+            long closedAt = long.MinValue;
+            for (int i = 0; i < _count; i++)
             {
-                _pids[_count++] = pid;
+                if (_pids[i] == pid)
+                {
+                    if (_endTicks[i] == long.MaxValue)
+                    {
+                        return; // 이미 세고 있는 프로세스
+                    }
+
+                    closedAt = Math.Max(closedAt, _endTicks[i]);
+                }
+            }
+
+            if (_count < MaxProcesses)
+            {
+                _pids[_count] = pid;
+                _startTicks[_count++] = Math.Max(startTick, closedAt == long.MinValue ? 0 : closedAt + 1); // 같은 번호의 앞 프로세스가 끝난 뒤부터
             }
         }
+    }
+
+    /// 이 번호의 지금 세는 프로세스가 endTick 에 끝났음을 알립니다 (이미 끝났거나 모르는 번호는 무시).
+    public void EndProcess(int pid, long endTick)
+    {
+        lock (_gate)
+        {
+            for (int i = 0; i < _count; i++)
+            {
+                if (_pids[i] == pid && _endTicks[i] == long.MaxValue)
+                {
+                    _endTicks[i] = endTick;
+                }
+            }
+        }
+    }
+
+    // 이 번호의 이벤트를 세는 칸: 칸의 프로세스 수명 (시작·끝 시각) 안의 이벤트만 (번호는 재사용되므로 번호만으로 가르지 않음). 없으면 -1.
+    private int SlotOf(int pid, long qpc)
+    {
+        for (int i = 0; i < _count; i++)
+        {
+            if (_pids[i] == pid && qpc >= _startTicks[i] && qpc <= _endTicks[i])
+            {
+                return i;
+            }
+        }
+
+        return -1;
     }
 
     /// 게임 프로세스의 이벤트면 true (다른 프로세스는 버림).
@@ -93,7 +152,7 @@ internal sealed class FrameBuckets(long originTick, long frequency, long startSe
     {
         lock (_gate)
         {
-            int index = Array.IndexOf(_pids, pid, 0, _count);
+            int index = SlotOf(pid, qpc);
             if (index < 0)
             {
                 return false;
@@ -173,6 +232,11 @@ internal sealed class FrameBuckets(long originTick, long frequency, long startSe
                 if (previous != 0)
                 {
                     long delta = qpc - previous;
+                    if (delta >= _over100Ticks)
+                    {
+                        (t.Long ??= []).Add(new LongFrame(previous, qpc)); // 새 긴 프레임 기록의 기준: 100 ms 이상, 상한 없음 (1 초 이상의 멈춤 포함). 아래의 끊김·멈춤 집계 기준은 그대로
+                    }
+
                     if (delta >= _pauseTicks)
                     {
                         t.Pauses++;
@@ -190,7 +254,7 @@ internal sealed class FrameBuckets(long originTick, long frequency, long startSe
                 _lastSettled[proc] = qpc;
             }
 
-            return [.. seconds.Select(s => new FrameSecond(s.Key, s.Value.Frames, s.Value.MaxTicks * 1000.0 / frequency, s.Value.Over50, s.Value.Over100, s.Value.Pauses, s.Value.PauseMaxTicks * 1000.0 / frequency))];
+            return [.. seconds.Select(s => new FrameSecond(s.Key, s.Value.Frames, s.Value.MaxTicks * 1000.0 / frequency, s.Value.Over50, s.Value.Over100, s.Value.Pauses, s.Value.PauseMaxTicks * 1000.0 / frequency, s.Value.Long))];
         }
     }
 }
@@ -302,6 +366,10 @@ internal sealed class FrameTimeSession : IFrameSource
     public long MaxLagTicks => Interlocked.Read(ref _maxLagTicks);
 
     public void AddProcess(int pid) => _buckets.AddProcess(pid);
+
+    public void AddProcess(int pid, long startTick) => _buckets.AddProcess(pid, startTick);
+
+    public void EndProcess(int pid, long endTick) => _buckets.EndProcess(pid, endTick);
 
     public IReadOnlyList<FrameSecond> TakeSettled(long throughSecond)
     {

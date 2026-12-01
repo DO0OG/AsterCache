@@ -75,11 +75,15 @@ internal sealed class YieldTally
 public sealed partial class BackgroundYield
 {
     public static readonly TimeSpan FastEvery = TimeSpan.FromMilliseconds(1500);
+    private const int MaxLineageHops = 8; // 부모 사슬을 거슬러 오르는 단계의 상한
+    private const int MaxLineage = 4096; // 생성 기록의 개수 상한 (넘으면 비우고 다시 쌓음)
 
     /// 실제 점검 간격 (시험이 짧게 바꿈).
     internal TimeSpan FastInterval { get; set; } = FastEvery;
 
     private HashSet<int> _seen = []; // 이미 처리했거나 세션 시작 때 떠 있던 프로세스 번호
+    private readonly Dictionary<int, (int Parent, long Created)> _lineage = []; // 세션 중 새로 본 프로세스의 부모 번호와 생성 시각 (열지 않고 시스템 조회 한 번으로 읽음): 중간 프로세스가 끝난 뒤에도 낮춘 조상에 이어지는지 확인하는 데 씀 (TryAncestor)
+    private readonly List<ProcessUsage> _lineageBuffer = [];
     private HashSet<int> _pending = []; // 직전 점검에서 처음 보인 번호 (이번에도 있으면 처리)
     private readonly YieldTally _fastTally = new(); // 다음 유지 로그에 실을 집계: 빠른 경로와 그 밖의 곳 (작업 집합 비우기, 세션 중 되돌리기) 이 모은 것
     private bool _gameRunning; // 마지막으로 본 등록 게임 실행 여부 (세션 시작과 30 초 틱에서 갱신)
@@ -120,6 +124,11 @@ public sealed partial class BackgroundYield
 
     private void StartFast(IReadOnlyList<(int Pid, string Exe)> processes)
     {
+        if (!_fastOn)
+        {
+            _lineage.Clear(); // 새 세션: 이전 세션의 기록은 쓰지 않음
+        }
+
         _seen = [.. processes.Select(p => p.Pid)];
         _pending = [];
         _deferred.Clear();
@@ -153,12 +162,21 @@ public sealed partial class BackgroundYield
 
         try
         {
-            if (!_active || !_gameRunning || !FastEnabled)
+            if (!_active || !FastEnabled)
             {
                 return;
             }
 
             HashSet<int> now = [.. env.ProcessIds()];
+            if (!_gameRunning)
+            {
+                // 게임이 사라진 뒤 종료 처리까지의 유예: 새로 낮추지는 않고, 그 사이 생긴 프로세스의 부모만 기록해 세션 끝의 되돌리기가 사슬을 확인하게 함
+                HashSet<int> waiting = [.. now.Where(pid => !_seen.Contains(pid))];
+                NoteLineage([.. waiting.Where(pid => !_pending.Contains(pid))]);
+                _pending = waiting;
+                return;
+            }
+
             foreach (int gone in _seen.Where(pid => !now.Contains(pid)).ToList())
             {
                 _ = _targets.Remove(gone); // 끝난 번호는 잊음: 같은 번호를 다른 프로세스가 이어받으면 새 프로세스로 다시 고름
@@ -168,6 +186,7 @@ public sealed partial class BackgroundYield
             HashSet<int> fresh = [.. now.Where(pid => !_seen.Contains(pid))];
             HashSet<int> ready = [.. fresh.Where(_pending.Contains)];
             _pending = [.. fresh.Where(pid => !ready.Contains(pid))];
+            NoteLineage(_pending);
             _seen = [.. _seen.Where(now.Contains), .. ready];
             if (ready.Count == 0)
             {
@@ -204,6 +223,25 @@ public sealed partial class BackgroundYield
         finally
         {
             Monitor.Exit(_lock);
+        }
+    }
+
+    // 처음 본 번호들의 부모 번호와 생성 시각을 시스템 조회 한 번 (약 4 ms, 프로세스를 열지 않음) 으로 기록합니다. 처음 보이는 번호가 있는 점검에서만 읽습니다.
+    private void NoteLineage(HashSet<int> pids)
+    {
+        if (pids.Count == 0 || !env.Usage(_lineageBuffer))
+        {
+            return;
+        }
+
+        if (_lineage.Count > MaxLineage)
+        {
+            _lineage.Clear();
+        }
+
+        foreach (ProcessUsage u in _lineageBuffer.Where(u => pids.Contains(u.Pid) && u.ParentPid > 4))
+        {
+            _lineage[u.Pid] = (u.ParentPid, u.CreateTime);
         }
     }
 

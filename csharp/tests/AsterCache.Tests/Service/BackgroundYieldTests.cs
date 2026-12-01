@@ -130,7 +130,7 @@ internal sealed class YieldWorld
             return false;
         }
 
-        list.AddRange(Procs.Select(p => new ProcessUsage(p.Key, p.Value.Exe, p.Value.CpuTicks, 0, p.Value.IoBytes, p.Value.UsageWs, p.Value.Created, threads && p.Value.Realtime)));
+        list.AddRange(Procs.Select(p => new ProcessUsage(p.Key, p.Value.Exe, p.Value.CpuTicks, 0, p.Value.IoBytes, p.Value.UsageWs, p.Value.Created, threads && p.Value.Realtime, p.Value.Parent)));
         return true;
     }
 

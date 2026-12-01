@@ -272,6 +272,27 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
         }
     }
 
+    /// 서비스가 등록 게임이 이미 떠 있는 채로 시작했을 때 한 번 부릅니다 (Worker, Recover 가 끝난 뒤): 게임이 떠 있으면 시작 이벤트와 같은 Begin 을 부르고, 없으면 아무것도 안 함.
+    /// 게임 확인과 Begin 을 한 락 안에서 해서, 그 사이 게임 종료의 End 가 끼어들어 끝난 세션이 다시 열리지 않게 합니다 (End 는 락을 기다렸다가 이어서 돎).
+    /// 시작 이벤트가 같은 순간 먼저 Begin 을 불렀으면 60초 제한에 걸려 세션은 하나만 남습니다.
+    public void BeginIfGameRunning(string reason)
+    {
+        try
+        {
+            lock (_lock)
+            {
+                if (!_shutdown && Enabled && GameRunning(ListProcesses().Processes))
+                {
+                    Begin(reason, settle: false);
+                }
+            }
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log.Error("background yield failed", e);
+        }
+    }
+
     private void BeginCore(string reason, bool settle, CancellationToken ct)
     {
         YieldStart? started = null;

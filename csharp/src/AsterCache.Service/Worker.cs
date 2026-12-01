@@ -215,7 +215,12 @@ public sealed class Worker : BackgroundService
         Task reapply = Task.Run(() => ReapplyLoopAsync(stoppingToken), CancellationToken.None);
         Task reload = Task.Run(() => ReloadLoopAsync(stoppingToken), CancellationToken.None);
         Task keep = Task.Run(() => KeepAwakeLoopAsync(stoppingToken), CancellationToken.None);
-        Task yieldFast = _backgroundYield is { } yielder ? Task.Run(() => yielder.RunFastAsync(stoppingToken), CancellationToken.None) : Task.CompletedTask; // 게임 중 새로 뜬 프로세스에 배경 양보를 빨리 적용 (세션이 없으면 깨지 않음)
+        if (_backgroundYield is { } restarted)
+        {
+            _ = Task.Run(() => restarted.BeginIfGameRunning("service restarted"), CancellationToken.None); // 게임이 이미 떠 있는 채 시작한 서비스: 시작 이벤트는 오지 않으므로 Recover 가 끝난 지금 한 번 시작 (감시기가 먼저 돌기 시작한 뒤라 겹치는 시작 이벤트는 60초 제한이 막음, 감시기 스레드를 막지 않게 따로)
+        }
+
+        Task yieldFast = _backgroundYield is { } yielder ?Task.Run(() => yielder.RunFastAsync(stoppingToken), CancellationToken.None) : Task.CompletedTask; // 게임 중 새로 뜬 프로세스에 배경 양보를 빨리 적용 (세션이 없으면 깨지 않음)
         Task auto = _auto is null ? Task.CompletedTask : Task.Run(() => _auto.RunAsync(stoppingToken), CancellationToken.None);
         Task riotWatch = _riot is null ? Task.CompletedTask : Task.Run(() => _riot.RunAsync(stoppingToken), CancellationToken.None); // 챔피언 선택 선읽기는 재배치 루프·게임 시작 처리와 따로
         try

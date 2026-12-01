@@ -83,6 +83,7 @@ public sealed partial class BackgroundYield
     private readonly List<ProcessUsage> _scan = []; // 점검 한 번에 한 번 읽는 시스템 조회 결과 (부모 번호와 생성 시각 포함, 프로세스를 열지 않음): 처음 보인 번호의 부모 확인과 물려받은 자식 판정이 함께 씀
     private Dictionary<int, ProcessUsage>? _scanByPid;
     private bool _scanRead;
+    private readonly HashSet<int> _runningIds = []; // 점검마다 읽는 실행 중 번호 (집합을 재사용)
     private readonly Dictionary<int, YieldTarget> _undecided = []; // 부모 확인을 하지 못해 (조회 실패, 생성 시각 모름) 물려받았는지 정하지 못한 대상: 유지·세션 끝·재시도가 다시 판정
     private const int MaxUndecided = 256;
     private HashSet<int> _pending = []; // 직전 점검에서 처음 보인 번호 (이번에도 있으면 처리)
@@ -164,7 +165,8 @@ public sealed partial class BackgroundYield
                 return;
             }
 
-            HashSet<int> now = [.. env.ProcessIds()];
+            env.ProcessIds(_runningIds);
+            HashSet<int> now = _runningIds;
             foreach (int gone in _seen.Where(pid => !now.Contains(pid)).ToList())
             {
                 _ = _targets.Remove(gone); // 끝난 번호는 잊음: 같은 번호를 다른 프로세스가 이어받으면 새 프로세스로 다시 고름 (게임이 사라진 유예 중에도)
@@ -181,7 +183,7 @@ public sealed partial class BackgroundYield
                 return;
             }
 
-            IReadOnlyList<(int Pid, string Exe)> processes = env.Processes();
+            IReadOnlyList<(int Pid, string Exe)> processes = ProcessesFromScan() ?? env.Processes();
             List<(int Pid, string Exe)> arrivals = [.. processes.Where(p => ready.Contains(p.Pid))];
             int known = arrivals.Count(p => _targets.ContainsKey(p.Pid) || _skipped.Contains(p.Pid)); // 그 사이 2분 유지가 먼저 고른 것
             List<YieldTarget> found = Select(arrivals, pid => _targets.ContainsKey(pid) || _skipped.Contains(pid));
@@ -236,6 +238,23 @@ public sealed partial class BackgroundYield
         }
 
         return _scanByPid = byPid;
+    }
+
+    // 같은 점검의 시스템 조회 결과로 (번호, 이름) 목록을 만듭니다: 프로세스 스냅숏을 따로 찍지 않음 (두 조회가 돌려주는 이름은 같음). 조회가 실패했으면 null: 수정 전처럼 스냅숏을 씁니다.
+    private List<(int Pid, string Exe)>? ProcessesFromScan()
+    {
+        if (ScanByPid() is null)
+        {
+            return null;
+        }
+
+        var processes = new List<(int Pid, string Exe)>(_scan.Count);
+        foreach (ProcessUsage u in _scan)
+        {
+            processes.Add((u.Pid, u.Name));
+        }
+
+        return processes;
     }
 
     // 처음 보인 번호 가운데, 같은 시스템 조회에서 부모가 살아 있고 (부모의 생성 시각이 자식보다 앞서고) 부모가 낮춘 기록의 같은 프로세스 (생성 시각이 같음) 이거나 이번에 같은 방식으로 고른 번호인 것을 돌려줍니다.

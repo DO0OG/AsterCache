@@ -15,8 +15,8 @@ public sealed class BackgroundYieldEnv
     /// 프로세스 목록과 그 열거가 끝까지 갔는지 (끝까지 못 갔으면 목록에 없는 프로세스를 끝난 것으로 볼 수 없음). 되돌리기 경로만 씁니다. 기본값은 Processes 를 완전한 것으로 봄.
     public Func<(IReadOnlyList<(int Pid, string Exe)> Processes, bool Complete)>? ProcessesChecked { get; init; }
 
-    /// 실행 중인 프로세스 번호만 (프로세스를 열지 않는 가벼운 열거). 빠른 경로가 새 프로세스를 알아채는 데만 씁니다. 기본값은 빈 목록이라 빠른 경로는 아무것도 하지 않습니다.
-    public Func<IReadOnlyList<int>> ProcessIds { get; init; } = () => [];
+    /// 실행 중인 프로세스 번호만 (프로세스를 열지 않는 가벼운 열거) 을 받은 집합을 비우고 채웁니다: 점검마다 배열·목록을 새로 만들지 않게. 빠른 경로가 새 프로세스를 알아채는 데만 씁니다. 기본값은 비워 둠이라 빠른 경로는 아무것도 하지 않습니다.
+    public Action<HashSet<int>> ProcessIds { get; init; } = _ => { };
 
     /// 프로세스를 열지 않고 세션 id 를 묻습니다 (모르면 null).
     public required Func<int, uint?> SessionId { get; init; }
@@ -84,6 +84,9 @@ public sealed class BackgroundYieldEnv
 
     public Action DeleteState { get; init; } = () => { };
 
+    /// 상태 파일이 지금 있는 그대로를 알아보는 값싼 표지 (길이와 수정 시각, 파일이 없으면 null). 기본값은 알 수 없음이라 쓸 내용이 같아도 건너뛰지 않습니다.
+    public Func<string?> StateStamp { get; init; } = () => null;
+
     /// 런처 탐색이 이미 메모리에 갖고 있는 게임 설치 폴더 (디스크를 새로 훑지 않음, 자동 모드가 꺼져 있으면 빈 목록).
     public Func<IReadOnlyList<string>> KnownGameFolders { get; init; } = () => [];
 
@@ -91,11 +94,26 @@ public sealed class BackgroundYieldEnv
 
     public int SelfPid { get; init; } = -1;
 
+    // 번호 읽기 버퍼를 호출 사이에 재사용 (빠른 경로는 락 안에서 한 스레드가 부름)
+    private static Action<HashSet<int>> ProcessIdReader()
+    {
+        uint[] buffer = new uint[2048];
+        return ids =>
+        {
+            int count = ProcessSnapshot.PidsInto(ref buffer);
+            ids.Clear();
+            for (int i = 0; i < count; i++)
+            {
+                _ = ids.Add((int)buffer[i]);
+            }
+        };
+    }
+
     public static BackgroundYieldEnv Create(string stateFile, Func<IReadOnlyList<string>>? knownGameFolders = null) => new()
     {
         Processes = ProcessSnapshot.Take,
         ProcessesChecked = () => (ProcessSnapshot.TakeChecked(out bool complete), complete),
-        ProcessIds = ProcessSnapshot.Pids,
+        ProcessIds = ProcessIdReader(),
         SessionId = ProcessMemory.SessionId,
         Describe = ProcessMemory.Describe,
         Trim = ProcessMemory.Trim,
@@ -131,6 +149,7 @@ public sealed class BackgroundYieldEnv
             File.Move(tmp, stateFile, true);
         },
         DeleteState = () => File.Delete(stateFile),
+        StateStamp = () => new FileInfo(stateFile) is { Exists: true } f ? $"{f.Length}:{f.LastWriteTimeUtc.Ticks}" : null,
     };
 }
 

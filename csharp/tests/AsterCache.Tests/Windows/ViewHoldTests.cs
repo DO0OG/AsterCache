@@ -733,6 +733,26 @@ public sealed class ViewHoldTests : IDisposable
         Assert.Equal(16L << 20, ViewHold.MinFileBytes);
     }
 
+    // 메모리 관리자가 작업 집합을 줄이는 것을 흉내 냅니다: 한 번 비워도 운영체제가 일부만 (또는 아직 하나도) 빼는 때가 있어, 조회로 대부분 빠진 것을 확인할 때까지 몇 번 비웁니다.
+    private static (int Valid, int Total) TrimUntilOut(nint address, long length)
+    {
+        using Process me = Process.GetCurrentProcess();
+        (int valid, int total) = (0, 0);
+        for (int attempt = 0; attempt < 10; attempt++)
+        {
+            Assert.True(EmptyWorkingSet(me.Handle));
+            (valid, total) = Resident(address, length);
+            if (valid <= total / 4)
+            {
+                break;
+            }
+
+            Thread.Yield();
+        }
+
+        return (valid, total);
+    }
+
     [Fact]
     public void WithoutRefillTheCheckDropsTheSegmentsTheMemoryManagerReducedInsteadOfReadingThemBack()
     {
@@ -740,8 +760,9 @@ public sealed class ViewHoldTests : IDisposable
         using var hold = new ViewHold(Counter(0), Counter(0), minFileBytes: 0);
         hold.Rebase();
         _ = hold.Hold([new ReadOp(a, 0, 8L * Mib)], CancellationToken.None);
-        using Process me = Process.GetCurrentProcess();
-        Assert.True(EmptyWorkingSet(me.Handle));
+        (nint address, long length) = hold.LiveRanges().Single();
+        (int valid, int total) = TrimUntilOut(address, length);
+        Assert.True(valid <= total / 4, $"the OS left {valid} of {total} pages in the working set"); // 점검이 아니라 이 시험의 전제 (메모리 관리자가 줄여 감) 가 운영체제에서 이뤄지지 않은 경우를 가림
 
         HoldCheckResult r = hold.Recheck(Prewarm32Mib, CancellationToken.None, refill: false);
 

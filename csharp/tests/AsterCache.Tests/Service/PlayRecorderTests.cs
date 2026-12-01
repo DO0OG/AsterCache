@@ -494,7 +494,9 @@ public sealed class PlayRecorderTests
 
     private static async Task WaitUntil(Func<bool> condition)
     {
-        for (int i = 0; i < 200 && !condition(); i++)
+        // 조건이 참이 되면 바로 돌아옴: 한도는 실제 시계로 한 초가 걸리는 구간 (checkpoints: [1]) 이 붐비는 실행에서 늦어져도 실패하지 않게 넉넉히, 조건이 영영 오지 않을 때만 쓰임
+        long start = Stopwatch.GetTimestamp();
+        while (!condition() && Stopwatch.GetElapsedTime(start).TotalSeconds < 30)
         {
             await Task.Delay(5);
         }

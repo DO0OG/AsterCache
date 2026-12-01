@@ -80,7 +80,11 @@ public sealed partial class BackgroundYield
     internal TimeSpan FastInterval { get; set; } = FastEvery;
 
     private HashSet<int> _seen = []; // 이미 처리했거나 세션 시작 때 떠 있던 프로세스 번호
-    private readonly List<ProcessUsage> _scan = []; // 새 번호가 보인 점검에서 읽는 시스템 조회 결과 (부모 번호와 생성 시각 포함, 프로세스를 열지 않음)
+    private readonly List<ProcessUsage> _scan = []; // 점검 한 번에 한 번 읽는 시스템 조회 결과 (부모 번호와 생성 시각 포함, 프로세스를 열지 않음): 처음 보인 번호의 부모 확인과 물려받은 자식 판정이 함께 씀
+    private Dictionary<int, ProcessUsage>? _scanByPid;
+    private bool _scanRead;
+    private readonly Dictionary<int, YieldTarget> _undecided = []; // 부모 확인을 하지 못해 (조회 실패, 생성 시각 모름) 물려받았는지 정하지 못한 대상: 유지·세션 끝·재시도가 다시 판정
+    private const int MaxUndecided = 256;
     private HashSet<int> _pending = []; // 직전 점검에서 처음 보인 번호 (이번에도 있으면 처리)
     private readonly YieldTally _fastTally = new(); // 다음 유지 로그에 실을 집계: 빠른 경로와 그 밖의 곳 (작업 집합 비우기, 세션 중 되돌리기) 이 모은 것
     private bool _gameRunning; // 마지막으로 본 등록 게임 실행 여부 (세션 시작과 30 초 틱에서 갱신)
@@ -154,6 +158,7 @@ public sealed partial class BackgroundYield
 
         try
         {
+            _scanRead = false;
             if (!_active || !FastEnabled)
             {
                 return;
@@ -209,20 +214,38 @@ public sealed partial class BackgroundYield
         }
     }
 
-    // 처음 보인 번호 가운데, 같은 시스템 조회에서 부모가 살아 있고 (부모의 생성 시각이 자식보다 앞서고) 부모가 낮춘 기록의 같은 프로세스 (생성 시각이 같음) 이거나 이번에 같은 방식으로 고른 번호인 것을 돌려줍니다.
-    // 이런 프로세스는 두 번 보이기를 기다리지 않고 바로 같은 선택·물려받은 자식 판정 (Select, Lower) 을 받습니다: 잠깐 살다 끝나는 중간 프로세스와 그 자식을 놓치지 않으려는 것입니다. 낮춘 기록이 없거나 새 번호가 없으면 조회하지 않습니다 (점검마다 많아야 한 번).
-    private HashSet<int> ChildrenOfRecorded(HashSet<int> fresh)
+    // 이번 점검에서 한 번만 읽는 시스템 프로세스 조회 (열지 않음, 약 4 ms): 번호별 부모 번호와 생성 시각. 조회가 실패하면 null (모름).
+    private Dictionary<int, ProcessUsage>? ScanByPid()
     {
-        HashSet<int> eager = [];
-        if (fresh.Count == 0 || _lowered.Count == 0 || !env.Usage(_scan))
+        if (_scanRead)
         {
-            return eager;
+            return _scanByPid;
+        }
+
+        _scanRead = true;
+        _scanByPid = null;
+        if (!env.Usage(_scan))
+        {
+            return null;
         }
 
         Dictionary<int, ProcessUsage> byPid = [];
         foreach (ProcessUsage u in _scan)
         {
             _ = byPid.TryAdd(u.Pid, u);
+        }
+
+        return _scanByPid = byPid;
+    }
+
+    // 처음 보인 번호 가운데, 같은 시스템 조회에서 부모가 살아 있고 (부모의 생성 시각이 자식보다 앞서고) 부모가 낮춘 기록의 같은 프로세스 (생성 시각이 같음) 이거나 이번에 같은 방식으로 고른 번호인 것을 돌려줍니다.
+    // 이런 프로세스는 두 번 보이기를 기다리지 않고 바로 같은 선택·물려받은 자식 판정 (Select, Lower) 을 받습니다: 잠깐 살다 끝나는 중간 프로세스와 그 자식을 놓치지 않으려는 것입니다. 낮춘 기록이 없거나 새 번호가 없으면 조회하지 않습니다 (점검마다 많아야 한 번).
+    private HashSet<int> ChildrenOfRecorded(HashSet<int> fresh)
+    {
+        HashSet<int> eager = [];
+        if (fresh.Count == 0 || _lowered.Count == 0 || ScanByPid() is not { } byPid)
+        {
+            return eager;
         }
 
         for (bool grew = true; grew;)

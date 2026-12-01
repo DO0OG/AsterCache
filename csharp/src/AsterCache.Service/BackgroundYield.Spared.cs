@@ -23,7 +23,7 @@ public sealed partial class BackgroundYield
         long bytes = 0;
         foreach (YieldTarget t in targets)
         {
-            if (t.InheritOnly || !_usage.IsInUse(t.Pid))
+            if (t.InheritOnly || !_usage.IsInUse(t.Pid, t.Created))
             {
                 continue;
             }

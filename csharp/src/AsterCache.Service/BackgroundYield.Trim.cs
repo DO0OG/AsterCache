@@ -12,6 +12,12 @@ public sealed partial class BackgroundYield
         _sessionOpenedAt = _active ? _sessionOpenedAt : now;
         _carried = _active ? _carried : [.. _lowered.Values.Select(l => (l.Pid, l.Created))];
         _tickList = null;
+        _scanRead = false;
+        if (!_active)
+        {
+            _undecided.Clear();
+        }
+
         _lastBegin = now;
         (_active, _lastActivity, _lastMaintain, _lastTrim) = (true, now, now, now);
         long before = env.AvailableMib();
@@ -77,7 +83,7 @@ public sealed partial class BackgroundYield
         using var activity = ServiceActivity.Begin(ServiceOp.Trim); // 초 단위 기록의 동작 표시
         TrimRound round = default;
         long cap = env.PhysicalBytes() / TrimSessionLimitDivisor; // 물리 메모리를 모르면 (0) 상한을 걸지 않음
-        foreach (YieldTarget t in targets.Where(t => !t.InheritOnly && t.WorkingSetBytes >= TrimMinBytes && !_usage.IsInUse(t.Pid)).OrderByDescending(t => t.WorkingSetBytes))
+        foreach (YieldTarget t in targets.Where(t => !t.InheritOnly && t.WorkingSetBytes >= TrimMinBytes && !_usage.IsInUse(t.Pid, t.Created)).OrderByDescending(t => t.WorkingSetBytes))
         {
             if (round.Before >= needBytes)
             {
@@ -239,6 +245,7 @@ public sealed partial class BackgroundYield
 
         var round = new YieldTally();
         _ = Lower(fresh, processes, tally: round);
+        RejudgeUndecided(processes, names);
         LowerDeferredMemory(processes, round);
         ReclassifyInUse(processes, round);
         ReleaseRealtimeCpu(processes); // 낮춘 뒤 실시간 스레드가 보인 프로세스는 CPU 등급만 되돌림

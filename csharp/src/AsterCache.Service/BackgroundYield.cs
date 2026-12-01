@@ -372,6 +372,7 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
         try
         {
             _tickList = null;
+            _scanRead = false;
             if (Enabled)
             {
                 SampleUsage(env.Monotonic()); // 게임이 없을 때도 쌓음: 처음 비우기 전에 쓰고 있는 프로세스를 가리려고
@@ -462,6 +463,7 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
         }
 
         EndFast();
+        _scanRead = false;
         (IReadOnlyList<(int Pid, string Exe)> processes, bool complete) = ListProcesses();
         if (_active)
         {
@@ -498,6 +500,7 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
         string? sparedLine = SparedSummary(_sparedPeak, _sparedOverflow);
         _sparedPeak.Clear();
         _sparedOverflow = false;
+        _undecided.Clear();
         _ = SaveState();
         ScheduleRestoreRetry();
         log.Info($"background yield ended: memory priority restored for {restored} processes ({inherited} inherited), I/O priority restored for {ioRestored} processes, CPU priority restored for {cpuRestored} processes{tally.RestoreText}");

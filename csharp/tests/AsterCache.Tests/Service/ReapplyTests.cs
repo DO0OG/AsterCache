@@ -158,6 +158,16 @@ public sealed class ReapplyTests
 
         public int ExtentCalls { get; private set; }
 
+        /// 저널에 검증하지 못한 항목이 남은 (중단된) 이동이 있음.
+        public bool InterruptedMove { get; set; }
+
+        public InterruptedWrapUp WrapUpResult { get; set; } = new() { Verified = 2 };
+
+        public int WrapUpCalls { get; private set; }
+
+        /// 있으면 Apply 가 들어오면 알리고 취소될 때까지 (최대 5초) 기다림.
+        public ManualResetEventSlim? ApplyEntered { get; set; }
+
         public ListLog Log { get; } = new();
 
         private ReapplyChecker? _checker;
@@ -226,6 +236,12 @@ public sealed class ReapplyTests
                 Options = _ => OptionsFn is { } f ? f() : Options,
                 WarnDegraded = _ => WarnAllowed,
                 OptimizationEnded = () => OptimizationEnded,
+                HasInterruptedMove = _ => InterruptedMove,
+                WrapUpInterrupted = (_, _) =>
+                {
+                    WrapUpCalls++;
+                    return WrapUpResult;
+                },
                 Now = () => Now,
                 Apply = (_, _, opts, token) =>
                 {
@@ -233,6 +249,12 @@ public sealed class ReapplyTests
                     AppliedOptions = opts;
                     ApplyCalls++;
                     LastToken = token;
+                    if (ApplyEntered is not null)
+                    {
+                        ApplyEntered.Set();
+                        _ = token.WaitHandle.WaitOne(5000);
+                    }
+
                     return ApplyThrows is null ? new ApplyReport { MovedBytes = 4096, Stopped = ApplyCancelled ? "cancelled" : ApplyStopped } : throw ApplyThrows;
                 },
             };
@@ -414,6 +436,122 @@ public sealed class ReapplyTests
         Assert.DoesNotContain(Bench.Name, resuming);
         Assert.Equal(1, rig.ApplyCalls);
         Assert.InRange((due[Bench.Name] - DateTimeOffset.UtcNow).TotalMinutes, 59, 60);
+    }
+
+    private static Worker WorkerOn(Rig rig, bool relocate, out GameSettings serviceGame)
+    {
+        serviceGame = Bench with { OriginRoot = Path.GetTempPath() };
+        var coordinator = new DiskReadCoordinator(new VolumeDisks(_ => new HashSet<uint> { 1 }, () => 0), rig.Log, () => 0);
+        var quiet = new BootQuiet(() => 6 * 60_000, () => true, rig.Log, () => DateTimeOffset.UtcNow, () => 6 * 60_000);
+        return new Worker(new AsterSettings(50, [serviceGame]) { Auto = AutoSettings.Default with { Relocate = relocate } }, rig.Log, new SilentWatcher(), null, new FakeStreamer(), rig.Checker, quiet: quiet, coordinator: coordinator);
+    }
+
+    private static void Tick(Worker worker, Dictionary<string, DateTimeOffset> due) =>
+        worker.ReapplyTick(DateTimeOffset.UtcNow - TimeSpan.FromMinutes(2), due, new HashSet<string>(StringComparer.Ordinal), CancellationToken.None);
+
+    [Fact]
+    public void WithAutoRelocateOffAPlacedGameWhoseLayoutDegradedIsNeitherReadNorReappliedAndTheReasonIsLoggedOnce()
+    {
+        var rig = new Rig { Moved = false };
+        Worker worker = WorkerOn(rig, relocate: false, out GameSettings game);
+        var due = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
+
+        Tick(worker, due);
+        due[game.Name] = DateTimeOffset.MinValue;
+        Tick(worker, due);
+
+        Assert.Equal((0, 0, 0), (rig.ExtentCalls, rig.ApplyCalls, rig.WrapUpCalls)); // 실제 배치 계획이 있어도 배치를 조회하지 않고 다시 놓지 않음
+        Assert.Single(rig.Log.Lines, l => l.Contains($"{game.Name}: layout check and reapply skipped (auto.relocate off)", StringComparison.Ordinal));
+
+        worker.Apply(new AsterSettings(50, [game]) { Auto = AutoSettings.Default with { Relocate = true } });
+        due[game.Name] = DateTimeOffset.MinValue;
+        Tick(worker, due);
+        Assert.Equal(1, rig.ApplyCalls); // 켜면 지금까지와 같음
+    }
+
+    [Fact]
+    public void WithAutoRelocateOffAnInterruptedMoveIsWrappedUpWithoutAnyNewMoveAndOnlyOnce()
+    {
+        var rig = new Rig { Moved = false, InterruptedMove = true };
+        Worker worker = WorkerOn(rig, relocate: false, out GameSettings game);
+        var due = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
+
+        Tick(worker, due);
+
+        Assert.Equal((1, 0, 0), (rig.WrapUpCalls, rig.ApplyCalls, rig.ExtentCalls)); // 미검증 항목 처리, 새 이동 0건
+        Assert.Contains(rig.Log.Lines, l => l.Contains($"{game.Name}: interrupted move wrapped up with auto.relocate off: verified 2 unverified item(s), 0 held because the source changed, no new move made", StringComparison.Ordinal));
+        Assert.Contains(rig.Log.Lines, l => l.Contains("layout check and reapply skipped (auto.relocate off)", StringComparison.Ordinal));
+        Assert.InRange((due[game.Name] - DateTimeOffset.UtcNow).TotalMinutes, 59, 60);
+
+        rig.InterruptedMove = false; // 뒤처리가 끝나 저널에 미검증 항목이 없음
+        due[game.Name] = DateTimeOffset.MinValue;
+        Tick(worker, due);
+        Assert.Equal(1, rig.WrapUpCalls);
+    }
+
+    [Fact]
+    public void TheWrapUpOfAnInterruptedMoveWaitsForTheGameAndTheZoneLockAndReportsAMismatch()
+    {
+        var rig = new Rig { InterruptedMove = true, GameRunning = true };
+
+        Assert.Equal(ReapplyVerdict.GameRunning, rig.Checker.FinishInterrupted(Bench));
+        Assert.Equal(0, rig.WrapUpCalls); // 게임이 돌면 아무것도 읽지 않음
+
+        rig.GameRunning = false;
+        rig.WrapUpResult = new InterruptedWrapUp { Busy = true };
+        Assert.Equal(ReapplyVerdict.DiskBusy, rig.Checker.FinishInterrupted(Bench));
+
+        rig.WrapUpResult = new InterruptedWrapUp { Mismatch = true, Reverted = 3, DoneClusters = 10, TotalClusters = 40 };
+        Assert.Equal(ReapplyVerdict.Failed, rig.Checker.FinishInterrupted(Bench));
+        Assert.Contains(rig.Log.Lines, l => l.Contains("DATA CHECK FAILED while wrapping up an interrupted move", StringComparison.Ordinal) && l.Contains("reverted 3 piece(s)", StringComparison.Ordinal) && l.Contains("layout is partial (10 of 40 clusters placed)", StringComparison.Ordinal));
+
+        rig.WrapUpResult = new InterruptedWrapUp { Verified = 1, DoneClusters = 10, TotalClusters = 40 };
+        Assert.Equal(ReapplyVerdict.Healthy, rig.Checker.FinishInterrupted(Bench));
+        Assert.Contains(rig.Log.Lines, l => l.Contains("interrupted move wrapped up with auto.relocate off: verified 1", StringComparison.Ordinal) && l.Contains("layout is partial (10 of 40 clusters placed)", StringComparison.Ordinal));
+        Assert.Equal(0, rig.ApplyCalls);
+    }
+
+    [Fact]
+    public void AfterADriveOptimizationWithAutoRelocateOffNoPlanIsOpenedAndOnlyAnInterruptedMoveAdvancesTheCheck()
+    {
+        var rig = new Rig();
+        Worker worker = WorkerOn(rig, relocate: false, out GameSettings game);
+        int planReads = 0;
+        bool Whole(GameSettings _)
+        {
+            planReads++;
+            return true;
+        }
+
+        Assert.False(worker.AdvancesAfterOptimization(game, Whole));
+        rig.InterruptedMove = true;
+        Assert.True(worker.AdvancesAfterOptimization(game, Whole));
+        Assert.Equal(0, planReads); // 꺼져 있으면 계획 파일을 열지 않음
+
+        worker.Apply(new AsterSettings(50, [game]) { Auto = AutoSettings.Default with { Relocate = true } });
+        Assert.True(worker.AdvancesAfterOptimization(game, Whole));
+        Assert.Equal(1, planReads); // 켜면 지금까지와 같음
+    }
+
+    [Fact]
+    public async Task TurningAutoRelocateOffWhileAMoveRunsCancelsItAtTheSafePointAndTheNextTickMakesNoNewMove()
+    {
+        using var entered = new ManualResetEventSlim();
+        var rig = new Rig { Moved = false, ApplyEntered = entered };
+        Worker worker = WorkerOn(rig, relocate: true, out GameSettings game);
+        var due = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
+
+        Task tick = Task.Run(() => Tick(worker, due));
+        Assert.True(entered.Wait(5000)); // 재적용이 이동을 시작함
+
+        worker.Apply(new AsterSettings(50, [game]) { Auto = AutoSettings.Default }); // 실행 중 전역 auto.relocate 를 끔
+        await tick.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(rig.LastToken.IsCancellationRequested); // 게임별 정책 변경 때와 같이 안전 지점에서 취소
+        entered.Reset();
+        due[game.Name] = DateTimeOffset.MinValue;
+        Tick(worker, due);
+        Assert.Equal(1, rig.ApplyCalls); // 새 이동 없음
     }
 
     [Fact]

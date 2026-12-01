@@ -311,6 +311,7 @@ public sealed class GamePolicyGateTests
 
     private int _layoutChecks;
 
+    // 계획 파일이 없는 가짜 환경: 점검 호출 횟수만 셈. 실제 배치 계획이 있는 게임, 중단된 이동, 드라이브 최적화 종료 경로는 ReapplyTests 에서 시험함.
     private Worker ReapplyWorker(GameSettings game, AutoSettings auto, Func<DateTimeOffset> now)
     {
         var env = new ReapplyEnv
@@ -348,7 +349,7 @@ public sealed class GamePolicyGateTests
     [InlineData(GameMode.PrewarmOnly, false, 0)]
     [InlineData(GameMode.Off, false, 0)]
     [InlineData(GameMode.Inherit, true, 0)]
-    public void ThePeriodicLayoutCheckAndReapplyFollowTheRelocatePolicy(GameMode mode, bool paused, int checks)
+    public void TheLayoutCheckCallFollowsTheRelocatePolicyAndAutoRelocateOnTheFakeEnvWithoutAPlanFile(GameMode mode, bool paused, int checks)
     {
         Worker w = ReapplyWorker(Policy("g", mode, paused), AutoSettings.Default with { Relocate = true }, () => _now);
         var due = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
@@ -361,7 +362,7 @@ public sealed class GamePolicyGateTests
     }
 
     [Fact]
-    public void WithAutoRelocateOffNoLayoutCheckOrReapplyRunsEvenForAGameThatIsAlreadyPlacedAndTheReasonIsLoggedOncePerGame()
+    public void WithAutoRelocateOffNoLayoutCheckIsCalledAndTheReasonIsLoggedOncePerGame()
     {
         Worker w = ReapplyWorker(Policy("g"), AutoSettings.Default, () => _now); // 기본값: auto.relocate 꺼짐
         var due = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);

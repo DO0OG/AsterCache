@@ -71,7 +71,7 @@ Files in `csharp/src/AsterCache.Service/`.
 
 | Part | Main files | What it does |
 |---|---|---|
-| Service core | `Program.cs`, `Worker.cs` | Stays resident as the Windows service `AsterCache`. Runs game start detection, the periodic layout check and reapply, and config reloading (every 5 seconds), and attaches the parts below. It has no channel (IPC) for outside commands; besides the config file and the plans folder it reads only its own state files in the data folder (listed under "The data folder" below). |
+| Service core | `Program.cs`, `Worker.cs` | Stays resident as the Windows service `AsterCache`. Runs game start detection, the periodic layout check and reapply (only with `auto.relocate` on; with it off, only the wrap-up of an interrupted move), and config reloading (every 5 seconds), and attaches the parts below. It has no channel (IPC) for outside commands; besides the config file and the plans folder it reads only its own state files in the data folder (listed under "The data folder" below). |
 | Start detection | `ProcessWatching.cs`, `EtwProcessWatcher.cs` | Notices the start of registered games and launchers by polling (default) or ETW. If an anti-cheat game is registered, polling is used even when the setting is `etw`. |
 | Automatic mode | `AutoMode.cs` | Bundles discovery, the tracer, relocation, and SSD assist storage. |
 | Discovery | `AutoRegistry.cs`, `ProfileFeed.cs`, `ProfileSupplement.cs` | Finds games through launcher libraries (hourly) and a read-volume heuristic (every 2 seconds) and registers them in `config.json`. Layout information for a game without a recording is looked up in this order: shared profile, Windows prefetch record, engine profile, whole folder. |

@@ -234,13 +234,19 @@ public sealed class LoadRefillPlansTests : IDisposable
     {
         string sparse = Path.Combine(Path.GetDirectoryName(_gameFile)!, "sparse.bin");
         File.WriteAllBytes(sparse, new byte[4 * Block]);
-        IReadOnlyList<IoSummaryFile> files = [new(_gameFile), new(sparse)];
-        IoSummaryStore.WriteForRun(Run(1), Rows(files, Row(0, 0, 2), Row(1, 0, 2), Row(1, 1, 3)));
+        string gameWritten = Path.Combine(Path.GetDirectoryName(_gameFile)!, "cache_0_2.xpakdata"); // 게임이 플레이 중에 쓰는 파일 (두 플레이에서 읽힘)
+        File.WriteAllBytes(gameWritten, new byte[4 * Block]);
+        File.WriteAllText(AutoTracer.VolatilePath(_game), $"{{\"{gameWritten.Replace("\\", "\\\\", StringComparison.Ordinal)}\": \"opened for write\"}}");
+        IReadOnlyList<IoSummaryFile> files = [new(_gameFile), new(sparse), new(gameWritten)];
+        IoSummaryStore.WriteForRun(Run(1), Rows(files, Row(0, 0, 2), Row(1, 0, 2), Row(1, 1, 3), Row(2, 1, 900, latencyUs: 700)));
+        IoSummaryStore.WriteForRun(Run(2), Rows(files, Row(2, 1, 800, latencyUs: 700)));
 
         (bool written, bool sparseOn) = LoadRefillPlans.RankedInclusion(new MemorySettings(KeepHold: true, KeepSparse: true)); // 이전 기본 (둘 다 켬) 에서 넘기던 값
         _ = LoadRefillPlans.RebuildRanked(_game, Started, path => path == sparse, written, null, sparseOn);
         byte[] before = File.ReadAllBytes(LoadRefillPlans.RankedPathOf(_game));
-        Assert.Contains(sparse, LoadRefillPlans.RankedRows(_game)!.Select(r => r.Path)); // 스파스 블록이 실제로 목록에 있음
+        IEnumerable<string> paths = LoadRefillPlans.RankedRows(_game)!.Select(r => r.Path).ToList();
+        Assert.Contains(sparse, paths); // 스파스 블록과 게임이 쓰는 파일의 블록이 실제로 목록에 있음
+        Assert.Contains(gameWritten, paths);
 
         (bool written2, bool sparse2) = LoadRefillPlans.RankedInclusion(new MemorySettings(KeepHold: keepHold, KeepSparse: keepSparse));
         Assert.Equal((written, sparseOn), (written2, sparse2));

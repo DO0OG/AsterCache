@@ -29,7 +29,7 @@ public sealed class ConfigEditorAutoTests : IDisposable
         editor.Add(Game("a"));
         editor.SetAuto(AutoSettings.Default);
 
-        Assert.Equal(42, CountKeys(File.ReadAllText(editor.ConfigPath), "auto")); // relocate_layout 은 기본값이면 쓰지 않음
+        Assert.Equal(41, CountKeys(File.ReadAllText(editor.ConfigPath), "auto")); // relocate_layout 과 relocate 는 기본값이면 쓰지 않음
         Assert.Equal(Plain(AutoSettings.Default), Plain(editor.Load()!.Auto));
 
         var custom = new AutoSettings(false, false, true, false, 3, 7, 90, 128, 5, ["a.exe", "b.exe"])
@@ -197,6 +197,27 @@ public sealed class ConfigEditorAutoTests : IDisposable
         AsterSettings s = editor.Load()!;
         Assert.Equal((TimeSpan.FromMinutes(10), false), (s.Auto.IdleWindow, s.Auto.Relocate));
         Assert.DoesNotContain("idle_seconds", File.ReadAllText(editor.ConfigPath), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SavingOtherAutoValuesDoesNotWriteTheDefaultRelocateButKeepsAWrittenOne()
+    {
+        var editor = new ConfigEditor(_dir);
+        editor.Add(Game("a"));
+
+        editor.UpdateAuto(a => a with { PrewarmRecent = 2 }); // 사용자가 relocate 를 바꾸지 않음
+        Assert.False(JsonNode.Parse(File.ReadAllText(editor.ConfigPath))!["auto"]!.AsObject().ContainsKey("relocate"));
+        Assert.False(editor.Load()!.Auto.Relocate);
+
+        editor.UpdateAuto(a => a with { Relocate = true }); // 기본값과 다른 값은 씀
+        Assert.True(editor.Load()!.Auto.Relocate);
+
+        editor.UpdateAuto(a => a with { PrewarmRecent = 3 }); // 적혀 있는 값은 그대로
+        Assert.True(editor.Load()!.Auto.Relocate);
+
+        editor.UpdateAuto(a => a with { Relocate = false }); // 적혀 있던 키는 끈 값도 그대로 씀
+        Assert.False((bool)JsonNode.Parse(File.ReadAllText(editor.ConfigPath))!["auto"]!["relocate"]!);
+        Assert.False(editor.Load()!.Auto.Relocate);
     }
 
     [Fact]

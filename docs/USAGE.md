@@ -41,7 +41,7 @@ The tray icon menu has **Open**, **Prewarm now (stream)**, **Check for updates**
 
 **Put a game back.** On the **Games** tab, select the game and click **Revert**. The previous layout is restored from the journal (the record of where each piece was before the move). Relocation never changes file contents. Revert is refused while the game is running.
 
-**After a big game patch.** The service re-checks the layout itself (see [FAQ](FAQ.md)). To redo it by hand, run **Collect trace**, **Create plan**, and **Apply relocation** again.
+**After a big game patch.** With `auto.relocate` on, the service re-checks the layout itself (with it off, it does not; see [FAQ](FAQ.md)). To redo it by hand, run **Collect trace**, **Create plan**, and **Apply relocation** again.
 
 **Uninstall.** Use Windows' Installed apps. The data folder `%ProgramData%\AsterCache` stays; run `cs_service.ps1 -Action uninstall -PurgeData` to delete it too.
 

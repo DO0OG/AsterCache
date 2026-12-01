@@ -4122,6 +4122,16 @@ public sealed partial class AutoRelocatorTests : ApplyTestBase
     }
 
     [Fact]
+    public void ReapplyIsBlockedWhileAutoRelocateIsOffEvenForAFinishedGameUsingTheLatestSettings()
+    {
+        MarkRelocated();
+        Assert.NotEqual(ReapplyVerdict.NotApplied, Relocator.ReapplyBlock(_game));
+
+        SetAuto(a => a with { Relocate = false }); // 검사와 이동 사이에 끔
+        Assert.Equal(ReapplyVerdict.NotApplied, Relocator.ReapplyBlock(_game));
+    }
+
+    [Fact]
     public void ReapplyIsBlockedAsNotAppliedOnlyForAnUnfinishedAutoRelocationOrWhileExtending()
     {
         Assert.NotEqual(ReapplyVerdict.NotApplied, Relocator.ReapplyBlock(_game)); // 자동 상태 항목 없음 (수동 적용 게임)
@@ -4356,17 +4366,17 @@ public sealed partial class AutoRelocatorTests : ApplyTestBase
     }
 
     [Fact]
-    public void ReapplyIsNotBlockedAsNotAppliedWhenAutoRelocationIsOff()
+    public void ReapplyIsBlockedWhateverTheStateWhenAutoRelocationIsOff()
     {
         SetAuto(a => a with { Relocate = false });
         foreach (string stage in new[] { AutoStage.Discovered, AutoStage.WaitingIdle })
         {
             _status.Set(_game.Name, "auto", null, stage, "d");
-            Assert.NotEqual(ReapplyVerdict.NotApplied, Relocator.ReapplyBlock(_game));
+            Assert.Equal(ReapplyVerdict.NotApplied, Relocator.ReapplyBlock(_game)); // 꺼져 있으면 다시 놓지 않음 (이전에는 상태가 끝나지 않은 게임만 막고 나머지는 재적용이 돌았음)
         }
 
         _w.Files.Add(_game.Plan + AutoRelocator.ExtendSuffix);
-        Assert.Equal(ReapplyVerdict.NotApplied, Relocator.ReapplyBlock(_game)); // 확장 중은 그대로 막음
+        Assert.Equal(ReapplyVerdict.NotApplied, Relocator.ReapplyBlock(_game));
     }
 
     [Fact]

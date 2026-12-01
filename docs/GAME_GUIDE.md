@@ -334,7 +334,7 @@ The first run has no gain, reads that are not in the trace are not helped, and o
 <details>
 <summary>Details: all the limits</summary>
 
-- **The first run has no gain.** The run that collects the trace and the relocation time are pure cost. The gain comes only from repeated loads after relocation.
+- **The first run has no gain.** The run that collects the trace and the relocation time are pure cost. A gain is expected only from repeated loads after relocation, but that is the value of replay measurements without a game; it has not been confirmed in real play.
 - **Is the first run required?** Relocation needs a trace. Without one from a first run, automatic mode tries a matching shared profile (`auto.shared_profiles`, weekly download) and then the game's Windows prefetch record. Each is used as a stand-in for the first-run trace (a boot trace), so relocation can start before the first run.
   Without either, automatic mode still prewarms: the whole folder if it is at most 1024 MiB (`auto.full_prewarm_max_mib`; 0 means 1024) and fits in the available memory minus the reserve, otherwise the files of the game's engine profile (`auto.full_prewarm`, `auto.engine_profiles`, both on by default). Their effect has not been measured yet. A trace recorded on another PC can be brought in with `aster profile import` (see `aster profile export`).
 - First-run read-ahead (E7) stays off by default. See [RESULTS_SUMMARY.md](RESULTS_SUMMARY.md#e7-first-run-read-ahead).

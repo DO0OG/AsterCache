@@ -1,0 +1,182 @@
+namespace AsterCache.Core.Trace;
+
+/// 로딩 구간 예열을 가늠하는 고정 수치. 근거는 Call of Duty 일곱 플레이의 기록 하나뿐이라 다른 게임에도 잠정으로 같은 값을 씁니다 (기록이 쌓이면 평가 명령으로 다시 봄).
+public static class LoadPhaseRules
+{
+    /// 집합을 배우는 최근 플레이 수와 나이별 가중 (가장 최근이 1, 한 플레이 오래될 때마다 곱함).
+    public const int HistoryPlays = 5;
+    public const double AgeWeight = 0.8;
+
+    /// 집합에 드는 조건: 가중 점수가 이 이상이고 나온 플레이가 이 수 이상 (플레이 기록이 이보다 적으면 그 수만큼).
+    public const double MinScore = 0.35;
+    public const int MinAppearances = 2;
+
+    /// 집합 상한은 min(2,560 MiB, 물리 메모리의 8%).
+    public const long SetCapBytes = 2560L << 20;
+    public const double SetRamShare = 0.08;
+
+    /// 실행 파일이 뜬 뒤 구간의 창: 이 시간 안에 시작된 로딩이 모두 끝날 때까지.
+    public const double PhaseSeconds = 180;
+
+    /// 큰 읽기 시작: 게임 읽기 전송이 최근 5초에 80 MiB 이상이 된 첫 초 (로딩 판정의 드라이브 읽기 문턱과 같은 값). 틈은 120초까지만 봅니다.
+    public const double BulkBytes = 80d * 1024 * 1024;
+    public const int BulkWindowSeconds = 5;
+    public const double MaxGapSeconds = 120;
+
+    /// 구간을 시작한 로딩이 관찰 시작 뒤 이 시간 안에 시작되면 그 구간으로 봅니다.
+    public const double LaunchSlackSeconds = 90;
+
+    /// 이웃 블록 사이 빈 곳이 이 이하이면 이어서 한 덩어리로 읽습니다 (빈 곳도 함께 읽음).
+    public const long ChunkMergeBytes = 1L << 20;
+
+    /// 틈 읽기 시작 전 감지 지연과 상주 표본 (4 KiB 읽기) 수.
+    public const double DetectDelaySeconds = 1;
+    public const int ProbeSamples = 64;
+
+    /// 메모리 예산: 가용에서 게임이 더 가져갈 양과 이 여유를 뺀 값. 게임 기록이 없으면 게임이 물리 메모리의 이 몫까지 쓴다고 봅니다.
+    public const double ReserveMib = 1024;
+    public const double GameShareOfRam = 0.40;
+
+    /// 집합 상한 (블록 수).
+    public static long CapBlocks(double ramMib) => (long)Math.Min(SetCapBytes, ramMib * SetRamShare * 1024 * 1024) / LoadBoundaries.Block;
+}
+
+/// 초 단위 기록 한 줄에서 구간 가르기와 메모리 예산이 쓰는 값만 뽑은 것.
+public readonly record struct PlaySecond(double T, double GameReadBytes, double AvailMib, double GameWsMib, bool Loading);
+
+/// 실행 파일 뒤 구간: StartS 는 기록 시간축에서 구간이 시작한 초, WindowS 는 그 시작부터 마지막 로딩이 끝난 초까지, GapS 는 시작부터 큰 읽기 시작까지 (없으면 null).
+public sealed record LoadPhaseSpan(double StartS, double WindowS, double? GapS);
+
+/// 집합 고르기 규칙. Weighted 가 거짓이면 가중 없이 나온 횟수만 봅니다.
+public sealed record LoadPhaseSetRule(bool Weighted, double MinScore, int MinAppearances)
+{
+    public static readonly LoadPhaseSetRule Default = new(true, LoadPhaseRules.MinScore, LoadPhaseRules.MinAppearances);
+
+    public static readonly LoadPhaseSetRule Plain2 = new(false, 0, LoadPhaseRules.MinAppearances);
+}
+
+/// 집합의 블록 하나: Key 는 (파일 번호 &lt;&lt; 32 | 블록 번호), Score 는 가중 점수, TauS 는 구간 시작 뒤 처음 읽힌 시각의 중앙값 (초).
+public readonly record struct LoadPhaseSetBlock(long Key, double Score, double TauS);
+
+/// 구간 가르기와 구간별 대상 집합 고르기: 입출력과 시계 없이 값만으로 정해지는 순수 계산입니다.
+public static class LoadPhaseSet
+{
+    public static long KeyOf(int fileId, long block) => ((long)fileId << 32) | (uint)block;
+
+    /// 초 단위 기록에서 관찰 시점 pointS (기록 시간축) 가 든 로딩, 없으면 그 뒤 LaunchSlackSeconds 안에 시작하는 로딩을 구간의 시작으로 잡고,
+    /// 시작 뒤 PhaseSeconds 안에 시작된 로딩이 모두 끝난 초를 구간 끝으로 합니다. 큰 읽기 시작은 구간 시작 이후의 읽기만 셉니다.
+    public static LoadPhaseSpan? Split(IReadOnlyList<PlaySecond> secs, double pointS)
+    {
+        var segments = new List<(int First, int Last)>();
+        int from = -1;
+        for (int i = 0; i < secs.Count; i++)
+        {
+            if (secs[i].Loading && from < 0)
+            {
+                from = i;
+            }
+            else if (!secs[i].Loading && from >= 0)
+            {
+                segments.Add((from, i - 1));
+                from = -1;
+            }
+        }
+
+        if (from >= 0)
+        {
+            segments.Add((from, secs.Count - 1));
+        }
+
+        int open = segments.FindIndex(s => secs[s.Last].T >= pointS);
+        if (open < 0 || secs[segments[open].First].T - pointS > LoadPhaseRules.LaunchSlackSeconds)
+        {
+            return null;
+        }
+
+        int firstIndex = segments[open].First;
+        double start = secs[firstIndex].T;
+        double end = start;
+        for (int k = open; k < segments.Count && secs[segments[k].First].T < start + LoadPhaseRules.PhaseSeconds; k++)
+        {
+            end = secs[segments[k].Last].T;
+        }
+
+        double? gap = null;
+        double window = 0;
+        for (int i = firstIndex; i < secs.Count && secs[i].T - start <= LoadPhaseRules.MaxGapSeconds; i++)
+        {
+            window += secs[i].GameReadBytes;
+            if (i - firstIndex >= LoadPhaseRules.BulkWindowSeconds)
+            {
+                window -= secs[i - LoadPhaseRules.BulkWindowSeconds].GameReadBytes;
+            }
+
+            if (window >= LoadPhaseRules.BulkBytes)
+            {
+                gap = secs[i].T - start;
+                break;
+            }
+        }
+
+        return new LoadPhaseSpan(start, end - start, gap);
+    }
+
+    /// 앞선 플레이들의 필요 블록 (키 → 처음 읽힌 초) 가운데 최근 HistoryPlays 개로 집합을 고릅니다: 점수 S = 나온 플레이의 가중 합 ÷ 가중 총합,
+    /// 점수와 나온 횟수가 규칙을 넘는 블록만 (S 내림, 처음 읽힌 초 오름, 키 순) 정렬해 capBlocks 개까지.
+    public static List<LoadPhaseSetBlock> Select(IReadOnlyList<IReadOnlyDictionary<long, float>> historyOldestFirst, long capBlocks, LoadPhaseSetRule rule)
+    {
+        int n = Math.Min(historyOldestFirst.Count, LoadPhaseRules.HistoryPlays);
+        if (n == 0 || capBlocks <= 0)
+        {
+            return [];
+        }
+
+        var weights = new double[n];
+        for (int i = 0; i < n; i++)
+        {
+            weights[i] = rule.Weighted ? Math.Pow(LoadPhaseRules.AgeWeight, n - 1 - i) : 1;
+        }
+
+        double total = weights.Sum();
+        int minCount = Math.Min(rule.MinAppearances, n);
+        var found = new Dictionary<long, (double Weight, List<float> Times)>();
+        for (int i = 0; i < n; i++)
+        {
+            foreach ((long key, float t) in historyOldestFirst[historyOldestFirst.Count - n + i])
+            {
+                if (!found.TryGetValue(key, out (double Weight, List<float> Times) entry))
+                {
+                    entry = (0, []);
+                }
+
+                entry.Times.Add(t);
+                found[key] = (entry.Weight + weights[i], entry.Times);
+            }
+        }
+
+        var chosen = new List<LoadPhaseSetBlock>();
+        foreach ((long key, (double weight, List<float> times)) in found)
+        {
+            double score = weight / total;
+            if (times.Count >= minCount && score >= rule.MinScore)
+            {
+                chosen.Add(new LoadPhaseSetBlock(key, score, Median(times)));
+            }
+        }
+
+        chosen.Sort((a, b) =>
+        {
+            int c = b.Score.CompareTo(a.Score);
+            c = c != 0 ? c : a.TauS.CompareTo(b.TauS);
+            return c != 0 ? c : a.Key.CompareTo(b.Key);
+        });
+        return chosen.Count > capBlocks ? chosen.GetRange(0, (int)capBlocks) : chosen;
+    }
+
+    internal static double Median(List<float> values)
+    {
+        values.Sort();
+        int mid = values.Count / 2;
+        return values.Count % 2 == 1 ? values[mid] : (values[mid - 1] + (double)values[mid]) / 2;
+    }
+}

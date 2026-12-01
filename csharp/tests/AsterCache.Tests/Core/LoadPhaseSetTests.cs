@@ -1,0 +1,106 @@
+using AsterCache.Core.Trace;
+using Xunit;
+
+namespace AsterCache.Tests.Core;
+
+public sealed class LoadPhaseSetTests
+{
+    private const long Mib = 1 << 20;
+
+    private static PlaySecond Sec(double t, bool loading, double readMib = 0) => new(t, readMib * Mib, 10_000, 1_000, loading);
+
+    private static IReadOnlyDictionary<long, float> Play(params (long Block, float T)[] blocks) =>
+        blocks.ToDictionary(b => LoadPhaseSet.KeyOf(0, b.Block), b => b.T);
+
+    // 0..299 초, 로딩은 [0,24] [39,158] [200,250], 31 초부터 매초 20 MiB 를 읽음
+    private static List<PlaySecond> Series() =>
+        [.. Enumerable.Range(0, 300).Select(t => Sec(t, t <= 24 || t is >= 39 and <= 158 || t is >= 200 and <= 250, t >= 31 ? 20 : 0))];
+
+    [Fact]
+    public void SplitEndsAtTheLastLoadingStartedWithinTheWindowAndFindsTheBulkReadStart()
+    {
+        LoadPhaseSpan span = LoadPhaseSet.Split(Series(), 0.3)!;
+
+        Assert.Equal(0, span.StartS);
+        Assert.Equal(158, span.WindowS); // 200 초에 시작한 로딩은 180 초 창 밖
+        Assert.Equal(34, span.GapS); // 31~34 초 네 번 × 20 MiB = 80 MiB 가 5초 창에 처음 닿는 초
+    }
+
+    [Fact]
+    public void SplitStartsAtTheLoadingThatContainsTheObservedPointAndCountsOnlyItsOwnReads()
+    {
+        List<PlaySecond> secs = [.. Enumerable.Range(0, 400).Select(t => Sec(t, t is >= 100 and <= 260, t == 99 ? 500 : t >= 108 ? 30 : 0))];
+
+        LoadPhaseSpan span = LoadPhaseSet.Split(secs, 130)!;
+
+        Assert.Equal(100, span.StartS);
+        Assert.Equal(160, span.WindowS);
+        Assert.Equal(10, span.GapS); // 시작 앞 99 초의 500 MiB 는 세지 않음, 108~110 초에 90 MiB
+    }
+
+    [Fact]
+    public void SplitFindsNoPhaseWhenNoLoadingNearThePointOrTheBulkReadIsTooLate()
+    {
+        Assert.Null(LoadPhaseSet.Split(Series(), 300)); // 이 시각 이후 로딩 없음
+        Assert.Null(LoadPhaseSet.Split([.. Enumerable.Range(0, 400).Select(t => Sec(t, t is >= 200 and <= 250))], 50)); // 90 초 넘게 뒤에 시작
+        List<PlaySecond> late = [.. Enumerable.Range(0, 300).Select(t => Sec(t, t <= 200, t >= 130 ? 40 : 0))];
+        Assert.Null(LoadPhaseSet.Split(late, 0)!.GapS); // 큰 읽기가 120 초 뒤
+    }
+
+    [Fact]
+    public void SelectKeepsBlocksSeenTwiceAndDropsSingleSightings()
+    {
+        var history = new List<IReadOnlyDictionary<long, float>> { Play((1, 1), (2, 1)), Play((1, 2), (3, 1)), Play((1, 3)) };
+
+        List<LoadPhaseSetBlock> set = LoadPhaseSet.Select(history, 100, LoadPhaseSetRule.Default);
+
+        Assert.Equal([LoadPhaseSet.KeyOf(0, 1)], set.Select(b => b.Key));
+        Assert.Equal(1, set[0].Score);
+        Assert.Equal(2, set[0].TauS); // 처음 읽힌 초의 중앙값
+    }
+
+    [Fact]
+    public void SelectWithOnePlayTakesEverythingItRead()
+    {
+        List<LoadPhaseSetBlock> set = LoadPhaseSet.Select([Play((1, 1), (2, 1))], 100, LoadPhaseSetRule.Default);
+
+        Assert.Equal(2, set.Count);
+    }
+
+    [Fact]
+    public void SelectWeighsRecentPlaysMoreAndOnlyTheLastFiveCount()
+    {
+        // 가장 오래된 두 플레이에만 나온 블록 5: 점수 (0.4096 + 0.512) / 3.4616 = 0.266 < 0.35
+        var five = new List<IReadOnlyDictionary<long, float>> { Play((5, 1)), Play((5, 1)), Play((2, 1)), Play((3, 1)), Play((4, 1)) };
+        Assert.DoesNotContain(LoadPhaseSet.KeyOf(0, 5), LoadPhaseSet.Select(five, 100, LoadPhaseSetRule.Default).Select(b => b.Key));
+        Assert.Contains(LoadPhaseSet.KeyOf(0, 5), LoadPhaseSet.Select(five, 100, LoadPhaseSetRule.Plain2).Select(b => b.Key)); // 가중 없이 두 번이면 듦
+
+        // 여섯 번째로 오래된 플레이는 보지 않음: 블록 7 은 가장 오래된 두 플레이에 있어도 앞의 한 플레이가 잘려 한 번만 셈
+        var six = new List<IReadOnlyDictionary<long, float>> { Play((7, 1)), Play((7, 1)), Play((2, 1)), Play((3, 1)), Play((4, 1)), Play((6, 1)) };
+        Assert.DoesNotContain(LoadPhaseSet.KeyOf(0, 7), LoadPhaseSet.Select(six, 100, LoadPhaseSetRule.Plain2).Select(b => b.Key));
+    }
+
+    [Fact]
+    public void SelectOrdersByScoreThenFirstReadTimeAndCuts()
+    {
+        var history = new List<IReadOnlyDictionary<long, float>>
+        {
+            Play((1, 9), (2, 5), (3, 1), (4, 1)),
+            Play((1, 9), (2, 5), (3, 1)),
+            Play((1, 9), (2, 5)),
+        };
+
+        List<LoadPhaseSetBlock> set = LoadPhaseSet.Select(history, 100, LoadPhaseSetRule.Default);
+
+        Assert.Equal([2L, 1, 3], set.Select(b => b.Key & 0xFFFFFFFFL).ToArray()); // 점수 같은 1·2 는 처음 읽힌 초가 이른 2 가 먼저, 점수 낮은 3 이 뒤
+        Assert.Equal(2, LoadPhaseSet.Select(history, 2, LoadPhaseSetRule.Default).Count); // 상한
+        Assert.Empty(LoadPhaseSet.Select(history, 0, LoadPhaseSetRule.Default));
+    }
+
+    [Fact]
+    public void CapBlocksIsTheSmallerOfTwoAndAHalfGibAndEightPercentOfMemory()
+    {
+        Assert.Equal(2560L * 16, LoadPhaseRules.CapBlocks(64 * 1024)); // 64 GiB 의 8% 는 상한 2,560 MiB 보다 큼
+        Assert.Equal(1280, LoadPhaseRules.CapBlocks(1000)); // 80 MiB
+    }
+}

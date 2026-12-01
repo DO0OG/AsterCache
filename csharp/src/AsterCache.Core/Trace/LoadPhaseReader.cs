@@ -30,7 +30,7 @@ public sealed class LoadPhaseRecord(int run, int order, string exe)
     public int Run { get; } = run;
     public int Order { get; } = order;
     public string Exe { get; } = exe;
-    public string Key => $"{Order}:{Exe}";
+    public string Key => LoadPhaseKeys.KeyOf(Order, Exe);
     public string Id => $"run{Run} {Key}";
     public string WindowSource { get; set; } = string.Empty;
     public double WindowS { get; set; }
@@ -41,6 +41,19 @@ public sealed class LoadPhaseRecord(int run, int order, string exe)
     public List<PlaySecond>? Seconds { get; set; }
     public double? ServiceReadMib { get; set; }
     public string? FileNote { get; set; }
+
+    /// 지금 파일 상태 등으로 쓸 수 없는 블록을 필요 블록과 디스크 대기 표시에서 뺍니다 (평가 명령과 서비스의 결과 로그가 같은 입력 필터를 씀). 뺀 블록 수를 돌려줍니다.
+    public int Without(Func<long, bool> drop)
+    {
+        long[] gone = [.. Need.Keys.Where(drop)];
+        foreach (long key in gone)
+        {
+            _ = Need.Remove(key);
+            _ = DiskWaited?.Remove(key);
+        }
+
+        return gone.Length;
+    }
 }
 
 /// 읽은 플레이 하나: 집계에 든 시각·세션 식별자와 그 플레이가 연 구간들. NoCachePaths 는 그 플레이에서 한 번이라도 캐시 없이 읽힌 파일입니다.
@@ -62,7 +75,7 @@ public static class LoadPhaseReader
     }
 
     /// 번호가 가장 새 maxPlays 개의 회차를 읽어 집계의 시각 순 (오래된 순) 으로 돌려줍니다. 읽지 못한 회차와 그 까닭은 skipped 에 더합니다.
-    public static List<LoadPhasePlayRecord> Read(string plans, string seriesDir, string game, int maxPlays, LoadPhasePaths table, List<(string Id, string Reason)> skipped)
+    public static List<LoadPhasePlayRecord> Read(string plans, string seriesDir, string game, int maxPlays, LoadPhasePaths table, List<(string Id, string Reason)> skipped, Func<bool>? cancelled = null)
     {
         var pattern = new Regex($@"^{Regex.Escape(game)}\.trace\.run(\d+)\.json$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         int[] runs = Directory.Exists(plans)
@@ -72,6 +85,11 @@ public static class LoadPhaseReader
         var plays = new List<LoadPhasePlayRecord>();
         foreach (int run in runs)
         {
+            if (cancelled?.Invoke() == true)
+            {
+                throw new OperationCanceledException(); // 게임 뒤 재계산은 다른 게임이 시작되면 물러남
+            }
+
             LoadPhasePlayRecord? play = ReadPlay(run, Path.Combine(plans, $"{game}.trace.run{run}.json"), series, table, skipped, out string? reason);
             if (play is null)
             {
@@ -134,16 +152,16 @@ public static class LoadPhaseReader
         IReadOnlyList<StageMark> marks = TraceStageIndex.ReadMarks(logical) ?? [];
         long[] starts = io.TargetStartsUs is { Count: > 0 } ts ? [.. ts.Distinct().Order()] : [0];
         var phases = new List<(LoadPhaseRecord Phase, long StartUs, long WindowUs, bool Covered)>();
-        long openUntilUs = long.MinValue;
+        double? openUntilS = null;
         int order = 0;
         foreach (long startUs in starts)
         {
-            if (startUs < openUntilUs)
+            if (LoadPhaseKeys.Absorbed(openUntilS, startUs / 1e6))
             {
                 continue; // 열린 구간 안에서 다시 뜬 실행 파일은 새 구간을 열지 않음
             }
 
-            order++;
+            order = LoadPhaseKeys.OrderOf(order, order == 0);
             DateTimeOffset point = io.ObservedAtUtc.AddTicks(startUs * TimeSpan.TicksPerMicrosecond);
             Series? matched = series.LastOrDefault(s => s.StartUtc <= point && s.T.Count > 0 && (point - s.StartUtc).TotalSeconds <= s.T[^1] + 5);
             LoadPhaseSpan? span = matched is null ? null : LoadPhaseSet.Split(matched.Rows(), (point - matched.StartUtc).TotalSeconds);
@@ -157,7 +175,7 @@ public static class LoadPhaseReader
             }
 
             long windowUs = (long)(windowS * 1e6);
-            openUntilUs = startUs + windowUs;
+            openUntilS = (startUs + windowUs) / 1e6;
             phases.Add((phase, startUs, windowUs, io.RawWindows.Any(w => w.StartedUs <= startUs && w.EndedUs >= startUs + windowUs)));
         }
 

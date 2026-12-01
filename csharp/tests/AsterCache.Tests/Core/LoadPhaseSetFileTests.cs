@@ -21,7 +21,7 @@ public sealed class LoadPhaseSetFileTests : IDisposable
     [Fact]
     public void WriteAndReadRoundTripKeysBlocksGapsAndFileStats()
     {
-        LoadPhaseSetFile file = File2(new LoadPhaseKeySet("1:cod.exe", [B("D:\\g\\a.bin", 3, 1.5, 0.8), B("D:\\g\\b.bin", 0, 20)], [3.5, 4.25], 3));
+        LoadPhaseSetFile file = File2(new LoadPhaseKeySet("1:cod.exe", [B("D:\\g\\a.bin", 3, 1.5, 0.8), B("D:\\g\\b.bin", 0, 20)], [3.5, 4.25], 3, 90.5, 8000));
         string path = _dir.Combine("set.json");
 
         LoadPhaseSetStore.Write(path, file);
@@ -33,6 +33,7 @@ public sealed class LoadPhaseSetFileTests : IDisposable
         Assert.Equal("1:cod.exe", key.Key);
         Assert.Equal([3.5, 4.25], key.Gaps);
         Assert.Equal(3, key.Phases);
+        Assert.Equal((90.5, 8000d), (key.WindowS, key.MaxWsMib));
         Assert.Equal([B("D:\\g\\a.bin", 3, 1.5, 0.8), B("D:\\g\\b.bin", 0, 20)], key.Blocks);
         Assert.Equal(Stat(), read.Files["D:\\g\\a.bin"]);
         Assert.Null(LoadPhaseSetStore.Read(_dir.Combine("missing.json")));
@@ -92,7 +93,7 @@ public sealed class LoadPhaseSetFileTests : IDisposable
     }
 
     [Fact]
-    public void BuilderNeedsTwoPhasesPerKeyAndDropsNoCacheExcludedMissingAndPastEndBlocks()
+    public void BuilderNeedsTwoPhasesPerKeyAndDropsExcludedMissingAndPastEndBlocks()
     {
         var table = new LoadPhasePaths();
         LoadPhasePlayRecord[] plays =
@@ -105,10 +106,10 @@ public sealed class LoadPhaseSetFileTests : IDisposable
         LoadPhaseSetFile built = LoadPhaseSetBuilder.Build(plays, table, Stat, p => p.EndsWith("x.bin", StringComparison.Ordinal), 1000, LoadPhaseSetRule.Default, DateTimeOffset.UnixEpoch);
 
         LoadPhaseKeySet key = Assert.Single(built.Keys);
-        Assert.Equal([("D:\\g\\a.bin", 0L), ("D:\\g\\a.bin", 1L)], key.Blocks.OrderBy(b => b.Block).Select(b => (b.Path, b.Block))); // n.bin: 한 플레이라도 캐시 없이 읽힘, x.bin: 제외, gone.bin: 없음, 블록 200: 파일 끝 밖
+        Assert.Equal([("D:\\g\\a.bin", 0L), ("D:\\g\\a.bin", 1L), ("D:\\g\\n.bin", 0L)], key.Blocks.OrderBy(b => b.Path, StringComparer.Ordinal).ThenBy(b => b.Block).Select(b => (b.Path, b.Block))); // x.bin: 제외, gone.bin: 없음, 블록 200: 파일 끝 밖. 한 번이라도 캐시 없이 읽힌 파일은 평가와 같게 빼지 않음 (붙듦에만 걸 규칙)
         Assert.Equal([5d, 7d], key.Gaps);
         Assert.Equal(2, key.Phases);
-        Assert.Single(built.Files);
+        Assert.Equal(2, built.Files.Count);
 
         Assert.Empty(LoadPhaseSetBuilder.Build([plays[0]], table, Stat, _ => false, 1000, LoadPhaseSetRule.Default, DateTimeOffset.UnixEpoch).Keys); // 구간 하나로는 배울 수 없음
     }

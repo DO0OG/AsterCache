@@ -69,7 +69,7 @@ public static class LoadPhaseEval
         {
             LoadPhasePlay p = playsOldestFirst[i];
             LoadPhasePlay[] history = [.. playsOldestFirst.Skip(Math.Max(0, i - LoadPhaseRules.HistoryPlays)).Take(Math.Min(i, LoadPhaseRules.HistoryPlays))];
-            List<LoadPhaseSetBlock> set = LoadPhaseSet.Select([.. history.Select(h => h.Need)], cap, o.Rule);
+            List<LoadPhaseSetBlock> set = LoadPhaseSetBuilder.SelectKey([.. history.Select(h => h.Need)], cap, o.Rule);
             List<LoadPhaseChunk> chunks = LoadPhasePlanner.Chunks(set, o.Segments);
             (double? budget, int observations) = GapBudget([.. playsOldestFirst.Take(i)], o);
             var methods = new List<LoadPhaseMethodResult> { Current(p) };

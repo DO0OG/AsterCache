@@ -4,7 +4,8 @@ using AsterCache.Core.Json;
 namespace AsterCache.Core.Trace;
 
 /// 구간 열쇠 하나의 집합: 블록은 (경로, 블록 번호, 점수, 구간 시작 뒤 처음 읽히는 초의 중앙값), Gaps 는 같은 열쇠의 앞선 구간들에서 관측한 틈 (초, 오래된 순, 최근 GapObservations 개), Phases 는 배운 구간 수입니다.
-public sealed record LoadPhaseKeySet(string Key, IReadOnlyList<(string Path, long Block, double Score, double TauS)> Blocks, IReadOnlyList<double> Gaps, int Phases)
+/// WindowS: 이 열쇠의 구간 창 (구간 시작부터 끝까지, 배운 구간의 중앙값, 실행 중 구간을 열어 두는 시간), MaxWsMib: 구간 안 게임 작업 집합 최댓값의 중앙값 (예산식의 게임이 더 가져갈 양, 모르면 null).
+public sealed record LoadPhaseKeySet(string Key, IReadOnlyList<(string Path, long Block, double Score, double TauS)> Blocks, IReadOnlyList<double> Gaps, int Phases, double? WindowS = null, double? MaxWsMib = null)
 {
     /// "순서:실행 파일" 열쇠의 순서 (읽을 수 없으면 큰 값).
     public int Order => int.TryParse(Key.AsSpan(0, Math.Max(0, Key.IndexOf(':', StringComparison.Ordinal))), NumberStyles.None, CultureInfo.InvariantCulture, out int order) ? order : int.MaxValue;
@@ -93,6 +94,8 @@ public static class LoadPhaseSetStore
                 {
                     { "key", k.Key },
                     { "phases", (long)k.Phases },
+                    { "window_s", k.WindowS },
+                    { "max_ws_mib", k.MaxWsMib },
                     { "gaps", k.Gaps.Select(g => (object?)g).ToList() },
                     { "blocks", k.Blocks.Select(b => (object?)new List<object?> { index[b.Path], b.Block, (long)Math.Round(b.Score * 1000), (long)Math.Round(b.TauS * 10) }).ToList() },
                 }).ToList() },
@@ -174,7 +177,7 @@ public static class LoadPhaseSetStore
                     blocks.Add((paths[(int)file], block, score / 1000d, tau / 10d));
                 }
 
-                keys.Add(new LoadPhaseKeySet(key, blocks, gaps, (int)Math.Clamp(phases, 0, int.MaxValue)));
+                keys.Add(new LoadPhaseKeySet(key, blocks, gaps, (int)Math.Clamp(phases, 0, int.MaxValue), Real(k, "window_s"), Real(k, "max_ws_mib")));
             }
 
             return new LoadPhaseSetFile(builtAt, files, keys, (int)Math.Clamp(plays, 0, int.MaxValue));
@@ -184,6 +187,8 @@ public static class LoadPhaseSetStore
             return null;
         }
     }
+
+    private static double? Real(JObject o, string key) => o.TryGetValue(key, out object? raw) ? raw switch { long l => l, double d when double.IsFinite(d) => d, _ => null } : null;
 
     private static bool Long(JObject o, string key, out long value)
     {
@@ -203,18 +208,27 @@ public static class LoadPhaseSetBuilder
 {
     public const int MinPhases = 2;
 
+    /// 한 열쇠의 집합 후보: 앞선 구간들의 필요 블록으로 점수·횟수·정렬·상한을 정합니다. 평가 명령 (LoadPhaseEval) 과 서비스의 집합 계산이 이 한 함수를 씁니다.
+    public static List<LoadPhaseSetBlock> SelectKey(IReadOnlyList<IReadOnlyDictionary<long, float>> history, long capBlocks, LoadPhaseSetRule rule) =>
+        LoadPhaseSet.Select(history, capBlocks, rule);
+
+    private static double Median(double[] values)
+    {
+        double[] sorted = [.. values.Order()];
+        return sorted.Length % 2 == 1 ? sorted[sorted.Length / 2] : (sorted[(sorted.Length / 2) - 1] + sorted[sorted.Length / 2]) / 2;
+    }
+
     /// stat: 지금 있고 허용 루트 안인 파일의 크기·수정 시각 (아니면 null → 그 파일의 블록 뺌). excluded: 집합에서 뺄 파일 (캐시 없이 읽힌 적이 있거나 스파스인 파일 등).
     /// 열쇠마다 최근 HistoryPlays 개 구간으로 LoadPhaseSet.Select 하고, 열쇠 순서대로 이어 붙여 전체가 capBlocks 를 넘지 않게 합니다 (앞 열쇠가 담은 블록은 뒤에서 다시 담지 않음).
     public static LoadPhaseSetFile Build(IReadOnlyList<LoadPhasePlayRecord> plays, LoadPhasePaths table, Func<string, LoadRefillFileStat?> stat, Func<string, bool> excluded, long capBlocks, LoadPhaseSetRule rule, DateTimeOffset now)
     {
-        HashSet<string> everNoCache = new(plays.SelectMany(p => p.NoCachePaths), StringComparer.OrdinalIgnoreCase);
         var files = new Dictionary<string, LoadRefillFileStat>(StringComparer.OrdinalIgnoreCase);
         var verdict = new Dictionary<string, LoadRefillFileStat?>(StringComparer.OrdinalIgnoreCase);
         LoadRefillFileStat? Usable(string path)
         {
             if (!verdict.TryGetValue(path, out LoadRefillFileStat? v))
             {
-                verdict[path] = v = everNoCache.Contains(path) || excluded(path) ? null : stat(path);
+                verdict[path] = v = excluded(path) ? null : stat(path);
             }
 
             return v;
@@ -232,7 +246,7 @@ public static class LoadPhaseSetBuilder
             }
 
             var chosen = new List<(string Path, long Block, double Score, double TauS)>();
-            foreach (LoadPhaseSetBlock b in LoadPhaseSet.Select([.. phases.Select(p => (IReadOnlyDictionary<long, float>)p.Need)], long.MaxValue, rule))
+            foreach (LoadPhaseSetBlock b in SelectKey([.. phases.Select(p => (IReadOnlyDictionary<long, float>)p.Need)], long.MaxValue, rule))
             {
                 string path = table.Paths[(int)(b.Key >> 32)];
                 long block = b.Key & 0xFFFFFFFFL;
@@ -247,7 +261,8 @@ public static class LoadPhaseSetBuilder
             }
 
             double[] gaps = [.. phases.Where(p => p.GapS.HasValue).TakeLast(LoadPhaseRules.GapObservations).Select(p => p.GapS!.Value)];
-            keys.Add(new LoadPhaseKeySet(group.Key, chosen, gaps, phases.Length));
+            double[] maxWs = [.. phases.Where(p => p.Seconds is { Count: > 0 }).Select(p => p.Seconds!.Max(s => s.GameWsMib))];
+            keys.Add(new LoadPhaseKeySet(group.Key, chosen, gaps, phases.Length, Median([.. phases.Select(p => p.WindowS)]), maxWs.Length == 0 ? null : Median(maxWs)));
         }
 
         return new LoadPhaseSetFile(now, files, keys, plays.Count);

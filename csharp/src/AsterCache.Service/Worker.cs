@@ -113,15 +113,17 @@ public sealed class Worker : BackgroundService
             StartStreamEnabled = () => _settings.Auto.StartStreamEnabled,
             StageStreamEnabled = () => _settings.Auto.StageStreamEnabled,
             LoadPhasePrewarmEnabled = () => _settings.Auto.LoadPhasePrewarmEnabled,
+            TraceBlocked = g => Detected.Of(g) is not null, // 추적이 금지된 게임 (등록값 또는 폴더 탐지): 집합을 만드는 쪽·쓰는 쪽 모두 같은 게이트
             OtherGameQueued = _queuedStarts.AnyOther,
             IsWarm = prewarm is null ? dispatch.IsWarm : prewarm.AlreadyWarm,
             RecentWarmProbeAt = prewarm is null ? dispatch.RecentWarmProbeAt : prewarm.RecentWarmProbeAt,
             RecentWarmProbeMinutes = () => _settings.Auto.RewarmMinutes,
             BackingOff = quickExit is null ? dispatch.BackingOff : quickExit.IsBackingOff,
         }, coordinator: _coordinator, streamResult: _playRecorder is null ? null : (start, result) => _playRecorder.RecordStartStream(start, result)); // 설정을 다시 읽어도 최신 값
-        _dispatcher.PhaseSets = g => _settings.Auto.LoadPhasePrewarmEnabled ? LoadPhasePlans.Load(g) : null; // 꺼져 있으면 아무 집합도 보지 않음
-        PrefetchStreamer.PhaseMark = g => _settings.Auto.LoadPhasePrewarmEnabled && LoadPhasePlans.Load(g) is { Keys.Count: > 0 } ? LoadPhasePlans.Mark(g) : null;
-        PrefetchStreamer.PhaseRows = g => _settings.Auto.LoadPhasePrewarmEnabled ? LoadPhasePlans.Rows(g) : null; // 예열 목록 (런처 신호 예열·재예열 점검·보충 예열) 을 구간별 집합으로 바꿈
+        Func<bool> phaseEnabled = () => _settings.Auto.LoadPhasePrewarmEnabled;
+        Func<GameSettings, bool> traceBlocked = g => Detected.Of(g) is not null;
+        LoadPhasePlans.Connect(phaseEnabled, traceBlocked); // 예열 목록 (런처 신호 예열·재예열 점검·보충 예열) 을 구간별 집합으로 바꿈: 꺼짐·추적 금지 게임이면 집합 파일을 조회하지 않음
+        _dispatcher.PhaseSets = g => LoadPhasePlans.SetsOf(g, phaseEnabled, traceBlocked);
         _dispatcher.LoadPhases = playRecorder?.LoadPhases; // 스트림의 읽기와 종료 로그를 플레이 기록이 이미 모은 디스크 값과 이음
         _checker = checker;
         _gate = gate ?? new ReapplyGate();

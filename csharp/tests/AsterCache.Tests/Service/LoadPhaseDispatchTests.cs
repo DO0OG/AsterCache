@@ -8,7 +8,7 @@ using Xunit;
 
 namespace AsterCache.Tests.Service;
 
-/// 로딩 구간별 집합 경로: 켜짐·꺼짐, 대상 게임과 아닌 게임, 틈 예산과 관측 부족, 큰 읽기 시작, 흡수, 메모리 예산, 로그 형식을 가짜 시계와 가짜 스트리머로 시험합니다.
+/// 로딩 구간별 집합 경로: 켜짐·꺼짐, 대상 게임과 아닌 게임, 추적 금지, 틈 예산과 이미 지난 틈, 관측 부족, 큰 읽기 시작, 흡수, 메모리 예산, 프로세스를 열지 않음을 가짜 시계와 가짜 스트리머로 시험합니다.
 public sealed class LoadPhaseDispatchTests
 {
     private static readonly GameSettings Game = Games.Make("cod", "cod.exe", "sp26-cod.exe", "Battle.net.exe");
@@ -18,8 +18,12 @@ public sealed class LoadPhaseDispatchTests
     private readonly List<(int Pid, string Exe, long Bytes)> _counters = [(5, "cod.exe", 0)];
     private double _sec;
     private bool _enabled = true;
+    private bool _traceBlocked;
+    private bool _usageAvailable = true;
+    private bool _forbidOpen = true; // 프로세스를 여는 읽기 카운터 (ReadCounters 계열) 가 불리면 시험 실패
+    private int _usageCalls;
     private long _available = 20_000;
-    private double? _resident = 0.5;
+    private (int Samples, int Slow)? _probe = (16, 8);
     private IReadOnlyList<(int Pid, string Exe)> _processes = [(5, "cod.exe")];
     private LoadPhaseSetFile? _sets;
 
@@ -29,70 +33,104 @@ public sealed class LoadPhaseDispatchTests
         _streamer.PhaseOps = [.. Enumerable.Range(0, 6).Select(i => new ReadOp($@"D:\Games\cod\p{i}.bin", 0, 64L << 20))]; // 384 MiB, 묶음마다 64 MiB
     }
 
-    private static LoadPhaseSetFile SetFile(double[] gaps) =>
-        new(DateTimeOffset.UnixEpoch, new Dictionary<string, LoadRefillFileStat>(), [new LoadPhaseKeySet("1:cod.exe", [(@"D:\Games\cod\p0.bin", 0, 1, 1)], gaps, 3)], 3);
+    private static LoadPhaseSetFile SetFile(double[] gaps, params string[] keys) =>
+        new(DateTimeOffset.UnixEpoch, new Dictionary<string, LoadRefillFileStat>(),
+            [.. (keys.Length == 0 ? ["1:cod.exe"] : keys).Select(k => new LoadPhaseKeySet(k, [(@"D:\Games\cod\p0.bin", 0, 1, 1)], gaps, 3, WindowS: 100))], 3);
 
     private GameDispatcher Dispatcher() =>
         new([Game], _streamer, _log, () => DateTimeOffset.UnixEpoch.AddSeconds(_sec), new DispatchEnv
         {
             OtherProcesses = (g, s) => DispatchEnv.RegisteredOthers(g, _processes, s.Pid),
             Age = s => TimeSpan.FromSeconds(_sec - s.Timestamp),
-            ReadCounters = _ => [.. _counters.Select(c => (c.Pid, c.Bytes))],
-            ReadCountersWithExeNames = _ => [.. _counters],
+            ReadCounters = _ => _forbidOpen ? throw new InvalidOperationException("a process-opening read counter was used") : [.. _counters.Select(c => (c.Pid, c.Bytes))],
+            ReadCountersWithExeNames = _ => _forbidOpen ? throw new InvalidOperationException("a process-opening read counter was used") : [.. _counters],
+            PhaseUsage = _ =>
+            {
+                _usageCalls++;
+                return _usageAvailable ? [.. _counters.Select(c => (c.Pid, c.Bytes, 1L << 30))] : null;
+            },
             Timestamp = () => (long)(_sec * Stopwatch.Frequency),
             Sleep = (span, _) => _sec += span.TotalSeconds,
             AvailableMib = () => _available,
             LoadPhasePrewarmEnabled = () => _enabled,
-            ResidentShare = (_, _, _) => _resident,
+            TraceBlocked = _ => _traceBlocked,
+            ResidentProbe = (_, _, canIssue) => canIssue() ? _probe : null,
             PhysicalRamMib = () => 32768,
         })
         {
             PhaseSets = _ => _sets,
         };
 
-    private ProcessStart Start(int pid, string exe) => new(pid, exe, (long)_sec);
+    private ProcessStart Start(int pid, string exe, double ageSeconds = 0) => new(pid, exe, (long)(_sec - ageSeconds));
 
     private string? Line(string text) => _log.Lines.FirstOrDefault(l => l.Contains(text, StringComparison.Ordinal));
-
-    private string? LastLine(string text) => _log.Lines.LastOrDefault(l => l.Contains(text, StringComparison.Ordinal));
 
     [Fact]
     public void TurnedOffTheStartStreamRunsAsBeforeAndTheSetIsNeverPlanned()
     {
         _enabled = false;
+        _forbidOpen = false;
 
         Assert.True(Dispatcher().Handle(Start(5, "cod.exe")));
 
         Assert.Equal(["all"], _streamer.Phases);
         Assert.Equal(0, _streamer.PlanCalls);
+        Assert.Equal(0, _usageCalls);
         Assert.Null(Line("load phase"));
     }
 
     [Fact]
-    public void ATargetGameReadsItsPhaseSetInsteadOfTheStartStreamAndLogsOneLine()
+    public void ATargetGameReadsItsPhaseSetInsteadOfTheStartStreamWithoutOpeningAnyProcess()
     {
-        Assert.True(Dispatcher().Handle(Start(5, "cod.exe")));
+        Assert.True(Dispatcher().Handle(Start(5, "cod.exe"))); // _forbidOpen: 프로세스를 여는 카운터가 불리면 예외
 
         Assert.Equal(["p0.bin"], _streamer.Phases.Select(Path.GetFileName)); // 시작 스트림 ("all") 은 돌지 않음
-        Assert.Equal(1, _streamer.PlanCalls);
+        Assert.True(_usageCalls > 0);
         string line = Line("load phase prewarm key 1:cod.exe:")!;
-        Assert.Contains("target 384 MiB in 6 ranges, in memory at start 50%", line, StringComparison.Ordinal);
+        Assert.Contains("target 384 MiB in 6 ranges, in memory at start 50% (16 samples, 8 read from disk)", line, StringComparison.Ordinal);
         Assert.Contains("accepted 384 MiB", line, StringComparison.Ordinal);
+        Assert.Contains("estimated disk read 192 MiB", line, StringComparison.Ordinal);
         Assert.Contains("gap budget 3.0 s (3 observations)", line, StringComparison.Ordinal);
-        Assert.Contains("actual gap not seen, stopped: done, method re-reference only", line, StringComparison.Ordinal);
+        Assert.Contains("actual gap not seen, stopped: done, method re-reference by start touch only", line, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void WithoutThePhaseUsageQueryThePathIsNotUsedAndTheCurrentPathRuns()
+    {
+        _usageAvailable = false;
+        _forbidOpen = false; // 지금 경로 (시작 스트림) 는 기존 카운터를 씀
+
+        Assert.True(Dispatcher().Handle(Start(5, "cod.exe")));
+
+        Assert.Equal(["all"], _streamer.Phases);
+        Assert.Equal(0, _streamer.PlanCalls);
+    }
+
+    [Fact]
+    public void ATraceBlockedGameNeverEntersThePathEvenWithAStaleSet()
+    {
+        _traceBlocked = true;
+        _forbidOpen = false;
+
+        Assert.True(Dispatcher().Handle(Start(5, "cod.exe")));
+
+        Assert.Equal(["all"], _streamer.Phases);
+        Assert.Equal(0, _streamer.PlanCalls);
+        Assert.Equal(0, _usageCalls);
     }
 
     [Fact]
     public void AGameWithoutASetKeyOrALauncherStartKeepsTheCurrentPath()
     {
+        _forbidOpen = false;
         _sets = null;
         Assert.True(Dispatcher().Handle(Start(5, "cod.exe")));
         Assert.Equal(["all"], _streamer.Phases);
 
         _streamer.Phases.Clear();
-        _sets = new LoadPhaseSetFile(DateTimeOffset.UnixEpoch, new Dictionary<string, LoadRefillFileStat>(), [new LoadPhaseKeySet("2:cod.exe", [], [], 3)], 3);
+        _sets = SetFile([3, 4, 5], "2:cod.exe"); // 열쇠 1 이 없는 집합
         _sec = 100;
-        Assert.True(Dispatcher().Handle(Start(5, "cod.exe"))); // 열쇠 1 이 없는 집합
+        Assert.True(Dispatcher().Handle(Start(5, "cod.exe")));
         Assert.Equal(["all"], _streamer.Phases);
 
         _streamer.Phases.Clear();
@@ -104,58 +142,81 @@ public sealed class LoadPhaseDispatchTests
     }
 
     [Fact]
-    public void ReadingStopsAtTheGapBudgetMinusTheTimeAlreadyPassed()
+    public void ReadingStopsAtTheGapBudgetCountedFromTheMomentTheExecutableWasNoticed()
     {
         _streamer.OnBatch = () => _sec += 2; // 묶음마다 2 초
 
-        Dispatcher().Handle(Start(5, "cod.exe")); // 틈 예산 3 초: 첫 묶음 뒤 2 초, 둘째 묶음 뒤 4 초가 되어 멈춤
+        Dispatcher().Handle(Start(5, "cod.exe", ageSeconds: 1)); // 알아챈 지 1초: 남은 2초에서 첫 묶음 뒤 마감
 
-        string line = Line("load phase prewarm key 1:cod.exe:")!;
-        Assert.Contains("stopped: gap budget", line, StringComparison.Ordinal);
-        Assert.True(_streamer.Batches is >= 1 and <= 3, $"batches {_streamer.Batches}");
+        Assert.Contains("stopped: gap budget", Line("load phase prewarm key 1:cod.exe:")!, StringComparison.Ordinal);
+        Assert.True(_streamer.Batches is >= 1 and <= 2, $"batches {_streamer.Batches}");
     }
 
     [Fact]
-    public void WithFewerThanThreeGapObservationsItReadsOnlyWhenNearlyEverythingIsAlreadyInMemory()
+    public void AGapThatAlreadyPassedIsNotGivenAMinimumSecondAndNothingIsPlannedOrRead()
+    {
+        Assert.False(Dispatcher().Handle(Start(5, "cod.exe", ageSeconds: 3.5))); // 예산 3 초는 알아채기 전에 이미 지남
+
+        Assert.Equal(0, _streamer.PlanCalls);
+        Assert.Empty(_streamer.Phases); // 지금 경로의 시작 스트림도 돌지 않음 (이 경로가 맡음)
+        Assert.NotNull(Line("the gap budget of 3.0 s has already passed"));
+    }
+
+    [Fact]
+    public void SamplingTimeCountsAgainstTheDeadline()
+    {
+        GameDispatcher d = Dispatcher();
+        _streamer.OnPlan = () => _sec += 2.5; // 계획에 2.5 초: 남은 0.5 초라 읽지 않음
+
+        Assert.False(d.Handle(Start(5, "cod.exe")));
+
+        Assert.Empty(_streamer.Phases);
+        Assert.NotNull(Line("the gap budget ran out while sampling"));
+    }
+
+    [Fact]
+    public void WithFewerThanThreeGapObservationsNothingIsReadAndTheStartStreamStillDoesNotRun()
     {
         _sets = SetFile([3, 4]);
-        _resident = 0.95;
-        Assert.True(Dispatcher().Handle(Start(5, "cod.exe")));
-        Assert.Contains("gap budget withheld (2 observations)", Line("load phase prewarm key 1:cod.exe:")!, StringComparison.Ordinal);
-        Assert.Equal(1, _streamer.PlanCalls);
 
-        _streamer.Phases.Clear();
-        _sec = 200;
-        _resident = 0.5;
         Assert.False(Dispatcher().Handle(Start(5, "cod.exe")));
+
         Assert.Empty(_streamer.Phases);
-        Assert.Contains("skipped (gap budget withheld (2 observations, need 3) and only 50% of the set is in memory)", LastLine("skipped")!, StringComparison.Ordinal);
-
-        _sec = 400;
-        _resident = null;
-        Assert.False(Dispatcher().Handle(Start(5, "cod.exe")));
-        Assert.Contains("residency unknown", LastLine("skipped")!, StringComparison.Ordinal);
+        Assert.Equal(0, _streamer.PlanCalls);
+        Assert.Contains("gap budget withheld (2 observations, need 3)", Line("skipped")!, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void StopsWhenTheGamesBulkReadStartsAndReportsTheActualGap()
+    public void AReadThatStartedBeforePlanningIsNotMissedBecauseTheBaselineIsTakenWhenTheExecutableIsNoticed()
+    {
+        _streamer.OnPlan = () => _counters[0] = (5, "cod.exe", 120L << 20); // 계획 도중 게임이 120 MiB 를 읽음
+
+        _ = Dispatcher().Handle(Start(5, "cod.exe"));
+
+        string line = Line("load phase prewarm key 1:cod.exe:")!;
+        Assert.Contains("stopped: bulk read started", line, StringComparison.Ordinal);
+        Assert.DoesNotContain("actual gap not seen", line, StringComparison.Ordinal);
+        Assert.Equal(0, _streamer.Batches);
+    }
+
+    [Fact]
+    public void StopsWhenTheBulkReadStartsLaterAndReportsTheActualGap()
     {
         _streamer.OnBatch = () =>
         {
-            _sec += 1.2;
-            _counters[0] = (5, "cod.exe", _counters[0].Bytes + (60L << 20)); // 5초 창의 읽기 전송이 80 MiB 를 넘음
+            _sec += 0.5;
+            _counters[0] = (5, "cod.exe", _counters[0].Bytes + (60L << 20));
         };
 
         _ = Dispatcher().Handle(Start(5, "cod.exe"));
-        string line = Line("load phase prewarm key 1:cod.exe:")!;
 
-        Assert.Contains("stopped: bulk read started", line, StringComparison.Ordinal);
-        Assert.DoesNotContain("actual gap not seen", line, StringComparison.Ordinal);
+        Assert.Contains("stopped: bulk read started", Line("load phase prewarm key 1:cod.exe:")!, StringComparison.Ordinal);
         Assert.True(_streamer.Batches < 6);
+        Assert.DoesNotContain("actual gap not seen", Line("load phase prewarm key 1:cod.exe:")!, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void AnExecutableStartedInsideAnOpenPhaseIsAbsorbedAndTheNextPlayStartsAtOrderOne()
+    public void AnExecutableStartedInsideAHandledPhaseIsAbsorbedAndTheNextPlayStartsAtOrderOne()
     {
         GameDispatcher dispatcher = Dispatcher();
         Assert.True(dispatcher.Handle(Start(5, "cod.exe")));
@@ -163,7 +224,7 @@ public sealed class LoadPhaseDispatchTests
 
         _sec = 52;
         _processes = [(5, "cod.exe"), (7, "sp26-cod.exe")];
-        Assert.False(dispatcher.Handle(Start(7, "sp26-cod.exe"))); // 열린 구간 (180 초) 안
+        Assert.False(dispatcher.Handle(Start(7, "sp26-cod.exe"))); // 맡은 구간 (창 100 초) 안
         Assert.Empty(_streamer.Phases);
         Assert.NotNull(Line("start absorbed into the open phase"));
 
@@ -171,7 +232,51 @@ public sealed class LoadPhaseDispatchTests
         _processes = [(11, "cod.exe")];
         _counters[0] = (11, "cod.exe", 0);
         Assert.True(dispatcher.Handle(Start(11, "cod.exe")));
-        Assert.Equal(2, _streamer.PlanCalls); // 처음과 새 플레이만 집합을 계획함 (흡수된 시작은 읽지 않음)
+        Assert.Equal(2, _streamer.PlanCalls); // 처음과 새 플레이만 집합을 계획함
+    }
+
+    [Fact]
+    public void APhaseThePathDidNotTakeDoesNotBlockTheNextExecutablesStageStream()
+    {
+        _forbidOpen = false;
+        _sets = SetFile([3, 4, 5], "2:cod.exe", "2:sp26-cod.exe"); // 첫 구간은 집합이 없어 이 경로가 맡지 않음
+        GameDispatcher dispatcher = Dispatcher();
+        Assert.True(dispatcher.Handle(Start(5, "cod.exe")));
+        _streamer.Phases.Clear();
+
+        _sec = 52;
+        _processes = [(5, "cod.exe"), (7, "sp26-cod.exe")];
+        _ = dispatcher.Handle(Start(7, "sp26-cod.exe")); // 단계 스트림이 돎 (막히지 않음)
+
+        Assert.Null(Line("absorbed into the open phase"));
+        Assert.NotNull(Line("stage stream"));
+    }
+
+    [Fact]
+    public void TheRuntimeAndTheLearnedKeysUseTheSameBoundaryFunction()
+    {
+        // 학습의 구간 가르기와 같은 함수: 열린 구간 안은 흡수, 새 플레이는 1, 닫힌 뒤는 앞 순서 + 1
+        Assert.True(LoadPhaseKeys.Absorbed(100, 52));
+        Assert.False(LoadPhaseKeys.Absorbed(100, 100));
+        Assert.False(LoadPhaseKeys.Absorbed(null, 5));
+        Assert.Equal(1, LoadPhaseKeys.OrderOf(7, newPlay: true));
+        Assert.Equal(3, LoadPhaseKeys.OrderOf(2, newPlay: false));
+
+        // 같은 실행 순서 (0 초, 52 초, 1,191 초) 에 실행도 열쇠 1, 흡수, 열쇠 2 를 붙임 (창 100 초)
+        _sets = SetFile([3, 4, 5], "1:cod.exe", "2:cod.exe");
+        GameDispatcher dispatcher = Dispatcher();
+        _ = dispatcher.Handle(Start(5, "cod.exe"));
+        _sec = 52;
+        _processes = [(5, "cod.exe"), (7, "sp26-cod.exe")];
+        _ = dispatcher.Handle(Start(7, "sp26-cod.exe"));
+        _sec = 1191;
+        _processes = [(5, "cod.exe"), (9, "cod.exe")];
+        _counters.Add((9, "cod.exe", 0));
+        _ = dispatcher.Handle(Start(9, "cod.exe"));
+
+        Assert.NotNull(Line("load phase prewarm key 1:cod.exe:"));
+        Assert.NotNull(Line("load phase prewarm key 1:sp26-cod.exe: sp26-cod.exe start absorbed"));
+        Assert.NotNull(Line("load phase prewarm key 2:cod.exe:"));
     }
 
     [Fact]
@@ -205,6 +310,7 @@ public sealed class LoadPhaseDispatchTests
         public int PlanCalls { get; private set; }
         public int Batches { get; private set; }
         public Action? OnBatch { get; set; }
+        public Action? OnPlan { get; set; }
         public List<string> Phases { get; } = [];
 
         public StreamStats Stream(GameSettings game) => new(0, 0, 0, 0);
@@ -212,6 +318,7 @@ public sealed class LoadPhaseDispatchTests
         public IReadOnlyList<ReadOp>? PlanLoadPhase(GameSettings game, LoadPhaseSetFile set, LoadPhaseKeySet key, CancellationToken stop)
         {
             PlanCalls++;
+            OnPlan?.Invoke();
             return PhaseOps;
         }
 

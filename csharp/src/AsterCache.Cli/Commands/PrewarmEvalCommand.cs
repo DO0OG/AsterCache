@@ -27,7 +27,7 @@ internal static class PrewarmEvalCommand
         new("game", Required: true),
         new("data-dir"),
         new("min-history", Type: ArgType.Int, Default: "3"),
-        new("max-plays", Type: ArgType.Int, Default: "8"),
+        new("max-plays", Type: ArgType.Int, Default: "8"), // LoadPhaseRules.ReadPlays 와 같은 값
         new("layout", Default: "current", Choices: ["current", "none"]),
         new("seek", Default: "calibrated", Choices: ["calibrated", "near8"]),
         new("seek-ms", Type: ArgType.Double),
@@ -58,7 +58,7 @@ internal static class PrewarmEvalCommand
         string plans = Path.Combine(dataDir, "plans");
         string seriesDir = Path.Combine(dataDir, "play_series");
         long minHistory = a.Int("min-history") ?? 3;
-        long maxPlays = a.Int("max-plays") ?? 8;
+        long maxPlays = a.Int("max-plays") ?? LoadPhaseRules.ReadPlays;
         if (minHistory < 1 || maxPlays < 2)
         {
             throw new ArgException("--min-history must be at least 1 and --max-plays at least 2");

@@ -21,7 +21,9 @@ public sealed partial class GameDispatcher
     /// 스트림 한 번의 구성. Ops 가 null 이면 시작 목록 전체 (IGameStreamer.StreamCoordinated), BoundaryPid 가 있으면 그 프로세스의 읽기만 경계 판정에 셉니다.
     // Planner: 목록 계획을 시계·표본·상한 취소 범위 안에서 만들게 넘김 (원본은 스트리머가 스트림 안에서 목록을 만들었음)
     private sealed record StreamSpec(IReadOnlyList<ReadOp>? Ops, int? BoundaryPid, bool StartLow, bool MemoryGate, Func<CancellationToken, IReadOnlyList<ReadOp>?>? Planner = null, bool IgnoreBoundary = false, bool YieldToQueuedGame = false, ServiceReadPath ReadPath = ServiceReadPath.StartStream,
-        bool PhaseBudget = false, bool BulkStop = false, int? CapSeconds = null);
+        bool PhaseBudget = false, bool BulkStop = false, int? CapSeconds = null, IReadOnlyList<(int Pid, long ReadBytes, long WorkingSetBytes)>? Baseline = null, double ResidentShare = 0, double? MaxWsMib = null, Func<bool>? PhaseOver = null);
+
+    private const string PhaseUsageUnavailable = "phase usage unavailable";
 
     private sealed record StreamOutcome(StreamStats Stats, double Seconds, double MbPerSecond, bool BoundaryStopped, bool CapStopped, string? OtherStop, bool Cancelled,
         double YieldedSeconds, RuntimeLoadBoundary Boundary, bool BulkStopped = false, double BulkAtSeconds = 0);
@@ -277,7 +279,9 @@ public sealed partial class GameDispatcher
         CancellationToken streamStop = lease?.Token ?? stop;
         int capSeconds = Math.Max(0, spec.CapSeconds ?? _env.StartStreamCapSeconds());
         long startedAt = _env.Timestamp();
-        long lastSampleAt = startedAt;
+        long lastSampleAt = spec.PhaseBudget ? startedAt - (2 * Stopwatch.Frequency) : startedAt; // 구간 읽기는 첫 확인에서 바로 표본 (알아챈 뒤 흐른 시간의 읽기를 놓치지 않음)
+        long phaseWorkingSet = 0; // 구간 읽기: 마지막 조회의 게임 작업 집합 (바이트)
+        long phaseBase = 0;
         long processReadBytes = 0;
         var previousReads = new Dictionary<int, long>();
         var boundary = new RuntimeLoadBoundary();
@@ -306,9 +310,20 @@ public sealed partial class GameDispatcher
         bool lookupFailedLogged = false;
         using var issueStop = CancellationTokenSource.CreateLinkedTokenSource(streamStop);
 
-        IReadOnlyList<(int Pid, string Exe, long ReadBytes)> Counters() => spec.BoundaryPid is not null
-            ? _env.ReadCountersWithExeNames(g.ExeNames)
-            : [.. _env.ReadCounters(g.ExeNames).Select(c => (c.Pid, string.Empty, c.ReadBytes))];
+        IReadOnlyList<(int Pid, string Exe, long ReadBytes)> Counters()
+        {
+            if (spec.PhaseBudget)
+            {
+                // 프로세스를 열지 않는 시스템 조회만 씀 (없으면 이 경로는 그 게임에서 쓰지 않음)
+                IReadOnlyList<(int Pid, long ReadBytes, long WorkingSetBytes)> usage = _env.PhaseUsage(g.ExeNames) ?? throw new InvalidOperationException(PhaseUsageUnavailable);
+                Interlocked.Exchange(ref phaseWorkingSet, usage.Sum(u => u.WorkingSetBytes));
+                return [.. usage.Select(u => (u.Pid, string.Empty, u.ReadBytes))];
+            }
+
+            return spec.BoundaryPid is not null
+                ? _env.ReadCountersWithExeNames(g.ExeNames)
+                : [.. _env.ReadCounters(g.ExeNames).Select(c => (c.Pid, string.Empty, c.ReadBytes))];
+        }
 
         void StopFor(string reason)
         {
@@ -317,9 +332,9 @@ public sealed partial class GameDispatcher
 
         try
         {
-            foreach ((int pid, _, long bytes) in Counters())
+            foreach ((int pid, _, long bytes) in spec.Baseline is { } known ? known.Select(u => (u.Pid, string.Empty, u.ReadBytes)) : Counters())
             {
-                previousReads[pid] = bytes;
+                previousReads[pid] = bytes; // 구간 읽기의 기준은 실행 파일을 알아챈 시각의 값 (계획·표본 사이에 시작된 게임 읽기를 놓치지 않음)
             }
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
@@ -352,7 +367,14 @@ public sealed partial class GameDispatcher
                     try
                     {
                         long gameDelta = 0;
-                        foreach ((int pid, _, long bytes) in Counters())
+                        IReadOnlyList<(int Pid, string Exe, long ReadBytes)> counters = Counters();
+                        if (spec.PhaseBudget && counters.Count == 0)
+                        {
+                            StopFor("game exited");
+                            shouldCancel = true;
+                        }
+
+                        foreach ((int pid, _, long bytes) in counters)
                         {
                             long delta = previousReads.TryGetValue(pid, out long previous) ? (bytes >= previous ? bytes - previous : bytes) : bytes;
                             gameDelta = checked(gameDelta + Math.Max(0, delta));
@@ -390,6 +412,11 @@ public sealed partial class GameDispatcher
                             (low, quietSince) = StageStreamRule.NextPriority(low, quietSince, StageStreamRule.WantLow(gameDelta, Stopwatch.GetElapsedTime(lastSampleAt, timestamp).TotalSeconds), _now());
                             Volatile.Write(ref wantLow, low ? 1 : 0);
                         }
+                    }
+                    catch (InvalidOperationException e) when (spec.PhaseBudget && e.Message == PhaseUsageUnavailable)
+                    {
+                        StopFor("read counters unavailable");
+                        shouldCancel = true;
                     }
                     catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
                     {
@@ -435,7 +462,8 @@ public sealed partial class GameDispatcher
                 {
                     // 구간 읽기의 예산식: 이 구간에 낸 누계 + 다음 묶음 ≤ min(상한, 가용 - 게임이 더 가져갈 양 - 1,024 MiB)
                     double ram = _env.PhysicalRamMib();
-                    double limit = LoadPhaseBudget.LimitMib(_env.AvailableMib(), LoadPhaseBudget.GameGrowthMib([], 0, ram), LoadPhaseRules.CapBlocks(ram) * 64d / 1024);
+                    double growth = spec.MaxWsMib is { } maxWs ? LoadPhaseBudget.GameGrowthMib([maxWs], Interlocked.Read(ref phaseWorkingSet) / 1048576d, ram) : LoadPhaseBudget.GameGrowthMib([], 0, ram); // 이 열쇠의 지난 구간들이 쓴 작업 집합 최댓값 (없으면 물리 메모리의 40%)
+                    double limit = LoadPhaseBudget.LimitMib(_env.AvailableMib(), growth, LoadPhaseRules.CapBlocks(ram) * 64d / 1024);
                     if (!LoadPhaseBudget.CanRead(Interlocked.Read(ref requestedBytes) / 1048576d, Math.Min(StageStreamPlans.GateBatchBytes, Interlocked.Read(ref remainingBytes)) / 1048576d, limit))
                     {
                         StopFor("memory budget");
@@ -467,6 +495,12 @@ public sealed partial class GameDispatcher
             SampleReadCounters();
             if (!LeaseValid() || MemoryShort())
             {
+                return false;
+            }
+
+            if (spec.PhaseOver?.Invoke() == true)
+            {
+                StopFor("left loading"); // 로딩 밖에서는 읽지 않음
                 return false;
             }
 
@@ -534,6 +568,17 @@ public sealed partial class GameDispatcher
         void Noted(string stage, long bytes, bool isData)
         {
             lease?.NoteReadIssue(stage, bytes, isData);
+            if (spec.PhaseBudget && ZoneStreamer.TryFragmentProgress(stage, out bool phaseDone, out long phaseProgress))
+            {
+                // 로딩 판정에서 빼는 것은 실제로 디스크에서 읽은 양만 (받아들인 양 가운데 메모리에 없던 몫의 어림), 그 읽기가 일어난 표본에: 캐시 적중분은 빼지 않음. 기록기가 있을 때만 판정 입력이 있음
+                if (phaseDone && phaseProgress > phaseBase)
+                {
+                    LoadPhases?.ServiceReads.Add(g.OriginRoot, (long)((phaseProgress - phaseBase) * (1 - spec.ResidentShare)), g.Name, spec.ReadPath);
+                }
+
+                phaseBase = phaseProgress;
+            }
+
             if (counts is null)
             {
                 return;

@@ -1794,7 +1794,7 @@ public sealed class AutoTracer
         RebuildLoadRefill(run.Game);
         RebuildUnbufferedFiles(run.Game);
         RebuildRanked(run.Game);
-        RebuildLoadPhases(run.Game, withResults: true);
+        RebuildLoadPhases(run.Game, sessionId: summary.SessionId);
     }
 
     /// 미룬 I/O 집계의 상한: 게임당 가장 최근 플레이 하나. 다른 게임이 오래 떠 있는 동안 플레이마다 원시 읽기 기록이 메모리에 쌓이지 않게 하고, 더 새 플레이가 있으면 오래된 것을 버립니다 (그 크기 기록은 이미 남음).
@@ -2148,19 +2148,25 @@ public sealed class AutoTracer
     }
 
     // 구간별 집합 파일 (auto.load_phase_prewarm_enabled 가 켜졌을 때만): 같은 때 새로 만들고, 마지막 구간마다 그 플레이의 제때 비율 한 줄을 남김. 실패해도 기록 저장은 계속.
-    private void RebuildLoadPhases(GameSettings g, string logSuffix = "", bool withResults = false)
+    private void RebuildLoadPhases(GameSettings g, string logSuffix = "", string? sessionId = null)
     {
-        if (!_settings().Auto.LoadPhasePrewarmEnabled)
+        if (!_settings().Auto.LoadPhasePrewarmEnabled || _env.TraceBlocker(g) is not null) // 추적이 금지된 게임은 집합을 만들지 않음 (쓰는 쪽도 같은 게이트)
         {
             return;
         }
 
         try
         {
-            foreach (string line in LoadPhasePlans.Rebuild(g, _env.SeriesDirectory ?? string.Empty, _env.Now()).Where(l => withResults || !l.StartsWith("load phase result", StringComparison.Ordinal)))
+            // 다른 등록 게임이 시작되면 재계산은 물러남 (읽기와 계산이 그 게임과 CPU·디스크를 다투지 않게)
+            foreach (string line in LoadPhasePlans.Rebuild(g, _env.SeriesDirectory ?? string.Empty, _env.Now(), sessionId,
+                () => _settings().Games.Any(other => !string.Equals(other.Name, g.Name, StringComparison.OrdinalIgnoreCase) && _env.AnyRunning(other.ExeNames))))
             {
                 _log.Info($"{g.Name}: {line}{logSuffix}");
             }
+        }
+        catch (OperationCanceledException)
+        {
+            _log.Info($"{g.Name}: load phase sets not rebuilt (another game started){logSuffix}");
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {

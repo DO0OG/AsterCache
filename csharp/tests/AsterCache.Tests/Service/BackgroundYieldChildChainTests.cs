@@ -199,7 +199,7 @@ public sealed class BackgroundYieldChildChainTests
         _ = Inherited(71, "bash.exe", parent: 70, after: 21);
         _ = Inherited(72, "tool.exe", parent: 71, after: 22);
         y.FastTick();
-        Assert.Equal(reads + 1, _w.UsageReads); // 새 번호가 셋이어도 한 번
+        Assert.Equal(reads + 2, _w.UsageReads); // 새 번호가 셋이어도 두 번: 바로 판정할 자식을 고르는 앞의 조회와 대상 선택 직전의 새 조회
     }
 
     [Fact]

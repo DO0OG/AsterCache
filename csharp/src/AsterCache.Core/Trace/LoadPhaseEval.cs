@@ -69,7 +69,7 @@ public static class LoadPhaseEval
         {
             LoadPhasePlay p = playsOldestFirst[i];
             LoadPhasePlay[] history = [.. playsOldestFirst.Skip(Math.Max(0, i - LoadPhaseRules.HistoryPlays)).Take(Math.Min(i, LoadPhaseRules.HistoryPlays))];
-            List<LoadPhaseSetBlock> set = LoadPhaseSet.Select([.. history.Select(h => h.Need)], cap, o.Rule);
+            List<LoadPhaseSetBlock> set = LoadPhaseSetBuilder.SelectKey([.. history.Select(h => h.Need)], cap, o.Rule);
             List<LoadPhaseChunk> chunks = LoadPhasePlanner.Chunks(set, o.Segments);
             (double? budget, int observations) = GapBudget([.. playsOldestFirst.Take(i)], o);
             var methods = new List<LoadPhaseMethodResult> { Current(p) };
@@ -88,9 +88,13 @@ public static class LoadPhaseEval
     /// 지금 방식의 잰 값: 구간 필요 블록 가운데 첫 논리 읽기에 대응하는 디스크 읽기가 없던 (메모리에서 채워진) 몫. 시작 시점 비율은 서비스가 읽은 시각이 기록에 없어 셀 수 없습니다.
     private static LoadPhaseMethodResult Current(LoadPhasePlay p)
     {
-        double? timely = p.DiskWaited is null || p.Need.Count == 0 ? null : (p.Need.Count - p.DiskWaited.Count) / (double)p.Need.Count;
+        double? timely = TimelyShare(p.Need, p.DiskWaited);
         return new LoadPhaseMethodResult(CurrentName, timely, null, null, null, null, p.ServiceReadMib, null, null, p.DiskWaited is null ? $"not comparable: {p.DiskNote ?? "no I/O summary"}" : null);
     }
+
+    /// 구간 필요 블록 가운데 게임이 디스크에서 기다리지 않은 (처음 읽을 때 메모리에 있던) 몫. 집계를 쓸 수 없으면 (waited 가 null) 잴 수 없음입니다.
+    public static double? TimelyShare(IReadOnlyDictionary<long, float> need, IReadOnlySet<long>? waited) =>
+        waited is null || need.Count == 0 ? null : (need.Count - waited.Count) / (double)need.Count;
 
     /// 틈 예산: 같은 열쇠의 앞선 구간들의 틈 관측 (최근 GapObservations 개) 의 아래 사분위, 관측이 MinGapObservations 개 미만이면 null (판정 보류: 이 경로를 돌리지 않음). 사용자가 준 값은 그대로 씁니다.
     private static (double? Budget, int Observations) GapBudget(LoadPhasePlay[] earlier, LoadPhaseEvalOptions o)

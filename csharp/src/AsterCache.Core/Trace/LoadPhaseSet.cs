@@ -11,6 +11,9 @@ public static class LoadPhaseRules
     public const double MinScore = 0.35;
     public const int MinAppearances = 2;
 
+    /// 집합을 배우려고 읽는 최근 회차 수 (평가 명령의 기본값과 서비스의 재계산이 같이 씀).
+    public const int ReadPlays = 8;
+
     /// 집합 상한은 min(2,560 MiB, 물리 메모리의 8%).
     public const long SetCapBytes = 2560L << 20;
     public const double SetRamShare = 0.08;
@@ -67,6 +70,18 @@ public sealed record LoadPhaseSetRule(bool Weighted, double MinScore, int MinApp
 
 /// 집합의 블록 하나: Key 는 (파일 번호 &lt;&lt; 32 | 블록 번호), Score 는 가중 점수, TauS 는 구간 시작 뒤 처음 읽힌 시각의 중앙값 (초).
 public readonly record struct LoadPhaseSetBlock(long Key, double Score, double TauS);
+
+/// 구간을 가르는 규칙 (열기·흡수·열쇠 붙이기): 플레이 기록에서 배울 때 (LoadPhaseReader) 와 실행 파일이 뜰 때 (서비스) 가 같은 함수를 씁니다.
+public static class LoadPhaseKeys
+{
+    /// 열린 구간이 있고 (openUntilS 가 시작보다 뒤) 이 시작이 그 안이면 새 구간을 열지 않고 흡수합니다 (시각은 같은 시간축의 초).
+    public static bool Absorbed(double? openUntilS, double startS) => openUntilS is { } until && startS < until;
+
+    /// 구간 순서: 새 플레이의 첫 구간이면 1, 아니면 앞 순서 + 1 (흡수한 시작은 순서를 늘리지 않음).
+    public static int OrderOf(int previousOrder, bool newPlay) => newPlay ? 1 : previousOrder + 1;
+
+    public static string KeyOf(int order, string exe) => $"{order}:{exe}";
+}
 
 /// 구간 가르기와 구간별 대상 집합 고르기: 입출력과 시계 없이 값만으로 정해지는 순수 계산입니다.
 public static class LoadPhaseSet

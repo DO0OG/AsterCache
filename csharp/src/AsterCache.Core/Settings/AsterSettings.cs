@@ -135,6 +135,9 @@ public sealed record AutoSettings(
     /// 거짓이면 같은 게임의 이후 실행 파일 시작에 단계 스트림을 하지 않고 첫 스트림도 단계를 구분하지 않고 지금처럼 시작 목록 전체를 흘림 (기본 true).
     public bool StageStreamEnabled { get; init; } = true;
 
+    /// 참이면 구간별 집합을 배울 수 있는 게임의 런처 신호 예열·재예열 점검이 핫 집합 대신 로딩 구간별 집합을 올리고, 실행 파일이 뜨면 그 집합을 다시 참조하며 빠진 것만 채움 (기본 false: 지금 동작 그대로).
+    public bool LoadPhasePrewarmEnabled { get; init; }
+
     /// 거짓이면 자동 트레이스에 디스크 읽기 완료 집계와 그 관찰 수명을 더하지 않습니다 (기본 true).
     public bool IoSummaryEnabled { get; init; } = true;
 

@@ -13,6 +13,7 @@ internal enum ServiceReadPath
     Sparse,
     Touch,
     Other,
+    PhasePrewarm,
 }
 
 /// 한 게임의 경로별 계상값: 디스크에서 읽은 것으로 센 바이트 (Disk), 스트림이 요청한 바이트 (Requested), 받아들여진 바이트 (Accepted).

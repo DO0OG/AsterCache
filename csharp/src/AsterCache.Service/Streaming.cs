@@ -102,6 +102,9 @@ public interface IGameStreamer
     /// 앞선 플레이의 로드 구간 블록 목록 (capBytes 이하, 디스크 위치 순). 목록이 없거나 쓸 블록이 없으면 null (이후 실행 파일은 지금 동작 그대로).
     LoadRefillPlan? PlanLoadRefill(GameSettings game, long capBytes, CancellationToken stop) => null;
 
+    /// 구간별 집합 파일의 한 열쇠 (구간) 가 읽을 목록 (디스크 위치 순, 지금 파일 상태로 거른 것). 쓸 블록이 없으면 null (그 구간은 지금 동작 그대로).
+    IReadOnlyList<ReadOp>? PlanLoadPhase(GameSettings game, LoadPhaseSetFile set, LoadPhaseKeySet key, CancellationToken stop) => null;
+
     /// 주어진 목록을 StreamCoordinated 와 같은 묶음 경로로 흘립니다. 기본은 시작 목록 전체 (StreamCoordinated).
     (StreamStats Stats, bool Complete) StreamOpsCoordinated(GameSettings game, IReadOnlyList<ReadOp> ops, CancellationToken stop, Action<long, long>? progress, Func<bool> canIssue, Action<string, long, bool>? noteIssue) =>
         StreamCoordinated(game, stop, progress, canIssue, noteIssue);
@@ -148,6 +151,12 @@ public sealed partial class PrefetchStreamer : IGameStreamer
 
     private readonly ConcurrentDictionary<string, bool> _reordered = new(StringComparer.OrdinalIgnoreCase);
 
+    /// 켜진 대상 게임의 예열 목록을 로딩 구간별 집합으로 바꾸는 연결 (기본 null = 지금 동작 그대로). PhaseRows 는 구간 순서대로 이은 읽기 행, PhaseMark 는 그 입력의 서명으로
+    /// 둘 다 대상이 아닌 게임·꺼짐이면 null 입니다. 예열 목록 (withWarmOnly) 과 그 예산 추정만 바꾸고 시작 스트림·만지기·붙들기가 쓰는 시작 목록은 그대로입니다.
+    internal static Func<GameSettings, List<TraceEvent>?>? PhaseRows { get; set; }
+
+    internal static Func<GameSettings, string?>? PhaseMark { get; set; }
+
     public IReadOnlyList<ReadOp>? PlannedPrewarmReads(GameSettings game)
     {
         try
@@ -185,6 +194,11 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (withWarmOnly && view != ZoneView.Plan && PhaseMark?.Invoke(game) is not null && PhaseRows?.Invoke(game) is { } phaseRows)
+            {
+                return phaseRows.Sum(r => r.Length); // 구간별 집합이 예열 목록이면 그 크기가 예열 예산의 기준
+            }
+
             PlanFile plan = PlanFile.Load(game.Plan);
             // 통째 배치 계획은 zone 이 핫보다 길고 잔여 작업에 차가운 바이트가 들어가므로, 예열 예산은 핫 범위 (order) 합으로 셈 (예산·파일 전체 승격이 zone 길이를 따라 커지지 않게)
             long planBytes = (plan.Stats.ContainsKey(WholeFileLayout.RuleKey) ? plan.Order.Sum(o => o.Clusters) : plan.IsResidual ? plan.Tasks.Sum(t => t.Clusters) : plan.Zone.Clusters) * plan.ClusterBytes;
@@ -541,7 +555,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         using ClusterScope clusters = ClusterScope.Begin(); // 두 번의 스케줄이 같은 볼륨의 클러스터 크기를 한 번만 물음
         cancellationToken.ThrowIfCancellationRequested();
         (List<ReadOp> original, _, long frontBytes) = ScheduleOps(game, true, trimLast: totalBudgetBytes == 0, cancellationToken: cancellationToken);
-        (List<ReadOp> expanded, long gapBytes, bool fitsBudget) = FillPrewarmGaps(original, Math.Max(0, totalBudgetBytes), p =>
+        (List<ReadOp> expanded, long gapBytes, bool fitsBudget) = FillPrewarmGaps(original, PhaseMark?.Invoke(game) is not null ? 0 : Math.Max(0, totalBudgetBytes), p => // 구간별 집합은 정밀한 목록이라 틈을 메워 집합 밖의 블록을 더 읽지 않음
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!File.Exists(p))
@@ -721,7 +735,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
     {
         string raw = AutoTracer.RawTracePath(game);
         string boot = AutoTracer.BootTracePath(game);
-        return $"{game.Trace}|{game.OriginRoot}|{withWarmOnly}|{allowSourceRead}|{restoreSources}|{raw}|{boot}|{FileMark(game.Trace)}|{FileMark(PlanOutput.WarmOnlyPath(game.Trace))}|{FileMark(raw)}|{FileMark(boot)}";
+        return $"{game.Trace}|{game.OriginRoot}|{withWarmOnly}|{allowSourceRead}|{restoreSources}|{raw}|{boot}|{FileMark(game.Trace)}|{FileMark(PlanOutput.WarmOnlyPath(game.Trace))}|{FileMark(raw)}|{FileMark(boot)}|{(withWarmOnly ? PhaseMark?.Invoke(game) : null)}";
     }
 
     // 파일의 길이와 수정 시각 (없으면 "-"), 조회에 실패하면 어느 것과도 같지 않은 값 (그 호출은 재사용하지 않음).
@@ -756,6 +770,12 @@ public sealed partial class PrefetchStreamer : IGameStreamer
     private static List<TraceEvent> BuildRows(GameSettings game, bool withWarmOnly, out int warmOnlyStart, CancellationToken cancellationToken, bool allowSourceRead, bool restoreSources = true)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (withWarmOnly && PhaseMark?.Invoke(game) is not null && PhaseRows?.Invoke(game) is { } phaseRows)
+        {
+            warmOnlyStart = phaseRows.Count;
+            return [.. phaseRows]; // 구간별 집합: 핫 집합 대신 구간 순서대로 이은 목록 (모두 관찰된 행)
+        }
+
         Func<string, long?> size = p =>
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1070,7 +1090,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         if (budget < total)
         {
             // 순위 목록이 있으면 스트림 (trimLast 아님) 과 사다리·만지기·유지 목록 (trimLast) 이 같은 선택 규칙을 써서 같은 범위 집합을 고름. 없으면 이전과 같이 trimLast 일 때만 자름.
-            List<TraceEvent>? ranked = withWarmOnly ? LoadRefillPlans.RankedRows(game, cancellationToken) : null;
+            List<TraceEvent>? ranked = withWarmOnly && PhaseMark?.Invoke(game) is null ? LoadRefillPlans.RankedRows(game, cancellationToken) : null; // 구간별 집합이 목록이면 순위 목록이 집합 밖의 블록을 끼워 넣지 않음
             if (trimLast || ranked is not null)
             {
                 (rows, frontBytes) = TrimToBudget(game, rows, warmOnlyStart, budget, cancellationToken, allowParse: true, ranked);
@@ -1083,7 +1103,8 @@ public sealed partial class PrefetchStreamer : IGameStreamer
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 return new FileInfo(p).Length;
-            }, headBytes: HeadBytesOf(game, cancellationToken) + frontBytes, cancellationToken: cancellationToken); // 앞부분 가변 범위 (목록 맨 앞) 도 접근 순서로 먼저 읽음
+            }, fullFileRatio: withWarmOnly && PhaseMark?.Invoke(game) is not null ? 2 : 0.3, // 구간별 집합은 정밀한 범위라 파일 일부가 30% 를 넘어도 통째로 키우지 않음
+            headBytes: HeadBytesOf(game, cancellationToken) + frontBytes, cancellationToken: cancellationToken); // 앞부분 가변 범위 (목록 맨 앞) 도 접근 순서로 먼저 읽음
         return (SparseWarmExclusion.Without(game, UnbufferedFiles.Without(game, ops)), budget, frontBytes); // 캐시 없이만 읽히는 파일은 예열·스트림·고정 목록에서 뺌 (예산 창은 그대로라 빠진 만큼 메모리가 남음), 스파스 표시가 있는 게임 사본은 스파스 구간도 뺌
     }
 
@@ -1292,7 +1313,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         CacheProbe.Probe(CacheProbe.PickSamples(Head(ProbeOps(game, reuse: false), bytes), round: CacheProbe.NextRound(game.Name)), canIssue: canIssue);
 
     /// 선읽기 목록의 앞쪽과 고르게 고른 몇 곳을 읽어 잰 결과 (CacheProbe).
-    public static ProbeResult? ProbeReadMs(GameSettings game, Func<bool>? canIssue = null) => CacheProbe.Probe(CacheProbe.PickSamples(Ops(game), round: CacheProbe.NextRound(game.Name)), canIssue: canIssue); // 점검마다 다른 위치 (앞 점검의 읽기가 캐시를 데우지 않게)
+    public static ProbeResult? ProbeReadMs(GameSettings game, Func<bool>? canIssue = null) => CacheProbe.Probe(CacheProbe.PickSamples(PhaseMark?.Invoke(game) is not null ? ScheduleOps(game, true, trimLast: true).Ops : Ops(game), round: CacheProbe.NextRound(game.Name)), canIssue: canIssue); // 점검마다 다른 위치 (앞 점검의 읽기가 캐시를 데우지 않게)
 }
 
 internal enum PrewarmPhase { Plan, Calibration, Common, Orbit, Stream }
@@ -1322,7 +1343,7 @@ internal sealed class PrewarmRun : IDisposable
 
     // 목록의 입력 (계획·트레이스·예열 전용 옆 파일·가변 표지·캐시 없이 읽는 파일 목록·블록 순위 목록) 의 (존재, 길이, 수정 시각). 메타데이터 조회뿐이며 읽지 못하면 null (재사용 안 함).
     internal static string? InputStamp(GameSettings game) =>
-        Stamp(() => [game.Plan, game.Trace, PlanOutput.WarmOnlyPath(game.Trace), AutoTracer.VolatilePath(game), UnbufferedFiles.PathOf(game), LoadRefillPlans.RankedPathOf(game)]);
+        Stamp(() => [game.Plan, game.Trace, PlanOutput.WarmOnlyPath(game.Trace), AutoTracer.VolatilePath(game), UnbufferedFiles.PathOf(game), LoadRefillPlans.RankedPathOf(game)]) is { } files && PrefetchStreamer.PhaseMark?.Invoke(game) is var phase ? $"{files}|{phase}" : null;
 
     internal static string? Stamp(Func<string[]> paths)
     {
@@ -1474,6 +1495,22 @@ public sealed record DispatchEnv
     /// auto.stage_stream_enabled: 거짓이면 이후 실행 파일의 단계 스트림과 첫 스트림의 단계 구분을 하지 않음 (지금 동작 그대로).
     public Func<bool> StageStreamEnabled { get; init; } = () => AutoSettings.Default.StageStreamEnabled;
 
+    /// auto.load_phase_prewarm_enabled: 참이면 구간별 집합이 있는 게임의 실행 파일이 뜰 때 시작·단계 스트림 대신 그 구간의 집합을 다시 참조하고 빠진 것만 채움 (기본 거짓).
+    public Func<bool> LoadPhasePrewarmEnabled { get; init; } = () => false;
+
+    /// 구간별 집합 (순서대로 이은 읽기 목록) 의 표본 16곳을 4 KiB 씩 버퍼드로 읽어 (표본 수, 디스크에서 읽힌 느린 표본 수) 를 돌려줌 (상주 여부만 묻는 조회는 없어 표본이 디스크를 읽을 수 있고, 호출한 쪽이 그 읽기를 계상함).
+    /// 표본마다 canIssue 를 확인해 거짓이면 멈추고 null (취소·게임 종료·마감). 재지 못하면 null.
+    public Func<GameSettings, IReadOnlyList<ReadOp>, Func<bool>, (int Samples, int Slow)?> ResidentProbe { get; init; } = (_, _, _) => null;
+
+    /// 프로세스를 열지 않는 시스템 조회 (ProcessFaults 의 SystemProcessInformation) 로 얻는 등록 이름 프로세스의 (번호, 읽은 누적 바이트, 작업 집합 바이트). 조회할 수 없으면 null: 그 게임에서 구간별 집합 경로를 쓰지 않습니다.
+    public Func<IReadOnlyCollection<string>, IReadOnlyList<(int Pid, long ReadBytes, long WorkingSetBytes)>?> PhaseUsage { get; init; } = _ => null;
+
+    /// 추적이 금지된 게임인가 (등록값 또는 폴더 탐지): 집합을 만드는 쪽과 쓰는 쪽이 같은 게이트를 씁니다. 기본은 아님.
+    public Func<GameSettings, bool> TraceBlocked { get; init; } = _ => false;
+
+    /// 물리 메모리 (MiB): 구간 읽기의 예산 상한과 게임이 더 가져갈 양의 추정에 씀.
+    public Func<double> PhysicalRamMib { get; init; } = () => 16384;
+
     /// 이름까지 아는 읽기 카운터 (이후 실행 파일의 단계 스트림이 새 프로세스를 가려냄).
     public Func<IReadOnlyCollection<string>, IReadOnlyList<(int Pid, string ExeName, long ReadBytes)>> ReadCountersWithExeNames { get; init; } = ProcessSnapshot.ReadCountersWithExeNames;
 
@@ -1504,7 +1541,27 @@ public sealed record DispatchEnv
         AvailableMib = SystemMemory.AvailableMib,
         Lists = MemoryListInfo.Query,
         SetReadIoLow = low => ThreadIoPriority.TrySet(low ? IoPriority.Low : IoPriority.Normal),
+        PhysicalRamMib = () => SystemMemory.TotalBytes() / 1048576d,
+        ResidentProbe = SampleResident,
+        PhaseUsage = ReadPhaseUsage,
     };
+
+    // 구간별 집합 목록에서 앞쪽 4곳 + 고르게 12곳의 첫 4 KiB 를 버퍼드로 읽어 0.5 ms 를 넘는 (디스크에서 읽힌) 표본 수를 셈
+    private static (int Samples, int Slow)? SampleResident(GameSettings game, IReadOnlyList<ReadOp> ops, Func<bool> canIssue)
+    {
+        List<(string Path, long Offset, int Bytes)> samples = [.. CacheProbe.PickSamples(ops, head: 4, spread: 12, round: CacheProbe.NextRound(game.Name)).Select(s => (s.Path, s.Offset, 4096))];
+        ProbeResult? result = CacheProbe.Probe(samples, slowMs: 0.5, canIssue: canIssue);
+        return result is { Samples: > 0 } ? (result.Samples, result.Slow) : null;
+    }
+
+    // 프로세스를 열지 않고 (NtQuerySystemInformation 한 번) 등록 이름 프로세스의 읽은 누적 바이트와 작업 집합을 얻음. 조회에 실패하면 null.
+    private static IReadOnlyList<(int Pid, long ReadBytes, long WorkingSetBytes)>? ReadPhaseUsage(IReadOnlyCollection<string> exeNames)
+    {
+        var all = new List<ProcessUsage>();
+        return ProcessFaults.Snapshot(all)
+            ? [.. all.Where(u => u.Pid != Environment.ProcessId && exeNames.Contains(u.Name, StringComparer.OrdinalIgnoreCase)).Select(u => (u.Pid, u.ReadBytes, u.WorkingSetBytes))]
+            : null;
+    }
 
     /// 등록 이름 프로세스만 (설치 폴더 아래 미등록 프로세스는 제외, 시작한 pid 와 서비스 자신도 제외).
     internal static IReadOnlyList<(int Pid, string Exe)> RegisteredOthers(GameSettings g, IReadOnlyList<(int Pid, string Exe)> processes, int startPid) =>
@@ -1719,6 +1776,11 @@ public sealed partial class GameDispatcher
             _log.Info($"{g.Name}: start stream skipped (quick exit guard: backing off)");
             ReportStream(start, "skipped", "quick exit guard", null, null, null);
             return false;
+        }
+
+        if (HandlePhase(g, start, stop) is { } phaseHandled)
+        {
+            return phaseHandled; // 켜진 대상 게임의 구간: 시작 스트림·단계 스트림 대신 구간별 집합 경로가 맡음
         }
 
         DateTimeOffset now = _now();

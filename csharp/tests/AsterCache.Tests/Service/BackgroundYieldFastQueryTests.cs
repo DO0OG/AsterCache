@@ -10,7 +10,7 @@ public sealed class BackgroundYieldFastQueryTests
 {
     private readonly ListLog _log = new();
     private readonly YieldWorld _w = new();
-    private AsterSettings _settings = new(1000, [Games.Make("cod", "cod.exe")]);
+    private AsterSettings _settings = new AsterSettings(1000, [Games.Make("cod", "cod.exe")]) with { Memory = new MemorySettings(BackgroundYield: true) };
 
     // 게임이 떠 있는 채 시작한 세션: big.exe (50) 가 낮춰지고 빠른 경로의 기준 점검까지 끝난 상태.
     private BackgroundYield Running(YieldWorld? world = null)
@@ -136,7 +136,7 @@ public sealed class BackgroundYieldFastQueryTests
     [InlineData(false)]
     public void TheCpuClassFollowsTheGameCheckOfTheSecondQuery(bool gameEnds)
     {
-        _settings = _settings with { Memory = new MemorySettings(BackgroundCpuPriority: true) };
+        _settings = _settings with { Memory = new MemorySettings(BackgroundYield: true, BackgroundCpuPriority: true) };
         BackgroundYield y = Running();
         _ = _w.Add(80, "tool.exe", wsMib: 300);
         y.FastTick();

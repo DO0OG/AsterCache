@@ -51,7 +51,7 @@ public sealed class BootQuietWorkerTests : IDisposable
         UptimeMs = () => _uptimeMs,
     }, _log, StatusPath, () => _now);
 
-    private Worker MakeWorker(IProcessWatcher watcher, Prewarmer? prewarm, BootQuiet quiet) => new(new AsterSettings(50, [_game]), _log, watcher, null, _streamer,
+    private Worker MakeWorker(IProcessWatcher watcher, Prewarmer? prewarm, BootQuiet quiet) => new(new AsterSettings(50, [_game]) { Auto = AutoSettings.Default with { Relocate = true } }, _log, watcher, null, _streamer,
         new ReapplyChecker(CheckerEnv(), _log), prewarm: prewarm, quiet: quiet);
 
     // 재적용 검사가 계획을 읽으려 하면 센다 (계획 없음으로 끝남)
@@ -354,7 +354,7 @@ public sealed class BootQuietWorkerTests : IDisposable
     {
         _uptimeMs = 6 * Minute;
         var coordinator = new DiskReadCoordinator(new AsterCache.Windows.VolumeDisks(_ => new HashSet<uint> { 1 }, () => 0), _log, () => 0);
-        Worker w = new(new AsterSettings(50, [_game]), _log, new Silent(), null, _streamer, new ReapplyChecker(CheckerEnv(), _log), quiet: Quiet(), coordinator: coordinator);
+        Worker w = new(new AsterSettings(50, [_game]) { Auto = AutoSettings.Default with { Relocate = true } }, _log, new Silent(), null, _streamer, new ReapplyChecker(CheckerEnv(), _log), quiet: Quiet(), coordinator: coordinator);
         DateTimeOffset start = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(2);
         var due = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
         coordinator.Yield(_game.OriginRoot, "game started", _game.Name); // 게임 판정 (GameRunning) 은 모르지만 디스크는 이미 양보 중

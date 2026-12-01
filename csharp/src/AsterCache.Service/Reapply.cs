@@ -54,6 +54,27 @@ public enum ReapplyVerdict
 /// 존 안 비율이 낮아도 배치는 연속입니다 (실제 게임 계획에서 10.5% 인데 verify 는 contiguous 였음).
 public sealed record ReapplyInputs(bool PlanApplied, bool FingerprintsChanged, bool? Contiguous, Func<bool> GameRunning, Func<bool> DiskBusy, bool CanApply, Func<ReapplyVerdict?>? Gate = null, bool FingerprintsUnknown = false);
 
+/// 중단된 이동의 뒤처리 결과 (ReapplyEnv.WrapUpInterrupted): Busy 면 못 했음 (존 잠금).
+public sealed record InterruptedWrapUp
+{
+    public bool Busy { get; init; }
+
+    public int Verified { get; init; }
+
+    public int SourceChanged { get; init; }
+
+    public bool Mismatch { get; init; }
+
+    public long Reverted { get; init; }
+
+    public int RevertSkipped { get; init; }
+
+    /// 계획의 끝난 클러스터와 전체 (계획이 없으면 -1).
+    public long DoneClusters { get; init; } = -1;
+
+    public long TotalClusters { get; init; } = -1;
+}
+
 public static class ReapplyPolicy
 {
     public static ReapplyVerdict Decide(ReapplyInputs i)
@@ -152,6 +173,12 @@ public sealed class ReapplyEnv
     /// 서비스가 본 가장 최근 드라이브 최적화 실행이 끝난 시각 (본 적 없으면 null, 배치 풀림 경고에 덧붙임).
     public Func<DateTimeOffset?> OptimizationEnded { get; set; } = () => null;
 
+    /// 저널에 검증하지 못한 항목이 남은 (이미 시작했다가 중단된) 이동이 있는가. auto.relocate 가 꺼져 있어도 이 뒤처리는 끝냄.
+    public Func<GameSettings, bool> HasInterruptedMove { get; set; } = _ => false;
+
+    /// 중단된 이동의 뒤처리: 새 이동 없이 저널의 미검증 항목만 검증하고, 불일치면 그 실행이 쓴 줄만 되돌립니다.
+    public Func<GameSettings, CancellationToken, InterruptedWrapUp> WrapUpInterrupted { get; set; } = (_, _) => new InterruptedWrapUp();
+
     public Func<DateTimeOffset> Now { get; set; } = () => DateTimeOffset.UtcNow;
 
     /// 실제 구현. 재적용은 관리자이고 폴더 권한이 안전할 때만 (canApply). 저널은 게임마다 journalDir\이름.jsonl 하나를 계속 씁니다 (같은 저널 규칙: 이어하기·되돌리기).
@@ -172,8 +199,49 @@ public sealed class ReapplyEnv
             Apply = (g, plan, injected, ct) => RunLocked(journalDir, g, plan, ChooseOptions(g, injected, relocateOrder?.Invoke() ?? RelocateOrder.Target, relocateParallel?.Invoke(g) ?? 1), ct, log), // 존을 다시 정하면 계획에 남김
             TierActive = g => TierEngine.HasActive(Path.Combine(Path.GetDirectoryName(journalDir) ?? journalDir, "tier"), g.Name),
             OptimizationEnded = () => DriveOptimization.Current?.LastEnded,
+            HasInterruptedMove = g => HasPendingVerification(journalDir, g),
+            WrapUpInterrupted = (g, ct) => WrapUp(journalDir, g, ct),
         };
         return env;
+    }
+
+    /// 중단된 이동의 뒤처리 (새 이동 없음): 미검증 항목을 검증하고, 일치하지 않으면 마지막으로 끝난 실행 뒤의 줄만 되돌립니다 (앞선 완료된 실행은 그대로).
+    /// DataLock 안에서만 하고, 못 잡으면 Busy. 부분 배치 표시용으로 계획의 끝난 클러스터 수도 함께 돌려줍니다.
+    public static InterruptedWrapUp WrapUp(string journalDir, GameSettings g, CancellationToken ct)
+    {
+        using DataLock? gate = Lock(journalDir, g);
+        if (gate is null)
+        {
+            return new InterruptedWrapUp { Busy = true };
+        }
+
+        string journal = JournalPath(journalDir, g);
+        long done = -1;
+        long total = -1;
+        if (File.Exists(g.Plan))
+        {
+            PlanFile plan = PlanFile.Load(g.Plan);
+            done = JournalDoneClusters(journal, plan);
+            total = plan.Tasks.Sum(t => t.Clusters);
+        }
+
+        try
+        {
+            Applier.PendingVerification r = Applier.VerifyPendingDetailed(journal, Hooks(null));
+            return new InterruptedWrapUp { Verified = r.Verified, SourceChanged = r.SourceChanged.Count, DoneClusters = done, TotalClusters = total };
+        }
+        catch (ShaMismatchException)
+        {
+            int skip;
+            using (var jr = new Journal(journal))
+            {
+                List<JObject> rows = jr.Rows.ToList();
+                skip = rows.Count - Applier.UnsettledRows(rows).Count;
+            }
+
+            RevertReport? rv = Revert(journalDir, g, skip, ct);
+            return new InterruptedWrapUp { Mismatch = true, Reverted = rv?.Restored ?? 0, RevertSkipped = rv?.Skipped.Count ?? 0, DoneClusters = done, TotalClusters = total };
+        }
     }
 
     /// 적용 (dry-run 포함) 전체를 CLI 와 같은 DataLock 안에서 실행합니다. 잠금을 못 잡으면 아무것도 옮기지 않고 Stopped = DataLock.BusyReason 인 빈 보고서를 돌려줍니다 (오류가 아니라 다음 검사에서 다시).
@@ -541,6 +609,61 @@ public sealed class ReapplyChecker
     public static readonly TimeSpan GuardInterval = TimeSpan.FromSeconds(1);
 
     private sealed class GameStartedException : Exception;
+
+    /// 중단된 이동이 남은 게임인가 (auto.relocate 가 꺼져 있어도 뒤처리 대상). 저널을 못 읽으면 아님.
+    public bool HasInterruptedMove(GameSettings game)
+    {
+        try
+        {
+            return _env.HasInterruptedMove(game);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or PyValueException)
+        {
+            return false;
+        }
+    }
+
+    /// auto.relocate 가 꺼진 채 남은 중단된 이동의 뒤처리: 새 이동이나 다시 놓기 없이 저널의 미검증 항목만 검증하고 (불일치면 그 실행이 쓴 줄만 되돌림), 까닭과 결과를 로그 한 줄로 남깁니다.
+    /// 게임이 돌면 아무것도 읽지 않고 GameRunning (다음 검사에서 다시), 존 잠금이 쥐여 있으면 DiskBusy, 불일치·오류는 Failed, 끝났으면 Healthy.
+    public ReapplyVerdict FinishInterrupted(GameSettings game, CancellationToken cancellationToken = default, Func<GameSettings, bool>? diskRunning = null)
+    {
+        try
+        {
+            if (cancellationToken.IsCancellationRequested || _env.GameRunning(game) || diskRunning?.Invoke(game) == true)
+            {
+                return ReapplyVerdict.GameRunning;
+            }
+        }
+        catch (Exception)
+        {
+            return ReapplyVerdict.GameRunning; // 판정 실패는 보호 중으로 봄
+        }
+
+        try
+        {
+            InterruptedWrapUp r = _env.WrapUpInterrupted(game, cancellationToken);
+            if (r.Busy)
+            {
+                _log.Info($"{game.Name}: interrupted move not wrapped up yet (the zone lock is held), auto.relocate is off so no new move is made");
+                return ReapplyVerdict.DiskBusy;
+            }
+
+            string partial = r.TotalClusters > 0 && r.DoneClusters >= 0 && r.DoneClusters < r.TotalClusters ? $"; layout is partial ({r.DoneClusters} of {r.TotalClusters} clusters placed), the rest is not moved while auto.relocate is off" : string.Empty;
+            if (r.Mismatch)
+            {
+                _log.Error($"{game.Name}: DATA CHECK FAILED while wrapping up an interrupted move (auto.relocate is off): reverted {r.Reverted} piece(s), {r.RevertSkipped} skipped{partial}");
+                return ReapplyVerdict.Failed;
+            }
+
+            _log.Info($"{game.Name}: interrupted move wrapped up with auto.relocate off: verified {r.Verified} unverified item(s), {r.SourceChanged} held because the source changed, no new move made{partial}");
+            return ReapplyVerdict.Healthy;
+        }
+        catch (Exception e) when (e is PlanRejectedException or PyValueException or IOException or UnauthorizedAccessException or Win32Exception or ShaMismatchException)
+        {
+            _log.Error($"{game.Name}: wrapping up an interrupted move failed (auto.relocate is off, no new move made)", e);
+            return ReapplyVerdict.Failed;
+        }
+    }
 
     /// diskRunning: 서비스가 진입 게이트와 같이 쓰는 같은 물리 디스크 전체의 실행 판정 (자기 게임 포함). 없으면 이 게임만 봄. 어느 쪽이든 조회가 실패하면 실행 중으로 봄.
     public ReapplyVerdict Check(GameSettings game, CancellationToken cancellationToken = default, Func<GameSettings, bool>? diskRunning = null)

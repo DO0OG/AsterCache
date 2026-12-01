@@ -697,7 +697,8 @@ public sealed class Worker : BackgroundService
         bool relocationRevoked;
         lock (_gameStateLock)
         {
-            relocationRevoked = _settings.Games.Any(old => GamePolicy.AllowsRelocate(old) && s.Games.FirstOrDefault(g => string.Equals(g.Name, old.Name, StringComparison.OrdinalIgnoreCase)) is { } now && !GamePolicy.AllowsRelocate(now));
+            relocationRevoked = (_settings.Auto.Relocate && !s.Auto.Relocate) // 전역 auto.relocate 를 실행 중에 끔: 진행 중인 이동도 안전 지점에서 멈춤 (뒤처리는 ReapplyTick 의 중단 이동 처리)
+                || _settings.Games.Any(old => GamePolicy.AllowsRelocate(old) && s.Games.FirstOrDefault(g => string.Equals(g.Name, old.Name, StringComparison.OrdinalIgnoreCase)) is { } now && !GamePolicy.AllowsRelocate(now));
             _settings = s;
         }
 
@@ -849,7 +850,7 @@ public sealed class Worker : BackgroundService
 
         _tickProfile.Mark("registered cleanup");
         DriveOptimization.Current?.Refresh(); // 최적화의 시작·끝 기록 (재배치를 하지 않을 때도 로그가 남게), 끝났으면 통째 계획 게임의 검사를 앞당김
-        _ = _layoutAdvance.Run(DriveOptimization.Current, due, games, LayoutCheckAdvance.UsesWholeLayout, DateTimeOffset.UtcNow, _log);
+        _ = _layoutAdvance.Run(DriveOptimization.Current, due, games, g => AdvancesAfterOptimization(g), DateTimeOffset.UtcNow, _log);
         _tickProfile.Mark("drive optimization");
         foreach (GameSettings g in games)
         {
@@ -857,6 +858,18 @@ public sealed class Worker : BackgroundService
             if (DateTimeOffset.UtcNow < due[g.Name] || _quiet.Defers("layout check and reapply"))
             {
                 continue; // 부팅 조용 구간의 검사는 기한을 그대로 둬서 구간이 끝난 다음 틱에 함
+            }
+
+            if (!_settings.Auto.Relocate && _checker.HasInterruptedMove(g))
+            {
+                // auto.relocate 가 꺼져 있어도 이미 시작한 이동의 뒤처리 (미검증 항목 검증, 불일치면 되돌림, 부분 배치 표시) 는 끝냄: 새 이동과 다시 놓기만 막음
+                using DiskReadCoordinator.Lease? wrapLease = _coordinator.TryBegin(g.OriginRoot, "interrupted move wrap-up", ct);
+                ReapplyVerdict wrapped = wrapLease is null
+                    ? ReapplyVerdict.GameRunning
+                    : _gate.Run(wrapLease.Token, token => _checker.FinishInterrupted(g, token, o => SameDiskRunning(o) || !wrapLease.IsValid), () => SameDiskRunning(g) || !wrapLease.IsValid, () => ReapplyVerdict.GameRunning);
+                _ = ReapplyHeld(g, false); // 새 이동을 막은 까닭은 게임마다 한 번 로그
+                due[g.Name] = DateTimeOffset.UtcNow + (wrapped is ReapplyVerdict.GameRunning or ReapplyVerdict.DiskBusy or ReapplyVerdict.Cancelled ? ResumeRetry : TimeSpan.FromMinutes(g.ReapplyMinutes));
+                continue;
             }
 
             if (ReapplyHeld(g, resuming.Contains(g.Name)))
@@ -889,10 +902,16 @@ public sealed class Worker : BackgroundService
         _tickProfile.End();
     }
 
-    // 게임별 정책이 재배치를 막았거나, 재배치 시간대 (auto.relocate_hours) 밖이면 true. 이미 시작한 미완료 배치 (resuming) 는 시간대와 상관없이 이어 끝냅니다.
+    /// 드라이브 최적화가 끝난 직후 이 게임의 배치 검사를 앞당길지: auto.relocate 가 꺼져 있으면 계획 파일을 열지 않고 (중단된 이동의 뒤처리가 남은 게임만 앞당김), 켜져 있으면 통째 배치 계획 게임만.
+    internal bool AdvancesAfterOptimization(GameSettings g, Func<GameSettings, bool>? wholePlan = null) =>
+        _settings.Auto.Relocate ? (wholePlan ?? LayoutCheckAdvance.UsesWholeLayout)(g) : _checker.HasInterruptedMove(g);
+
+    // auto.relocate 가 꺼져 있거나 게임별 정책이 재배치를 막았거나, 재배치 시간대 (auto.relocate_hours) 밖이면 true. 이미 시작한 미완료 배치 (resuming) 는 시간대와 상관없이 이어 끝냅니다 (auto.relocate 를 끈 경우는 제외).
+    // 까닭은 게임마다 바뀔 때만 한 줄 남김 (_reapplyHold).
     private bool ReapplyHeld(GameSettings g, bool resuming)
     {
-        string? why = !GamePolicy.AllowsRelocate(g) ? $"game policy: {(g.Paused ? "paused" : GamePolicy.ModeName(g.Mode))}"
+        string? why = !_settings.Auto.Relocate ? "auto.relocate off"
+            : !GamePolicy.AllowsRelocate(g) ? $"game policy: {(g.Paused ? "paused" : GamePolicy.ModeName(g.Mode))}"
             : !resuming && !GamePolicy.AllowsRelocateAt(_settings.Auto, _now().ToLocalTime().Hour) ? "outside auto.relocate_hours" : null;
         if (why is null)
         {

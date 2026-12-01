@@ -598,7 +598,7 @@ public sealed class SolarTests
         Assert.True(ParseMemory("{}").StandbyLadder);
         Assert.True(ParseMemory("""{"background_yield":false}""").StandbyLadder);
         Assert.False(ParseMemory("""{"standby_ladder":false}""").StandbyLadder);
-        Assert.True(ParseMemory("""{"standby_ladder":false}""").BackgroundYield);
+        Assert.True(ParseMemory("""{"standby_ladder":false,"background_yield":true}""").BackgroundYield); // 서로 독립
         Assert.Throws<SettingsException>(() => ParseMemory("""{"standby_ladder":"yes"}"""));
     }
 

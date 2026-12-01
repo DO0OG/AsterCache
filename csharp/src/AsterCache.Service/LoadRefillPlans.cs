@@ -126,12 +126,15 @@ internal static class LoadRefillPlans
     /// 순위 목록 파일이 없거나 이 게임의 가장 새 집계보다 오래됐는가 (서비스 시작 때 다시 만들지 정함, 집계가 없으면 false).
     public static bool RankedIsStale(GameSettings g, Func<string, DateTimeOffset?> writeTime) => IsStale(g, writeTime, RankedPathOf(g));
 
+    /// 순위 목록에 게임이 쓰는 파일과 스파스 블록을 넣을지: 붙들기 키 (memory.keep_hold, memory.keep_sparse) 와 무관하게 정합니다 (두 키는 붙들 대상 고르기에만 씀, 예열 순위가 그 키 때문에 달라지지 않게).
+    internal static (bool IncludeWritten, bool IncludeSparse) RankedInclusion(MemorySettings memory) => (memory.KeepHoldWrittenFiles, memory.StandbyLadder);
+
     /// 순위 목록을 다시 만들어 저장합니다: 집계 전체 구간 (실행·로드·경기 중) 의 블록을 나온 플레이 수, 지연 합 순으로 줄 세웁니다 (집계가 없으면 낡은 파일을 지움). 로그 한 줄을 돌려줍니다.
     /// 캐시 없이만 읽힌 블록·가변 파일·허용 루트 밖은 로드 목록과 같게 빼고, 예열 목록에서 어차피 빠지는 캐시 없이 읽는 파일 (UnbufferedFiles) 과 게임 드라이브 밖 파일도 뺍니다 (순위 자리와 예산을 쓰지 않게).
     /// 스파스 파일의 블록도 같은 점수로 이 한 목록에 섞습니다: 예열은 스파스 파일을 매핑하지 않고 버퍼드 읽기로 읽으므로 (ZoneStreamer.RunPvmOrBuffered) 순위 자리와 예산을 일반 파일 블록과 같은 기준으로 다툽니다.
     /// 스파스 블록은 붙들기·다시 만지기·사다리가 어차피 건너뛰므로 (Prewarm.PlayHold 의 sparse 사유, StandbyTouch·ResidentFinder) 그쪽에 영향이 없고, 게임 중에는 Prewarm.PlaySparse 가 버퍼드 읽기로 유지합니다.
     /// includeWritten 이면 (memory.keep_hold_written_files) 게임이 플레이 중에 쓰는 파일의 블록도 같은 점수로 줄 세웁니다 (두 플레이 이상 반복해 읽힌 블록만, LoadRefillPlanner.WrittenMinPlays).
-    /// includeSparse 가 거짓이면 (memory.keep_sparse 가 꺼져 있거나 memory.standby_ladder 가 꺼져 있어 스파스 블록을 유지하지 않음) 스파스 파일의 블록을 이 변경 전처럼 목록에서 뺍니다: 예열 예산을 쓰고도 게임 중에 지켜지지 않는 일이 없게.
+    /// includeSparse 가 거짓이면 (memory.standby_ladder 가 꺼져 있어 스파스 블록을 유지하지 않음) 스파스 파일의 블록을 이 변경 전처럼 목록에서 뺍니다: 예열 예산을 쓰고도 게임 중에 지켜지지 않는 일이 없게.
     public static string RebuildRanked(GameSettings g, DateTimeOffset now, bool includeWritten = false, IReadOnlyList<string>? recentPlays = null, bool includeSparse = true) => RebuildRanked(g, now, path => FileGuards.IsSparse(path), includeWritten, recentPlays, includeSparse);
 
     internal static string RebuildRanked(GameSettings g, DateTimeOffset now, Func<string, bool> isSparse, bool includeWritten = false, IReadOnlyList<string>? recentPlays = null, bool includeSparse = true)

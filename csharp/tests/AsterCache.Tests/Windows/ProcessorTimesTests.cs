@@ -47,6 +47,12 @@ public sealed class ProcessorTimesTests
     }
 
     [Fact]
+    public void TheFirstBufferIsSizedByTheActiveProcessorCountOfTheWholeSystemNotByTheProcessAffinity()
+    {
+        Assert.Equal(16u * 48, ProcessorTimes.BufferBytes(16)); // 선호도로 코어 둘에 묶여도 (Environment.ProcessorCount 가 2) 시스템의 활성 프로세서 수가 16 이면 16 개분
+    }
+
+    [Fact]
     public void TheRealQueriesReturnValuesOnThisPc()
     {
         ProcessorTime[]? cores = ProcessorTimes.Query();

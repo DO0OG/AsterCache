@@ -174,30 +174,6 @@ public sealed partial class BackgroundYield
     // 부모는 낮춘 기록에서 찾고, 세션 끝 때 자식을 가리지 못해 되돌린 뒤에도 재시도가 찾을 수 있게 남겨 둔 기록에서도 찾습니다.
     private bool TryParent(int pid, out LoweredProcess parent) => _lowered.TryGetValue(pid, out parent) || _pendingParents.TryGetValue(pid, out parent) || _releasedParents.TryGetValue(pid, out parent);
 
-    // 낮춘 부모를 찾습니다. 부모가 기록에 없으면 빠른 경로가 세션 중 본 생성 기록 (_lineage) 으로 부모의 부모를 거슬러 올라가, 중간 프로세스가 이미 끝나 기록하지 못했어도 낮춘 조상에 이어지는지 봅니다.
-    // 사슬의 각 고리는 자식보다 먼저 생긴 것으로 기록돼 있어야 하고 (번호를 이어받은 다른 프로세스 거름), 중간 프로세스와 자식은 조상이 낮춰진 뒤에 생겼어야 합니다. 조상 번호가 지금 다른 프로세스가 쓰는 것이면 (IsAnotherProcess) 아닙니다. 기록이 끊기면 사슬을 확인할 수 없어 건드리지 않습니다.
-    private bool TryAncestor(YieldTarget t, Dictionary<int, string> names, out LoweredProcess ancestor)
-    {
-        (int pid, long created) = (t.Parent, t.Created);
-        for (int hop = 0; hop <= MaxLineageHops; hop++)
-        {
-            if (TryParent(pid, out ancestor))
-            {
-                return created > ancestor.LoweredAt && !IsAnotherProcess(pid, ancestor, names);
-            }
-
-            if (!_lineage.TryGetValue(pid, out (int Parent, long Created) link) || link.Created >= created)
-            {
-                break;
-            }
-
-            (pid, created) = (link.Parent, link.Created);
-        }
-
-        ancestor = default;
-        return false;
-    }
-
     private bool IsAnotherProcess(int pid, LoweredProcess recorded, Dictionary<int, string> names)
     {
         bool alive = names.TryGetValue(pid, out string? liveName);
@@ -237,7 +213,7 @@ public sealed partial class BackgroundYield
             foreach (YieldTarget t in candidates.ToList())
             {
                 // 부모 pid 가 지금 살아 있으면 대상 목록에 같은 생성 시각·같은 이름으로 있어야 부모입니다 (대상이 아닌 프로세스나 이름이 다른 프로세스가 끝난 부모의 pid 를 다시 쓴 경우를 가름, 열지 않고 이미 가진 목록만 봄).
-                if (!TryAncestor(t, names, out LoweredProcess parent))
+                if (!TryParent(t.Parent, out LoweredProcess parent) || t.Created <= parent.LoweredAt || IsAnotherProcess(t.Parent, parent, names))
                 {
                     continue;
                 }

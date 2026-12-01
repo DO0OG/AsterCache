@@ -172,6 +172,7 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
     private bool _shutdown;
     private bool _recoverFailed; // 서비스 시작의 복구가 예외로 끝나 직전 실행의 기록을 확보하지 못했음 (서비스 재시작 경로는 이때 시작하지 않음)
     private DateTimeOffset? _lastBegin;
+    private DateTimeOffset _sessionOpenedAt; // 활성 세션이 처음 열린 시각 (세션 중 다시 시작해도 유지): 세션 중에 생긴 프로세스를 가리는 기준
     private DateTimeOffset _lastActivity;
     private DateTimeOffset _lastMaintain;
     private DateTimeOffset _lastTrim; // 마지막 비우기 (비우지 않았다면 세션 시작)
@@ -466,7 +467,10 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
 
         var kept = new List<LoweredProcess>();
         var tally = new YieldTally();
+        HashSet<(int Pid, long Created)> handled = [.. _lowered.Values.Select(l => (l.Pid, l.Created))];
+        bool wasActive = _active;
         (int restored, int inherited, int ioRestored, int cpuRestored) = Restore([.. _lowered.Values], processes, kept, tally, complete: complete);
+        string? unconfirmed = wasActive ? UnconfirmedLowSummary(handled) : null; // _targets 를 비우기 전에
         (_active, _lastBegin) = (false, null); // 끝난 세션은 60초 제한에 걸리지 않음
         _lowered.Clear();
         foreach (LoweredProcess k in kept)
@@ -496,6 +500,11 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
         if (sparedLine is not null)
         {
             log.Info(sparedLine);
+        }
+
+        if (unconfirmed is not null)
+        {
+            log.Info(unconfirmed);
         }
     }
 

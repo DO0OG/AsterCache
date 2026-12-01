@@ -9,6 +9,7 @@ public sealed partial class BackgroundYield
     // 쓰고 있는 프로세스를 뺀 낮추기는 항상, 비우기는 (가용 - 게임이 가져갈 양) 이 하한보다 모자랄 때만 그 모자라는 만큼 (조회가 안 되는 것은 대기 목록 통계뿐이고 가용 메모리는 항상 읽음).
     private YieldStart StartSession(DateTimeOffset now)
     {
+        _sessionOpenedAt = _active ? _sessionOpenedAt : now;
         _lastBegin = now;
         (_active, _lastActivity, _lastMaintain, _lastTrim) = (true, now, now, now);
         long before = env.AvailableMib();

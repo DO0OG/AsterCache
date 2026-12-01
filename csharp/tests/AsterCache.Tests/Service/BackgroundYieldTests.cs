@@ -122,8 +122,12 @@ internal sealed class YieldWorld
     /// 스레드 목록까지 훑는 조회를 부른 횟수 (CPU 설정이 꺼져 있으면 0).
     public int RealtimeReads { get; private set; }
 
+    /// 프로세스별 CPU·I/O 누계 조회를 부른 횟수.
+    public int UsageReads { get; private set; }
+
     private bool ReadUsage(List<ProcessUsage> list, bool threads)
     {
+        UsageReads++;
         list.Clear();
         if (UsageFails)
         {

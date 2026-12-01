@@ -80,6 +80,7 @@ public sealed partial class BackgroundYield
     internal TimeSpan FastInterval { get; set; } = FastEvery;
 
     private HashSet<int> _seen = []; // 이미 처리했거나 세션 시작 때 떠 있던 프로세스 번호
+    private readonly List<ProcessUsage> _scan = []; // 새 번호가 보인 점검에서 읽는 시스템 조회 결과 (부모 번호와 생성 시각 포함, 프로세스를 열지 않음)
     private HashSet<int> _pending = []; // 직전 점검에서 처음 보인 번호 (이번에도 있으면 처리)
     private readonly YieldTally _fastTally = new(); // 다음 유지 로그에 실을 집계: 빠른 경로와 그 밖의 곳 (작업 집합 비우기, 세션 중 되돌리기) 이 모은 것
     private bool _gameRunning; // 마지막으로 본 등록 게임 실행 여부 (세션 시작과 30 초 틱에서 갱신)
@@ -153,7 +154,7 @@ public sealed partial class BackgroundYield
 
         try
         {
-            if (!_active || !_gameRunning || !FastEnabled)
+            if (!_active || !FastEnabled)
             {
                 return;
             }
@@ -161,13 +162,14 @@ public sealed partial class BackgroundYield
             HashSet<int> now = [.. env.ProcessIds()];
             foreach (int gone in _seen.Where(pid => !now.Contains(pid)).ToList())
             {
-                _ = _targets.Remove(gone); // 끝난 번호는 잊음: 같은 번호를 다른 프로세스가 이어받으면 새 프로세스로 다시 고름
+                _ = _targets.Remove(gone); // 끝난 번호는 잊음: 같은 번호를 다른 프로세스가 이어받으면 새 프로세스로 다시 고름 (게임이 사라진 유예 중에도)
                 _ = _skipped.Remove(gone);
             }
 
             HashSet<int> fresh = [.. now.Where(pid => !_seen.Contains(pid))];
-            HashSet<int> ready = [.. fresh.Where(_pending.Contains)];
-            _pending = [.. fresh.Where(pid => !ready.Contains(pid))];
+            HashSet<int> eager = ChildrenOfRecorded(fresh);
+            HashSet<int> ready = _gameRunning ? [.. fresh.Where(_pending.Contains), .. eager] : eager; // 유예 중에는 낮춘 프로세스의 자식만 (아래 inheritOnly), 나머지는 게임이 다시 뜨면 평소처럼 두 번 보인 뒤에
+            _pending = _gameRunning ? [.. fresh.Where(pid => !ready.Contains(pid))] : [];
             _seen = [.. _seen.Where(now.Contains), .. ready];
             if (ready.Count == 0)
             {
@@ -185,7 +187,7 @@ public sealed partial class BackgroundYield
 
             _fastTally.Seen += ready.Count;
             _fastTally.Excluded += ready.Count - known - found.Count;
-            _ = Lower(found, processes, tally: _fastTally, durable: false); // 잦은 쓰기라 디스크 쓰기 캐시를 비우지 않음 (복구에 지장 없음: WriteStateCached 주석)
+            _ = Lower(found, processes, inheritOnly: !_gameRunning, tally: _fastTally, durable: false); // 유예 중에는 새로 낮추지 않고 물려받은 값만 기록. 잦은 쓰기라 디스크 쓰기 캐시를 비우지 않음 (복구에 지장 없음: WriteStateCached 주석)
             foreach (YieldTarget t in found.Where(t => !t.InheritOnly && !(_lowered.TryGetValue(t.Pid, out LoweredProcess entry) && entry.Created == t.Created && entry.Priority != NotLowered)))
             {
                 _deferred[t.Pid] = t.Created; // 메모리 쪽을 아직 안 낮춘 것 (쓰고 있는 것으로 보임): 2분 유지에서 다시 판정
@@ -205,6 +207,40 @@ public sealed partial class BackgroundYield
         {
             Monitor.Exit(_lock);
         }
+    }
+
+    // 처음 보인 번호 가운데, 같은 시스템 조회에서 부모가 살아 있고 (부모의 생성 시각이 자식보다 앞서고) 부모가 낮춘 기록의 같은 프로세스 (생성 시각이 같음) 이거나 이번에 같은 방식으로 고른 번호인 것을 돌려줍니다.
+    // 이런 프로세스는 두 번 보이기를 기다리지 않고 바로 같은 선택·물려받은 자식 판정 (Select, Lower) 을 받습니다: 잠깐 살다 끝나는 중간 프로세스와 그 자식을 놓치지 않으려는 것입니다. 낮춘 기록이 없거나 새 번호가 없으면 조회하지 않습니다 (점검마다 많아야 한 번).
+    private HashSet<int> ChildrenOfRecorded(HashSet<int> fresh)
+    {
+        HashSet<int> eager = [];
+        if (fresh.Count == 0 || _lowered.Count == 0 || !env.Usage(_scan))
+        {
+            return eager;
+        }
+
+        Dictionary<int, ProcessUsage> byPid = [];
+        foreach (ProcessUsage u in _scan)
+        {
+            _ = byPid.TryAdd(u.Pid, u);
+        }
+
+        for (bool grew = true; grew;)
+        {
+            grew = false;
+            foreach (int pid in fresh)
+            {
+                if (!eager.Contains(pid) && byPid.TryGetValue(pid, out ProcessUsage child)
+                    && byPid.TryGetValue(child.ParentPid, out ProcessUsage parent) && parent.CreateTime < child.CreateTime
+                    && (eager.Contains(parent.Pid) || (_lowered.TryGetValue(parent.Pid, out LoweredProcess entry) && entry.Created == parent.CreateTime)))
+                {
+                    _ = eager.Add(pid);
+                    grew = true;
+                }
+            }
+        }
+
+        return eager;
     }
 
     // 값이 있을 때만 한 줄 (빠른 경로가 모아 둔 집계와 이번 회차의 집계를 합침).

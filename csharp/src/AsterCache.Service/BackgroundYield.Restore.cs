@@ -222,6 +222,46 @@ public sealed partial class BackgroundYield
         _skipped.Clear();
     }
 
+    public const int UnconfirmedReadMax = 200; // 되돌리지 않은 프로세스의 현재 값을 읽는 수의 상한 (읽기만 하고, 이미 기억한 대상만)
+    public const int UnconfirmedNamesShown = 5;
+
+    // 세션이 끝나 되돌린 뒤: 세션 중에 생겼고 (기존 제외 규칙을 통과해 대상으로 기억한 프로세스 가운데) 낮춘 기록에 없어 되돌리지 않았는데 현재 메모리 또는 I/O 우선순위가 서비스가 쓰는 낮은 값인 것의 수와 이름을 한 줄로 만듭니다 (없으면 null).
+    // 부모 관계를 확인하지 못해 물려받은 값을 되돌리지 못한 프로세스가 얼마나 남는지 재려는 것이며, 스스로 낮은 값으로 시작한 프로그램도 함께 셉니다 (구별할 수 없음). 값은 읽기만 합니다.
+    private string? UnconfirmedLowSummary(HashSet<(int Pid, long Created)> handled)
+    {
+        long opened = _sessionOpenedAt.ToFileTime();
+        var byName = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        int count = 0;
+        int reads = 0;
+        foreach (YieldTarget t in _targets.Values)
+        {
+            if (t.Created <= opened || handled.Contains((t.Pid, t.Created)))
+            {
+                continue;
+            }
+
+            if (reads++ >= UnconfirmedReadMax)
+            {
+                break;
+            }
+
+            if (env.MemoryPriority(t.Pid) is ProcessMemory.PriorityVeryLow || env.IoPriority(t.Pid) is ProcessMemory.IoPriorityLow)
+            {
+                count++;
+                byName[t.Exe] = byName.GetValueOrDefault(t.Exe) + 1;
+            }
+        }
+
+        if (count == 0)
+        {
+            return null;
+        }
+
+        var shown = byName.OrderByDescending(p => p.Value).ThenBy(p => p.Key, StringComparer.OrdinalIgnoreCase).Take(UnconfirmedNamesShown).ToList();
+        int others = byName.Count - shown.Count;
+        return $"background yield: {count} processes started during this session still have a low memory or I/O priority and were not restored (no confirmed parent): {string.Join(", ", shown.Select(p => $"{p.Key} x{p.Value}"))}" + (others > 0 ? $", {others} other names" : string.Empty);
+    }
+
     // 세션 중 I/O 설정만 꺼졌으면 (배경 양보는 켜져 있음) I/O 우선순위만 되돌리고 메모리 쪽 기록은 그대로 둡니다. 되돌리기에 실패한 것은 기록에 남겨 다음에 다시 시도합니다.
     private void ReleaseIo(IReadOnlyList<(int Pid, string Exe)> processes)
     {

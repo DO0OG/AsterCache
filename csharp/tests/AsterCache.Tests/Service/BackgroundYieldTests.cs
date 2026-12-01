@@ -122,15 +122,19 @@ internal sealed class YieldWorld
     /// 스레드 목록까지 훑는 조회를 부른 횟수 (CPU 설정이 꺼져 있으면 0).
     public int RealtimeReads { get; private set; }
 
+    /// 프로세스별 CPU·I/O 누계 조회를 부른 횟수.
+    public int UsageReads { get; private set; }
+
     private bool ReadUsage(List<ProcessUsage> list, bool threads)
     {
+        UsageReads++;
         list.Clear();
         if (UsageFails)
         {
             return false;
         }
 
-        list.AddRange(Procs.Select(p => new ProcessUsage(p.Key, p.Value.Exe, p.Value.CpuTicks, 0, p.Value.IoBytes, p.Value.UsageWs, p.Value.Created, threads && p.Value.Realtime)));
+        list.AddRange(Procs.Select(p => new ProcessUsage(p.Key, p.Value.Exe, p.Value.CpuTicks, 0, p.Value.IoBytes, p.Value.UsageWs, p.Value.Created, threads && p.Value.Realtime, p.Value.Parent)));
         return true;
     }
 

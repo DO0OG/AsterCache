@@ -190,6 +190,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
             long planBytes = (plan.Stats.ContainsKey(WholeFileLayout.RuleKey) ? plan.Order.Sum(o => o.Clusters) : plan.IsResidual ? plan.Tasks.Sum(t => t.Clusters) : plan.Zone.Clusters) * plan.ClusterBytes;
             long plannedWarmBytes = 0;
             long volatileBytes = 0;
+            var volatileByPath = new Dictionary<string, bool>(StringComparer.Ordinal); // 판정은 경로에만 달려 있어 같은 경로의 행마다 다시 하지 않음
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -198,10 +199,10 @@ public sealed partial class PrefetchStreamer : IGameStreamer
                     cancellationToken.ThrowIfCancellationRequested();
                     IReadOnlyDictionary<string, string> marked = AutoTracer.ReadVolatile(AutoTracer.VolatilePath(game));
                     cancellationToken.ThrowIfCancellationRequested();
-                    foreach (TraceEvent row in LoadRows(game, withWarmOnly, cancellationToken, allowSourceRead: false)) // 길이 합만 필요: 출처 복원을 위해 원시 트레이스를 읽지 않음
+                    foreach (TraceEvent row in LoadRows(game, withWarmOnly, out _, cancellationToken, allowSourceRead: false, restoreSources: false)) // 길이 합만 필요: 출처 복원을 하지 않음 (행을 쪼갤 뿐 합은 같음)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        if (IsVolatilePath(row.Path, marked))
+                        if (volatileByPath.TryGetValue(row.Path, out bool isVolatile) ? isVolatile : volatileByPath[row.Path] = IsVolatilePath(row.Path, marked))
                         {
                             volatileBytes += row.Length;
                         }
@@ -537,6 +538,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
 
     private static (List<ReadOp> Ops, long GapBytes, bool FitsBudget) BuildPrewarmOps(GameSettings game, long totalBudgetBytes, CancellationToken cancellationToken)
     {
+        using ClusterScope clusters = ClusterScope.Begin(); // 두 번의 스케줄이 같은 볼륨의 클러스터 크기를 한 번만 물음
         cancellationToken.ThrowIfCancellationRequested();
         (List<ReadOp> original, _, long frontBytes) = ScheduleOps(game, true, trimLast: totalBudgetBytes == 0, cancellationToken: cancellationToken);
         (List<ReadOp> expanded, long gapBytes, bool fitsBudget) = FillPrewarmGaps(original, Math.Max(0, totalBudgetBytes), p =>
@@ -703,22 +705,23 @@ public sealed partial class PrefetchStreamer : IGameStreamer
 
     // warmOnlyStart: 반환 목록에서 예열 전용 행이 시작하는 위치 (없으면 행 수).
     // 예산 추정 한 번 (ParseScope) 안에서는 같은 인자의 결과를 한 번만 만듭니다 (호출마다 사본).
-    private static List<TraceEvent> LoadRows(GameSettings game, bool withWarmOnly, out int warmOnlyStart, CancellationToken cancellationToken, bool allowSourceRead)
+    // restoreSources: false 면 출처 복원 (관찰 여부로 행을 쪼갬) 을 건너뜀: 길이 합만 쓰는 호출용 (복원은 행을 쪼갤 뿐 길이 합·경로·덧붙임 표시는 그대로)
+    private static List<TraceEvent> LoadRows(GameSettings game, bool withWarmOnly, out int warmOnlyStart, CancellationToken cancellationToken, bool allowSourceRead, bool restoreSources = true)
     {
         // 열쇠: 입력 파일의 길이·수정 시각과 원시 트레이스 경로 (같은 트레이스를 쓰는 두 게임도 출처 복원 입력이 다르면 나누지 않고, 범위 안에서 파일이 바뀌면 낡은 행을 쓰지 않음)
-        (List<TraceEvent> rows, warmOnlyStart) = ParseScope.Loaded(() => RowsKey(game, withWarmOnly, allowSourceRead), () =>
+        (List<TraceEvent> rows, warmOnlyStart) = ParseScope.Loaded(() => RowsKey(game, withWarmOnly, allowSourceRead, restoreSources), () =>
         {
-            List<TraceEvent> built = BuildRows(game, withWarmOnly, out int start, cancellationToken, allowSourceRead);
+            List<TraceEvent> built = BuildRows(game, withWarmOnly, out int start, cancellationToken, allowSourceRead, restoreSources);
             return (built, start);
         });
         return rows;
     }
 
-    internal static string RowsKey(GameSettings game, bool withWarmOnly, bool allowSourceRead)
+    internal static string RowsKey(GameSettings game, bool withWarmOnly, bool allowSourceRead, bool restoreSources = true)
     {
         string raw = AutoTracer.RawTracePath(game);
         string boot = AutoTracer.BootTracePath(game);
-        return $"{game.Trace}|{game.OriginRoot}|{withWarmOnly}|{allowSourceRead}|{raw}|{boot}|{FileMark(game.Trace)}|{FileMark(PlanOutput.WarmOnlyPath(game.Trace))}|{FileMark(raw)}|{FileMark(boot)}";
+        return $"{game.Trace}|{game.OriginRoot}|{withWarmOnly}|{allowSourceRead}|{restoreSources}|{raw}|{boot}|{FileMark(game.Trace)}|{FileMark(PlanOutput.WarmOnlyPath(game.Trace))}|{FileMark(raw)}|{FileMark(boot)}";
     }
 
     // 파일의 길이와 수정 시각 (없으면 "-"), 조회에 실패하면 어느 것과도 같지 않은 값 (그 호출은 재사용하지 않음).
@@ -735,10 +738,25 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         }
     }
 
-    private static List<TraceEvent> BuildRows(GameSettings game, bool withWarmOnly, out int warmOnlyStart, CancellationToken cancellationToken, bool allowSourceRead)
+    // 같은 경로를 트레이스·예열 전용 옆 파일·원시 트레이스가 각각 풀고 크기를 묻지 않도록, 이 한 번의 계산 안에서만 기억하는 함수 (호출 사이에는 남지 않음)
+    internal static Func<string, T> MemoByPath<T>(Func<string, T> compute)
+    {
+        var known = new Dictionary<string, T>(StringComparer.Ordinal);
+        return path =>
+        {
+            if (!known.TryGetValue(path, out T? value))
+            {
+                known[path] = value = compute(path);
+            }
+
+            return value;
+        };
+    }
+
+    private static List<TraceEvent> BuildRows(GameSettings game, bool withWarmOnly, out int warmOnlyStart, CancellationToken cancellationToken, bool allowSourceRead, bool restoreSources = true)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        Func<string, long?> size = p =>
+        Func<string, long?> size = MemoByPath<long?>(p =>
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!File.Exists(p))
@@ -748,12 +766,13 @@ public sealed partial class PrefetchStreamer : IGameStreamer
 
             cancellationToken.ThrowIfCancellationRequested();
             return new FileInfo(p).Length;
-        };
-        List<TraceEvent> rows = ParseScope.Ranges(() => $"{game.Trace}|{game.OriginRoot}|{FileMark(game.Trace)}", () => TraceLoader.LoadRanges(game.Trace, game.OriginRoot, RealPaths.Resolve, size, cancellationToken)); // 출처 복원 방식이 달라도 파일은 한 번만 풂
+        });
+        Func<string, string?> resolve = MemoByPath(RealPaths.Resolve);
+        List<TraceEvent> rows = ParseScope.Ranges(() => $"{game.Trace}|{game.OriginRoot}|{FileMark(game.Trace)}", () => TraceLoader.LoadRanges(game.Trace, game.OriginRoot, resolve, size, cancellationToken)); // 출처 복원 방식이 달라도 파일은 한 번만 풂
         IReadOnlyList<TraceEvent>? sourceRows = null;
-        if (NeedsSourceRestore(rows))
+        if (restoreSources && NeedsSourceRestore(rows))
         {
-            sourceRows = LoadSourceTraceRows(game, size, cancellationToken, allowSourceRead);
+            sourceRows = LoadSourceTraceRows(game, resolve, size, cancellationToken, allowSourceRead);
             if (sourceRows is not null)
             {
                 rows = RestoreObservedSources(rows, sourceRows);
@@ -765,10 +784,10 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         cancellationToken.ThrowIfCancellationRequested();
         if (withWarmOnly && File.Exists(side))
         {
-            List<TraceEvent> warmOnly = ParseScope.Ranges(() => $"{side}|{game.OriginRoot}|{FileMark(side)}", () => TraceLoader.LoadRanges(side, game.OriginRoot, RealPaths.Resolve, size, cancellationToken));
-            if (NeedsSourceRestore(warmOnly))
+            List<TraceEvent> warmOnly = ParseScope.Ranges(() => $"{side}|{game.OriginRoot}|{FileMark(side)}", () => TraceLoader.LoadRanges(side, game.OriginRoot, resolve, size, cancellationToken));
+            if (restoreSources && NeedsSourceRestore(warmOnly))
             {
-                sourceRows ??= LoadSourceTraceRows(game, size, cancellationToken, allowSourceRead);
+                sourceRows ??= LoadSourceTraceRows(game, resolve, size, cancellationToken, allowSourceRead);
                 if (sourceRows is not null)
                 {
                     warmOnly = RestoreObservedSources(warmOnly, sourceRows);
@@ -783,7 +802,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
 
     private static bool NeedsSourceRestore(IReadOnlyList<TraceEvent> rows) => !rows.Any(r => !r.Observed || r.RangeGroup is not null);
 
-    private static IReadOnlyList<TraceEvent>? LoadSourceTraceRows(GameSettings game, Func<string, long?> size, CancellationToken cancellationToken, bool allowSourceRead)
+    private static IReadOnlyList<TraceEvent>? LoadSourceTraceRows(GameSettings game, Func<string, string?> resolve, Func<string, long?> size, CancellationToken cancellationToken, bool allowSourceRead)
     {
         if (!allowSourceRead)
         {
@@ -829,7 +848,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
 
             cancellationToken.ThrowIfCancellationRequested();
             SourceTraceParses.AddOrUpdate(path, 1, (_, n) => n + 1);
-            List<TraceEvent> rows = TraceLoader.LoadRanges(path, game.OriginRoot, RealPaths.Resolve, size, cancellationToken);
+            List<TraceEvent> rows = TraceLoader.LoadRanges(path, game.OriginRoot, resolve, size, cancellationToken);
             lock (TraceSourceCacheLock)
             {
                 TraceSourceCache[key] = new TraceSourceCacheEntry(length, written, rows);
@@ -1035,6 +1054,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
 
     private static (List<ReadOp> Ops, long BudgetBytes, long FrontBytes) ScheduleOps(GameSettings game, bool withWarmOnly, bool trimLast = false, CancellationToken cancellationToken = default)
     {
+        using ClusterScope clusters = ClusterScope.Begin(); // 이 계산 안에서 같은 볼륨의 클러스터 크기는 한 번만 물음
         cancellationToken.ThrowIfCancellationRequested();
         if (!PlanGuards.Inside(game.OriginRoot, game.AllowedRoots, RealPaths.Real))
         {

@@ -2,6 +2,7 @@ using AsterCache.Core.Discovery;
 using AsterCache.Core.Logging;
 using AsterCache.Core.Metrics;
 using AsterCache.Core.Settings;
+using AsterCache.Core.Trace;
 using AsterCache.Service;
 using AsterCache.Windows;
 using Microsoft.Extensions.DependencyInjection;
@@ -80,7 +81,8 @@ BackgroundYield? backgroundYield = canApply ? new BackgroundYield(() => settings
 PrewarmEnv prewarmEnv = canApply ? PrewarmEnv.Create(orbitCalibration, orbitRuntime, () => settings.Memory.StandbyLadder, () => settings.Memory.KeepHold, () => settings.Memory.KeepHoldWrittenFiles, game => PlaySessionList.Read(Path.Combine(dataDir, "play_samples.json"), game), () => settings.Memory.KeepSparse) : baseEnv;
 var prewarm = new Prewarmer(settings.Games, streamer, prewarmEnv, log, canApply ? Path.Combine(dataDir, "prewarm_status.json") : null); // 데이터 폴더를 믿을 수 없으면 (SYSTEM 이 일반 사용자가 쓸 수 있는 곳에 쓰지 않도록) 상태 파일을 쓰지 않음
 // 프레임 간격 측정 (play.frame_times): 자동 트레이스를 막는 안티치트 판정과 게임별 추적 정책을 그대로 재사용해, 막히면 ETW 세션을 열지 않음
-AutoEnv? autoEnv = canApply ? AutoEnv.Create(journalDir, log) : null;
+var diskRequests = new DiskRequestRegistry(); // 트레이스 세션이 받는 게임 디스크 요청을 긴 프레임 기록 (플레이 기록) 이 찾아 씀
+AutoEnv? autoEnv = canApply ? AutoEnv.Create(journalDir, log, diskRequests) : null;
 if (canApply)
 {
     FrameTimeSession.StopStale(); // 서비스가 비정상 종료한 뒤 남은 세션을 치움
@@ -91,7 +93,7 @@ var playRecorder = new PlayRecorder(canApply ? Path.Combine(dataDir, "play_sampl
     openFrames: canApply ? FrameTimeSession.Open : null, frameEnabled: () => settings.Play.FrameTimes,
     frameBlocker: g => !GamePolicy.AllowsTracking(g) ? "policy" : autoEnv?.TraceBlocker(g) ?? (autoEnv is null ? "unknown" : null),
     openSystem: PlayRecorder.WindowsPlaySystemProbe.Open,
-    openSeries: canApply ? graphics => WindowsPlaySeriesProbe.Open(() => backgroundYield?.AppliedTotal ?? 0, log, graphics) : null, seriesDirectory: canApply ? Path.Combine(dataDir, "play_series") : null, seriesEnabled: () => settings.Play.Series,
+    openSeries: canApply ? graphics => WindowsPlaySeriesProbe.Open(() => backgroundYield?.AppliedTotal ?? 0, log, graphics) : null, seriesDirectory: canApply ? Path.Combine(dataDir, "play_series") : null, seriesEnabled: () => settings.Play.Series, diskRequests: diskRequests,
     isTraceBlocked: g => autoEnv?.TraceBlocker(g) is not null,
     blockedGameRunning: () => settings.Games.Any(g => autoEnv?.TraceBlocker(g) is not null && DispatchEnv.IsGameRunning(g))); // 막는 게임과 같이 실행 중이면 세션을 열지 않음 (게임이 이미 떠 있는 서비스 시작 때도)
 LoadBoundaryWatch.OrbitApplied = canApply ? streamer.WasPrewarmReordered : _ => false;

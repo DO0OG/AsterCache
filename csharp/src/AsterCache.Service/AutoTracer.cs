@@ -796,6 +796,7 @@ public sealed class AutoTracer
 
         string? refused;
         ReadAhead? learn = null;
+        DiskRequestRing? ring = null;
         int done; // 이미 모은 유효 플레이 수
         bool firstRun; // 원시 트레이스가 아직 없는 첫 기록 (아니면 병합용 추가 기록: 상태·선행 읽기를 건드리지 않음). 유효 회차가 0 이어도 run1 이 있으면 추가 기록
         TraceNext next;
@@ -863,8 +864,11 @@ public sealed class AutoTracer
                     learn = ls.Enabled && firstRun && GamePolicy.AllowsPrewarm(latest) ? AutoLearn.Create(g, ls, _env.PhysicalRamBytes(), _learn) : null; // 시스템 SSD·SSD 는 위에서 이미 걸러짐
                     var exits = new GameExitTracker(_env.Now);
                     exits.ObserveStarted(g);
-                    _run = new Run(g, _env.StartTrace(g.ExeNames, learn is null ? null : AutoLearn.Listener(learn), auto.IoSummaryEnabled ? g.AllowedRoots : null), _env.Now(), exits)
+                    ring = auto.IoSummaryEnabled ? _env.DiskRequests?.Open(g.Name) : null;
+                    _run = new Run(g, _env.StartTrace(g.ExeNames, learn is null ? null : AutoLearn.Listener(learn), auto.IoSummaryEnabled ? g.AllowedRoots : null, ring), _env.Now(), exits)
                     {
+                        Ring = ring,
+                        ReleaseRing = r => _env.DiskRequests?.Release(g.Name, r),
                         Learn = learn,
                         Number = LastRunNumber(g, _env.FileExists) + 1,
                         RawWrittenAtStart = _env.FileWriteTime(RawTracePath(g)),
@@ -877,6 +881,11 @@ public sealed class AutoTracer
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
                     learn?.Dispose();
+                    if (ring is not null)
+                    {
+                        _env.DiskRequests?.Release(g.Name, ring); // 시작이 실패했으면 열어 둔 요청 고리도 놓음
+                    }
+
                     _log.Error($"{g.Name}: auto trace could not start", e);
                     if (firstRun)
                     {
@@ -2706,7 +2715,28 @@ public sealed class AutoTracer
 
         public GameSettings Game { get; } = game;
 
-        public IAutoTrace? Session { get; set; } = session;
+        private IAutoTrace? _session = session;
+        private bool _ringReleased;
+
+        /// 세션 (없으면 null). 세션을 버리는 모든 경로 (정상 종료, 시작 실패 뒤 정리, 실행 중 안티치트 차단, 서비스 종료) 가 null 로 두므로, 그때 요청 고리를 닫고 보관소에서 뺍니다 (남은 고리로 다음 플레이에 기록이 생기지 않게).
+        public IAutoTrace? Session
+        {
+            get => _session;
+            set
+            {
+                _session = value;
+                if (value is null && !_ringReleased && Ring is { } ring)
+                {
+                    _ringReleased = true;
+                    ReleaseRing?.Invoke(ring);
+                }
+            }
+        }
+
+        /// 이 실행의 디스크 요청 고리 (입출력 요약을 켠 실행만) 와 그것을 닫고 빼는 동작.
+        public DiskRequestRing? Ring { get; init; }
+
+        public Action<DiskRequestRing>? ReleaseRing { get; init; }
 
         public List<TraceRecord> Records { get; } = [];
 

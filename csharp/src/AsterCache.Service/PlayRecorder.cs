@@ -4,6 +4,7 @@ using System.Text.Json;
 using AsterCache.Core;
 using AsterCache.Core.Logging;
 using AsterCache.Core.Settings;
+using AsterCache.Core.Trace;
 using AsterCache.Windows;
 
 namespace AsterCache.Service;
@@ -135,6 +136,7 @@ public sealed class PlayRecorder : IDisposable
     private readonly Func<GameSettings, bool>? _isTraceBlocked;
     private readonly Func<bool>? _blockedGameRunning;
     private readonly bool[] _frameSlots = new bool[FrameTimeSession.MaxSlots];
+    private readonly DiskRequestRegistry? _diskRequests; // 긴 프레임이 걸친 게임 디스크 요청을 찾는 고리 (없으면 긴 프레임 기록을 남기지 않음)
 
     /// 게임별 로딩 판정의 지금 상태: 표본 루프가 쓰고 서비스의 디스크 읽기 경로가 읽습니다 (게임이 도는 동안 로딩이면 그 경로의 디스크 읽기를 줄임).
     internal LoadPhaseBoard LoadPhases { get; }
@@ -144,8 +146,9 @@ public sealed class PlayRecorder : IDisposable
         IReadOnlyList<int>? stageCheckpoints = null, int periodSeconds = PlayPeriods.DefaultSeconds,
         Func<int, long, IFrameSource>? openFrames = null, Func<bool>? frameEnabled = null, Func<GameSettings, string?>? frameBlocker = null, Func<IPlaySystemProbe?>? openSystem = null,
         Func<GameSettings, bool>? isTraceBlocked = null, Func<bool>? blockedGameRunning = null,
-        Func<bool, IPlaySeriesProbe?>? openSeries = null, string? seriesDirectory = null, Func<bool>? seriesEnabled = null)
+        Func<bool, IPlaySeriesProbe?>? openSeries = null, string? seriesDirectory = null, Func<bool>? seriesEnabled = null, DiskRequestRegistry? diskRequests = null)
     {
+        _diskRequests = diskRequests;
         _openSeries = openSeries; // 플레이의 초 단위 기록: 프레임 세션이 열린 플레이와, 게이트가 프레임을 막았지만 추적이 허용된 플레이 (그래픽 카운터 없이) 에 남김
         _seriesDirectory = seriesDirectory;
         _seriesEnabled = seriesEnabled ?? (() => true);
@@ -188,7 +191,7 @@ public sealed class PlayRecorder : IDisposable
                 long ram = SafeAvailableRam();
                 session = new Session(game, _now(), startedTick, ram, warm, _checkpoints, _sampleInterval.TotalSeconds, observedAfterGameStart: false, stageCheckpoints: _stageCheckpoints, periodSeconds: _periodSeconds);
                 _active.Add(game.Name, session);
-                session.AddProcess(start.Pid);
+                session.AddProcess(start.Pid, Math.Max(0, start.Timestamp));
                 session.NoteExeStart();
                 session.SamplingTask = Task.Run(() => SampleSessionAsync(session));
             }
@@ -196,7 +199,7 @@ public sealed class PlayRecorder : IDisposable
             {
                 reopen = session.NoteReturn(_now()) ? session : null; // 유예 중에 같은 게임의 다른 exe 가 뜸: 종료가 아님 (종료 때 닫은 프레임 세션은 다시 엶)
                 session.AddStageStart(start.ExeName, key, start.Timestamp > 0 ? start.Timestamp : _timestamp());
-                session.AddProcess(start.Pid);
+                session.AddProcess(start.Pid, Math.Max(0, start.Timestamp));
                 session.NoteExeStart();
             }
 
@@ -229,6 +232,11 @@ public sealed class PlayRecorder : IDisposable
             if (_active.TryGetValue(game.Name, out Session? current))
             {
                 reopen = current.NoteReturn(_now()) ? current : null; // 매 틱 실행 중인 게임마다 불림: 유예에서 돌아온 세션의 소멸 표시를 지움
+                if (pids is not null)
+                {
+                    current.NoteLive(pids, _timestamp()); // 지금 보이지 않는 번호는 끝난 프로세스: 같은 번호를 다른 프로세스가 쓰면 프레임을 섞어 세지 않게
+                }
+
                 foreach (int pid in pids ?? [])
                 {
                     current.AddProcess(pid); // 뒤늦게 뜬 등록 실행 파일도 프레임 집계 대상으로 (이미 있으면 무시)
@@ -578,7 +586,8 @@ public sealed class PlayRecorder : IDisposable
                 return null;
             }
 
-            var recorder = new PlaySeriesRecorder(probe, new PlaySeriesFile(_seriesDirectory, session.Game.Name, session.StartedAt, _log, _now));
+            var recorder = new PlaySeriesRecorder(probe, new PlaySeriesFile(_seriesDirectory, session.Game.Name, session.StartedAt, _log, _now),
+                _diskRequests is null ? null : new LongFrameLog(_seriesDirectory, session.Game.Name, session.StartedAt, session.StartedTick, _diskRequests, _log));
             session.AttachSeries(recorder, e => _log.Warn($"{session.Game.Name}: play series stopped ({e.GetType().Name})")); // 초 단위 기록의 실패는 그 플레이의 초 단위 기록만 멈춤
             if (session.FramesBlocked)
             {
@@ -965,6 +974,8 @@ public sealed class PlayRecorder : IDisposable
         private int _goneWindows;
         private DateTimeOffset _returnedAt = DateTimeOffset.MinValue; // 유예에서 돌아온 마지막 시각
         private readonly List<int> _pids = [];
+        private readonly HashSet<int> _endedPids = []; // 실행 중 목록에서 사라져 끝난 것으로 본 번호
+        private readonly Dictionary<int, long> _pidStarts = []; // 시작 시각 (QPC 틱) 을 아는 번호: 프레임 세션이 늦게 열려도 프로세스 수명으로 가르게
         private readonly Dictionary<long, PendingSecond> _pending = []; // 프레임이 확정되기를 기다리는 초의 디스크·시스템 값
         private readonly List<PlayFrameSecond> _frameSeconds = [];
         private IFrameSource? _frames;
@@ -1094,14 +1105,43 @@ public sealed class PlayRecorder : IDisposable
         public bool SeriesAllowed { get { lock (_gate) { return _frames is not null || _seriesWithoutFrames; } } }
 
         /// 게임 프로세스 번호를 더합니다 (서비스가 이미 아는 값). 프레임 세션이 열려 있으면 거기에도.
-        public void AddProcess(int pid)
+        public void AddProcess(int pid, long startTick = 0)
         {
             lock (_gate)
             {
+                if (startTick > 0)
+                {
+                    _pidStarts[pid] = startTick;
+                }
+
                 if (!_pids.Contains(pid))
                 {
                     _pids.Add(pid);
-                    _frames?.AddProcess(pid);
+                    _frames?.AddProcess(pid, startTick);
+                }
+                else if (_endedPids.Remove(pid) || startTick > 0)
+                {
+                    if (startTick > 0)
+                    {
+                        _frames?.EndProcess(pid, startTick - 1); // 같은 번호의 새 프로세스가 시작했으므로 앞 프로세스는 그 전에 끝남 (이미 끝낸 칸이면 무시됨)
+                    }
+
+                    _frames?.AddProcess(pid, startTick); // 끝났다고 본 번호가 다시 보임: 새 프로세스로 세기 시작
+                }
+            }
+        }
+
+        /// 지금 실행 중인 번호 목록을 받아, 전에 알던 번호 가운데 목록에 없는 것을 tick 에 끝난 프로세스로 프레임 집계에 알립니다 (번호 재사용으로 다른 프로세스의 프레임이 섞이지 않게).
+        public void NoteLive(IReadOnlyCollection<int> live, long tick)
+        {
+            lock (_gate)
+            {
+                foreach (int pid in _pids)
+                {
+                    if (!live.Contains(pid) && _endedPids.Add(pid))
+                    {
+                        _frames?.EndProcess(pid, tick);
+                    }
                 }
             }
         }
@@ -1181,9 +1221,9 @@ public sealed class PlayRecorder : IDisposable
                 }
 
                 (_frames, _frameSlot, _framesAttachedTick, _seriesWithoutFrames) = (source, slot, tick, false);
-                foreach (int pid in _pids)
+                foreach (int pid in _pids.Where(p => !_endedPids.Contains(p)))
                 {
-                    source.AddProcess(pid);
+                    source.AddProcess(pid, _pidStarts.GetValueOrDefault(pid));
                 }
 
                 return true;

@@ -240,7 +240,10 @@ public sealed class AutoEnv
     public required Func<IReadOnlyCollection<string>, bool> AnyRunning { get; init; }
 
     /// (게임 exe 이름들, 선행 읽기 알림 또는 null) → ETW 세션. 알림이 있으면 읽기·열기를 실시간으로 알리고 세션 버퍼를 짧은 간격으로 내려 보냅니다.
-    public required Func<IReadOnlyCollection<string>, LiveListener?, IReadOnlyCollection<string>?, IAutoTrace> StartTrace { get; init; }
+    public required Func<IReadOnlyCollection<string>, LiveListener?, IReadOnlyCollection<string>?, DiskRequestRing?, IAutoTrace> StartTrace { get; init; }
+
+    /// 게임 이름별 디스크 요청 고리: 트레이스 세션이 열 때 만들고 (StartTrace 에 넘김) 플레이 기록이 긴 프레임에 걸친 요청을 찾는 데 씁니다. 시험 기본값은 null (만들지 않음).
+    public DiskRequestRegistry? DiskRequests { get; init; }
 
     /// 부트스트랩 S2: 프리페치 기록 (.pf) 으로 이 게임의 boot 트레이스를 만듭니다. 만든 범위 수, 못 만들면 0 (이미 있거나 기록 없음). 시험 기본값은 0.
     public Func<GameSettings, int> PrefetchBoot { get; init; } = _ => 0;
@@ -389,7 +392,7 @@ public sealed class AutoEnv
     public DriveCapabilities Capabilities(string originRoot) => DriveCapabilities.Of(originRoot, SystemDrive, IsHdd);
 
     /// log 가 있으면 재배치의 이동·검증 읽기에 낮은 I/O 우선순위 힌트를 붙입니다 (자동 모드는 사용자 PC 를 덜 방해해야 함).
-    public static AutoEnv Create(string journalDir, ILog? log = null)
+    public static AutoEnv Create(string journalDir, ILog? log = null, DiskRequestRegistry? diskRequests = null)
     {
         var cpu = new CpuLoad();
         return new AutoEnv
@@ -454,9 +457,10 @@ public sealed class AutoEnv
             ChangeTime = AsterCache.Windows.FileTimes.ChangeTimeOf,
             GameProcesses = exes => ProcessSnapshot.ReadCounters(exes),
             AnyRunning = exes => ProcessSnapshot.IsRunning(exes),
-            StartTrace = (exes, listener, roots) => new LiveAutoTrace(LiveSession.Start(
+            StartTrace = (exes, listener, roots, ring) => new LiveAutoTrace(LiveSession.Start(
                 exes, TraceSessionName, restartExisting: true, listener: listener,
-                flushInterval: listener is null ? null : EtwProcessWatcher.FlushInterval, log: log, ioSummaryRoots: roots), log),
+                flushInterval: listener is null ? null : EtwProcessWatcher.FlushInterval, log: log, ioSummaryRoots: roots, requestRing: ring), log),
+            DiskRequests = diskRequests,
             Canonicalize = events => TraceBuilder.CanonicalizeCase(events),
             PrefetchBoot = g => AutoTracer.BootFromPrefetch(g),
             TraceSource = AutoTracer.TraceSourceOf,

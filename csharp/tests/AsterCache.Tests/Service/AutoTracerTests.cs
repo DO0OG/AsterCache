@@ -754,6 +754,58 @@ public sealed class AutoTracerTests : IDisposable
     }
 
     [Fact]
+    public void TheRequestRingIsOpenedWithTheSessionAndReleasedWhenTheGameEnds()
+    {
+        _rig.Settings = _rig.Settings with { Auto = _rig.Settings.Auto with { IoSummaryEnabled = true } };
+        var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0 };
+
+        tracer.Start(_game);
+        DiskRequestRing ring = Assert.IsType<DiskRequestRing>(Assert.Single(_rig.World.Rings));
+        Assert.Same(ring, _rig.World.DiskRequests.TryGet("foo")); // 세션이 도는 동안은 플레이 기록이 찾을 수 있음
+
+        EndAfterExitGrace(tracer);
+
+        Assert.Null(_rig.World.DiskRequests.TryGet("foo")); // 끝난 뒤에는 보관소에 남지 않음
+        Assert.True(ring.ClosedBefore(long.MaxValue));
+    }
+
+    [Fact]
+    public void NoRingIsOpenedWhenTheIoSummaryIsOff()
+    {
+        _tracer.Start(_game); // 입출력 요약이 꺼진 설정: 요청 고리를 열지 않음
+
+        Assert.Null(Assert.Single(_rig.World.Rings));
+        Assert.Null(_rig.World.DiskRequests.TryGet("foo"));
+    }
+
+    [Fact]
+    public void AFailedStartLeavesNoRingBehind()
+    {
+        _rig.Settings = _rig.Settings with { Auto = _rig.Settings.Auto with { IoSummaryEnabled = true } };
+        _rig.World.StartTraceThrows = new InvalidOperationException("denied");
+        var failing = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0 };
+
+        failing.Start(_game);
+
+        Assert.NotNull(Assert.Single(_rig.World.Rings)); // 고리는 세션보다 먼저 열었음
+        Assert.Null(_rig.World.DiskRequests.TryGet("foo")); // 시작이 실패했으면 열어 둔 고리도 놓음
+    }
+
+    [Fact]
+    public void TheRingIsReleasedWhenARunningTraceIsStoppedByANewAntiCheatBan()
+    {
+        _rig.Settings = _rig.Settings with { Auto = _rig.Settings.Auto with { TraceRuns = 3, IoSummaryEnabled = true } };
+        _tracer.Start(_game);
+        Assert.NotNull(_rig.World.DiskRequests.TryGet("foo"));
+        _rig.Settings = _rig.Settings with { Games = [_game with { AntiCheat = "vanguard" }] };
+
+        _tracer.Step(); // 돌던 트레이스도 새 금지 상태를 봄
+
+        Assert.False(_tracer.Active);
+        Assert.Null(_rig.World.DiskRequests.TryGet("foo"));
+    }
+
+    [Fact]
     public void TheDiskWriteSeriesIsNotSavedWhenThePlaySeriesSettingIsOff()
     {
         Assert.Empty(RunWithDiskIoSeries(playSeries: false));

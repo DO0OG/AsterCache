@@ -20,6 +20,7 @@ public sealed class AutoTracer
     private readonly Func<AsterSettings> _settings;
     private readonly LearnEnv _learn;
     private readonly OrbitShadow _shadow;
+    private readonly bool _recordOnly; // 기록 전용 서비스는 구간별 집합을 설정 키와 무관하게 만듦 (상주 서비스의 지시 파일 입력)
     private readonly object _lock = new();
     private volatile bool _shutdown;
     private CancellationTokenSource _shutdownSource = new(); // 서비스 종료에서 끝난 뒤 변환 (파일 배치 조회) 을 멈춤, _lock 으로 보호
@@ -42,9 +43,10 @@ public sealed class AutoTracer
 
     public Action<GameSettings>? LoadPhaseRebuilt { get; set; }
 
-    public AutoTracer(AutoEnv env, AutoStatus status, ILog log, Func<AsterSettings> settings, LearnEnv? learn = null, OrbitShadow? shadow = null)
+    public AutoTracer(AutoEnv env, AutoStatus status, ILog log, Func<AsterSettings> settings, LearnEnv? learn = null, OrbitShadow? shadow = null, bool recordOnly = false)
     {
         _env = env;
+        _recordOnly = recordOnly;
         _status = status;
         _log = log;
         _settings = settings;
@@ -2097,7 +2099,7 @@ public sealed class AutoTracer
             bool refillStale = LoadRefillPlans.IsStale(g, _env.FileWriteTime);
             bool unbufferedStale = UnbufferedFiles.IsStale(g, _env.FileWriteTime);
             bool rankedStale = LoadRefillPlans.RankedIsStale(g, _env.FileWriteTime);
-            bool phaseStale = _settings().Auto.LoadPhasePrewarmEnabled && LoadRefillPlans.IsStale(g, _env.FileWriteTime, LoadPhasePlans.PathOf(g));
+            bool phaseStale = (_recordOnly || _settings().Auto.LoadPhasePrewarmEnabled) && LoadRefillPlans.IsStale(g, _env.FileWriteTime, LoadPhasePlans.PathOf(g));
             if (_env.AnyRunning(g.ExeNames) || !(refillStale || unbufferedStale || rankedStale || phaseStale))
             {
                 continue;
@@ -2149,10 +2151,10 @@ public sealed class AutoTracer
         }
     }
 
-    // 구간별 집합 파일 (auto.load_phase_prewarm_enabled 가 켜졌을 때만): 같은 때 새로 만들고, 마지막 구간마다 그 플레이의 제때 비율 한 줄을 남김. 실패해도 기록 저장은 계속.
+    // 구간별 집합 파일 (기록 전용 서비스는 늘, 일반 경로는 auto.load_phase_prewarm_enabled 가 켜졌을 때만): 같은 때 새로 만들고, 마지막 구간마다 그 플레이의 제때 비율 한 줄을 남김. 실패해도 기록 저장은 계속.
     private void RebuildLoadPhases(GameSettings g, string logSuffix = "", string? sessionId = null)
     {
-        if (!_settings().Auto.LoadPhasePrewarmEnabled || _env.TraceBlocker(g) is not null) // 추적이 금지된 게임은 집합을 만들지 않음 (쓰는 쪽도 같은 게이트)
+        if (!(_recordOnly || _settings().Auto.LoadPhasePrewarmEnabled) || _env.TraceBlocker(g) is not null) // 추적이 금지된 게임은 집합을 만들지 않음 (쓰는 쪽도 같은 게이트)
         {
             return;
         }

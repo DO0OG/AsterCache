@@ -130,7 +130,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                 lastPlayEnd,
                 game.AntiCheat,
                 detected,
-                settings.Auto.LoadPhasePrewarmEnabled && GamePolicy.AllowsPrewarm(game),
+                GamePolicy.AllowsPrewarm(game),
                 setFile,
                 rows,
                 exclusions,

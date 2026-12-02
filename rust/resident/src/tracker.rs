@@ -29,7 +29,7 @@ pub enum Event {
     PlayEnded { game: String, ran_ms: u64, fast_exit: bool },
     /// 그 게임의 런처가 새로 떴다 (올리기를 고르는 계기).
     LauncherStarted { game: String },
-    /// 그 게임의 업데이트 프로세스가 새로 떴다 (R-9).
+    /// 플레이 중인 그 게임의 업데이트 프로세스가 새로 떴다 (R-9): 쥔 뷰를 놓는 계기일 뿐, 올리기·빠짐 확인을 쉬게 하지 않음.
     UpdateProcessStarted { game: String },
 }
 
@@ -126,7 +126,8 @@ impl Tracker {
                     events.push(Event::LauncherStarted { game: g.name.clone() });
                 }
 
-                if g.update_process_names.contains(&p.name) {
+                // 업데이트 프로세스 이름은 모든 게임에 같은 런처 목록이므로 플레이 중인 게임에만 알립니다 (게임이 없을 때는 쓸 곳이 없음).
+                if g.update_process_names.contains(&p.name) && self.play.as_ref().is_some_and(|play| play.game == g.name) {
                     events.push(Event::UpdateProcessStarted { game: g.name.clone() });
                 }
             }
@@ -358,19 +359,31 @@ mod tests {
     }
 
     #[test]
-    fn launcher_and_update_processes_are_reported_once_when_they_are_new() {
+    fn launcher_processes_are_reported_once_when_they_are_new_and_update_processes_only_while_the_game_plays() {
         let mut t = Tracker::default();
         // 처음 표본에 이미 떠 있던 것은 새로 뜬 것이 아님
         let _ = obs(&mut t, 0, &with(vec![p(10, "steam.exe", 7, 0)]));
         assert!(obs(&mut t, SEC, &with(vec![p(10, "steam.exe", 7, 0)])).events.is_empty());
-        let e = obs(&mut t, 2 * SEC, &with(vec![p(10, "steam.exe", 7, 0), p(11, "Battle.net.exe", 8, 0)]));
-        assert_eq!(e.events, [Event::UpdateProcessStarted { game: "Call of Duty".into() }]);
-        assert!(obs(&mut t, 3 * SEC, &with(vec![p(10, "steam.exe", 7, 0), p(11, "battle.net.exe", 8, 0)])).events.is_empty());
+        // 게임이 없을 때의 업데이트 프로세스는 알리지 않음 (올리기를 쉬게 하지 않음)
+        assert!(obs(&mut t, 2 * SEC, &with(vec![p(10, "steam.exe", 7, 0), p(11, "Battle.net.exe", 8, 0)])).events.is_empty());
         // 번호가 재사용되어도 생성 시각이 다르면 새 프로세스
         let e = obs(&mut t, 4 * SEC, &with(vec![p(10, "steam.exe", 999, 0)]));
-        assert_eq!(e.events.len(), 2);
-        assert!(e.events.contains(&Event::LauncherStarted { game: "Call of Duty".into() }));
-        assert!(e.events.contains(&Event::UpdateProcessStarted { game: "Call of Duty".into() }));
+        assert_eq!(e.events, [Event::LauncherStarted { game: "Call of Duty".into() }]);
+        assert!(obs(&mut t, 5 * SEC, &with(vec![p(10, "steam.exe", 999, 0)])).events.is_empty());
+    }
+
+    #[test]
+    fn r9_an_update_process_that_starts_during_a_play_is_reported_for_that_game_only() {
+        let mut t = Tracker::default();
+        let _ = obs(&mut t, 0, &idle());
+        let _ = obs(&mut t, SEC, &with(vec![p(500, "cod.exe", NOW_FT, 0)]));
+        let e = obs(&mut t, 2 * SEC, &with(vec![p(500, "cod.exe", NOW_FT, 0), p(11, "Battle.net.exe", 8, 0)]));
+        assert_eq!(e.events, [Event::UpdateProcessStarted { game: "Call of Duty".into() }]);
+        // 같은 표본에서 게임이 처음 보이면 아직 플레이 중이 아니므로 알리지 않음
+        let mut t = Tracker::default();
+        let _ = obs(&mut t, 0, &idle());
+        let e = obs(&mut t, SEC, &with(vec![p(500, "cod.exe", NOW_FT, 0), p(11, "Battle.net.exe", 8, 0)]));
+        assert!(matches!(e.events[..], [Event::PlayStarted { .. }]), "{:?}", e.events);
     }
 
     #[test]

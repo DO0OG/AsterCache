@@ -4,7 +4,10 @@
 ;   /DAppVersion=0.1.0  /DAppNumVersion=0.1.0  /DAppDir=<gui publish 경로>  /DOutputDir=<출력 경로>
 ; 로컬 시험용 기본값은 아래 #ifndef 블록에 있다. 이 스크립트는 컴파일만 하고 실행하지 않는다.
 ;
-; 설치 대상은 관리 창 publish 폴더 전체(Tray, aster.exe, 서비스, 런타임)다. 서비스 등록은 [Tasks] service 를 선택했을 때만 한다.
+; 설치 대상은 관리 창 publish 폴더 전체(Tray, aster.exe, 서비스, 상주 서비스, 런타임)다. 서비스 등록은 [Tasks] service 를 선택했을 때만 한다.
+; 서비스는 둘이다: 옛 서비스 AsterCache(AsterCache.Service.exe)와 새 상주 서비스 AsterCacheResident(AsterCache.Resident.exe).
+; 순서: 멈춤·삭제는 새 상주 서비스가 먼저, 시작은 옛 서비스가 먼저(옛 서비스가 지시 파일을 쓰고, 상주 서비스가 그것을 읽음).
+; 되돌리기: 상주 서비스만 멈추거나 지우면(`sc stop`/`sc delete AsterCacheResident`) 옛 서비스는 기록·추적·학습만 계속하고 예열은 하지 않는다. 이전 설치 프로그램으로 되돌리면 상주 서비스 등록이 남을 수 있으며, 그때 상주 서비스는 지시 파일이 30분 넘게 새로 찍히지 않으므로 쉬고 10분 간격 세 번 확인 뒤 스스로 끝난다.
 ;
 ; 권한: 서비스 등록과 데이터 폴더 ACL 때문에 관리자 설치만 허용한다 (사용자 범위 설치 없음).
 ; 자동 시작: 로그인 때 UAC 창 없이 권한이 올라간 채 트레이가 뜨도록 "가장 높은 권한으로 실행" 예약 작업을 만든다 (Users 그룹의 로그온 트리거. 관리자 계정은 권한이 올라간 채, 표준 사용자는 일반 권한으로 뜬다).
@@ -27,6 +30,8 @@
 #define AppName "AsterCache"
 #define ServiceExe "AsterCache.Service.exe"
 #define ServiceName "AsterCache"
+#define ResidentExe "AsterCache.Resident.exe"
+#define ResidentName "AsterCacheResident"
 #define TrayExe "AsterCache.Tray.exe"
 
 [Setup]
@@ -122,6 +127,8 @@ Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN {#AppName} /F"; Flags: 
 Filename: "{sys}\taskkill.exe"; Parameters: "/IM {#TrayExe} /F"; Flags: runhidden waituntilterminated; RunOnceId: "StopAsterCacheTray"
 ; SSD 보조 저장의 링크를 서비스를 멈추기 전에 모두 되돌린다 (원본 이름 복구, 사본은 tier 폴더에 남김).
 Filename: "{app}\aster.exe"; Parameters: "tier revert --all"; Flags: runhidden waituntilterminated; RunOnceId: "RevertAsterCacheTier"
+Filename: "{sys}\net.exe"; Parameters: "stop {#ResidentName}"; Flags: runhidden waituntilterminated; RunOnceId: "StopAsterCacheResident"
+Filename: "{sys}\sc.exe"; Parameters: "delete {#ResidentName}"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteAsterCacheResident"
 Filename: "{sys}\net.exe"; Parameters: "stop {#ServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "StopAsterCacheService"
 Filename: "{sys}\sc.exe"; Parameters: "delete {#ServiceName}"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteAsterCacheService"
 
@@ -142,31 +149,31 @@ begin
   if not RunTool(Exe, Args, True) then Abort;
 end;
 
-function ServiceExists(): Boolean;
+function ServiceExists(const Name: String): Boolean;
 var
   ResultCode: Integer;
 begin
   // sc query exits with 1060 when no such service is installed.
-  Result := not (Exec(ExpandConstant('{sys}\sc.exe'), 'query {#ServiceName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 1060));
+  Result := not (Exec(ExpandConstant('{sys}\sc.exe'), 'query ' + Name, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 1060));
 end;
 
-function ServiceStopped(): Boolean;
+function ServiceStopped(const Name: String): Boolean;
 var
   ResultCode: Integer;
 begin
-  Result := (not ServiceExists()) or
-    (Exec(ExpandConstant('{cmd}'), '/C sc.exe query {#ServiceName} | find "STOPPED" >nul', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0));
+  Result := (not ServiceExists(Name)) or
+    (Exec(ExpandConstant('{cmd}'), '/C sc.exe query ' + Name + ' | find "STOPPED" >nul', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0));
 end;
 
 // Polls up to 30 s. Want = True waits until the service is stopped, False until it is gone.
-function WaitService(const Want: Boolean): Boolean;
+function WaitService(const Name: String; const Want: Boolean): Boolean;
 var
   I: Integer;
 begin
   Result := False;
   for I := 1 to 30 do
   begin
-    if (Want and ServiceStopped()) or ((not Want) and (not ServiceExists())) then
+    if (Want and ServiceStopped(Name)) or ((not Want) and (not ServiceExists(Name))) then
     begin
       Result := True;
       Exit;
@@ -186,7 +193,24 @@ begin
   Result := Exec(ExpandConstant('{sys}\schtasks.exe'), '/Query /TN {#AppName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
 end;
 
-// Before file copy: an earlier install's service must not hold the old files. A non-empty result stops Setup with that message (nothing has been copied yet).
+// Stops and deletes one earlier service so it does not hold the old files. A non-empty result is the message that stops Setup.
+function RemoveService(const Name: String): String;
+begin
+  Result := '';
+  if not ServiceExists(Name) then Exit;
+  RunTool(ExpandConstant('{sys}\net.exe'), 'stop ' + Name, False);
+  if not WaitService(Name, True) then
+  begin
+    Result := 'The existing ' + Name + ' service did not stop. Stop it (net stop ' + Name + ') and run Setup again.';
+    Exit;
+  end;
+  RunTool(ExpandConstant('{sys}\sc.exe'), 'delete ' + Name, False);
+  if not WaitService(Name, False) then
+    Result := 'The existing ' + Name + ' service could not be deleted. Close programs that use it (for example Services or Task Manager) and run Setup again.';
+end;
+
+// Before file copy: an earlier install's services must not hold the old files. A non-empty result stops Setup with that message (nothing has been copied yet).
+// The resident service goes first, then the old service.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
@@ -194,16 +218,9 @@ begin
   RelaunchTray := WizardSilent and FileExists(ExpandConstant('{app}\{#TrayExe}')) and TrayTaskExists();
   // The running tray keeps its files locked, so it is closed before the copy. It may not be running.
   RunTool(ExpandConstant('{sys}\taskkill.exe'), '/IM {#TrayExe} /F', False);
-  if not ServiceExists() then Exit;
-  RunTool(ExpandConstant('{sys}\net.exe'), 'stop {#ServiceName}', False);
-  if not WaitService(True) then
-  begin
-    Result := 'The existing {#ServiceName} service did not stop. Stop it (net stop {#ServiceName}) and run Setup again.';
-    Exit;
-  end;
-  RunTool(ExpandConstant('{sys}\sc.exe'), 'delete {#ServiceName}', False);
-  if not WaitService(False) then
-    Result := 'The existing {#ServiceName} service could not be deleted. Close programs that use it (for example Services or Task Manager) and run Setup again.';
+  Result := RemoveService('{#ResidentName}');
+  if Result <> '' then Exit;
+  Result := RemoveService('{#ServiceName}');
 end;
 
 procedure ReplaceToken(var Text: AnsiString; const OldTok, NewTok: String);
@@ -258,6 +275,10 @@ begin
   Args := 'create {#ServiceName} binPath= "\"' + App + '\{#ServiceExe}\" --data-dir \"' + Common + '\{#AppName}\"" start= auto obj= LocalSystem DisplayName= {#AppName}';
   RunRequired(ExpandConstant('{sys}\sc.exe'), Args);
   RunTool(ExpandConstant('{sys}\sc.exe'), 'description {#ServiceName} "AsterCache game detection, prefetch and layout maintenance"', False);
+  // The resident service (same quoting, same data folder). A failure here is shown but must not undo the old service.
+  Args := 'create {#ResidentName} binPath= "\"' + App + '\{#ResidentExe}\" --data-dir \"' + Common + '\{#AppName}\"" start= auto obj= LocalSystem DisplayName= "{#AppName} Resident"';
+  if RunTool(ExpandConstant('{sys}\sc.exe'), Args, True) then
+    RunTool(ExpandConstant('{sys}\sc.exe'), 'description {#ResidentName} "AsterCache resident warm-up of the first-load set (reads the plan file written by the AsterCache service)"', False);
 end;
 
 procedure SetDataAcl();
@@ -340,7 +361,9 @@ begin
     if WizardIsTaskSelected('service') then
     begin
       RegisterService();
+      // The old service first (it writes the plan file), then the resident service.
       RunTool(ExpandConstant('{sys}\sc.exe'), 'start {#ServiceName}', False);
+      RunTool(ExpandConstant('{sys}\sc.exe'), 'start {#ResidentName}', False);
     end;
   end;
 end;

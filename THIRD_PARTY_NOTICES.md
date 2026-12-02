@@ -60,3 +60,38 @@ products or services of Licensee, or any third party.
 agrees to be bound by the terms and conditions of this License
 Agreement.
 ```
+
+## Rust 상주 서비스의 의존 크레이트 (MIT)
+
+- 사용 위치: `rust/resident` (`AsterCache.Resident.exe`). 버전은 `rust/Cargo.lock` 에 고정되어 있습니다.
+- 아래 크레이트는 모두 "MIT 또는 Apache-2.0" 이중 라이선스(`memchr` 는 "Unlicense 또는 MIT")이며, 이 저장소는 그 가운데 MIT 를 택해 아래 허락 고지를 둡니다.
+- 실행 파일에 들어가는 크레이트: `serde` 1.0.229, `serde_core` 1.0.229, `serde_json` 1.0.154, `itoa` 1.0.19, `memchr` 2.8.3, `zmij` 1.0.23, `windows-sys` 0.59.0, `windows-targets` 0.52.6, `windows_x86_64_msvc` 0.52.6
+- 빌드할 때만 쓰고 실행 파일에는 들어가지 않는 크레이트: `serde_derive` 1.0.229, `syn` 3.0.10, `quote` 1.0.47, `proc-macro2` 1.0.107, `unicode-ident` 1.0.27 (`unicode-ident` 는 추가로 Unicode-3.0 조건을 따르며, 그 표 자료는 컴파일된 코드에만 영향을 줍니다.)
+- 저작권 표기: `memchr` 은 "Copyright (c) 2015 Andrew Gallant", `windows-sys`·`windows-targets`·`windows_x86_64_msvc` 는 "Copyright (c) Microsoft Corporation." 입니다. 나머지 크레이트의 `LICENSE-MIT` 에는 허락 고지만 있고 저작권자 줄이 없습니다. 각 크레이트의 원문은 해당 크레이트 저장소(crates.io 등록 페이지에서 연결)에 있습니다.
+- 라이선스 원문: 아래는 위 크레이트의 `LICENSE-MIT` 허락 고지를 영문 그대로 옮긴 것입니다.
+
+```text
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```

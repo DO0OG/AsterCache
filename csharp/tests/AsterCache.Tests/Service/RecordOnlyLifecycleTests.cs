@@ -140,7 +140,7 @@ public sealed class RecordOnlyLifecycleTests
         worker.ReapplyTick(DateTimeOffset.UtcNow - TimeSpan.FromMinutes(2), due, new HashSet<string>(StringComparer.Ordinal), CancellationToken.None);
     }
 
-    /// 일반 경로에만 있는 시작 스트림 결과(startStream)와 실행마다 새로 만드는 번호(sessionId)를 빼고 시각을 가린 기록 전체.
+    /// 일반 경로에만 있는 시작 스트림 결과(startStream)와 실행마다 새로 만드는 번호(sessionId), 시점 경쟁에 따라 달라지는 총계(total)를 빼고 시각을 가린 기록 전체.
     private static string Normalize(string json)
     {
         JsonNode root = JsonNode.Parse(json)!;
@@ -155,6 +155,7 @@ public sealed class RecordOnlyLifecycleTests
             case JsonObject obj:
                 _ = obj.Remove("startStream");
                 _ = obj.Remove("sessionId");
+                _ = obj.Remove("total"); // 종료 유예 중 사라진 시각을 잡았는지 (틱 스레드와의 경쟁) 에 따라 비어 있거나 0초짜리 총계가 되므로 비교에서 뺌
                 foreach ((_, JsonNode? child) in obj)
                 {
                     Strip(child);

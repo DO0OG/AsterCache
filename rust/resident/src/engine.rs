@@ -1129,9 +1129,9 @@ mod tests {
         world.watch_plan_stamp(&mut file, &plan, true);
         assert!(!world.plan_dirty);
 
-        // 세대가 바뀜
+        // 세대가 바뀜 (아래 쓰기들은 바로 앞에 읽은 파일과 길이가 다르게 둠: 수정 시각이 같은 눈금에 찍혀도 변경으로 보이게)
         world.last_stamp_ms = 0;
-        std::fs::write(&path, plan_bytes_with("\"generation\": 7", "\"generation\": 80")).unwrap();
+        std::fs::write(&path, plan_bytes_with("\"generation\": 7", "\"generation\": 800")).unwrap();
         world.watch_plan_stamp(&mut file, &plan, true);
         assert!(world.plan_dirty);
 
@@ -1145,7 +1145,7 @@ mod tests {
         // 설정 표시가 바뀜
         world.plan_dirty = false;
         world.last_stamp_ms = 0;
-        std::fs::write(&path, plan_bytes_with("\"length\": 12034", "\"length\": 120345")).unwrap();
+        std::fs::write(&path, plan_bytes_with("\"length\": 12034", "\"length\": 1203456")).unwrap();
         world.watch_plan_stamp(&mut file, &plan, true);
         assert!(world.plan_dirty);
 

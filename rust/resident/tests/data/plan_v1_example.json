@@ -1,0 +1,48 @@
+{
+  "format": "astercache-resident-plan",
+  "version": 1,
+  "generation": 7,
+  "service_version": "1.0.7-dev.19",
+  "stamped_at_filetime": 134090208000000000,
+  "built_at_filetime": 134090190000000000,
+  "config_stamp": {"length": 12034, "mtime_filetime": 134089000000000000},
+  "games": [
+    {
+      "name": "Call of Duty",
+      "exe_names": ["cod.exe", "sp26-cod.exe"],
+      "launcher_names": ["steam.exe"],
+      "update_process_names": ["steam.exe", "Battle.net.exe"],
+      "origin_root": "D:\\SteamLibrary\\steamapps\\common\\Call of Duty",
+      "allowed_roots": ["D:\\SteamLibrary\\steamapps\\common\\Call of Duty"],
+      "volume": "D:",
+      "disk_numbers": [1],
+      "last_play_end_filetime": 134090100000000000,
+      "allow": {"idle_warm": true, "start_touch": true, "hold": true, "trace": true},
+      "allow_reasons": {"idle_warm": "current trace policy allows this anti-cheat kind", "start_touch": "current trace policy allows this anti-cheat kind", "hold": "current hold policy allows this anti-cheat kind", "trace": "current trace policy allows this anti-cheat kind"},
+      "set": {
+        "built_at_filetime": 134090150000000000,
+        "plays": 8,
+        "cap_bytes": 2684354560,
+        "bytes": 1114112,
+        "files": [
+          {"path": "D:\\SteamLibrary\\steamapps\\common\\Call of Duty\\sp26\\data.pak", "file_ref": "0x000500000001a2b3", "length": 3221225472, "mtime_filetime": 134080000000000000}
+        ],
+        "ranges": [[0, 0, 1048576], [0, 4194304, 65536]]
+      }
+    },
+    {
+      "name": "VALORANT",
+      "exe_names": ["VALORANT-Win64-Shipping.exe"],
+      "launcher_names": ["RiotClientServices.exe"],
+      "update_process_names": ["RiotClientServices.exe"],
+      "origin_root": "D:\\Riot Games\\VALORANT",
+      "allowed_roots": ["D:\\Riot Games\\VALORANT"],
+      "volume": "D:",
+      "disk_numbers": [1],
+      "last_play_end_filetime": null,
+      "allow": {"idle_warm": false, "start_touch": false, "hold": false, "trace": false},
+      "allow_reasons": {"idle_warm": "no set", "start_touch": "no set", "hold": "current hold policy forbids this anti-cheat kind", "trace": "current trace policy forbids this anti-cheat kind"},
+      "set": null
+    }
+  ]
+}

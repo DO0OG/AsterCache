@@ -1,0 +1,415 @@
+//! 파일 열기·신원 대조·최종 경로 대조·매핑·만지기·뷰 풀기 (`TouchBackend` 의 Windows 쪽) 와 자기 뷰의 `QueryWorkingSetEx`.
+//! 열 때는 모든 공유 모드로 열어 게임이나 런처의 파일 접근을 막지 않고, 섹션을 만든 직후 파일 핸들을 닫습니다 (뷰만 남음).
+//! 뷰는 묶음 하나(1 MiB 이하 + 시작 정렬분)만 덮게 만들어, 쥐는 범위가 실제로 만진 묶음을 넘지 않게 합니다.
+
+use super::processes::Sampler;
+use super::CURRENT_PROCESS;
+use crate::constants::BUNDLE_BYTES;
+use crate::plan::{is_under, SetData};
+use crate::touch_walk::{HeldView, SkipReason, TouchBackend, VIEW_GRANULARITY};
+use std::fs::{File, OpenOptions};
+use std::mem::{size_of, zeroed};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::time::Instant;
+use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::Storage::FileSystem::{
+    FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, FILE_BASIC_INFO, FILE_ID_INFO, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
+};
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows_sys::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY};
+use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+
+const SHARE_ALL: u32 = 7;
+const ERROR_SHARING_VIOLATION: i32 = 32;
+const ERROR_LOCK_VIOLATION: i32 = 33;
+const ERROR_INVALID_PARAMETER: i32 = 87;
+const PAGE: u64 = 4096;
+
+/// 매핑한 뷰 하나. 복사할 수 없는 소유 타입이라 풀 권한은 이 값 하나에만 있고, 버려질 때 한 번만 풀립니다.
+#[derive(Debug)]
+pub struct MappedView {
+    addr: usize,
+    len: usize,
+}
+
+impl MappedView {
+    pub fn addr(&self) -> usize {
+        self.addr
+    }
+
+    /// 매핑한 바이트 수.
+    pub fn byte_len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Drop for MappedView {
+    fn drop(&mut self) {
+        // SAFETY: 이 서비스가 매핑한 뷰의 시작 주소이고, 소유 값이 하나뿐이라 풀기는 한 번만 일어남.
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.addr as *mut _ }) };
+    }
+}
+
+/// 파일 섹션 핸들. 버려질 때 닫습니다 (뷰는 섹션을 따로 붙들므로 먼저 닫아도 됨).
+pub struct SectionHandle(OwnedHandle);
+
+/// 파일 ID(앞 8 바이트)·길이·수정 시각.
+pub fn file_identity(file: &File) -> Option<(u64, u64, u64)> {
+    // SAFETY: 구조체는 0 으로 채워도 유효한 숫자 구조체이고 핸들은 살아 있는 File 의 것.
+    let (mut id, mut basic): (FILE_ID_INFO, FILE_BASIC_INFO) = unsafe { (zeroed(), zeroed()) };
+    let h = file.as_raw_handle();
+    // SAFETY: 각 호출의 버퍼는 그 클래스의 구조체 크기 그대로.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(h, FileIdInfo, std::ptr::from_mut(&mut id).cast(), size_of::<FILE_ID_INFO>() as u32) != 0
+            && GetFileInformationByHandleEx(h, FileBasicInfo, std::ptr::from_mut(&mut basic).cast(), size_of::<FILE_BASIC_INFO>() as u32) != 0
+    };
+    let reference = u64::from_le_bytes(id.FileId.Identifier[..8].try_into().ok()?);
+    ok.then_some((reference, file.metadata().ok()?.len(), basic.LastWriteTime as u64))
+}
+
+/// 열린 핸들이 실제로 가리키는 파일의 최종 경로 (정션·심볼릭 링크를 따라간 뒤). 조회 실패는 None.
+pub fn final_path(file: &File) -> Option<String> {
+    let mut buf = vec![0u16; 1024];
+    loop {
+        // SAFETY: 핸들은 살아 있는 File 의 것이고 버퍼 길이를 UTF-16 단위로 정확히 넘김.
+        let n = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) } as usize;
+        if n == 0 {
+            return None;
+        }
+
+        if n < buf.len() {
+            return Some(String::from_utf16_lossy(&buf[..n]));
+        }
+
+        buf.resize(n + 1, 0); // 모자라면 반환값이 NUL 을 포함한 필요한 길이
+    }
+}
+
+/// 최종 경로가 정규화한 허용 폴더 가운데 하나 아래인가.
+pub fn final_path_allowed(final_path: &str, normalized_roots: &[String]) -> bool {
+    normalized_roots.iter().any(|root| is_under(final_path, root))
+}
+
+/// 모든 공유 모드로 읽기 전용으로 엽니다.
+pub fn open_shared(path: &str) -> Result<File, SkipReason> {
+    OpenOptions::new().read(true).share_mode(SHARE_ALL).open(path).map_err(|e| match e.raw_os_error() {
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) => SkipReason::SharingViolation,
+        code => SkipReason::Open(code.unwrap_or(-1)),
+    })
+}
+
+/// 복사 요청이 버퍼와 뷰 안에 드는지 FFI 호출 전에 확인합니다 (주소·길이 계산의 넘침 포함). 통과하면 (뷰 안 오프셋, 길이).
+fn checked_touch_span(view_len: usize, buffer_len: usize, offset: u64, len: u64) -> Option<(usize, usize)> {
+    let (offset, len) = (usize::try_from(offset).ok()?, usize::try_from(len).ok()?);
+    let end = offset.checked_add(len)?;
+    (len > 0 && len <= buffer_len && end <= view_len).then_some((offset, len))
+}
+
+/// 지시 파일의 집합을 만지는 Windows 쪽.
+pub struct Mapper<'a> {
+    set: &'a SetData,
+    /// 정규화한 허용 폴더: 열린 핸들의 최종 경로를 이것과 대조합니다.
+    roots: Vec<String>,
+    sampler: Sampler,
+    buffer: Vec<u8>,
+    primed: bool,
+}
+
+impl<'a> Mapper<'a> {
+    pub fn new(set: &'a SetData, normalized_roots: Vec<String>) -> Self {
+        Self { set, roots: normalized_roots, sampler: Sampler::default(), buffer: vec![0; BUNDLE_BYTES as usize], primed: false }
+    }
+}
+
+impl TouchBackend for Mapper<'_> {
+    type Section = SectionHandle;
+    type View = MappedView;
+
+    fn open_section(&mut self, file_index: usize) -> Result<SectionHandle, SkipReason> {
+        let expect = &self.set.files[file_index];
+        let file = open_shared(&expect.path)?;
+        match file_identity(&file) {
+            Some((reference, length, mtime)) if reference == expect.file_ref && length == expect.length && mtime == expect.mtime_filetime => {}
+            Some(_) => return Err(SkipReason::IdentityChanged),
+            None => return Err(SkipReason::Open(-1)),
+        }
+
+        // 문자열 접두사만으로는 `..` 나 정션을 거쳐 허용 폴더 밖을 가리키는 파일을 거르지 못하므로, 열린 핸들의 최종 경로를 대조합니다.
+        match final_path(&file) {
+            Some(path) if final_path_allowed(&path, &self.roots) => {}
+            Some(_) => return Err(SkipReason::OutsideRoots),
+            None => return Err(SkipReason::Open(-1)),
+        }
+
+        // SAFETY: 핸들은 살아 있는 File 의 것이고 이름 없는 읽기 전용 섹션을 만듦.
+        let section = unsafe { CreateFileMappingW(file.as_raw_handle(), std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null()) };
+        if section.is_null() {
+            // SAFETY: 직전 호출의 오류 번호 읽기.
+            return Err(SkipReason::Map(unsafe { GetLastError() } as i32));
+        }
+
+        // SAFETY: 방금 만든, 아직 아무도 갖지 않은 핸들을 소유 타입에 담음 (파일 핸들은 이 함수가 끝나며 닫힘).
+        Ok(SectionHandle(unsafe { OwnedHandle::from_raw_handle(section) }))
+    }
+
+    fn map_view(&mut self, section: &SectionHandle, start: u64, len: u64) -> Result<MappedView, SkipReason> {
+        if start % VIEW_GRANULARITY != 0 || len == 0 || usize::try_from(len).is_err() {
+            return Err(SkipReason::Map(ERROR_INVALID_PARAMETER));
+        }
+
+        // SAFETY: 섹션은 살아 있는 소유 핸들이고 시작은 할당 단위의 배수.
+        let base = unsafe { MapViewOfFile(section.0.as_raw_handle(), FILE_MAP_READ, (start >> 32) as u32, start as u32, len as usize) };
+        if base.Value.is_null() {
+            // SAFETY: 직전 호출의 오류 번호 읽기.
+            return Err(SkipReason::Map(unsafe { GetLastError() } as i32));
+        }
+
+        Ok(MappedView { addr: base.Value as usize, len: len as usize })
+    }
+
+    fn touch(&mut self, view: &MappedView, offset_in_view: u64, len: u64) -> Option<f64> {
+        let (offset, n) = checked_touch_span(view.len, self.buffer.len(), offset_in_view, len)?;
+        let source = view.addr.checked_add(offset)?;
+        let started = Instant::now();
+        let mut got = 0usize;
+        // SAFETY: 자기 프로세스의 의사 핸들로, 위에서 확인한 대로 뷰 안의 n 바이트를 n 바이트 이상인 버퍼로 복사함. 디스크 오류는 예외 대신 반환값으로 옴.
+        let ok = unsafe { ReadProcessMemory(CURRENT_PROCESS, source as *const _, self.buffer.as_mut_ptr().cast(), n, &mut got) };
+        (ok != 0 && got == n).then(|| started.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    fn unmap(&mut self, view: MappedView) {
+        drop(view);
+    }
+
+    fn hard_faults(&mut self) -> Option<u32> {
+        if !self.primed {
+            self.primed = true;
+            let _ = self.sampler.own_hard_faults(); // 첫 조회는 버림: 조회 버퍼와 코드가 다시 올라오며 나는 읽기가 기준값 뒤 증가분에 들어가지 않게
+        }
+
+        self.sampler.own_hard_faults()
+    }
+}
+
+/// 쥐고 있는 뷰들. 버려질 때 남은 뷰를 모두 풉니다 (서비스가 끝나도 뷰는 운영체제가 거두지만 먼저 풂).
+#[derive(Default)]
+pub struct HeldViews {
+    views: Vec<HeldView<MappedView>>,
+}
+
+impl HeldViews {
+    pub fn extend(&mut self, held: Vec<HeldView<MappedView>>) {
+        self.views.extend(held);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.views.is_empty()
+    }
+
+    /// 쥔 뷰가 실제로 매핑한 바이트 합 (작업 집합에 실제로 있는 양은 `working_set_bytes`).
+    pub fn mapped_bytes(&self) -> u64 {
+        self.views.iter().map(|v| v.view.byte_len() as u64).sum()
+    }
+
+    /// 쥔 뷰마다 만진 묶음의 바이트 합.
+    pub fn touched_bytes(&self) -> u64 {
+        self.views.iter().map(|v| v.bytes).sum()
+    }
+
+    /// 뷰를 모두 풉니다 (뷰마다 소유 값이 버려지며 풀림).
+    pub fn release_all(&mut self) {
+        self.views.clear();
+    }
+
+    /// 쥔 구간(만진 묶음)의 페이지 가운데 지금 작업 집합에 있는 바이트. 뷰를 열어 둔 페이지도 메모리 압박에서 작업 집합에서 잘릴 수 있어 매핑한 양과 따로 잼 (5.5).
+    /// 오래 걸릴 수 있으므로 뷰를 푸는 길에서는 부르지 않습니다.
+    pub fn working_set_bytes(&self) -> Option<u64> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Entry {
+            address: usize,
+            attributes: usize,
+        }
+
+        const CHUNK: usize = 16_384;
+        let mut total = 0u64;
+        let mut batch: Vec<Entry> = Vec::with_capacity(CHUNK);
+        let mut flush = |batch: &mut Vec<Entry>| -> Option<()> {
+            if batch.is_empty() {
+                return Some(());
+            }
+
+            // SAFETY: 배열 크기를 바이트로 정확히 넘김. 자기 프로세스의 의사 핸들.
+            let ok = unsafe { K32QueryWorkingSetEx(CURRENT_PROCESS, batch.as_mut_ptr().cast(), (batch.len() * size_of::<Entry>()) as u32) } != 0;
+            total += batch.iter().filter(|e| e.attributes & 1 == 1).count() as u64 * PAGE; // 비트 0: Valid (작업 집합에 있음)
+            batch.clear();
+            ok.then_some(())
+        };
+
+        for v in &self.views {
+            let first = (v.view.addr() as u64 + v.offset_in_view) & !(PAGE - 1);
+            let last = v.view.addr() as u64 + v.offset_in_view + v.bytes;
+            let mut page = first;
+            while page < last {
+                batch.push(Entry { address: page as usize, attributes: 0 });
+                if batch.len() == CHUNK {
+                    flush(&mut batch)?;
+                }
+
+                page += PAGE;
+            }
+        }
+
+        flush(&mut batch)?;
+        Some(total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constants::MIB;
+    use crate::plan::{normalize_path, Range, SetFile};
+    use crate::touch_walk::{plan_windows, walk, StopCheck, StopReason, WalkOptions};
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("astercache_resident_map_{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(&dir).unwrap() // 실행기의 임시 폴더는 8.3 짧은 경로일 수 있어 최종 경로와 맞춤
+    }
+
+    fn write_file(path: &std::path::Path, mib: u64) {
+        let mut f = std::fs::File::create(path).unwrap();
+        let chunk: Vec<u8> = (0..MIB as usize).map(|i| (i % 251) as u8).collect();
+        for _ in 0..mib {
+            f.write_all(&chunk).unwrap();
+        }
+    }
+
+    fn set_for(path: &std::path::Path) -> SetData {
+        let p = path.to_string_lossy().into_owned();
+        let file = open_shared(&p).unwrap();
+        let (file_ref, length, mtime_filetime) = file_identity(&file).unwrap();
+        SetData {
+            built_at_filetime: 0,
+            plays: 0,
+            cap_bytes: length,
+            bytes: length,
+            files: vec![SetFile { path: p, file_ref, length, mtime_filetime, in_roots: true }],
+            ranges: vec![Range { file: 0, offset: 0, length }],
+            fingerprint: 0,
+        }
+    }
+
+    struct Never;
+    impl StopCheck for Never {
+        fn should_stop(&mut self, _: u64, _: u64) -> Option<StopReason> {
+            None
+        }
+    }
+
+    #[test]
+    fn r5_a_touch_request_is_checked_against_the_buffer_and_the_view_before_the_call() {
+        assert_eq!(checked_touch_span(2 << 20, 1 << 20, 0, 1 << 20), Some((0, 1 << 20)));
+        assert_eq!(checked_touch_span(2 << 20, 1 << 20, 1 << 20, 1 << 20), Some((1 << 20, 1 << 20)));
+        assert_eq!(checked_touch_span(2 << 20, 1 << 20, 0, (1 << 20) + 1), None); // 뷰 안이어도 버퍼보다 큼
+        assert_eq!(checked_touch_span(2 << 20, 1 << 20, (1 << 20) + 1, 1 << 20), None); // 뷰 밖으로 나감
+        assert_eq!(checked_touch_span(2 << 20, 1 << 20, u64::MAX, 2), None); // 오프셋 + 길이가 넘침
+        assert_eq!(checked_touch_span(2 << 20, 1 << 20, 0, 0), None);
+        assert_eq!(checked_touch_span(0, 1 << 20, 0, 1), None);
+    }
+
+    #[test]
+    fn r5_the_real_mapper_touches_a_real_file_and_the_held_views_cover_only_the_touched_bundles() {
+        let dir = temp_dir("walk");
+        let path = dir.join("a.bin");
+        write_file(&path, 3);
+        let set = set_for(&path);
+        let mut mapper = Mapper::new(&set, vec![normalize_path(&dir.to_string_lossy())]);
+        let opts = WalkOptions { keep_views: true, read_budget_bytes: u64::MAX, stop_on_miss: false };
+        let report = walk(&mut mapper, &plan_windows(&set), opts, &mut Never);
+        assert_eq!((report.stop, report.touched_bytes, report.bundles), (StopReason::Completed, 3 * MIB, 3));
+        let mut held = HeldViews::default();
+        held.extend(report.held);
+        assert_eq!(held.touched_bytes(), 3 * MIB);
+        assert_eq!(held.mapped_bytes(), 3 * MIB); // 묶음마다 뷰 하나, 1 MiB 단위가 64 KiB 정렬이라 덧붙은 영역이 없음
+        assert!(held.working_set_bytes().is_some());
+        drop(held);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r6_a_mapped_file_cannot_be_shrunk_until_the_views_are_released_and_the_release_is_prompt() {
+        let dir = temp_dir("shrink");
+        let path = dir.join("a.bin");
+        write_file(&path, 2);
+        let set = set_for(&path);
+        let mut mapper = Mapper::new(&set, vec![normalize_path(&dir.to_string_lossy())]);
+        let opts = WalkOptions { keep_views: true, read_budget_bytes: u64::MAX, stop_on_miss: false };
+        let mut held = HeldViews::default();
+        held.extend(walk(&mut mapper, &plan_windows(&set), opts, &mut Never).held);
+        let writer = OpenOptions::new().write(true).share_mode(SHARE_ALL).open(&path).unwrap();
+        assert_eq!(writer.set_len(MIB).unwrap_err().raw_os_error(), Some(1224)); // ERROR_USER_MAPPED_FILE
+        let started = Instant::now();
+        held.release_all();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        writer.set_len(MIB).unwrap();
+        drop(writer);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r5_a_view_larger_than_the_copy_buffer_rejects_an_oversized_touch_instead_of_overflowing() {
+        let dir = temp_dir("oversize");
+        let path = dir.join("a.bin");
+        write_file(&path, 3);
+        let set = set_for(&path);
+        let mut mapper = Mapper::new(&set, vec![normalize_path(&dir.to_string_lossy())]);
+        let section = mapper.open_section(0).unwrap();
+        let view = mapper.map_view(&section, 0, 2 * MIB).unwrap();
+        assert!(mapper.touch(&view, 0, MIB).is_some());
+        assert!(mapper.touch(&view, 0, 2 * MIB).is_none()); // 뷰 안이지만 1 MiB 버퍼보다 큼
+        assert!(mapper.touch(&view, MIB + 1, MIB).is_none()); // 뷰 밖으로 나감
+        assert!(matches!(mapper.map_view(&section, 4096, MIB), Err(SkipReason::Map(ERROR_INVALID_PARAMETER)))); // 64 KiB 정렬이 아님
+        drop(view);
+        drop(section);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r1_a_file_whose_final_path_leaves_the_allowed_folder_through_a_junction_is_skipped() {
+        let base = temp_dir("junction");
+        let (allowed, outside) = (base.join("allowed"), base.join("outside"));
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        write_file(&outside.join("real.bin"), 1);
+        let link = allowed.join("link");
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&outside).output().unwrap();
+        assert!(made.status.success(), "mklink /J failed: {}", String::from_utf8_lossy(&made.stdout));
+        let through_link = link.join("real.bin");
+        let set = set_for(&through_link);
+        assert!(set.files[0].in_roots); // 문자열로는 허용 폴더 아래
+        let roots = vec![normalize_path(&allowed.to_string_lossy())];
+        let mut mapper = Mapper::new(&set, roots.clone());
+        assert!(matches!(mapper.open_section(0), Err(SkipReason::OutsideRoots)));
+        // 같은 파일을 정션 없이 허용 폴더 안에 두면 열림
+        write_file(&allowed.join("inside.bin"), 1);
+        let inside = set_for(&allowed.join("inside.bin"));
+        assert!(Mapper::new(&inside, roots).open_section(0).is_ok());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn r1_final_path_matching_accepts_only_paths_under_a_root() {
+        let roots = vec![normalize_path("D:\\Games\\X")];
+        assert!(final_path_allowed("\\\\?\\D:\\Games\\X\\data\\a.pak", &roots));
+        assert!(!final_path_allowed("\\\\?\\D:\\Games\\X2\\a.pak", &roots));
+        assert!(!final_path_allowed("\\\\?\\C:\\Windows\\a.pak", &roots));
+        assert!(!final_path_allowed("\\\\?\\D:\\Games\\X\\a.pak", &[]));
+    }
+}

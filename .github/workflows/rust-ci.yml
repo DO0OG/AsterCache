@@ -1,0 +1,35 @@
+name: Rust CI
+
+on:
+  workflow_call:
+  push:
+    branches: [main]
+    paths: ["rust/**", ".github/workflows/rust-*.yml"]
+  pull_request:
+    paths: ["rust/**", ".github/workflows/rust-*.yml"]
+  workflow_dispatch:
+
+jobs:
+  rust-build-test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v5
+      # 1.81.0 으로 고정한다: Cargo.lock 의 의존성이 이 버전에서 빌드되는 것을 확인했다.
+      - name: Install Rust 1.81.0
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.81.0 --profile minimal --component rustfmt --component clippy
+          rustup default 1.81.0
+          cargo --version
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Print executable size
+        shell: pwsh
+        run: |
+          $exe = Get-Item target/release/astercache-resident.exe
+          Write-Output ("astercache-resident.exe {0:N0} bytes" -f $exe.Length)

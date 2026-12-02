@@ -30,6 +30,8 @@ csharp\scripts\cs_service.ps1 -Action install
 ISCC.exe /DAppDir=<관리 창 publish 경로> /DAppVersion=<버전> csharp\packaging\windows\aster.iss
 ```
 
+상주 서비스 실행 파일 `AsterCache.Resident.exe` 도 `/DAppDir` 폴더에 있어야 설치 프로그램에 들어갑니다.
+
 ## 빌드와 시험
 
 ```bat
@@ -42,6 +44,18 @@ py -3.12 -m unittest discover -s tests
 - `Category=Live` 시험은 `D:\AsterBench` 와 Python 참조 구현이 필요하므로 위에서 제외했습니다.
 - Python 참조 구현은 Python 3.11 이상이며 외부 패키지가 없습니다. Python 3.11.4 와 3.12.10 에서 검증했습니다. 명령과 구성은 [PYTHON_TOOLS.ko.md](PYTHON_TOOLS.ko.md) 를 보십시오.
 - README 스크린샷을 다시 만들려면 `AsterCache.Tray.exe --smoke --screenshot <png> [--tab 0..3] [--theme light|dark] [--lang ko|en] [--data-dir <폴더>]` 를 실행합니다. 자세한 내용은 [csharp/README.ko.md](../csharp/README.ko.md) 에 있습니다.
+
+Rust 상주 서비스(`rust/`, 도구 체인 1.81)는 `rust` 폴더에서 CI 와 같은 순서로 시험하고 빌드합니다.
+
+```bat
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+cargo build --release --locked
+```
+
+- 산출물 `rust\target\release\astercache-resident.exe` 는 이름을 `AsterCache.Resident.exe` 로 바꿔 관리 창 게시 폴더(`csharp\publish\gui`)에 넣습니다. 설치 프로그램은 그 폴더(`AppDir`)의 파일을 씁니다.
+- 게시 워크플로는 Rust 1.81.0 으로 같은 빌드를 합니다(`.github/workflows/csharp-release.yml`). cargo 는 대상 이름의 점을 받지 않으므로 빌드 이름과 배포 이름을 나눕니다.
 
 ## 프로젝트
 
@@ -76,6 +90,7 @@ JSON 의 `inputs` 는 집계별 결과이고 `combined` 는 세션 중복을 제
 | 구성 | 주요 파일 | 하는 일 |
 |---|---|---|
 | 서비스 본체 | `Program.cs`, `Worker.cs` | Windows 서비스 `AsterCache` 로 상주합니다. 게임 시작 감지, 정기 배치 검사와 재적용(`auto.relocate` 를 켠 경우, 꺼져 있으면 중단된 이동의 뒤처리만), 설정 다시 읽기(5초마다)를 돌리고 아래 구성을 붙입니다. 외부 명령을 받는 통로(IPC)는 없고, 설정 파일과 계획 폴더 말고는 데이터 폴더의 자기 상태 파일(아래 "데이터 폴더" 표)만 읽습니다. |
+| 상주 서비스(Rust) | `rust/resident/src/` 의 `engine.rs`, `plan_io.rs`, `plan.rs`, `touch_walk.rs`, `hold_rules.rs`, `refresh_rules.rs`, `measure.rs` | Windows 서비스 `AsterCacheResident`(실행 파일 `AsterCache.Resident.exe`)입니다. 지시 파일 `resident_plan.json` 을 읽어 게임이 없을 때 첫 로딩 집합을 메모리에 올리고, 게임이 뜨면 집합을 만집니다. 매핑 유지는 플레이마다 배정받은 경우에만 최대 300초 두고 놓습니다. 새로 고침은 `measure-refresh` 명령으로 잰 뒤 기본값을 정합니다. 이번 판에서 추적과 기록은 옛 서비스가 맡습니다. |
 | 시작 감지 | `ProcessWatching.cs`, `EtwProcessWatcher.cs` | 폴링(기본)이나 ETW 로 등록 게임과 런처의 실행을 알아챕니다. 안티치트 게임이 등록돼 있으면 설정이 `etw` 여도 폴링을 씁니다. |
 | 자동 모드 | `AutoMode.cs` | 발견, 트레이서, 재배치, SSD 보조 저장을 묶습니다. |
 | 발견 | `AutoRegistry.cs`, `ProfileFeed.cs`, `ProfileSupplement.cs` | 런처 라이브러리(1시간마다)와 읽기량 휴리스틱(2초마다)으로 게임을 찾아 `config.json` 에 등록합니다. 기록이 없는 게임의 배치 정보는 공유 프로필, Windows 프리페치 기록, 엔진 프로필, 폴더 전체 순으로 찾습니다. |
@@ -130,6 +145,8 @@ flowchart LR
 | `quick_exit.json` | 서비스 | 게임별 연속 짧은 종료 횟수와 실행 길이, 그 연속의 건너뜀 결과, 마지막 정상 실행 때 조회한 커널 드라이버 목록입니다. 지워도 안전합니다(횟수가 다시 시작합니다). |
 | `plans\<게임>.trace.json.stages.json`, `.stages.tried` | 서비스 | 병합 트레이스와 같은 폴더에 만든 단계 색인과 그것을 만들려고 추가로 트레이스해 본 횟수입니다. 지워도 안전합니다. |
 | `orbit_mode.json`, `disk_model.json`, `benchmark_samples.json` | 서비스 | ORBIT 모드, 디스크별 보정 표본, 로딩 시간 표본입니다. |
+| `resident_plan.json` | 서비스 | 상주 서비스의 지시 파일입니다. 게임마다 실행 파일 이름, 기능별 허락, 첫 로딩 집합(파일과 물리 위치 순서의 범위)을 담습니다. 판 1 형식이며 필드 목록은 `rust/resident/src/plan.rs` 를 보십시오. 서비스 시작, 게임 종료 뒤 학습, 설정 다시 읽기 때 새로 만들고 10분마다 다시 찍으며, 원자적으로 바꿔 끼웁니다. |
+| `resident\state.json`, `resident\resident.log`, `resident\plays.jsonl` | 상주 서비스 | 상주 서비스의 상태, 로그, 플레이별 기록입니다. 쓰는 쪽은 상주 서비스 하나입니다. `resident.log` 는 크기 상한에 닿으면 한 번 돌려 씁니다. |
 | `tray.json` | 트레이 | 트레이 전용 설정(`notifications.enabled`)입니다. 예전 `update_feed_url` 키는 무시합니다. 업데이트 방식은 `config.json` 의 `update.mode`·`update.prerelease` 입니다. |
 | `logs\service.log`, `logs\tray.log` | 서비스, 트레이 | 로그입니다. 트레이가 데이터 폴더에 쓸 수 없으면 `%LocalAppData%\AsterCache\logs` 에 씁니다. |
 

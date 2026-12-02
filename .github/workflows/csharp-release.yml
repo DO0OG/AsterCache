@@ -12,8 +12,11 @@ jobs:
   verify:
     uses: ./.github/workflows/csharp-ci.yml
 
+  verify-rust:
+    uses: ./.github/workflows/rust-ci.yml
+
   package:
-    needs: verify
+    needs: [verify, verify-rust]
     runs-on: windows-2022
     permissions:
       contents: read
@@ -33,11 +36,23 @@ jobs:
           dotnet-version: 10.0.x
       - name: Publish management window (Tray, self-contained, win-x64)
         run: dotnet publish csharp/src/AsterCache.Tray/AsterCache.Tray.csproj -c Release -r win-x64 --self-contained -p:Version=${{ inputs.version }} -o artifacts/gui
+      - name: Build resident service (Rust 1.81.0, release)
+        shell: pwsh
+        working-directory: rust
+        run: |
+          rustup toolchain install 1.81.0 --profile minimal
+          # cargo does not accept a dot in the target name, so the build name is astercache-resident and the shipped name is AsterCache.Resident.exe.
+          cargo +1.81.0 build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
+          Copy-Item -LiteralPath target/release/astercache-resident.exe -Destination ../artifacts/gui/AsterCache.Resident.exe
+      - name: Add third-party license notices (zip and installer both carry artifacts/gui)
+        shell: pwsh
+        run: Copy-Item -LiteralPath THIRD_PARTY_NOTICES.md -Destination artifacts/gui/THIRD_PARTY_NOTICES.md
       - name: Check management window bundle
         shell: pwsh
         run: |
-          foreach ($exe in 'AsterCache.Tray.exe', 'aster.exe', 'AsterCache.Service.exe') {
-            if (-not (Test-Path -LiteralPath "artifacts/gui/$exe")) { throw "Missing $exe in artifacts/gui" }
+          foreach ($file in 'AsterCache.Tray.exe', 'aster.exe', 'AsterCache.Service.exe', 'AsterCache.Resident.exe', 'THIRD_PARTY_NOTICES.md') {
+            if (-not (Test-Path -LiteralPath "artifacts/gui/$file")) { throw "Missing $file in artifacts/gui" }
           }
       - name: Zip management window
         shell: pwsh
@@ -97,8 +112,8 @@ jobs:
             --title "AsterCache v$VERSION" \
             --generate-notes $PRERELEASE_FLAG
 
-# Runs after verify and package. Publishes a GitHub release with the management-window zip, the
+# Runs after verify, verify-rust and package. Publishes a GitHub release with the management-window zip, the
 # Inno Setup installer and SHA256SUMS.txt (hashes of both). A version containing "-" (e.g. 0.9.0-beta.1) is marked as a prerelease.
 # The installer and the zip both carry the whole artifacts/gui folder (Tray, aster.exe, service, runtime);
-# the service is registered by the installer only when the "service" task is selected.
+# the services (AsterCache and AsterCacheResident) are registered by the installer only when the "service" task is selected.
 # Signing is not configured: the signing warning step only reminds that artifacts are unsigned.

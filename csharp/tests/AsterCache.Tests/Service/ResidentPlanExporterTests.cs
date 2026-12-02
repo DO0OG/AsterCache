@@ -1,4 +1,6 @@
 using System.ComponentModel;
+using System.Text;
+using AsterCache.Core.Json;
 using AsterCache.Core.Settings;
 using AsterCache.Service;
 using AsterCache.Tests.Windows;
@@ -31,5 +33,140 @@ public sealed class ResidentPlanExporterTests
         exporter.Rebuild();
 
         Assert.False(File.Exists(dir.Combine("resident_plan.json"))); // 새로 만들었다면 파일이 생겼을 것
+    }
+
+    private static readonly (IReadOnlyList<(int Pid, string Exe)>, bool) Idle = Snapshot(true);
+    private static readonly (IReadOnlyList<(int Pid, string Exe)>, bool) Running = Snapshot(true, "exporter-game.exe");
+
+    // 임시 폴더 아래 원점을 둔 게임: 전체 생성이 실제 D: 드라이브 조회에 기대지 않게 함.
+    private static AsterSettings SettingsIn(TempDir dir) => new(1000, [Game with { OriginRoot = dir.Path, AllowedRoots = [dir.Path] }]);
+
+    [Fact]
+    public void AGameStartingWhileThePlanIsBuiltDropsTheBuildAndTheKeptRequestPublishesAfterTheGameEnds()
+    {
+        using var dir = new TempDir();
+        AsterSettings settings = SettingsIn(dir);
+        int calls = 0;
+        bool gameUp = false;
+        var exporter = new ResidentPlanExporter(dir.Path, dir.Combine("config.json"), () => settings, new ListLog(),
+            () => ++calls == 1 ? Idle : gameUp ? Running : Idle);
+        gameUp = true; // 첫 확인은 비어 있고 게임별 조회 직전의 확인부터 게임이 떠 있음
+
+        exporter.Rebuild();
+
+        Assert.False(File.Exists(dir.Combine("resident_plan.json"))); // 게시하지 않음
+        Assert.True(exporter.Pending);
+
+        gameUp = false;
+        exporter.RetryPending(); // 게임이 모두 끝난 첫 틱
+
+        Assert.True(File.Exists(dir.Combine("resident_plan.json")));
+        Assert.False(exporter.Pending);
+        Assert.False(File.Exists(dir.Combine("resident_plan.json.tmp")));
+    }
+
+    [Fact]
+    public void ThePeriodicStampRetriesAPendingRebuildAndAStartWithAGameRunningStaysPendingWithoutAFile()
+    {
+        using var dir = new TempDir();
+        AsterSettings settings = SettingsIn(dir);
+        bool gameUp = true;
+        var exporter = new ResidentPlanExporter(dir.Path, dir.Combine("config.json"), () => settings, new ListLog(), () => gameUp ? Running : Idle);
+
+        exporter.Rebuild(); // 서비스 시작 때 문서가 없고 게임이 실행 중
+
+        Assert.True(exporter.Pending);
+        Assert.False(File.Exists(dir.Combine("resident_plan.json")));
+
+        gameUp = false;
+        exporter.Stamp(); // 10분 차례
+
+        Assert.False(exporter.Pending);
+        Assert.True(File.Exists(dir.Combine("resident_plan.json")));
+    }
+
+    [Fact]
+    public void AConfigFileChangedWhileTheSettingsAreReadIsNotPublishedAndStaysPending()
+    {
+        using var dir = new TempDir();
+        string config = dir.Combine("config.json");
+        File.WriteAllText(config, "{}");
+        AsterSettings settings = SettingsIn(dir);
+        bool changeConfig = true;
+        var exporter = new ResidentPlanExporter(dir.Path, config, () =>
+        {
+            if (changeConfig)
+            {
+                File.WriteAllText(config, "{\"changed\": true}"); // 설정을 읽는 사이에 바뀜: 길이가 달라짐
+            }
+
+            return settings;
+        }, new ListLog(), () => Idle);
+
+        exporter.Rebuild();
+
+        Assert.False(File.Exists(dir.Combine("resident_plan.json")));
+        Assert.True(exporter.Pending);
+
+        changeConfig = false;
+        exporter.RetryPending();
+
+        Assert.False(exporter.Pending);
+        JObject document = Assert.IsType<JObject>(JsonRead.ReadFile(dir.Combine("resident_plan.json")));
+        JObject stamp = Assert.IsType<JObject>(document["config_stamp"]);
+        Assert.Equal(new FileInfo(config).Length, stamp["length"]);
+    }
+
+    [Fact]
+    public void FileLookupsStopOnceAGameIsRunning()
+    {
+        using var dir = new TempDir();
+        string file = dir.Combine("a.bin");
+        File.WriteAllBytes(file, new byte[16]);
+        bool gameUp = false;
+        var queries = new ResidentFileQueries { Abort = () => gameUp };
+
+        _ = queries.Info(file);
+        gameUp = true;
+
+        _ = Assert.Throws<PlanAbortedException>(() => queries.Info(file));
+    }
+
+    private static JObject PlanWithSets(params (string Name, long? LastPlay)[] games) => new()
+    {
+        { "format", "astercache-resident-plan" },
+        { "games", games.Select(g => (object?)new JObject
+            {
+                { "name", g.Name },
+                { "last_play_end_filetime", g.LastPlay },
+                { "allow", new JObject { { "idle_warm", true }, { "start_touch", true }, { "hold", true }, { "trace", true } } },
+                { "allow_reasons", new JObject { { "idle_warm", "ok" }, { "start_touch", "ok" }, { "hold", "ok" }, { "trace", "ok" } } },
+                { "set", new JObject { { "files", new string('x', 1000) } } },
+            }).ToList() },
+    };
+
+    [Fact]
+    public void AnOversizedPlanDropsTheSetOfTheGameWithTheOldestLastPlayFirstAndKeepsEveryGame()
+    {
+        JObject plan = PlanWithSets(("recent", 300), ("never", null), ("older", 100));
+        int full = ResidentPlanExporter.FitToLimit(plan, long.MaxValue).Length;
+
+        byte[] bytes = ResidentPlanExporter.FitToLimit(plan, full - 500); // 세트 하나(1,000자)를 비우면 한도 안
+
+        Assert.True(bytes.Length <= full - 500);
+        Assert.DoesNotContain((byte)10, bytes); // 들여쓰기 없음 (줄바꿈 바이트가 없어야 함)
+        List<object?> games = Assert.IsType<List<object?>>(plan["games"]);
+        Assert.Equal(3, games.Count);
+        JObject never = Assert.IsType<JObject>(games[1]);
+        Assert.Null(never["set"]);
+        Assert.All(Assert.IsType<JObject>(never["allow"]), kv => Assert.Equal(false, kv.Value));
+        Assert.All(Assert.IsType<JObject>(never["allow_reasons"]), kv => Assert.Equal("plan size limit", kv.Value));
+        Assert.NotNull(Assert.IsType<JObject>(games[0])["set"]);
+        Assert.NotNull(Assert.IsType<JObject>(games[2])["set"]);
+
+        byte[] tiny = ResidentPlanExporter.FitToLimit(plan, 1); // 한도가 아주 작아도 목록은 남고 세트만 모두 빔
+        Assert.Equal(3, Assert.IsType<List<object?>>(plan["games"]).Count);
+        Assert.All(games.OfType<JObject>(), game => Assert.Null(game["set"]));
+        Assert.Contains("plan size limit", Encoding.UTF8.GetString(tiny), StringComparison.Ordinal);
     }
 }

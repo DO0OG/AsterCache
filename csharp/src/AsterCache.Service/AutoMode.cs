@@ -497,6 +497,11 @@ public sealed class AutoMode
     /// 발견 한 번 + 공유 프로필 맞추기 (묶음은 첫 주기와 7 일마다 받음). 둘은 서로 독립이라 앞이 실패해도 뒤를 돌립니다.
     public void DiscoverAndFeed()
     {
+        if (_recordOnly && _env.AnyRunning([.. _settings.Games.SelectMany(g => g.ExeNames).Distinct(StringComparer.OrdinalIgnoreCase)]))
+        {
+            return; // 기록 전용: 발견은 런처 매니페스트를 게임 디스크에서 읽으므로 등록 게임이 도는 동안은 다음 차례 (1 시간 뒤) 로 미룸
+        }
+
         Guard("discovery", () => _registry.DiscoverOnce());
         if (!_recordOnly)
         {

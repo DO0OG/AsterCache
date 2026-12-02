@@ -30,6 +30,23 @@ public sealed class AutoModeTests : IDisposable
         Assert.Equal(0, http.Calls);
     }
 
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 1)]
+    public void ARecordOnlyServiceSkipsTheLauncherDiscoveryWhileARegisteredGameRuns(bool gameRunning, int scans)
+    {
+        _rig.Add("foo", "foo.exe", @"D:\Gamesoo");
+        _rig.Settings = _rig.Settings with { Auto = AutoSettings.Default with { Enabled = true, Discover = true } };
+        if (gameRunning)
+        {
+            _ = _rig.World.RunningExes.Add("foo.exe");
+        }
+
+        new AutoMode(_rig.Editor, _rig.World.Env(), _rig.Status, _rig.Log, _rig.Settings, recordOnly: true).DiscoverAndFeed();
+
+        Assert.Equal(scans, _rig.World.ScanCalls);
+    }
+
     private sealed class UnexpectedFeedHttp : IFeedHttp
     {
         public int Calls { get; private set; }

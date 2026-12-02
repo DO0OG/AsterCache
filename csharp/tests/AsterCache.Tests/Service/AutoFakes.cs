@@ -154,6 +154,9 @@ internal sealed class FakeWorld
     /// 발견이 런처형이라 등록하지 않았다고 알리는 폴더 (비어 있으면 평범한 목록).
     public List<SkippedFolder> Skipped { get; } = [];
 
+    /// 발견이 런처 목록을 읽은 횟수.
+    public int ScanCalls { get; private set; }
+
     public Dictionary<string, string> Labels { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     public Dictionary<string, bool?> Hdd { get; } = new(StringComparer.OrdinalIgnoreCase);
@@ -421,7 +424,11 @@ internal sealed class FakeWorld
         Ticks = Ticks ?? FakeClock.Ticks(() => Now),
         Wait = Wait,
         SameDisk = (a, b) => SameDisk(a, b),
-        Scan = () => Skipped.Count == 0 ? Found : new ScanResult([.. Found], [.. Skipped]),
+        Scan = () =>
+        {
+            ScanCalls++;
+            return Skipped.Count == 0 ? Found : new ScanResult([.. Found], [.. Skipped]);
+        },
         VolumeLabel = l => Labels.GetValueOrDefault(l, "GAMES"),
         IsHdd = l => Hdd.TryGetValue(l, out bool? v) ? v : true,
         IsSmr = l => IsSmr(l),

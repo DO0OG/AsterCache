@@ -75,9 +75,9 @@ OrbitCalibration? orbitCalibration = canApply && !LegacyServiceMode.RecordOnly
     : null;
 OrbitRuntime orbitRuntime = new(dataDir, orbitCalibration, orbitStatus, log, enabled: canApply && !LegacyServiceMode.RecordOnly);
 streamer.Reorder = canApply && !LegacyServiceMode.RecordOnly ? orbitRuntime.Reorder : null; // 스트림 중지 신호를 받는 오버로드
-// 배경 메모리 양보: 상태 파일을 쓰므로 canApply 일 때만 (설정은 매번 최신값으로 읽음)
+// 배경 메모리 양보: 상태 파일을 쓰므로 canApply 일 때만 (설정은 매번 최신값으로 읽음). 기록 전용에서는 Worker 가 새 양보를 막고 시작 때 이전 판의 복구만 돌림
 Func<IReadOnlyList<string>> knownGameFolders = () => []; // 자동 모드를 만든 뒤 런처 탐색의 최근 결과로 바꿈
-BackgroundYield? backgroundYield = canApply && !LegacyServiceMode.RecordOnly ? new BackgroundYield(() => settings, BackgroundYieldEnv.Create(Path.Combine(dataDir, "background_yield.json"), () => knownGameFolders()), log) : null;
+BackgroundYield? backgroundYield = canApply ? new BackgroundYield(() => settings, BackgroundYieldEnv.Create(Path.Combine(dataDir, "background_yield.json"), () => knownGameFolders()), log) : null;
 PrewarmEnv? prewarmEnv = canApply && !LegacyServiceMode.RecordOnly ? PrewarmEnv.Create(orbitCalibration, orbitRuntime, () => settings.Memory.StandbyLadder, () => settings.Memory.KeepHold, () => settings.Memory.KeepHoldWrittenFiles, game => PlaySessionList.Read(Path.Combine(dataDir, "play_samples.json"), game), () => settings.Memory.KeepSparse) : null;
 Prewarmer? prewarm = prewarmEnv is null ? null : new Prewarmer(settings.Games, streamer, prewarmEnv, log, Path.Combine(dataDir, "prewarm_status.json"));
 // 프레임 간격 측정 (play.frame_times): 자동 트레이스를 막는 안티치트 판정과 게임별 추적 정책을 그대로 재사용해, 막히면 ETW 세션을 열지 않음
@@ -112,7 +112,7 @@ if (LoadBoundaryWatch.Recorder is { } recorder)
 }
 // 자동 모드는 기록·추적·학습에 필요하고, 재배치 호출은 기록 전용 모드에서 막습니다.
 AutoMode? auto = canApply ? new AutoMode(new ConfigEditor(dataDir), autoEnv!, orbitStatus!, log, settings, prewarm, recordOnly: LegacyServiceMode.RecordOnly) : null;
-ResidentPlanExporter? residentPlan = canApply ? new ResidentPlanExporter(dataDir, configPath, () => auto?.CurrentSettings ?? settings, log) : null;
+ResidentPlanExporter? residentPlan = canApply ? new ResidentPlanExporter(dataDir, configPath, ReadChecked, log) : null;
 if (auto is not null && residentPlan is { } exporter)
 {
     auto.SettingsChanged = exporter.Rebuild;
@@ -142,14 +142,19 @@ DiskActivity.StopSampling();
 return 0;
 
 // 다시 읽을 때도 시작 때와 같은 권한 검사를 합니다 (그 사이 데이터 폴더·설정 파일을 일반 사용자가 쓸 수 있게 바뀌었으면 옛 설정 유지).
-AsterSettings LoadChecked()
+AsterSettings ReadChecked()
 {
     if (canApply && (AclCheck.UntrustedFileWriters(configPath).Count > 0 || AclCheck.UntrustedWriters(dataDir).Count > 0 || AclCheck.UntrustedWriters(plansDir).Count > 0))
     {
         throw new SettingsException("config: data folder or file is writable by non-admin principals");
     }
 
-    AsterSettings loaded = AntiCheat.WithRiotRule(SettingsStore.Load(configPath, plansDir), LauncherScan.IsVanguardInstalled);
+    return AntiCheat.WithRiotRule(SettingsStore.Load(configPath, plansDir), LauncherScan.IsVanguardInstalled);
+}
+
+AsterSettings LoadChecked()
+{
+    AsterSettings loaded = ReadChecked();
     if (canApply && loaded.Auto.Migrated)
     {
         Worker.RewriteMigrated(new ConfigEditor(dataDir), log);

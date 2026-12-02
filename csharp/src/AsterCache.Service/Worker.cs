@@ -31,6 +31,7 @@ public sealed class Worker : BackgroundService
     private readonly RiotPhaseWatcher? _riot;
     private readonly PlayRecorder? _playRecorder;
     private readonly BackgroundYield? _backgroundYield;
+    private readonly BackgroundYield? _yieldRecovery; // 기록 전용에서도 이전 판이 남긴 우선순위 복구는 시작 때 한 번 돎 (새로 낮추지는 않음)
     private readonly QuickExitGuard? _quickExit;
     private readonly ResidentPlanExporter? _residentPlan;
     private readonly bool _recordOnly;
@@ -79,6 +80,7 @@ public sealed class Worker : BackgroundService
         _reload = reload;
         _playRecorder = playRecorder;
         _backgroundYield = recordOnly ? null : backgroundYield;
+        _yieldRecovery = backgroundYield;
         _quickExit = quickExit;
         _residentPlan = residentPlan;
         _settings = settings;
@@ -171,10 +173,10 @@ public sealed class Worker : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _coordinator.SetServiceToken(stoppingToken);
-        _backgroundYield?.Recover(); // 직전 실행이 비정상 종료하며 낮춰 둔 우선순위가 있으면 먼저 되돌림
-        _residentPlan?.Rebuild();
+        _yieldRecovery?.Recover(); // 직전 실행이 비정상 종료하며 낮춰 둔 우선순위가 있으면 먼저 되돌림
         if (_settings.Games.Count == 0 && _auto is null && _reload is null)
         {
+            _residentPlan?.Rebuild();
             _log.Info("service started: no games registered, idle (nothing is watched or reapplied)");
             try
             {
@@ -686,6 +688,7 @@ public sealed class Worker : BackgroundService
     {
         try
         {
+            _residentPlan?.Rebuild(); // 프로세스 감시기가 돈 뒤에 처음 내보냄
             using var timer = new PeriodicTimer(ResidentPlanExporter.StampEvery);
             while (await timer.WaitForNextTickAsync(ct))
             {
@@ -1081,6 +1084,10 @@ public sealed class Worker : BackgroundService
         if (!others)
         {
             _backgroundYield?.End(); // 다른 등록 게임이 없으면 낮춘 우선순위를 바로 되돌림
+            if (_residentPlan is { Pending: true } plan)
+            {
+                _ = Task.Run(plan.RetryPending, CancellationToken.None); // 미룬 지시 파일 새로 만들기는 등록 게임이 모두 끝난 첫 틱에 다시 시도 (틱 스레드를 막지 않게)
+            }
         }
     }
 

@@ -13,10 +13,9 @@ internal static class ResidentPlanCommand
         string dataDir = Path.GetFullPath(args.Text("data-dir") ?? SettingsStore.DefaultDataDir);
         string configPath = Path.Combine(dataDir, "config.json");
         string output = Path.GetFullPath(args.Text("out")!);
-        string actualPlan = Path.GetFullPath(Path.Combine(dataDir, "resident_plan.json"));
-        if (string.Equals(output, actualPlan, StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(Path.GetFileName(output), "resident_plan.json", StringComparison.OrdinalIgnoreCase)) // 입력 폴더와 무관하게 서비스 전용 파일 이름은 거부
         {
-            throw new ArgException("--out must not name the service's resident_plan.json");
+            throw new ArgException("--out must not name a resident_plan.json (the service's own file name)");
         }
 
         AsterSettings settings = AntiCheatGuard.Load(configPath, Path.Combine(dataDir, "plans"));

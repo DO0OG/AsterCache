@@ -865,7 +865,7 @@ public sealed class AutoTracer
                     }
 
                     LearnSettings ls = _settings().Auto.Learn;
-                    learn = ls.Enabled && firstRun && GamePolicy.AllowsPrewarm(latest) ? AutoLearn.Create(g, ls, _env.PhysicalRamBytes(), _learn) : null; // 시스템 SSD·SSD 는 위에서 이미 걸러짐
+                    learn = !_recordOnly && ls.Enabled && firstRun && GamePolicy.AllowsPrewarm(latest) ? AutoLearn.Create(g, ls, _env.PhysicalRamBytes(), _learn) : null; // 시스템 SSD·SSD 는 위에서 이미 걸러짐. 기록 전용에서는 선행 읽기 엔진 (게임 파일 읽기) 을 만들지 않음, ETW 수집과 종료 뒤 학습은 그대로
                     var exits = new GameExitTracker(_env.Now);
                     exits.ObserveStarted(g);
                     ring = auto.IoSummaryEnabled ? _env.DiskRequests?.Open(g.Name) : null;

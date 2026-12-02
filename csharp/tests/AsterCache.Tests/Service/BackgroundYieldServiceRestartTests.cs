@@ -307,6 +307,28 @@ public sealed class BackgroundYieldServiceRestartTests
     }
 
     [Fact]
+    public async Task ARecordOnlyWorkerStillRestoresThePreviousRunsPriorityButNeverLowersAnythingNew()
+    {
+        _ = _w.Add(10, "cod.exe");
+        _ = _w.Add(50, "big.exe", wsMib: 500, priority: 1);
+        _w.State = PreviousRunState();
+        var worker = new Worker(_settings, _log, new IdleWatcher(), null, new FakeStreamer(), new ReapplyChecker(ReapplyTests.NoIoEnv(), _log), backgroundYield: Make(), recordOnly: true);
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            Assert.True(await WaitUntil(() => _w.Procs[50].Priority == 5)); // 복구는 돎
+            await Task.Delay(200);
+
+            Assert.Equal([(50, 5)], _w.Sets); // 게임이 떠 있어도 새로 낮추지 않음
+            Assert.Equal(0, StartLines);
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
     public async Task TheWorkerDoesNotStartTheYieldForARunningGameThatTheQuickExitGuardBacksOffFrom()
     {
         DateTimeOffset now = new(2026, 11, 15, 12, 0, 0, TimeSpan.Zero);

@@ -76,6 +76,21 @@ public sealed class AutoLearnTests : IDisposable
     }
 
     [Fact]
+    public void ARecordOnlyServiceTracesTheFirstRunButNeverCreatesTheReadAheadEngine()
+    {
+        int opened = 0;
+        var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings, new LearnEnv { OpenIo = () => { opened++; return _io; }, AvailableRamMib = () => 1 << 20 }, recordOnly: true);
+
+        tracer.Start(_game);
+
+        Assert.Equal(0, opened); // 게임 파일을 읽는 선행 읽기는 만들지 않음
+        Assert.Null(_rig.World.Listener);
+        Assert.Equal(AutoStage.Tracing, _rig.Status.Get("foo")!.Stage);
+        Assert.Equal(1, _rig.World.TraceStarts); // 추적(ETW 수집)은 그대로
+        tracer.Shutdown();
+    }
+
+    [Fact]
     public void ARelocateOnlyGameTracesButDoesNotReadAheadWhileLearning()
     {
         _rig.Settings = _rig.Settings with { Games = [_game with { Mode = GameMode.RelocateOnly }] };

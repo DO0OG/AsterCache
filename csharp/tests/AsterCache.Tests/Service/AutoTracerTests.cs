@@ -525,6 +525,41 @@ public sealed class AutoTracerTests : IDisposable
         Assert.True(Built());
     }
 
+    // 구간별 집합 재계산은 기록 전용 서비스에서는 설정 키 (기본 꺼짐) 와 무관하게, 일반 경로에서는 키가 켜졌을 때만 돎. 추적 금지 게임은 어느 쪽도 만들지 않음.
+    private bool PhaseSetsRebuilt(string? suffix = null) => _rig.Log.Lines.Any(l => l.Contains("load phase sets", StringComparison.Ordinal) && (suffix is null || l.Contains(suffix, StringComparison.Ordinal)));
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void ServiceStartRebuildsThePhaseSetsWithTheKeyOffOnlyForARecordOnlyServiceAndNeverForATraceForbiddenGame(bool recordOnly, bool forbidden)
+    {
+        GameSettings game = forbidden ? _game with { AntiCheat = "vanguard" } : _game;
+        _rig.Settings = _rig.Settings with { Games = [game] };
+        var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings, recordOnly: recordOnly);
+        _rig.World.FileTimes[IoSummaryStore.RunPath(TraceWriter.RunPath(Raw, 1))] = _rig.World.Now;
+
+        tracer.RebuildStaleLoadRefills(default);
+
+        Assert.Equal(recordOnly && !forbidden, PhaseSetsRebuilt(" (service start)"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void EndOfPlayRebuildsThePhaseSetsWithTheKeyOffOnlyForARecordOnlyService(bool recordOnly)
+    {
+        EnableIoSummary();
+        Reads((0, 65536));
+        _trace.IoRequests = IoRequests();
+        var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings, recordOnly: recordOnly) { MinRunBytes = 0 };
+
+        tracer.Start(_game);
+        EndAfterExitGrace(tracer);
+
+        Assert.Equal(recordOnly, PhaseSetsRebuilt());
+    }
+
     [Fact]
     public void ServiceStartRebuildsTheUnbufferedFileListOnlyWhenItIsMissingOrOlderThanTheNewestSummaryAndNoGameRuns()
     {

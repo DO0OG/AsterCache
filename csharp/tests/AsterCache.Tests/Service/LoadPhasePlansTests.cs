@@ -1,3 +1,4 @@
+using AsterCache.Core.Json;
 using AsterCache.Core.Prefetch;
 using AsterCache.Core.Settings;
 using AsterCache.Core.Trace;
@@ -181,5 +182,48 @@ public sealed class LoadPhasePlansTests : IDisposable
         Assert.Null(LoadPhasePlans.Rows(_game));
         Assert.Null(LoadPhasePlans.ActiveMark(_game)); // 집합 파일이 남아 있어도 기존 목록의 동작이 달라지지 않음
         Assert.Null(PrefetchStreamer.WarmBytes(_game));
+    }
+
+    // 기본 설정 (load_phase_prewarm_enabled 꺼짐) 으로 지시 파일을 만들어 게임 한 칸을 돌려줌
+    private JObject ExportedGame(GameSettings game)
+    {
+        JObject document = ResidentPlanExporter.BuildDocument(new AsterSettings(50, [game]), _dir.Combine("config.json"), _dir.Combine("play_samples.json"), 1, Origin);
+        return Assert.IsType<JObject>(Assert.IsType<List<object?>>(document["games"])[0]);
+    }
+
+    private void LearnFromTwoPlaysOfBigFiles()
+    {
+        _ = WritePlay(1);
+        _ = WritePlay(2);
+        foreach (string name in new[] { "a.bin", "b.bin" })
+        {
+            File.WriteAllBytes(Path.Combine(_root, name), new byte[32 << 20]); // 내보내기는 16 MiB 미만의 작은 파일을 뺌
+        }
+
+        File.WriteAllText(AutoTracer.RawTracePath(_game), "[]"); // 붙들기 규칙은 원시 기록이 있어야 만들어지고, 게임 파일보다 새로워야 함
+        _ = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch);
+    }
+
+    [Fact]
+    public void WithTheKeyOffTheExportedPlanOfAnAllowedGameHasTheSetAndIdleWarm()
+    {
+        LearnFromTwoPlaysOfBigFiles();
+
+        JObject game = ExportedGame(_game);
+
+        Assert.True(game["set"] is not null, string.Join("; ", Assert.IsType<JObject>(game["allow_reasons"]).Select(r => $"{r.Key}={r.Value}")));
+        Assert.Equal(true, Assert.IsType<JObject>(game["allow"])["idle_warm"]);
+    }
+
+    [Fact]
+    public void ATraceForbiddenGameKeepsNoSetAndEveryPermissionFalseEvenWithTheSetFileLeftOver()
+    {
+        LearnFromTwoPlaysOfBigFiles();
+
+        JObject game = ExportedGame(_game with { AntiCheat = "vanguard" });
+
+        Assert.Null(game["set"]);
+        JObject allow = Assert.IsType<JObject>(game["allow"]);
+        Assert.All(new[] { "idle_warm", "start_touch", "hold", "trace" }, key => Assert.Equal(false, allow[key]));
     }
 }

@@ -682,7 +682,7 @@ public sealed unsafe class ViewHold : IKeepHold
 
             file.Written = _written.Contains(range.Path);
             file.Stamp = Stat(range.Path);
-            if (file.Stamp is { Size: var size } && size < _minFileBytes)
+            if (file.Stamp is { Size: var size } && FileHoldRules.IsSmall(size, _minFileBytes))
             {
                 file.Small = true;
                 tally.Smalls += range.Length;
@@ -752,7 +752,7 @@ public sealed unsafe class ViewHold : IKeepHold
         {
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1);
             Span<byte> head = stackalloc byte[2];
-            return stream.Read(head) == 2 && head[0] == (byte)'M' && head[1] == (byte)'Z';
+            return stream.Read(head) == 2 && FileHoldRules.IsExecutableImage(head);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {

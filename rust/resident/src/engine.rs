@@ -170,11 +170,13 @@ impl World {
     }
 
     /// 지시 파일의 길이·수정 시각이 바뀌었는지 1초에 한 번 이하로 봅니다 (가벼운 메타데이터 조회).
-    fn watch_plan_stamp(&mut self, file: &PlanFile) {
+    /// 게임이 없을 때의 걸음(`reread`)에서는 바뀌었으면 한 번 다시 읽어, 세대·설정 표시·집합이 `plan` 과 같은 새로 찍기는 멈추지 않는 변경으로 보지 않습니다 (새로 찍힌 시각은 다음 지시 파일 확인이 캐시에서 받음).
+    /// 게임이 뜬 순간의 만지기에서는 게임이 뜬 뒤 파일 내용을 읽지 않으므로 (설계 5.1) 바뀐 것만으로 멈춥니다.
+    fn watch_plan_stamp(&mut self, file: &mut PlanFile, plan: &Plan, reread: bool) {
         let now_ms = self.now_ms();
         if now_ms.saturating_sub(self.last_stamp_ms) >= PLAN_STAMP_CHECK_MS {
             self.last_stamp_ms = now_ms;
-            self.plan_dirty |= file.changed_since_read();
+            self.plan_dirty |= file.changed_since_read() && !(reread && file.is_restamp_of(plan));
         }
     }
 }
@@ -361,37 +363,54 @@ impl<'a> Engine<'a> {
     // ---- 사건 처리 ----
 
     fn handle_pending(&mut self, now_ft: u64, plan: &Arc<Plan>) {
-        let now_ms = self.now_ms();
+        let mut launcher_logged = HashSet::new();
         while let Some(event) = self.world.pending.pop_front() {
             match event {
                 Event::PlayStarted { game, started_ms, ambiguous } => self.on_play_started(plan, &game, started_ms, now_ft, ambiguous),
                 Event::PlayEnded { game, ran_ms, fast_exit } => self.on_play_ended(&game, ran_ms, fast_exit),
-                Event::LauncherStarted { game } => {
-                    if !self.world.tracker.game_active() {
-                        self.log(&format!("{game}: launcher started, will lift the first-load set if it is not in memory"));
-                        self.launcher_game = Some(game);
-                        self.warm_wanted = true;
-                        self.warm_retry_at_ms = 0;
-                    }
-                }
-                Event::UpdateProcessStarted { game } => self.on_files_may_change(&game, now_ms, "update process started", false),
+                Event::LauncherStarted { game } => self.on_launcher_started(plan, game, &mut launcher_logged),
+                Event::UpdateProcessStarted { game } => self.on_update_process_started(&game),
             }
         }
     }
 
-    /// 업데이트 프로세스가 뜨거나 집합 파일이 바뀜: 그 게임의 열린 뷰를 바로 풀고 올리기·새로 고침·빠짐 확인을 30분 쉼 (R-9).
-    fn on_files_may_change(&mut self, game: &str, now_ms: u64, why: &str, files_changed: bool) {
+    /// 런처가 뜸: 올릴 집합이 있고 `idle_warm` 이 허락된 게임이면 그 게임의 올리기를 바로 요청합니다 (런처가 뜨는 때는 곧 게임을 할 때).
+    /// 같은 게임의 요청이 이미 있거나 이번 묶음(`logged`)에서 이미 남겼으면 (런처 프로세스가 여럿 뜬 경우) 줄은 다시 남기지 않고 재시도 대기만 풉니다.
+    fn on_launcher_started(&mut self, plan: &Plan, game: String, logged: &mut HashSet<String>) {
+        let can_warm = plan.game_index(&game).is_some_and(|i| plan.games[i].warm_set().is_some());
+        if self.world.tracker.game_active() || !can_warm {
+            return;
+        }
+
+        if self.launcher_game.as_deref() != Some(game.as_str()) && logged.insert(game.clone()) {
+            self.log(&format!("{game}: launcher started, will lift the first-load set if it is not in memory"));
+        }
+
+        self.launcher_game = Some(game);
+        self.warm_wanted = true;
+        self.warm_retry_at_ms = 0;
+    }
+
+    /// 플레이 중인 게임의 업데이트 프로세스가 뜸: 쥔 뷰가 있으면 바로 놓습니다 (R-9).
+    /// 올리기·새로 고침·빠짐 확인은 쉬지 않습니다: 런처는 떠 있는 동안 아무 때나 업데이트하므로 "런처가 뜬 뒤 30분" 은 업데이트를 가려내지 못하고,
+    /// 런처가 뜨는 때는 곧 게임을 할 때라 올리기가 가장 필요한 때입니다. 런처의 업데이트로부터는 집합 파일 변경 알림(`on_files_may_change`)이 지킵니다.
+    fn on_update_process_started(&mut self, game: &str) {
+        let Some(p) = self.play.as_mut().filter(|p| p.game == game) else { return };
+        p.update_started = true;
+        if !p.held.is_empty() {
+            finish_hold(p, ReleaseReason::UpdateProcess);
+            self.log(&format!("{game}: update process started; held views released"));
+        }
+    }
+
+    /// 집합 파일이 바뀜: 그 게임의 열린 뷰를 바로 풀고 올리기·새로 고침·빠짐 확인을 30분 쉼 (R-9).
+    fn on_files_may_change(&mut self, game: &str, now_ms: u64, why: &str) {
         self.pause_until_ms.insert(game.to_string(), now_ms + UPDATE_PAUSE_MS);
         let mut released = false;
         if let Some(p) = self.play.as_mut().filter(|p| p.game == game) {
-            if files_changed {
-                p.files_changed = true;
-            } else {
-                p.update_started = true;
-            }
-
+            p.files_changed = true;
             if !p.held.is_empty() {
-                finish_hold(p, if files_changed { ReleaseReason::FilesChanged } else { ReleaseReason::UpdateProcess });
+                finish_hold(p, ReleaseReason::FilesChanged);
                 released = true;
             }
         }
@@ -405,7 +424,7 @@ impl<'a> Engine<'a> {
         let games: Vec<String> = self.world.changed.drain().collect();
         for game in games {
             let why = if self.world.unwatched.contains(&game) { "set file watch failed" } else { "a set file changed" };
-            self.on_files_may_change(&game, now_ms, why, true);
+            self.on_files_may_change(&game, now_ms, why);
         }
     }
 
@@ -533,7 +552,12 @@ impl<'a> Engine<'a> {
 
     fn on_play_ended(&mut self, game: &str, ran_ms: u64, fast_exit: bool) {
         let Some(mut play) = self.play.take().filter(|p| p.game == game) else { return };
+        let held = !play.held.is_empty();
         finish_hold(&mut play, ReleaseReason::GameExit);
+        if held {
+            self.log(&format!("{game}: released held views ({})", ReleaseReason::GameExit.label()));
+        }
+
         play.record.fast_exit = fast_exit;
         play.record.ran_seconds = ran_ms as f64 / 1000.0;
         self.ledger.note_play_end(game, fast_exit);
@@ -600,7 +624,7 @@ impl<'a> Engine<'a> {
             stopping: self.stop.is_stopped(),
             watched: !self.world.unwatched.contains(&game.name),
             paused: self.paused(&game.name, now_ms),
-            update_pending: self.world.pending.iter().any(|e| matches!(e, Event::UpdateProcessStarted { game: g } if *g == game.name)) || self.world.changed.contains(&game.name),
+            update_pending: self.world.changed.contains(&game.name),
         })
     }
 
@@ -640,7 +664,7 @@ impl<'a> Engine<'a> {
             kind,
             world: &mut self.world,
             plan,
-            plan_file: &self.plan_file,
+            plan_file: &mut self.plan_file,
             game,
             stop: self.stop,
             spend: Spend { ledger: &mut self.ledger, store: &self.store, game, accounted: 0, saved: 0, save_failed: false },
@@ -909,7 +933,7 @@ struct WalkCheck<'a> {
     kind: Kind,
     world: &'a mut World,
     plan: &'a Plan,
-    plan_file: &'a PlanFile,
+    plan_file: &'a mut PlanFile,
     game: &'a str,
     stop: &'a StopSignal,
     spend: Spend<'a>,
@@ -931,7 +955,7 @@ impl WalkCheck<'_> {
         }
 
         self.world.drain_notices();
-        self.world.watch_plan_stamp(self.plan_file);
+        self.world.watch_plan_stamp(self.plan_file, self.plan, self.kind == Kind::Idle);
         let (w, game) = (&*self.world, self.game);
         let mine = w.tracker.play().filter(|p| p.game == game);
         let ended_queued = w.pending.iter().any(|e| matches!(e, Event::PlayEnded { game: g, .. } if g == game));
@@ -944,8 +968,9 @@ impl WalkCheck<'_> {
             ambiguous: mine.is_some_and(|p| p.ambiguous),
             overlap: w.tracker.overlapping(),
             big_read: self.load.as_ref().is_some_and(|l| l.big_read_started()),
-            update_process: w.pending.iter().any(|e| matches!(e, Event::UpdateProcessStarted { game: g } if g == game)),
             files_changed: w.changed.contains(game) || w.unwatched.contains(game),
+            // 게임이 없을 때의 걸음은 업데이트 프로세스로 멈추지 않음 (런처 목록은 모든 게임에 같고, 그 사건은 플레이 중인 게임에만 나옴)
+            update_process: self.kind == Kind::Start && w.pending.iter().any(|e| matches!(e, Event::UpdateProcessStarted { game: g } if g == game)),
             plan_changed: w.plan_dirty,
             deadline: self.kind == Kind::Start && w.now_ms().saturating_sub(self.play_started_ms) >= HOLD_DEADLINE_MS,
             memory_low: !may_grab(available_mib(), next_bundle_bytes),
@@ -1024,6 +1049,249 @@ mod tests {
         assert!(world.start_load.take().unwrap().big_read_started());
         world.carry_start_load(&[], 2000, 100 * MIB, 500); // 사건을 처리한 뒤에는 모으지 않음
         assert!(world.start_load.is_none());
+    }
+
+    const EXAMPLE: &[u8] = include_bytes!("../tests/data/plan_v1_example.json");
+
+    fn example_plan() -> Arc<Plan> {
+        Arc::new(crate::plan::parse(EXAMPLE).unwrap())
+    }
+
+    fn log_text(engine: &Engine) -> String {
+        std::fs::read_to_string(engine.store.dir().join("resident.log")).unwrap_or_default()
+    }
+
+    /// 지시 파일의 한 값만 바꾼 내용 (바꾼 값의 자리수가 달라 길이도 바뀜).
+    fn plan_bytes_with(from: &str, to: &str) -> Vec<u8> {
+        String::from_utf8(EXAMPLE.to_vec()).unwrap().replacen(from, to, 1).into_bytes()
+    }
+
+    struct Never;
+    impl StopCheck for Never {
+        fn should_stop(&mut self, _: u64, _: u64) -> Option<StopReason> {
+            None
+        }
+    }
+
+    /// 실제 파일을 매핑해 쥔 뷰가 있는 플레이 (그 게임 이름으로).
+    fn play_holding_views(dir: &std::path::Path, game: &str) -> PlayState {
+        let path = dir.join("a.bin");
+        std::fs::write(&path, vec![7u8; MIB as usize]).unwrap();
+        let p = std::fs::canonicalize(&path).unwrap().to_string_lossy().into_owned();
+        let (file_ref, length, mtime_filetime) = crate::os::mapping::file_identity(&crate::os::mapping::open_shared(&p).unwrap()).unwrap();
+        let set = crate::plan::SetData {
+            built_at_filetime: 0,
+            plays: 0,
+            cap_bytes: length,
+            bytes: length,
+            files: vec![crate::plan::SetFile { path: p.clone(), file_ref, length, mtime_filetime, in_roots: true }],
+            ranges: vec![crate::plan::Range { file: 0, offset: 0, length }],
+            fingerprint: 0,
+        };
+        let mut mapper = Mapper::new(&set, vec![normalize_path(&std::fs::canonicalize(dir).unwrap().to_string_lossy())]);
+        let report = walk(&mut mapper, &plan_windows(&set), WalkOptions { keep_views: true, read_budget_bytes: u64::MAX, stop_on_miss: false }, &mut Never);
+        let mut held = HeldViews::default();
+        held.extend(report.held);
+        assert!(!held.is_empty());
+        PlayState {
+            game: game.into(),
+            started_ms: 0,
+            load: LoadMonitor::default(),
+            record: PlayRecord { game: game.into(), ..PlayRecord::default() },
+            held,
+            hold_started: None,
+            set_fingerprint: None,
+            available_min_mib: None,
+            pagefile_at_hold_start: None,
+            next_ws_ms: 0,
+            update_started: false,
+            files_changed: false,
+        }
+    }
+
+    #[test]
+    fn r1_a_restamp_with_the_same_generation_does_not_stop_a_walk_but_a_new_generation_or_a_broken_file_does() {
+        let dir = temp_dir("restamp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("resident_plan.json");
+        std::fs::write(&path, EXAMPLE).unwrap();
+        let mut file = PlanFile::new(&dir);
+        let PlanRead::Ok(plan) = file.read() else { panic!("plan should read") };
+        let (_tx, rx) = channel();
+        let mut world = World::new(Instant::now().checked_sub(Duration::from_secs(5)).unwrap(), rx);
+
+        // 옛 서비스가 시각만 새로 찍음: 멈추지 않고, 새로 찍힌 시각은 다음 지시 파일 읽기가 캐시에서 받음
+        std::fs::write(&path, plan_bytes_with("134090208000000000", "1340902080000000000")).unwrap();
+        world.watch_plan_stamp(&mut file, &plan, true);
+        assert!(!world.plan_dirty);
+        assert!(matches!(file.read(), PlanRead::Ok(p) if p.generation == 7 && p.stamped_at_filetime == 1_340_902_080_000_000_000));
+        world.last_stamp_ms = 0;
+        world.watch_plan_stamp(&mut file, &plan, true);
+        assert!(!world.plan_dirty);
+
+        // 세대가 바뀜 (아래 쓰기들은 바로 앞에 읽은 파일과 길이가 다르게 둠: 수정 시각이 같은 눈금에 찍혀도 변경으로 보이게)
+        world.last_stamp_ms = 0;
+        std::fs::write(&path, plan_bytes_with("\"generation\": 7", "\"generation\": 800")).unwrap();
+        world.watch_plan_stamp(&mut file, &plan, true);
+        assert!(world.plan_dirty);
+
+        // 세대는 같지만 집합이 달라짐 (지문이 바뀜)
+        world.plan_dirty = false;
+        world.last_stamp_ms = 0;
+        std::fs::write(&path, plan_bytes_with("134090150000000000", "1340901500000000000")).unwrap();
+        world.watch_plan_stamp(&mut file, &plan, true);
+        assert!(world.plan_dirty);
+
+        // 설정 표시가 바뀜
+        world.plan_dirty = false;
+        world.last_stamp_ms = 0;
+        std::fs::write(&path, plan_bytes_with("\"length\": 12034", "\"length\": 1203456")).unwrap();
+        world.watch_plan_stamp(&mut file, &plan, true);
+        assert!(world.plan_dirty);
+
+        // 읽을 수 없음
+        world.plan_dirty = false;
+        world.last_stamp_ms = 0;
+        std::fs::write(&path, b"nope").unwrap();
+        world.watch_plan_stamp(&mut file, &plan, true);
+        assert!(world.plan_dirty);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r1_a_start_touch_stops_on_any_change_of_the_plan_file_and_does_not_read_it_again() {
+        let dir = temp_dir("restamp_start");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("resident_plan.json");
+        std::fs::write(&path, EXAMPLE).unwrap();
+        let mut file = PlanFile::new(&dir);
+        let PlanRead::Ok(plan) = file.read() else { panic!("plan should read") };
+        let (_tx, rx) = channel();
+        let mut world = World::new(Instant::now().checked_sub(Duration::from_secs(5)).unwrap(), rx);
+        std::fs::write(&path, plan_bytes_with("134090208000000000", "1340902080000000000")).unwrap();
+        world.watch_plan_stamp(&mut file, &plan, false);
+        assert!(world.plan_dirty);
+        assert!(file.changed_since_read(), "게임이 뜬 뒤에는 파일을 다시 읽지 않음");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r9_a_game_that_starts_in_the_same_sample_as_its_update_process_is_not_touched() {
+        let dir = temp_dir("start_update");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = example_plan();
+        engine.plan_active = true;
+        engine.world.pending.push_back(Event::PlayStarted { game: "Call of Duty".into(), started_ms: 0, ambiguous: false });
+        engine.world.pending.push_back(Event::UpdateProcessStarted { game: "Call of Duty".into() });
+        engine.handle_pending(0, &plan);
+        let play = engine.play.as_ref().unwrap();
+        assert_eq!(play.record.no_action_reason.as_deref(), Some("update_or_file_change_pause"));
+        assert!(play.held.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r2_a_launcher_start_asks_for_a_lift_once_per_game_and_pauses_nothing_even_with_an_update_process_event() {
+        let dir = temp_dir("launcher");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = example_plan();
+        engine.warm_wanted = false;
+        for event in [
+            Event::LauncherStarted { game: "Call of Duty".into() },
+            Event::LauncherStarted { game: "Call of Duty".into() },
+            Event::UpdateProcessStarted { game: "Call of Duty".into() },
+            Event::LauncherStarted { game: "Call of Duty".into() },
+        ] {
+            engine.world.pending.push_back(event);
+        }
+
+        engine.handle_pending(0, &plan);
+        assert_eq!((engine.launcher_game.as_deref(), engine.warm_wanted), (Some("Call of Duty"), true));
+        assert!(engine.pause_until_ms.is_empty() && !engine.paused("Call of Duty", 0));
+        assert_eq!(log_text(&engine).matches("launcher started").count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r2_launcher_events_of_two_games_in_one_batch_leave_one_line_per_game() {
+        let dir = temp_dir("launcher_two");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let mut v: serde_json::Value = serde_json::from_slice(EXAMPLE).unwrap();
+        v["games"][1]["set"] = v["games"][0]["set"].clone();
+        v["games"][1]["allow"]["idle_warm"] = serde_json::json!(true);
+        let plan = Arc::new(crate::plan::parse(v.to_string().as_bytes()).unwrap());
+        for game in ["Call of Duty", "VALORANT", "Call of Duty", "VALORANT"] {
+            engine.world.pending.push_back(Event::LauncherStarted { game: game.into() });
+        }
+
+        engine.handle_pending(0, &plan);
+        let log = log_text(&engine);
+        assert_eq!((log.matches("Call of Duty: launcher started").count(), log.matches("VALORANT: launcher started").count()), (1, 1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r2_a_launcher_of_a_game_without_a_lift_set_leaves_no_request_and_no_log_line() {
+        let dir = temp_dir("launcher_noset");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = example_plan();
+        engine.warm_wanted = false;
+        engine.world.pending.push_back(Event::LauncherStarted { game: "VALORANT".into() });
+        engine.handle_pending(0, &plan);
+        assert_eq!((engine.launcher_game.as_deref(), engine.warm_wanted), (None, false));
+        assert!(!log_text(&engine).contains("launcher started"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r9_an_update_process_during_a_play_releases_that_games_held_views_without_a_pause() {
+        let dir = temp_dir("update_release");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        engine.play = Some(play_holding_views(&dir, "Call of Duty"));
+        engine.on_update_process_started("VALORANT"); // 다른 게임의 사건은 이 플레이를 건드리지 않음
+        assert!(!engine.play.as_ref().unwrap().held.is_empty());
+        engine.on_update_process_started("Call of Duty");
+        let play = engine.play.as_ref().unwrap();
+        assert!(play.held.is_empty() && play.update_started);
+        assert_eq!(play.record.release_reason.as_deref(), Some("update_process"));
+        assert!(engine.pause_until_ms.is_empty());
+        assert!(log_text(&engine).contains("Call of Duty: update process started; held views released"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r9_a_set_file_change_still_pauses_the_game_for_30_minutes_and_releases_its_held_views() {
+        let dir = temp_dir("files_changed");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        engine.play = Some(play_holding_views(&dir, "Call of Duty"));
+        engine.on_files_may_change("Call of Duty", 1000, "a set file changed");
+        assert!(engine.paused("Call of Duty", 1000 + UPDATE_PAUSE_MS - 1) && !engine.paused("Call of Duty", 1000 + UPDATE_PAUSE_MS));
+        let play = engine.play.as_ref().unwrap();
+        assert!(play.held.is_empty() && play.files_changed);
+        assert_eq!(play.record.release_reason.as_deref(), Some("files_changed"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r6_the_end_of_a_play_that_holds_views_leaves_a_released_held_views_line() {
+        let dir = temp_dir("exit_log");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        engine.play = Some(play_holding_views(&dir, "Call of Duty"));
+        engine.on_play_ended("Call of Duty", 100_000, false);
+        assert!(log_text(&engine).contains("Call of Duty: released held views (game_exit)"));
+        // 쥔 뷰가 없던 플레이는 줄을 더하지 않음
+        let before = log_text(&engine).matches("released held views").count();
+        engine.play = Some(PlayState { held: HeldViews::default(), ..play_holding_views(&dir, "Call of Duty") });
+        engine.on_play_ended("Call of Duty", 100_000, false);
+        assert_eq!(log_text(&engine).matches("released held views").count(), before);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

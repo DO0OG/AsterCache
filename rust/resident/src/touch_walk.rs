@@ -103,7 +103,7 @@ pub enum StopReason {
     PlanIdle,
     /// 프로세스 표본이 실패하거나 불완전해 게임의 유무를 알 수 없음.
     ProcessSampleUnavailable,
-    /// 그 게임의 업데이트 프로세스가 뜸.
+    /// 게임이 뜬 순간의 만지기 중 그 게임의 업데이트 프로세스가 뜸.
     UpdateProcess,
     /// 집합 파일의 변경 알림이 오거나 변경 감시를 세우지 못함.
     FilesChanged,
@@ -142,7 +142,7 @@ impl StopReason {
         }
     }
 
-    /// 걸음이 이 까닭으로 끝났을 때 만진 뷰를 계속 쥘 수 있는가. 기한·메모리 바닥·서비스 멈춤·게임 부재·모호성·파일 변경·업데이트처럼
+    /// 걸음이 이 까닭으로 끝났을 때 만진 뷰를 계속 쥘 수 있는가. 기한·메모리 바닥·서비스 멈춤·게임 부재·모호성·업데이트·파일 변경처럼
     /// 곧바로 놓아야 하는 까닭이면 쥐지 않고 바로 풉니다 (쥐었다 놓는 사이의 지연도 없앰).
     pub fn keeps_views(self) -> bool {
         matches!(self, StopReason::Completed | StopReason::GameReadRate | StopReason::BudgetExhausted | StopReason::Overlap)

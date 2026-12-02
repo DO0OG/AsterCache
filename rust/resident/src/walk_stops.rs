@@ -35,10 +35,10 @@ pub struct Signals {
     /// 같은 이름의 프로세스가 여럿이라 어느 것이 게임인지 가를 수 없음.
     pub ambiguous: bool,
     pub overlap: bool,
+    /// 게임이 뜬 순간의 만지기만: 그 게임의 업데이트 프로세스 사건이 쌓임.
+    pub update_process: bool,
     /// 게임 프로세스 읽기 누계가 최근 5초에 80 MiB 를 넘음.
     pub big_read: bool,
-    /// 그 게임의 업데이트 프로세스 사건이 쌓임.
-    pub update_process: bool,
     /// 그 게임의 집합 파일 변경 알림이나 감시 실패.
     pub files_changed: bool,
     pub plan_changed: bool,
@@ -54,7 +54,7 @@ pub fn stop_reason(kind: Kind, s: &Signals) -> Option<StopReason> {
         return Some(StopReason::ServiceStopping);
     }
 
-    if s.update_process {
+    if kind == Kind::Start && s.update_process {
         return Some(StopReason::UpdateProcess);
     }
 
@@ -107,9 +107,9 @@ pub struct IdleGate {
     pub stopping: bool,
     /// 그 게임의 집합 파일 변경 감시가 서 있는가 (못 세웠거나 실패했으면 변경을 알 수 없음).
     pub watched: bool,
-    /// 그 게임이 업데이트·파일 변경으로 쉬는 중인가.
+    /// 그 게임이 집합 파일 변경으로 쉬는 중인가.
     pub paused: bool,
-    /// 그 게임의 업데이트 프로세스 사건이 아직 처리되지 않고 쌓여 있는가.
+    /// 그 게임의 집합 파일 변경 알림이 아직 처리되지 않고 쌓여 있는가.
     pub update_pending: bool,
 }
 
@@ -130,9 +130,9 @@ pub struct StartGate {
     pub has_set: bool,
     /// 집합 파일 변경 감시가 서 있지 않음.
     pub unwatched: bool,
-    /// 업데이트 프로세스나 파일 변경으로 30분 쉬는 중.
+    /// 집합 파일 변경으로 30분 쉬는 중.
     pub paused: bool,
-    /// 같은 표본에서 알려진 업데이트 프로세스 사건이 아직 처리되지 않음.
+    /// 집합 파일 변경 알림이 아직 처리되지 않음.
     pub update_pending: bool,
     /// 시작을 알아챈 표본의 게임 읽기 증가량이 이미 큰 읽기(5초에 80 MiB 초과)임.
     pub big_read_already: bool,
@@ -208,12 +208,12 @@ mod tests {
     }
 
     #[test]
-    fn r9_a_game_start_seen_with_an_update_process_or_during_the_pause_is_not_touched() {
+    fn r9_a_game_start_seen_with_a_pending_file_change_or_during_the_pause_is_not_touched() {
         let mut g = open_gate();
-        g.paused = true; // 같은 표본의 업데이트 프로세스 사건이 먼저 처리되어 30분 쉼이 기록됨
+        g.paused = true; // 집합 파일 변경 알림이 먼저 처리되어 30분 쉼이 기록됨
         assert_eq!(start_blocker(&g), Some("update_or_file_change_pause"));
         let mut g = open_gate();
-        g.update_pending = true; // 아직 처리되지 않은 사건
+        g.update_pending = true; // 아직 처리되지 않은 변경 알림
         assert_eq!(start_blocker(&g), Some("update_or_file_change_pause"));
     }
 
@@ -244,7 +244,7 @@ mod tests {
             ("plan idle", |g| g.plan_active = false),
             ("service stopping", |g| g.stopping = true),
             ("file watch not standing", |g| g.watched = false),
-            ("update process pending", |g| g.update_pending = true),
+            ("file change notice pending", |g| g.update_pending = true),
         ];
         for (name, mutate) in cases {
             let mut g = gate();
@@ -295,25 +295,25 @@ mod tests {
     }
 
     #[test]
-    fn r9_change_signals_stop_both_kinds_of_walk_before_anything_else_but_the_service_stop() {
-        for kind in [Kind::Start, Kind::Idle] {
-            let busy = Signals { game_active: true, game_absent: true, big_read: true, memory_low: true, ..calm() };
-            assert_eq!(stop_reason(kind, &Signals { update_process: true, ..busy }), Some(StopReason::UpdateProcess));
-            assert_eq!(stop_reason(kind, &Signals { files_changed: true, ..busy }), Some(StopReason::FilesChanged));
-            assert_eq!(stop_reason(kind, &Signals { plan_changed: true, ..busy }), Some(StopReason::PlanChanged));
-            assert_eq!(stop_reason(kind, &Signals { service_stopping: true, update_process: true, ..busy }), Some(StopReason::ServiceStopping));
-        }
-
-        // 이 까닭들은 만진 뷰를 쥐지 않고 바로 풀게 함
-        for reason in [StopReason::UpdateProcess, StopReason::FilesChanged, StopReason::PlanChanged, StopReason::ServiceStopping] {
-            assert!(!reason.keeps_views());
-        }
+    fn r9_an_update_process_stops_only_the_start_touch_not_the_walks_that_run_without_a_game() {
+        let both = Signals { update_process: true, ..calm() };
+        assert_eq!(stop_reason(Kind::Start, &both), Some(StopReason::UpdateProcess));
+        assert_eq!(stop_reason(Kind::Idle, &both), None);
+        assert!(!StopReason::UpdateProcess.keeps_views());
     }
 
     #[test]
-    fn r9_an_update_process_in_the_same_sample_as_the_game_start_stops_the_start_touch() {
-        // 같은 표본에 업데이트 프로세스와 게임 시작이 함께 들어옴: 신호가 게임 관련 까닭보다 앞섬
-        let both = Signals { update_process: true, ..calm() };
-        assert_eq!(stop_reason(Kind::Start, &both), Some(StopReason::UpdateProcess));
+    fn r9_change_signals_stop_both_kinds_of_walk_before_anything_else_but_the_service_stop() {
+        for kind in [Kind::Start, Kind::Idle] {
+            let busy = Signals { game_active: true, game_absent: true, big_read: true, memory_low: true, ..calm() };
+            assert_eq!(stop_reason(kind, &Signals { files_changed: true, ..busy }), Some(StopReason::FilesChanged));
+            assert_eq!(stop_reason(kind, &Signals { plan_changed: true, ..busy }), Some(StopReason::PlanChanged));
+            assert_eq!(stop_reason(kind, &Signals { service_stopping: true, files_changed: true, ..busy }), Some(StopReason::ServiceStopping));
+        }
+
+        // 이 까닭들은 만진 뷰를 쥐지 않고 바로 풀게 함
+        for reason in [StopReason::FilesChanged, StopReason::PlanChanged, StopReason::ServiceStopping] {
+            assert!(!reason.keeps_views());
+        }
     }
 }

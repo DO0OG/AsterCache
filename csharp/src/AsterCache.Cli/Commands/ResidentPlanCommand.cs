@@ -25,6 +25,22 @@ internal static class ResidentPlanCommand
             throw new IOException("resident plan output could not be replaced");
         }
 
-        return AsterCli.Emit(stdout, new JObject { { "out", output }, { "games", (long)settings.Games.Count } });
+        List<object?> sets = [];
+        foreach (JObject game in AssertGames(document))
+        {
+            JObject? set = game.TryGetValue("set", out object? value) ? value as JObject : null;
+            sets.Add(new JObject
+            {
+                { "name", game.TryGetValue("name", out object? name) ? name : null },
+                { "source", set is not null && set.TryGetValue("source", out object? source) ? source : null },
+                { "files", set is not null && set.TryGetValue("files", out object? files) && files is List<object?> list ? (long)list.Count : 0L },
+                { "bytes", set is not null && set.TryGetValue("bytes", out object? bytes) && bytes is long size ? size : 0L },
+            });
+        }
+
+        return AsterCli.Emit(stdout, new JObject { { "out", output }, { "games", (long)settings.Games.Count }, { "sets", sets } });
     }
+
+    private static IEnumerable<JObject> AssertGames(JObject document) =>
+        document.TryGetValue("games", out object? value) && value is List<object?> games ? games.OfType<JObject>() : [];
 }

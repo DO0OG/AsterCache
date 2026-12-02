@@ -48,14 +48,23 @@ internal static class LoadPhasePlans
     }
 
     /// 읽기 목록에 쓸 행: 집합 파일을 지금 파일 상태 (크기·수정 시각) 로 걸러 구간 순서대로 이은 것. 호출마다 지금 상태로 새로 걸러 업데이트가 바로 반영되고, 집합이 없거나 행이 모두 빠졌으면 null (그러면 기존 목록이 그대로).
-    public static List<TraceEvent>? Rows(GameSettings g)
+    public static List<TraceEvent>? Rows(GameSettings g, Func<bool>? abort = null)
     {
         if (Load(g) is not { Keys.Count: > 0 } file)
         {
             return null;
         }
 
-        List<TraceEvent> rows = file.Rows(LoadRefillPlans.StatOf(g));
+        Func<string, LoadRefillFileStat?> current = LoadRefillPlans.StatOf(g);
+        List<TraceEvent> rows = file.Rows(path =>
+        {
+            if (abort?.Invoke() == true)
+            {
+                throw new PlanAbortedException();
+            }
+
+            return current(path);
+        });
         return rows.Count == 0 ? null : rows;
     }
 

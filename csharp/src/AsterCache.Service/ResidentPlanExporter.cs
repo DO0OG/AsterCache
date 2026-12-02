@@ -1,8 +1,11 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using AsterCache.Core;
+using AsterCache.Core.Apply;
+using AsterCache.Core.Discovery;
 using AsterCache.Core.Json;
 using AsterCache.Core.Logging;
+using AsterCache.Core.Plan;
 using AsterCache.Core.Prefetch;
 using AsterCache.Core.Settings;
 using AsterCache.Core.Trace;
@@ -148,10 +151,11 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
         ResidentPlanConfigStamp? configStamp = null, Func<bool>? gameStarted = null)
     {
         ResidentFileQueries source = queries ?? new ResidentFileQueries();
-        source.Abort = gameStarted; // 게임별·파일별 조회를 시작하기 전마다 등록 게임이 떴는지 다시 확인 (떴으면 PlanAbortedException)
+        Func<bool> abort = gameStarted ?? (() => AnyGameRunning(settings.Games, TakeProcesses()));
+        source.Abort = abort; // CLI도 서비스와 같은 실행 판정을 씁니다.
         try
         {
-            return BuildDocumentCore(settings, samplesPath, generation, now, source, configStamp ?? ConfigMark(configPath), gameStarted);
+            return BuildDocumentCore(settings, samplesPath, generation, now, source, configStamp ?? ConfigMark(configPath), abort);
         }
         finally
         {
@@ -160,26 +164,39 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
     }
 
     private static JObject BuildDocumentCore(AsterSettings settings, string samplesPath, long generation, DateTimeOffset now,
-        ResidentFileQueries source, ResidentPlanConfigStamp stamp, Func<bool>? gameStarted)
+        ResidentFileQueries source, ResidentPlanConfigStamp stamp, Func<bool> gameStarted)
     {
+        ResidentFileQueries.Batch queries = source.BeginBatch();
         var games = new List<ResidentPlanGameInput>(settings.Games.Count);
         var cachedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (GameSettings game in settings.Games)
         {
-            if (gameStarted?.Invoke() == true)
+            if (gameStarted())
             {
                 throw new PlanAbortedException();
             }
 
-            LoadPhaseSetFile? setFile = LoadPhasePlans.Load(game);
-            List<TraceEvent>? rows = setFile is null ? null : LoadPhasePlans.Rows(game);
+            string? detected = AutoEnv.DetectAntiCheat(game.OriginRoot);
+            bool traceAllowed = Capabilities.Decide(CapabilityFeature.Trace, game.AntiCheat).Outcome == CapabilityOutcome.Allow
+                && Capabilities.Decide(CapabilityFeature.Trace, detected).Outcome == CapabilityOutcome.Allow;
+            LoadPhaseSetFile? setFile = traceAllowed && LoadPhasePlans.Load(game) is { Keys.Count: > 0 } phaseSet ? phaseSet : null;
+            List<TraceEvent>? rows = setFile is null ? null : LoadPhasePlans.Rows(game, gameStarted);
+            (List<TraceEvent>? priorRows, long? priorBuiltAt, string? priorProblem) = setFile is null
+                ? LoadPriorRanges(game, queries, gameStarted)
+                : (null, null, null);
             var exclusions = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-            if (rows is { Count: > 0 })
+            string[] rangePaths = (rows ?? []).Concat(priorRows ?? []).Select(row => row.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            if (rangePaths.Length > 0)
             {
                 HoldFileRules? rules = PrewarmEnv.HoldRules(game, false, static (_, _, _) => null);
-                foreach (string path in rows.Select(row => row.Path).Distinct(StringComparer.OrdinalIgnoreCase))
+                foreach (string path in rangePaths)
                 {
                     cachedPaths.Add(path);
+                    if (gameStarted())
+                    {
+                        throw new PlanAbortedException();
+                    }
+
                     try
                     {
                         exclusions[path] = rules?.Reason(path) ?? (rules is null ? "hold rules unavailable" : null);
@@ -203,7 +220,6 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
 
             IReadOnlyList<SessionSpan> plays = PlaySessionList.Read(samplesPath, game.Name);
             long? lastPlayEnd = plays.Count == 0 ? null : plays[^1].EndUtc.ToFileTimeUtc();
-            string? detected = AutoEnv.DetectAntiCheat(game.OriginRoot);
             games.Add(new ResidentPlanGameInput(
                 game.Name,
                 game.ExeNames,
@@ -220,14 +236,121 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                 setFile,
                 rows,
                 exclusions,
-                LoadPhaseRules.CapBlocks(SystemMemory.TotalBytes() / 1048576d) * LoadBoundaries.Block));
+                LoadPhaseRules.CapBlocks(SystemMemory.TotalBytes() / 1048576d) * LoadBoundaries.Block,
+                priorRows,
+                priorBuiltAt,
+                priorProblem));
         }
 
         source.Retain(cachedPaths);
         long fileTime = now.UtcDateTime.ToFileTimeUtc();
         var input = new ResidentPlanInput(generation, typeof(Worker).Assembly.GetName().Version?.ToString() ?? "unknown", fileTime, fileTime,
             stamp, games, ViewHold.MinFileBytes);
-        return ResidentPlanBuilder.Build(input, source.Info, source.Head, source.Layout);
+        return ResidentPlanBuilder.Build(input, queries.Info, queries.Head, queries.Layout, IsFileAllowed);
+    }
+
+    private static (List<TraceEvent>? Rows, long? BuiltAtFileTime, string? Problem) LoadPriorRanges(GameSettings game, ResidentFileQueries.Batch queries, Func<bool> gameStarted)
+    {
+        string[] paths = [game.Trace, PlanOutput.WarmOnlyPath(game.Trace)];
+        var rows = new List<TraceEvent>();
+        var sizes = new Dictionary<string, long?>(StringComparer.OrdinalIgnoreCase);
+        var resolvedPaths = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        long? builtAt = null;
+        string volume;
+        try
+        {
+            volume = PlanGuards.Drive(game.OriginRoot, RealPaths.Real);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return (null, null, "prior range root unavailable");
+        }
+
+        string? Resolve(string path)
+        {
+            if (resolvedPaths.TryGetValue(path, out string? cached))
+            {
+                return cached;
+            }
+
+            if (gameStarted())
+            {
+                throw new PlanAbortedException();
+            }
+
+            try
+            {
+                string? resolved = RealPaths.Resolve(path);
+                resolved = resolved is not null
+                    && PlanGuards.Drive(resolved, RealPaths.Real).Equals(volume, StringComparison.OrdinalIgnoreCase)
+                    && PlanGuards.Inside(resolved, game.AllowedRoots, RealPaths.Real)
+                        ? resolved : null;
+                resolvedPaths[path] = resolved;
+                return resolved;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or Win32Exception or ArgumentException or NotSupportedException)
+            {
+                resolvedPaths[path] = null;
+                return null;
+            }
+        }
+
+        long? Size(string path)
+        {
+            if (!sizes.TryGetValue(path, out long? size))
+            {
+                size = queries.Info(path)?.Length;
+                sizes[path] = size;
+            }
+
+            return size;
+        }
+
+        bool found = false;
+        foreach (string path in paths)
+        {
+            if (!File.Exists(path))
+            {
+                continue;
+            }
+
+            if (gameStarted())
+            {
+                throw new PlanAbortedException();
+            }
+
+            found = true;
+            try
+            {
+                builtAt ??= File.GetLastWriteTimeUtc(path).ToFileTimeUtc();
+                rows.AddRange(TraceLoader.LoadRanges(path, game.OriginRoot, Resolve, Size));
+            }
+            catch (PlanAbortedException)
+            {
+                throw;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or Win32Exception or PyValueException or ArgumentException or NotSupportedException)
+            {
+                return (null, null, "prior range list unavailable");
+            }
+        }
+
+        return found
+            ? (rows, builtAt, rows.Count == 0 ? "no eligible ranges" : null)
+            : (null, null, "prior range lists missing");
+    }
+
+    private static bool IsFileAllowed(ResidentPlanGameInput game, string path)
+    {
+        try
+        {
+            return PlanGuards.Drive(path, RealPaths.Real).Equals(game.Volume, StringComparison.OrdinalIgnoreCase)
+                && PlanGuards.Inside(path, game.AllowedRoots, RealPaths.Real);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or Win32Exception or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
     }
 
     public static bool WriteAtomic(string path, JObject document, long maxBytes = MaxPlanBytes)
@@ -262,7 +385,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
         return false;
     }
 
-    /// 들여쓰기 없는 UTF-8 JSON 으로 직렬화하고, maxBytes 를 넘으면 마지막 플레이가 가장 오래된 게임부터 set 을 비워(그 게임의 허락은 모두 false) 한도 안에 들 때까지 줄입니다. 게임 목록은 그대로 둡니다.
+    /// 들여쓰기 없는 UTF-8 JSON 으로 직렬화하고, maxBytes 를 넘으면 마지막 플레이가 가장 오래된 게임부터 set 을 비워 집합에 의존하는 허락만 끄고 한도 안에 들 때까지 줄입니다. 게임 목록과 trace 허락은 그대로 둡니다.
     internal static byte[] FitToLimit(JObject document, long maxBytes)
     {
         byte[] bytes = Serialize(document);
@@ -275,13 +398,17 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
             .OrderBy(g => g.TryGetValue("last_play_end_filetime", out object? end) && end is long at ? at : long.MinValue))
         {
             game["set"] = null;
+            game["set_problem"] = "plan size limit";
             foreach ((string key, bool reasons) in new[] { ("allow", false), ("allow_reasons", true) })
             {
                 if (game.TryGetValue(key, out object? value) && value is JObject map)
                 {
-                    foreach (string name in map.Select(kv => kv.Key).ToArray())
+                    foreach (string name in new[] { "idle_warm", "start_touch", "hold" })
                     {
-                        map[name] = reasons ? "plan size limit" : false;
+                        if (map.ContainsKey(name))
+                        {
+                            map[name] = reasons ? "plan size limit" : false;
+                        }
                     }
                 }
             }
@@ -323,7 +450,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
         {
             return File.Exists(_path) && JsonRead.ReadFile(_path) is JObject document
                 && document.TryGetValue("format", out object? format) && format is "astercache-resident-plan"
-                && document.TryGetValue("version", out object? version) && version is 1L
+                && document.TryGetValue("version", out object? version) && version is 2L
                 ? document
                 : null;
         }
@@ -386,19 +513,25 @@ public sealed class ResidentFileQueries
     private sealed record Snapshot(long Length, long MTimeTicks, ResidentPlanFileInfo? Info, byte[]? Head, FileLayoutInfo? Layout);
     private readonly Dictionary<string, Snapshot> _cache = new(StringComparer.OrdinalIgnoreCase);
 
+    public Batch BeginBatch() => new(this);
+
     public ResidentPlanFileInfo? Info(string path)
     {
-        if (Abort?.Invoke() == true)
-        {
-            throw new PlanAbortedException();
-        }
-
+        CheckAbort();
         return Get(path)?.Info;
     }
 
-    public byte[]? Head(string path) => Get(path)?.Head;
+    public byte[]? Head(string path)
+    {
+        CheckAbort();
+        return Get(path)?.Head;
+    }
 
-    public FileLayoutInfo? Layout(string path) => Get(path)?.Layout;
+    public FileLayoutInfo? Layout(string path)
+    {
+        CheckAbort();
+        return Get(path)?.Layout;
+    }
 
     internal void Retain(IReadOnlySet<string> paths)
     {
@@ -446,6 +579,38 @@ public sealed class ResidentFileQueries
         {
             _cache.Remove(path);
             return null;
+        }
+    }
+
+    private void CheckAbort()
+    {
+        if (Abort?.Invoke() == true)
+        {
+            throw new PlanAbortedException();
+        }
+    }
+
+    /// 한 전체 생성 안에서는 파일별 스냅숏을 한 번만 읽고 공유합니다.
+    public sealed class Batch(ResidentFileQueries owner)
+    {
+        private readonly Dictionary<string, Snapshot?> _snapshots = new(StringComparer.OrdinalIgnoreCase);
+
+        public ResidentPlanFileInfo? Info(string path) => Get(path)?.Info;
+
+        public byte[]? Head(string path) => Get(path)?.Head;
+
+        public FileLayoutInfo? Layout(string path) => Get(path)?.Layout;
+
+        private Snapshot? Get(string path)
+        {
+            if (_snapshots.TryGetValue(path, out Snapshot? snapshot))
+            {
+                return snapshot;
+            }
+
+            owner.CheckAbort();
+            _snapshots[path] = snapshot = owner.Get(path);
+            return snapshot;
         }
     }
 

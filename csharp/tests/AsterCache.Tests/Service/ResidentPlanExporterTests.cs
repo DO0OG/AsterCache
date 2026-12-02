@@ -132,6 +132,17 @@ public sealed class ResidentPlanExporterTests
         _ = Assert.Throws<PlanAbortedException>(() => queries.Info(file));
     }
 
+    [Fact]
+    public void BatchFileLookupStopsBeforeReadingWhenAGameIsRunning()
+    {
+        using var dir = new TempDir();
+        string file = dir.Combine("a.bin");
+        File.WriteAllBytes(file, new byte[16]);
+        var queries = new ResidentFileQueries { Abort = static () => true };
+
+        _ = Assert.Throws<PlanAbortedException>(() => queries.BeginBatch().Info(file));
+    }
+
     private static JObject PlanWithSets(params (string Name, long? LastPlay)[] games) => new()
     {
         { "format", "astercache-resident-plan" },
@@ -159,8 +170,17 @@ public sealed class ResidentPlanExporterTests
         Assert.Equal(3, games.Count);
         JObject never = Assert.IsType<JObject>(games[1]);
         Assert.Null(never["set"]);
-        Assert.All(Assert.IsType<JObject>(never["allow"]), kv => Assert.Equal(false, kv.Value));
-        Assert.All(Assert.IsType<JObject>(never["allow_reasons"]), kv => Assert.Equal("plan size limit", kv.Value));
+        JObject allow = Assert.IsType<JObject>(never["allow"]);
+        Assert.Equal(false, allow["idle_warm"]);
+        Assert.Equal(false, allow["start_touch"]);
+        Assert.Equal(false, allow["hold"]);
+        Assert.Equal(true, allow["trace"]);
+        JObject reasons = Assert.IsType<JObject>(never["allow_reasons"]);
+        Assert.Equal("plan size limit", reasons["idle_warm"]);
+        Assert.Equal("plan size limit", reasons["start_touch"]);
+        Assert.Equal("plan size limit", reasons["hold"]);
+        Assert.Equal("ok", reasons["trace"]);
+        Assert.Equal("plan size limit", never["set_problem"]);
         Assert.NotNull(Assert.IsType<JObject>(games[0])["set"]);
         Assert.NotNull(Assert.IsType<JObject>(games[2])["set"]);
 

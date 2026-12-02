@@ -24,7 +24,10 @@ public sealed record ResidentPlanGameInput(
     LoadPhaseSetFile? SetFile,
     IReadOnlyList<TraceEvent>? Rows,
     IReadOnlyDictionary<string, string?> HoldExclusions,
-    long CapBytes);
+    long CapBytes,
+    IReadOnlyList<TraceEvent>? PriorRows = null,
+    long? PriorBuiltAtFileTime = null,
+    string? PriorProblem = null);
 
 public sealed record ResidentPlanInput(
     long Generation,
@@ -42,7 +45,8 @@ public static class ResidentPlanBuilder
         ResidentPlanInput input,
         Func<string, ResidentPlanFileInfo?> fileInfo,
         Func<string, byte[]?> headBytes,
-        Func<string, FileLayoutInfo?> layout)
+        Func<string, FileLayoutInfo?> layout,
+        Func<ResidentPlanGameInput, string, bool>? fileAllowed = null)
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(fileInfo);
@@ -52,13 +56,13 @@ public static class ResidentPlanBuilder
         return new JObject
         {
             { "format", "astercache-resident-plan" },
-            { "version", 1L },
+            { "version", 2L },
             { "generation", input.Generation },
             { "service_version", input.ServiceVersion },
             { "stamped_at_filetime", input.StampedAtFileTime },
             { "built_at_filetime", input.BuiltAtFileTime },
             { "config_stamp", new JObject { { "length", input.ConfigStamp.Length }, { "mtime_filetime", input.ConfigStamp.MTimeFileTime } } },
-            { "games", input.Games.Select(game => (object?)BuildGame(input, game, fileInfo, headBytes, layout)).ToList() },
+            { "games", input.Games.Select(game => (object?)BuildGame(input, game, fileInfo, headBytes, layout, fileAllowed)).ToList() },
         };
     }
 
@@ -80,23 +84,28 @@ public static class ResidentPlanBuilder
         ResidentPlanGameInput game,
         Func<string, ResidentPlanFileInfo?> fileInfo,
         Func<string, byte[]?> headBytes,
-        Func<string, FileLayoutInfo?> layout)
+        Func<string, FileLayoutInfo?> layout,
+        Func<ResidentPlanGameInput, string, bool>? fileAllowed)
     {
         CapabilityDecision trace = DecideBoth(CapabilityFeature.Trace, game.RegisteredAntiCheat, game.DetectedAntiCheat);
         CapabilityDecision baseline = DecideBoth(CapabilityFeature.BaselineRead, game.RegisteredAntiCheat, game.DetectedAntiCheat);
         CapabilityDecision hold = DecideBoth(CapabilityFeature.Hold, game.RegisteredAntiCheat, game.DetectedAntiCheat);
         List<TraceEvent>? rows = trace.Outcome == CapabilityOutcome.Allow && game.Rows is { Count: > 0 } ? [.. game.Rows] : null;
-        (JObject? set, string? noSetReason) = BuildSet(plan, game, rows, fileInfo, headBytes, layout);
+        (JObject? set, string? noSetReason) = BuildSet(plan, game, trace.Outcome == CapabilityOutcome.Allow, rows, fileInfo, headBytes, layout, fileAllowed);
 
-        bool idle = set is not null && trace.Outcome == CapabilityOutcome.Allow && baseline.Outcome == CapabilityOutcome.Allow && game.LegacyPrewarmEnabled;
-        bool start = idle;
+        bool idle = set is not null && baseline.Outcome == CapabilityOutcome.Allow && game.LegacyPrewarmEnabled;
+        bool start = set is not null && trace.Outcome == CapabilityOutcome.Allow && baseline.Outcome == CapabilityOutcome.Allow && game.LegacyPrewarmEnabled;
         bool canHold = start && hold.Outcome == CapabilityOutcome.Allow;
         string idleReason = set is null ? noSetReason ?? "no set"
+            : baseline.Outcome != CapabilityOutcome.Allow ? baseline.Reason
+            : !game.LegacyPrewarmEnabled ? "game settings disable prewarm"
+            : baseline.Reason;
+        string startReason = set is null ? noSetReason ?? "no set"
             : trace.Outcome != CapabilityOutcome.Allow ? trace.Reason
             : baseline.Outcome != CapabilityOutcome.Allow ? baseline.Reason
             : !game.LegacyPrewarmEnabled ? "game settings disable prewarm"
             : trace.Reason;
-        string holdReason = hold.Outcome != CapabilityOutcome.Allow ? hold.Reason : idleReason;
+        string holdReason = hold.Outcome != CapabilityOutcome.Allow ? hold.Reason : startReason;
 
         var allow = new JObject
         {
@@ -108,7 +117,7 @@ public static class ResidentPlanBuilder
         var reasons = new JObject
         {
             { "idle_warm", idleReason },
-            { "start_touch", idleReason },
+            { "start_touch", startReason },
             { "hold", holdReason },
             { "trace", trace.Reason },
         };
@@ -127,29 +136,50 @@ public static class ResidentPlanBuilder
             { "allow", allow },
             { "allow_reasons", reasons },
             { "set", set },
+            { "set_problem", set is null ? noSetReason ?? "no set" : null },
         };
     }
 
     private static (JObject? Set, string? Reason) BuildSet(
         ResidentPlanInput plan,
         ResidentPlanGameInput game,
+        bool traceAllowed,
         IReadOnlyList<TraceEvent>? rows,
         Func<string, ResidentPlanFileInfo?> fileInfo,
         Func<string, byte[]?> headBytes,
-        Func<string, FileLayoutInfo?> layout)
+        Func<string, FileLayoutInfo?> layout,
+        Func<ResidentPlanGameInput, string, bool>? fileAllowed)
     {
-        if (game.SetFile is not { Keys.Count: > 0 } source || rows is null)
+        if (traceAllowed && game.SetFile is { Keys.Count: > 0 } source)
         {
-            return (null, "no set");
+            return rows is { Count: > 0 }
+                ? BuildLoadPhaseSet(plan, game, source, rows, fileInfo, headBytes, layout, fileAllowed)
+                : (null, "no set");
         }
 
+        return game.PriorRows is { } priorRows
+            ? BuildPriorRangeSet(plan, game, priorRows, fileInfo, headBytes, layout, fileAllowed)
+            : (null, game.PriorProblem ?? "no set");
+    }
+
+    private static (JObject? Set, string? Reason) BuildLoadPhaseSet(
+        ResidentPlanInput plan,
+        ResidentPlanGameInput game,
+        LoadPhaseSetFile source,
+        IReadOnlyList<TraceEvent> rows,
+        Func<string, ResidentPlanFileInfo?> fileInfo,
+        Func<string, byte[]?> headBytes,
+        Func<string, FileLayoutInfo?> layout,
+        Func<ResidentPlanGameInput, string, bool>? fileAllowed)
+    {
         var metadata = new Dictionary<string, ResidentPlanFileInfo>(StringComparer.OrdinalIgnoreCase);
         var layouts = new Dictionary<string, FileLayoutInfo>(StringComparer.OrdinalIgnoreCase);
         var ranges = new List<ReadRange>();
         foreach (IGrouping<string, TraceEvent> group in rows.GroupBy(row => row.Path, StringComparer.OrdinalIgnoreCase))
         {
             string path = group.Key;
-            if (!source.Files.TryGetValue(path, out LoadRefillFileStat saved)
+            if (!IsAllowed(game, path, fileAllowed)
+                || !source.Files.TryGetValue(path, out LoadRefillFileStat saved)
                 || !game.HoldExclusions.TryGetValue(path, out string? excluded) || excluded is not null
                 || AntiCheat.IsProcessName(Path.GetFileName(path)))
             {
@@ -164,8 +194,18 @@ public static class ResidentPlanBuilder
                 continue;
             }
 
+            if (!IsAllowed(game, path, fileAllowed))
+            {
+                continue;
+            }
+
             byte[]? head = headBytes(path);
             if (head is not { Length: 2 } || FileHoldRules.IsExecutableImage(head))
+            {
+                continue;
+            }
+
+            if (!IsAllowed(game, path, fileAllowed))
             {
                 continue;
             }
@@ -243,6 +283,7 @@ public static class ResidentPlanBuilder
         List<object?> rangeRows = selected.Select(op => (object?)new List<object?> { (long)indexes[op.Path], op.Offset, op.Length }).ToList();
         return (new JObject
         {
+            { "source", "load_phases" },
             { "built_at_filetime", source.BuiltAtUtc.UtcDateTime.ToFileTimeUtc() },
             { "plays", (long)source.Plays },
             { "cap_bytes", capBytes },
@@ -251,6 +292,216 @@ public static class ResidentPlanBuilder
             { "ranges", rangeRows },
         }, null);
     }
+
+    private static (JObject? Set, string? Reason) BuildPriorRangeSet(
+        ResidentPlanInput plan,
+        ResidentPlanGameInput game,
+        IReadOnlyList<TraceEvent> rows,
+        Func<string, ResidentPlanFileInfo?> fileInfo,
+        Func<string, byte[]?> headBytes,
+        Func<string, FileLayoutInfo?> layout,
+        Func<ResidentPlanGameInput, string, bool>? fileAllowed)
+    {
+        if (game.PriorBuiltAtFileTime is not { } builtAt)
+        {
+            return (null, game.PriorProblem ?? "prior range timestamp unavailable");
+        }
+
+        long capBytes = Math.Min(game.CapBytes, LoadPhaseRules.SetCapBytes);
+        if (capBytes <= 0)
+        {
+            return (null, "no eligible ranges");
+        }
+
+        var metadata = new Dictionary<string, ResidentPlanFileInfo>(StringComparer.OrdinalIgnoreCase);
+        var layouts = new Dictionary<string, FileLayoutInfo>(StringComparer.OrdinalIgnoreCase);
+        var infoByPath = new Dictionary<string, ResidentPlanFileInfo?>(StringComparer.OrdinalIgnoreCase);
+        var allowedByPath = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        var covered = new Dictionary<string, List<(long Start, long End)>>(StringComparer.OrdinalIgnoreCase);
+        var orderedRanges = new List<ReadRange>();
+
+        bool Allowed(string path)
+        {
+            if (!allowedByPath.TryGetValue(path, out bool allowed))
+            {
+                allowedByPath[path] = allowed = IsAllowed(game, path, fileAllowed);
+            }
+
+            return allowed;
+        }
+
+        ResidentPlanFileInfo? Info(string path)
+        {
+            if (!infoByPath.TryGetValue(path, out ResidentPlanFileInfo? info))
+            {
+                infoByPath[path] = info = fileInfo(path);
+            }
+
+            return info;
+        }
+
+        foreach (TraceEvent row in rows)
+        {
+            string path = row.Path;
+            if (row.Offset < 0 || row.Length <= 0 || row.Offset % 4096 != 0 || !Allowed(path)
+                || Info(path) is not { FileReference: > 0 } info || info.Length <= 0 || row.Offset >= info.Length)
+            {
+                continue;
+            }
+
+            long end = row.Offset + Math.Min(row.Length, info.Length - row.Offset);
+            if (end <= row.Offset)
+            {
+                continue;
+            }
+
+            if (!covered.TryGetValue(path, out List<(long Start, long End)>? prior))
+            {
+                covered[path] = prior = [];
+            }
+
+            var pieces = new List<(long Start, long End)> { (row.Offset, end) };
+            foreach ((long start, long stop) in prior)
+            {
+                if (pieces.Count == 0)
+                {
+                    break;
+                }
+
+                var remaining = new List<(long Start, long End)>();
+                foreach ((long pieceStart, long pieceEnd) in pieces)
+                {
+                    if (stop <= pieceStart || start >= pieceEnd)
+                    {
+                        remaining.Add((pieceStart, pieceEnd));
+                        continue;
+                    }
+
+                    if (pieceStart < start)
+                    {
+                        remaining.Add((pieceStart, start));
+                    }
+
+                    if (stop < pieceEnd)
+                    {
+                        remaining.Add((stop, pieceEnd));
+                    }
+                }
+
+                pieces = remaining;
+            }
+
+            foreach ((long start, long stop) in pieces)
+            {
+                if (stop > start)
+                {
+                    orderedRanges.Add(new ReadRange(path, start, stop - start));
+                    prior.Add((start, stop));
+                }
+            }
+
+            prior.Sort((left, right) => left.Start.CompareTo(right.Start));
+        }
+
+        var eligible = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        bool Eligible(string path)
+        {
+            if (eligible.TryGetValue(path, out bool result))
+            {
+                return result;
+            }
+
+            if (!IsAllowed(game, path, fileAllowed)
+                || Info(path) is not { FileReference: > 0 } info
+                || FileHoldRules.IsSmall(info.Length, plan.MinFileBytes)
+                || FileHoldRules.IsCompressed(info.Attributes)
+                || FileHoldRules.IsSparse(info.Attributes)
+                || !game.HoldExclusions.TryGetValue(path, out string? excluded) || excluded is not null
+                || AntiCheat.IsProcessName(Path.GetFileName(path))
+                || !IsAllowed(game, path, fileAllowed))
+            {
+                eligible[path] = false;
+                return false;
+            }
+
+            byte[]? head = headBytes(path);
+            if (head is not { Length: 2 } || FileHoldRules.IsExecutableImage(head) || !IsAllowed(game, path, fileAllowed))
+            {
+                eligible[path] = false;
+                return false;
+            }
+
+            FileLayoutInfo? placement = layout(path);
+            if (placement is null || placement.ClusterBytes <= 0 || placement.Extents.Count == 0)
+            {
+                eligible[path] = false;
+                return false;
+            }
+
+            metadata[path] = info;
+            layouts[path] = placement;
+            eligible[path] = true;
+            return true;
+        }
+
+        var selected = new List<ReadRange>();
+        long bytes = 0;
+        foreach (ReadRange range in orderedRanges)
+        {
+            if (!Eligible(range.Path))
+            {
+                continue;
+            }
+
+            long left = capBytes - bytes;
+            if (left <= 0)
+            {
+                break;
+            }
+
+            long length = Math.Min(left, range.Length);
+            if (length > 0)
+            {
+                selected.Add(range with { Length = length });
+                bytes += length;
+            }
+        }
+
+        if (selected.Count == 0)
+        {
+            return (null, "no eligible ranges");
+        }
+
+        (List<ReadOp> ordered, _) = Scheduler.Schedule(selected, "physical", gapBytes: 0, layoutFn: path => layouts.GetValueOrDefault(path), fullFileRatio: 2);
+        string[] files = [.. ordered.Select(op => op.Path).Distinct(StringComparer.OrdinalIgnoreCase)];
+        Dictionary<string, int> indexes = files.Select((path, index) => (path, index)).ToDictionary(x => x.path, x => x.index, StringComparer.OrdinalIgnoreCase);
+        var fileRows = files.Select(path =>
+        {
+            ResidentPlanFileInfo info = metadata[path];
+            string reference = "0x" + info.FileReference.ToString("x16", System.Globalization.CultureInfo.InvariantCulture);
+            return (object?)new JObject
+            {
+                { "path", path },
+                { "file_ref", reference },
+                { "length", info.Length },
+                { "mtime_filetime", info.MTimeFileTime },
+            };
+        }).ToList();
+        List<object?> rangeRows = ordered.Select(op => (object?)new List<object?> { (long)indexes[op.Path], op.Offset, op.Length }).ToList();
+        return (new JObject
+        {
+            { "source", "prior_ranges" },
+            { "built_at_filetime", builtAt },
+            { "plays", 0L },
+            { "cap_bytes", capBytes },
+            { "bytes", bytes },
+            { "files", fileRows },
+            { "ranges", rangeRows },
+        }, null);
+    }
+
+    private static bool IsAllowed(ResidentPlanGameInput game, string path, Func<ResidentPlanGameInput, string, bool>? fileAllowed) =>
+        fileAllowed?.Invoke(game, path) ?? true;
 
     private static CapabilityDecision DecideBoth(CapabilityFeature feature, string? registered, string? detected)
     {

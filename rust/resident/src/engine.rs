@@ -170,11 +170,12 @@ impl World {
     }
 
     /// 지시 파일의 길이·수정 시각이 바뀌었는지 1초에 한 번 이하로 봅니다 (가벼운 메타데이터 조회).
-    fn watch_plan_stamp(&mut self, file: &PlanFile) {
+    /// 바뀌었으면 한 번 다시 읽어, 세대와 설정 표시가 `plan` 과 같은 새로 찍기는 걸음을 멈추지 않는 변경으로 보지 않습니다 (새로 찍힌 시각은 다음 지시 파일 확인이 캐시에서 받음).
+    fn watch_plan_stamp(&mut self, file: &mut PlanFile, plan: &Plan) {
         let now_ms = self.now_ms();
         if now_ms.saturating_sub(self.last_stamp_ms) >= PLAN_STAMP_CHECK_MS {
             self.last_stamp_ms = now_ms;
-            self.plan_dirty |= file.changed_since_read();
+            self.plan_dirty |= file.changed_since_read() && !file.is_restamp_of(plan);
         }
     }
 }
@@ -640,7 +641,7 @@ impl<'a> Engine<'a> {
             kind,
             world: &mut self.world,
             plan,
-            plan_file: &self.plan_file,
+            plan_file: &mut self.plan_file,
             game,
             stop: self.stop,
             spend: Spend { ledger: &mut self.ledger, store: &self.store, game, accounted: 0, saved: 0, save_failed: false },
@@ -909,7 +910,7 @@ struct WalkCheck<'a> {
     kind: Kind,
     world: &'a mut World,
     plan: &'a Plan,
-    plan_file: &'a PlanFile,
+    plan_file: &'a mut PlanFile,
     game: &'a str,
     stop: &'a StopSignal,
     spend: Spend<'a>,
@@ -931,7 +932,7 @@ impl WalkCheck<'_> {
         }
 
         self.world.drain_notices();
-        self.world.watch_plan_stamp(self.plan_file);
+        self.world.watch_plan_stamp(self.plan_file, self.plan);
         let (w, game) = (&*self.world, self.game);
         let mine = w.tracker.play().filter(|p| p.game == game);
         let ended_queued = w.pending.iter().any(|e| matches!(e, Event::PlayEnded { game: g, .. } if g == game));
@@ -1024,6 +1025,55 @@ mod tests {
         assert!(world.start_load.take().unwrap().big_read_started());
         world.carry_start_load(&[], 2000, 100 * MIB, 500); // 사건을 처리한 뒤에는 모으지 않음
         assert!(world.start_load.is_none());
+    }
+
+    const EXAMPLE: &[u8] = include_bytes!("../tests/data/plan_v1_example.json");
+
+    /// 지시 파일의 한 값만 바꾼 내용 (바꾼 값의 자리수가 달라 길이도 바뀜).
+    fn plan_bytes_with(from: &str, to: &str) -> Vec<u8> {
+        String::from_utf8(EXAMPLE.to_vec()).unwrap().replacen(from, to, 1).into_bytes()
+    }
+
+    #[test]
+    fn r1_a_restamp_with_the_same_generation_does_not_stop_a_walk_but_a_new_generation_or_a_broken_file_does() {
+        let dir = temp_dir("restamp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("resident_plan.json");
+        std::fs::write(&path, EXAMPLE).unwrap();
+        let mut file = PlanFile::new(&dir);
+        let PlanRead::Ok(plan) = file.read() else { panic!("plan should read") };
+        let (_tx, rx) = channel();
+        let mut world = World::new(Instant::now().checked_sub(Duration::from_secs(5)).unwrap(), rx);
+
+        // 옛 서비스가 시각만 새로 찍음: 멈추지 않고, 새로 찍힌 시각은 다음 지시 파일 읽기가 캐시에서 받음
+        std::fs::write(&path, plan_bytes_with("134090208000000000", "1340902080000000000")).unwrap();
+        world.watch_plan_stamp(&mut file, &plan);
+        assert!(!world.plan_dirty);
+        assert!(matches!(file.read(), PlanRead::Ok(p) if p.generation == 7 && p.stamped_at_filetime == 1_340_902_080_000_000_000));
+        world.last_stamp_ms = 0;
+        world.watch_plan_stamp(&mut file, &plan);
+        assert!(!world.plan_dirty);
+
+        // 세대가 바뀜
+        world.last_stamp_ms = 0;
+        std::fs::write(&path, plan_bytes_with("\"generation\": 7", "\"generation\": 80")).unwrap();
+        world.watch_plan_stamp(&mut file, &plan);
+        assert!(world.plan_dirty);
+
+        // 설정 표시가 바뀜
+        world.plan_dirty = false;
+        world.last_stamp_ms = 0;
+        std::fs::write(&path, plan_bytes_with("\"length\": 12034", "\"length\": 120345")).unwrap();
+        world.watch_plan_stamp(&mut file, &plan);
+        assert!(world.plan_dirty);
+
+        // 읽을 수 없음
+        world.plan_dirty = false;
+        world.last_stamp_ms = 0;
+        std::fs::write(&path, b"nope").unwrap();
+        world.watch_plan_stamp(&mut file, &plan);
+        assert!(world.plan_dirty);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -150,7 +150,7 @@ struct RawGame {
     #[serde(deserialize_with = "required")]
     last_play_end_filetime: Option<u64>,
     allow: Allow,
-    allow_reasons: BTreeMap<String, String>,
+    allow_reasons: BTreeMap<String, serde_json::Value>,
     #[serde(deserialize_with = "required")]
     set: Option<RawSet>,
 }
@@ -198,8 +198,8 @@ pub fn parse(bytes: &[u8]) -> Result<Plan, PlanError> {
     }
 
     for g in &raw.games {
-        if let Some(key) = REQUIRED_REASONS.iter().find(|k| !g.allow_reasons.contains_key(**k)) {
-            return Err(PlanError::Malformed(format!("game {}: allow_reasons.{key} is missing", g.name)));
+        if let Some(key) = REQUIRED_REASONS.iter().find(|k| !g.allow_reasons.get(**k).is_some_and(|v| v.is_string())) {
+            return Err(PlanError::Malformed(format!("game {}: allow_reasons.{key} is missing or not a string", g.name)));
         }
     }
 
@@ -235,7 +235,7 @@ fn convert_game(raw: RawGame) -> Game {
         disk_numbers: raw.disk_numbers,
         last_play_end_filetime: raw.last_play_end_filetime,
         allow: raw.allow,
-        allow_reasons: raw.allow_reasons,
+        allow_reasons: raw.allow_reasons.into_iter().filter_map(|(k, v)| Some((k, v.as_str()?.to_string()))).collect(),
         set,
         set_problem,
     }
@@ -531,6 +531,9 @@ mod tests {
         let mut v = example();
         v["games"][0]["allow_reasons"]["hold"] = json!(1);
         assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))));
+        let mut v = example();
+        v["games"][0]["allow_reasons"]["future_feature"] = json!(1);
+        assert!(parse_value(&v).is_ok(), "필수 네 키 밖의 키는 값의 형과 무관하게 무시");
     }
 
     #[test]

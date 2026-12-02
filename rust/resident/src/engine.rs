@@ -99,6 +99,8 @@ struct World {
     plan_dirty: bool,
     /// 가장 최근 표본 시도의 결과.
     sample: SampleState,
+    /// 게임 시작 사건이 대기열에 있는 동안, 그 플레이의 첫 프로세스를 처음 본 표본부터의 게임 읽기 누계 (유휴 읽기 도중 발견해도 처음 읽기를 놓치지 않게).
+    start_load: Option<LoadMonitor>,
 }
 
 impl World {
@@ -115,6 +117,7 @@ impl World {
             last_stamp_ms: 0,
             plan_dirty: false,
             sample: SampleState::NotDue,
+            start_load: None,
         }
     }
 
@@ -139,8 +142,20 @@ impl World {
 
         self.sample = SampleState::Fresh;
         let obs = self.tracker.observe(now_ms, filetime_now(), plan, &procs);
+        self.carry_start_load(&obs.events, now_ms, obs.game_read_delta, obs.elapsed_ms);
         self.pending.extend(obs.events);
         Some((obs.game_read_delta, obs.elapsed_ms))
+    }
+
+    /// 시작 사건이 나온 표본부터 그 사건을 처리할 때까지의 읽기 증가량을 모읍니다.
+    fn carry_start_load(&mut self, events: &[Event], now_ms: u64, delta: u64, elapsed_ms: u64) {
+        if events.iter().any(|e| matches!(e, Event::PlayStarted { .. })) {
+            self.start_load = Some(LoadMonitor::default());
+        }
+
+        if let Some(load) = self.start_load.as_mut() {
+            load.record(now_ms, delta, elapsed_ms);
+        }
     }
 
     /// 감시 스레드의 알림을 모읍니다. 감시 실패도 "바뀔 수 있음" 으로 다룹니다.
@@ -259,7 +274,7 @@ impl<'a> Engine<'a> {
                     p.load.record(now_ms, delta, elapsed);
                 }
 
-                self.handle_pending(now_ft, &plan, (delta, elapsed));
+                self.handle_pending(now_ft, &plan);
             }
 
             self.maintain_hold(now_ms, &plan);
@@ -345,11 +360,11 @@ impl<'a> Engine<'a> {
 
     // ---- 사건 처리 ----
 
-    fn handle_pending(&mut self, now_ft: u64, plan: &Arc<Plan>, first_sample: (u64, u64)) {
+    fn handle_pending(&mut self, now_ft: u64, plan: &Arc<Plan>) {
         let now_ms = self.now_ms();
         while let Some(event) = self.world.pending.pop_front() {
             match event {
-                Event::PlayStarted { game, started_ms, ambiguous } => self.on_play_started(plan, &game, started_ms, now_ft, ambiguous, first_sample),
+                Event::PlayStarted { game, started_ms, ambiguous } => self.on_play_started(plan, &game, started_ms, now_ft, ambiguous),
                 Event::PlayEnded { game, ran_ms, fast_exit } => self.on_play_ended(&game, ran_ms, fast_exit),
                 Event::LauncherStarted { game } => {
                     if !self.world.tracker.game_active() {
@@ -396,13 +411,13 @@ impl<'a> Engine<'a> {
 
     // ---- 게임이 뜬 순간 (R-5, R-6, R-7) ----
 
-    /// `first_sample`: 시작을 알아챈 표본의 (게임 읽기 증가량, 표본 간격). 만지기 전에 읽기 기록에 넣어, 이미 큰 읽기면 만지지 않습니다.
-    fn on_play_started(&mut self, plan: &Arc<Plan>, game_name: &str, started_ms: u64, now_ft: u64, ambiguous: bool, first_sample: (u64, u64)) {
+    /// 시작을 처음 알아챈 표본부터 모은 게임 읽기 누계를 플레이의 읽기 기록으로 넘겨, 이미 큰 읽기면 만지지 않습니다.
+    fn on_play_started(&mut self, plan: &Arc<Plan>, game_name: &str, started_ms: u64, now_ft: u64, ambiguous: bool) {
         let now_ms = self.now_ms();
         let mut play = PlayState {
             game: game_name.to_string(),
             started_ms,
-            load: LoadMonitor::default(),
+            load: self.world.start_load.take().unwrap_or_default(),
             record: PlayRecord { game: game_name.to_string(), started_at: utc_string(now_ft), started_at_filetime: now_ft, plan_generation: plan.generation, ..PlayRecord::default() },
             held: HeldViews::default(),
             hold_started: None,
@@ -413,7 +428,6 @@ impl<'a> Engine<'a> {
             update_started: false,
             files_changed: false,
         };
-        play.load.record(now_ms, first_sample.0, first_sample.1);
 
         let game = plan.game_index(game_name).map(|i| &plan.games[i]);
         let gate = StartGate {
@@ -996,6 +1010,20 @@ mod tests {
         assert!(!spend.save_failed);
         assert_eq!(ledger.games["g"].read_bytes_today, 90 * MIB); // 걸음 안 누계가 줄거나 두 번 더해지지 않음
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r5_reads_since_the_first_sample_that_saw_the_game_count_even_when_the_start_is_handled_later() {
+        let (_tx, rx) = channel();
+        let mut world = World::new(Instant::now(), rx);
+        let started = [Event::PlayStarted { game: "g".into(), started_ms: 0, ambiguous: false }];
+        world.carry_start_load(&[], 500, 100 * MIB, 500); // 시작 사건 전의 표본은 세지 않음
+        assert!(world.start_load.is_none());
+        world.carry_start_load(&started, 1000, 90 * MIB, 500); // 유휴 읽기 도중 발견: 이미 80 MiB 초과
+        world.carry_start_load(&[], 1500, MIB, 500); // 다음 표본의 증가량은 작음
+        assert!(world.start_load.take().unwrap().big_read_started());
+        world.carry_start_load(&[], 2000, 100 * MIB, 500); // 사건을 처리한 뒤에는 모으지 않음
+        assert!(world.start_load.is_none());
     }
 
     #[test]

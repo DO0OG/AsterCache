@@ -74,6 +74,39 @@ public sealed class ServiceReadRecordTests
     }
 
     [Fact]
+    public void TheFeedSubtractsResidentReadTransferDeltasOnlyForTheSameProcessIdentity()
+    {
+        var board = new LoadPhaseBoard(new ListLog());
+        var feed = new LoadFeed("g", Root, board);
+        static ProcessUsage Resident(int pid, long readBytes, long created) => new(pid, "AsterCache.Resident.exe", 0, 0, readBytes, 0, created);
+        static PlaySeriesRaw Raw(params ProcessUsage[] processes) => new(null, null, processes, 0, null, null, null, null, null, string.Empty);
+
+        _ = feed.Next([Disk(0)], [Disk(100)], 1, Raw(Resident(10, 100, 1000)), false); // 첫 표본은 기준만 잡음
+        _ = feed.Next([Disk(100)], [Disk(500)], 2, Raw(Resident(10, 300, 1000)), false);
+        Assert.Equal(200, feed.LastResidentReadBytes);
+        Assert.Equal(200, feed.LastAttributedDriveBytes); // 400 드라이브 바이트에서 상주 프로세스의 200 바이트를 뺌
+
+        _ = feed.Next([Disk(500)], [Disk(1000)], 3, Raw(Resident(10, 900, 2000)), false);
+        Assert.Equal(0, feed.LastResidentReadBytes); // PID 가 같아도 생성 시각이 다르면 새 기준
+        Assert.Equal(500, feed.LastAttributedDriveBytes);
+    }
+
+    [Fact]
+    public void DuplicateResidentNamesAreNotSubtractedAndTheirSecondIsCounted()
+    {
+        var board = new LoadPhaseBoard(new ListLog());
+        var feed = new LoadFeed("g", Root, board);
+        var first = new ProcessUsage(10, "AsterCache.Resident.exe", 0, 0, 100, 0, 1000);
+        var second = new ProcessUsage(11, "AsterCache.Resident.exe", 0, 0, 200, 0, 2000);
+
+        _ = feed.Next([Disk(0)], [Disk(1000)], 1, new PlaySeriesRaw(null, null, [first, second], 0, null, null, null, null, null, string.Empty), false);
+
+        Assert.Equal(1000, feed.LastAttributedDriveBytes);
+        Assert.True(feed.LastResidentReadUnattributed);
+        Assert.Contains("resident service reads not attributed for 1 seconds", feed.Summary(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void ThePlaySummaryDividesEachPathsReadsByTheLoadJudgmentOfTheSecondTheyWereCountedIn()
     {
         var board = new LoadPhaseBoard(new ListLog());

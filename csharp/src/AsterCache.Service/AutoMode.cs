@@ -24,15 +24,17 @@ public sealed class AutoMode
     private readonly AutoTracer _tracer;
     private readonly AutoRelocator _relocator;
     private readonly Prewarmer? _prewarm;
+    private readonly bool _recordOnly;
     private readonly ProfileFeed _feed;
     private volatile AsterSettings _settings;
     private DateTimeOffset? _summaryNext; // 재적용 틱 스레드에서만 씀
     private readonly SemaphoreSlim _tickRequest = new(0, 1); // 발견이 새 게임을 등록했을 때 30 초 틱을 기다리지 않게 깨움 (요청은 하나로 합쳐짐)
 
-    public AutoMode(ConfigEditor editor, AutoEnv env, AutoStatus status, ILog log, AsterSettings settings, Prewarmer? prewarm = null, IFeedHttp? feedHttp = null)
+    public AutoMode(ConfigEditor editor, AutoEnv env, AutoStatus status, ILog log, AsterSettings settings, Prewarmer? prewarm = null, IFeedHttp? feedHttp = null, bool recordOnly = false)
     {
         _env = env;
-        _prewarm = prewarm;
+        _recordOnly = recordOnly;
+        _prewarm = recordOnly ? null : prewarm;
         Status = status;
         _log = log;
         _settings = settings;
@@ -40,21 +42,21 @@ public sealed class AutoMode
         _registry = new AutoRegistry(editor, env, status, log, () => _settings);
         _feed = new ProfileFeed(Path.GetDirectoryName(editor.ConfigPath) ?? string.Empty, feedHttp ?? new HttpFeedClient(), log, env.Now, env.ExeFiles);
         _tracer = new AutoTracer(env, status, log, () => _settings);
-        _relocator = new AutoRelocator(env, status, log, () => _settings, prewarm);
-        if (prewarm is not null)
+        _relocator = new AutoRelocator(env, status, log, () => _settings, _prewarm);
+        if (_prewarm is not null)
         {
-            prewarm.Recovery = _relocator.Recovery; // 재배치 직후 예열을 드라이브 회복까지 고정
+            _prewarm.Recovery = _relocator.Recovery; // 재배치 직후 예열을 드라이브 회복까지 고정
             if (_relocator.Recovery is DriveRecovery recovery)
             {
-                recovery.Reads = prewarm.DiskReads; // 회복 표본의 하루 횟수·바이트 상한이 예열의 읽기 집계와 같은 기록을 씀
+                recovery.Reads = _prewarm.DiskReads; // 회복 표본의 하루 횟수·바이트 상한이 예열의 읽기 집계와 같은 기록을 씀
             }
 
-            prewarm.LastPlayedAt = name => Status.LastPlayed().TryGetValue(name, out DateTimeOffset at) ? at : null; // 하루 읽기 예산을 가장 최근에 플레이한 게임부터 씀
-            prewarm.WarmMeasured += (g, mbps) => Guard("warm mbps note", () => _relocator.NoteWarmMbps(g, mbps));
-            prewarm.WarmMeasured += (g, _) => Guard("hit percent", () => RecordHitAfterWarm(prewarm, g)); // 예열 직후 (게임 시작 전) 에만 잼
-            prewarm.ColdWarmed += (g, label) => Guard("cold prewarm note", () => _relocator.NoteColdWarmed(g, label)); // 서비스 시작·트리거·틱 어디서 예열하든 같은 표시
-            prewarm.Progress += (g, done, total) => Guard("prewarm progress", () => _relocator.NoteProgress(g, done, total));
-            prewarm.StreamEnded += (g, complete) => Guard("prewarm end", () => _relocator.NoteStreamEnded(g, complete));
+            _prewarm.LastPlayedAt = name => Status.LastPlayed().TryGetValue(name, out DateTimeOffset at) ? at : null; // 하루 읽기 예산을 가장 최근에 플레이한 게임부터 씀
+            _prewarm.WarmMeasured += (g, mbps) => Guard("warm mbps note", () => _relocator.NoteWarmMbps(g, mbps));
+            _prewarm.WarmMeasured += (g, _) => Guard("hit percent", () => RecordHitAfterWarm(_prewarm, g)); // 예열 직후 (게임 시작 전) 에만 잼
+            _prewarm.ColdWarmed += (g, label) => Guard("cold prewarm note", () => _relocator.NoteColdWarmed(g, label)); // 서비스 시작·트리거·틱 어디서 예열하든 같은 표시
+            _prewarm.Progress += (g, done, total) => Guard("prewarm progress", () => _relocator.NoteProgress(g, done, total));
+            _prewarm.StreamEnded += (g, complete) => Guard("prewarm end", () => _relocator.NoteStreamEnded(g, complete));
         }
     }
 
@@ -71,6 +73,10 @@ public sealed class AutoMode
 
     /// 로딩 경계 감시가 회차마다 얻는 중재 대여 (Program 이 넣음). 비어 있으면 대여를 얻지 못한 것으로 보고 읽지 않습니다.
     public Func<GameSettings, DiskReadCoordinator.Lease?>? BoundaryLease { get; set; }
+
+    public Action? SettingsChanged { get; set; }
+
+    public AsterSettings CurrentSettings => _settings;
 
     // 예열이 방금 끝났으면 핫 집합 표본 몇 곳의 적중률을 잼. 같은 물리 디스크에서 게임이 도는 중이면 게임 디스크를 건드리지 않으려고 건너뜀.
     private void RecordHitAfterWarm(Prewarmer prewarm, GameSettings g)
@@ -100,6 +106,7 @@ public sealed class AutoMode
         HashSet<string> liveGames = new(s.Games.Select(g => g.Name), StringComparer.OrdinalIgnoreCase);
         GameSettings[] removed = old.Games.Where(g => !liveGames.Contains(g.Name)).ToArray();
         _settings = s;
+        SettingsChanged?.Invoke();
         _registry.SettingsReloaded(s, removed);
         _tracer.SettingsReloaded(removed);
         _relocator.SettingsReloaded(removed);
@@ -156,12 +163,12 @@ public sealed class AutoMode
             AsterSettings currentSettings = _settings;
             GameSettings? currentGame = currentSettings.Games.FirstOrDefault(x => string.Equals(x.Name, g.Name, StringComparison.OrdinalIgnoreCase));
             AutoSettings currentAuto = currentSettings.Auto;
-            if (currentGame is not null && currentAuto.Enabled && currentAuto.LoadBoundary && GamePolicy.AllowsTracking(currentGame)
+            if (!_recordOnly && currentGame is not null && currentAuto.Enabled && currentAuto.LoadBoundary && GamePolicy.AllowsTracking(currentGame)
                 && _env.TraceBlocker(currentGame) is { } cheat) // 게임 중 읽기이므로 트레이스와 같은 안티치트 정책표 결정: 금지 종류와 모름 (unknown) 은 읽지 않음
             {
                 _log.Info($"{g.Name}: tier0 probe skipped (anti-cheat {cheat})");
             }
-            else if (currentGame is not null && currentAuto.Enabled && currentAuto.LoadBoundary && GamePolicy.AllowsTracking(currentGame))
+            else if (!_recordOnly && currentGame is not null && currentAuto.Enabled && currentAuto.LoadBoundary && GamePolicy.AllowsTracking(currentGame))
             {
                 // 적중률은 여기서 재지 않음 (게임 디스크 읽기): 예열 직후 값이 auto_status 에 남아 있음. 게임이 끝나면 NoteGameExit 가 멈춤
                 var watch = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
@@ -400,6 +407,11 @@ public sealed class AutoMode
     /// 재적용 틱 (30 초) 마다. 호출한 스레드에서 이동까지 돌므로 재적용과 겹치지 않습니다 (예열은 따로 돌아 틱을 늦추지 않음).
     public void RelocateTick(ReapplyGate gate, CancellationToken ct)
     {
+        if (_recordOnly)
+        {
+            return;
+        }
+
         Guard("relocation", () => _relocator.Tick(gate, ct));
         Guard("summary", LogSummaryIfDue);
     }
@@ -486,7 +498,10 @@ public sealed class AutoMode
     public void DiscoverAndFeed()
     {
         Guard("discovery", () => _registry.DiscoverOnce());
-        Guard("shared profiles", () => _feed.Run(_settings, _registry.LastScan, _stop.Token));
+        if (!_recordOnly)
+        {
+            Guard("shared profiles", () => _feed.Run(_settings, _registry.LastScan, _stop.Token));
+        }
     }
 
     /// 발견 (처음 10 초 뒤, 이후 1 시간마다), 휴리스틱 (2 초마다), 트레이스 감시 (1 초마다) 를 취소될 때까지 돌립니다.

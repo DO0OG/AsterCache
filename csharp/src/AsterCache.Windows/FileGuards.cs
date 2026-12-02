@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using AsterCache.Core.Prefetch;
 using AsterCache.Windows.Native;
 
 namespace AsterCache.Windows;
@@ -8,7 +9,7 @@ namespace AsterCache.Windows;
 public static class FileGuards
 {
     /// FILE_ATTRIBUTE_SPARSE_FILE
-    public const uint SparseAttribute = 0x200;
+    public const uint SparseAttribute = FileHoldRules.SparseAttribute;
 
     // 디렉터리, 오프라인, 스파스, 재해석 지점, 압축, 암호화: 일반 호출 경로의 제외 속성입니다. 판정 순서는 Python dict 순서.
     // https://learn.microsoft.com/en-us/windows/win32/fileio/file-attribute-constants
@@ -35,7 +36,7 @@ public static class FileGuards
     {
         try
         {
-            return ((attrFn ?? FileAttributes)(path) & SparseAttribute) != 0;
+            return FileHoldRules.IsSparse((attrFn ?? FileAttributes)(path));
         }
         catch (Exception e) when (e is IOException or Win32Exception or UnauthorizedAccessException)
         {

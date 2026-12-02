@@ -20,6 +20,7 @@ public static class AsterCli
         new("plan", PlanCommand.Options, PlanCommand.Run, Relayout: true),
         new("plan estimate", RelocationEstimateCommand.Options, (_, _) => 0, RunRaw: RelocationEstimateCommand.RunRaw),
         new("prewarm-eval", PrewarmEvalCommand.Options, PrewarmEvalCommand.Run),
+        new("resident-plan", ResidentPlanCommand.Options, ResidentPlanCommand.Run),
         new("probe", VolumeCommands.ProbeOptions, VolumeCommands.Probe, Relayout: true),
         new("apply", VolumeCommands.ApplyOptions, VolumeCommands.Apply, Relayout: true),
         new("verify", VolumeCommands.VerifyOptions, VolumeCommands.Verify, Relayout: true),

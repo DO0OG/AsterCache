@@ -747,6 +747,28 @@ public sealed class ReapplyTests
     }
 
     [Fact]
+    public void ProductionWorkerFactoryKeepsRecordOnlyAcrossSettingsReloadAndSkipsReapplyReads()
+    {
+        var log = new ListLog();
+        var watcher = new SilentWatcher();
+        GameSettings game = Bench with { ExeNames = ["w245-no-running-game.exe"], OriginRoot = Path.GetTempPath() };
+        AsterSettings settings = new AsterSettings(50, [game]) { Auto = AutoSettings.Default with { Relocate = true } };
+        var reloader = new SettingsReloader(() => null, () => settings, _ => (watcher, null), log, null);
+        var coordinator = new DiskReadCoordinator(new VolumeDisks(_ => new HashSet<uint>(), () => 0), log, () => 0);
+        var worker = LegacyServiceMode.CreateWorker(settings, log, watcher, null, new FakeStreamer(),
+            new ReapplyChecker(NoIoEnv(), log), prewarm: null, auto: null, reload: reloader, dispatchEnv: new DispatchEnv(),
+            coordinator: coordinator, playRecorder: new PlayRecorder(null, log), backgroundYield: null, quickExit: null, residentPlan: null);
+
+        Assert.True(worker.IsRecordOnly);
+        worker.Apply(settings with { PollMs = 250 });
+        var due = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal) { [game.Name] = DateTimeOffset.MinValue };
+        worker.ReapplyTick(DateTimeOffset.UtcNow - TimeSpan.FromMinutes(2), due, new HashSet<string>(StringComparer.Ordinal), CancellationToken.None);
+
+        Assert.True(worker.IsRecordOnly);
+        Assert.Equal(DateTimeOffset.MinValue, due[game.Name]);
+    }
+
+    [Fact]
     public void ReapplyReportsTheMovedBytesToTheDailyBudget()
     {
         var rig = new Rig { Moved = false };

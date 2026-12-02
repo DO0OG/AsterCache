@@ -40,6 +40,8 @@ public sealed class AutoTracer
 
     public long MinRunBytes { get; init; } = MinExtraRunBytes;
 
+    public Action<GameSettings>? LoadPhaseRebuilt { get; set; }
+
     public AutoTracer(AutoEnv env, AutoStatus status, ILog log, Func<AsterSettings> settings, LearnEnv? learn = null, OrbitShadow? shadow = null)
     {
         _env = env;
@@ -2163,6 +2165,8 @@ public sealed class AutoTracer
             {
                 _log.Info($"{g.Name}: {line}{logSuffix}");
             }
+
+            LoadPhaseRebuilt?.Invoke(g);
         }
         catch (OperationCanceledException)
         {

@@ -1,4 +1,5 @@
 using System.Globalization;
+using AsterCache.Windows;
 
 namespace AsterCache.Service;
 
@@ -13,6 +14,7 @@ internal readonly record struct ServiceReadSecond(long ServiceBytes, long Stream
 /// 표본 루프는 디스크를 읽은 직후 Mark 로 계상값을 읽어 둡니다: 그 초의 디스크 표본과 같은 시각 경계에서 읽어야 그 사이에 생긴 읽기가 앞 초에 들어가지 않습니다.
 internal sealed class LoadFeed(string game, string root, LoadPhaseBoard board)
 {
+    private const string ResidentName = "AsterCache.Resident.exe";
     private static readonly ServiceReadPath[] Paths = ServiceReadCounts.Paths;
 
     private readonly ServiceReadCounts _counts = board.ServiceReads.CountsOf(game);
@@ -25,11 +27,22 @@ internal sealed class LoadFeed(string game, string root, LoadPhaseBoard board)
     private readonly long[] _loading = new long[Paths.Length]; // 경로별로 로딩 판정 구간 안에서 읽은 양 (디스크 계상 바이트, 스트림은 받아들여진 바이트)
     private readonly long[] _outside = new long[Paths.Length];
     private long _serviceRead = board.ServiceReads.Total(root); // 세션이 시작할 때의 누계가 기준
+    private ProcessUsage? _residentBefore;
+    private long _residentReadUnattributedSeconds;
     private bool _marked;
     private string? _frozen;
 
     /// 가장 최근 초에 서비스가 이 게임으로 일으킨 읽기 (초 단위 기록의 service_* 열). 그 초의 값을 만들지 못했으면 null.
     public ServiceReadSecond? Last { get; private set; }
+
+    /// 이 초에 게임 드라이브에서 서비스 읽기를 뺀 값. 입력 표본을 만들지 못했으면 null.
+    public long? LastAttributedDriveBytes { get; private set; }
+
+    /// 같은 이름의 상주 프로세스가 겹친 초인지. 입력 표본이 없으면 null.
+    public bool? LastResidentReadUnattributed { get; private set; }
+
+    /// 게임 드라이브에서 뺀 상주 서비스 프로세스 I/O 읽기 바이트.
+    public long? LastResidentReadBytes { get; private set; }
 
     /// 게임 프로세스가 처음 사라진 시각 (플레이 시작 뒤 초, 종료 유예 중): 그 뒤의 초는 요약에 넣지 않습니다 (기존 플레이 기록이 그 시각까지만 세는 것과 같게). 돌아왔으면 null.
     public double? GoneSeconds { get; set; }
@@ -46,6 +59,9 @@ internal sealed class LoadFeed(string game, string root, LoadPhaseBoard board)
     public LoadState Next(IReadOnlyList<PlayDiskCounters> previous, IReadOnlyList<PlayDiskCounters> current, double seconds, PlaySeriesRaw? raw, bool exeStarted)
     {
         Last = null; // 이 초의 값을 만들지 못하고 끝나면 앞 초의 값을 다시 적지 않음
+        LastAttributedDriveBytes = null;
+        LastResidentReadUnattributed = null;
+        LastResidentReadBytes = null;
         if (!_marked)
         {
             Mark(); // 표본 루프가 아닌 호출 (시험): 지금 읽음
@@ -69,7 +85,11 @@ internal sealed class LoadFeed(string game, string root, LoadPhaseBoard board)
         _serviceRead = service;
         PlaySeriesDisk? disk = PlaySeriesBuilder.Disk(previous, current);
         long drive = disk?.ReadBytes ?? 0;
-        LoadState state = board.Add(game, new LoadingSample(seconds, Math.Max(0, drive - serviceDelta), raw?.GpuGameMib, exeStarted)).State;
+        long residentDelta = ResidentReadDelta(raw?.Processes);
+        long attributedDrive = Math.Max(0, drive - serviceDelta - residentDelta);
+        LastAttributedDriveBytes = raw is null ? null : attributedDrive;
+        LastResidentReadBytes = raw is null ? null : residentDelta;
+        LoadState state = board.Add(game, new LoadingSample(seconds, attributedDrive, raw?.GpuGameMib, exeStarted)).State;
         board.NoteQueue(game, current.Sum(c => (long)c.QueueDepth)); // 이미 읽은 디스크 성능 값의 대기열: 다시 붙들기가 디스크를 읽어도 되는지 봄
         if (disk is { } d)
         {
@@ -78,6 +98,40 @@ internal sealed class LoadFeed(string game, string root, LoadPhaseBoard board)
 
         NoteSecond(state == LoadState.Loading);
         return state;
+    }
+
+    private long ResidentReadDelta(IReadOnlyList<ProcessUsage>? processes)
+    {
+        // 매핑 뷰 접근에서 생긴 페이지 폴트 읽기는 프로세스 I/O 누계에 포함되지 않습니다.
+        if (processes is null)
+        {
+            _residentBefore = null;
+            return 0;
+        }
+
+        ProcessUsage[] matches = [.. processes.Where(p => string.Equals(p.Name, ResidentName, StringComparison.OrdinalIgnoreCase))];
+        if (matches.Length != 1)
+        {
+            _residentBefore = null;
+            LastResidentReadUnattributed = matches.Length > 1;
+            if (matches.Length > 1)
+            {
+                _residentReadUnattributedSeconds++;
+            }
+
+            return 0;
+        }
+
+        ProcessUsage current = matches[0];
+        ProcessUsage? previous = _residentBefore;
+        _residentBefore = current;
+        LastResidentReadUnattributed = false;
+        if (current.CreateTime == 0 || previous is not { } old || old.Pid != current.Pid || old.CreateTime != current.CreateTime)
+        {
+            return 0;
+        }
+
+        return Math.Max(0, current.ReadBytes - old.ReadBytes);
     }
 
     // Mark 가 읽어 둔 경로별 계상값의 앞뒤 차이를 그 초의 값으로 (줄어든 값은 0 으로 자름), 로딩 안·밖에 모음.
@@ -104,8 +158,14 @@ internal sealed class LoadFeed(string game, string root, LoadPhaseBoard board)
     /// 플레이 종료 요약 한 줄: 경로별로 로딩 판정 구간 안 / 밖에서 서비스가 이 게임으로 읽은 양 (MiB, 계상값이며 실측이 아님). 게임 프로세스가 처음 사라진 시각 (GoneSeconds) 이 있으면 그 시각 앞의 초까지의 합계.
     public string Summary() => _frozen ?? Build();
 
-    private string Build() => string.Create(CultureInfo.InvariantCulture,
-        $"{game}: service reads on the game drive in play (counted MiB, not measured), loading / outside loading: {string.Join(", ", Paths.Where(p => (p != ServiceReadPath.Other && p != ServiceReadPath.PhasePrewarm) || _loading[(int)p] + _outside[(int)p] > 0).Select(p => $"{Label(p)} {Mib(_loading[(int)p])}/{Mib(_outside[(int)p])}"))}");
+    private string Build()
+    {
+        string summary = string.Create(CultureInfo.InvariantCulture,
+            $"{game}: service reads on the game drive in play (counted MiB, not measured), loading / outside loading: {string.Join(", ", Paths.Where(p => (p != ServiceReadPath.Other && p != ServiceReadPath.PhasePrewarm) || _loading[(int)p] + _outside[(int)p] > 0).Select(p => $"{Label(p)} {Mib(_loading[(int)p])}/{Mib(_outside[(int)p])}"))}");
+        return _residentReadUnattributedSeconds == 0
+            ? summary
+            : summary + "; resident service reads not attributed for " + _residentReadUnattributedSeconds.ToString(CultureInfo.InvariantCulture) + " seconds";
+    }
 
     private static long[] Read(ServiceReadCounts counts, Func<ServiceReadCounts, ServiceReadPath, long> value, long[] into)
     {

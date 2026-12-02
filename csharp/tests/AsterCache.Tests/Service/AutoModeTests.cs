@@ -15,6 +15,32 @@ public sealed class AutoModeTests : IDisposable
 
     public void Dispose() => _rig.Dispose();
 
+    [Fact]
+    public void RecordOnlyModeSkipsSharedProfileFetchAndExecutableVerification()
+    {
+        var http = new UnexpectedFeedHttp();
+        _rig.Settings = _rig.Settings with
+        {
+            Auto = AutoSettings.Default with { Enabled = true, SharedProfiles = new SharedProfilesSettings(true, SharedProfilesSettings.DefaultUrl) },
+        };
+        var mode = new AutoMode(_rig.Editor, _rig.World.Env(), _rig.Status, _rig.Log, _rig.Settings, feedHttp: http, recordOnly: true);
+
+        mode.DiscoverAndFeed();
+
+        Assert.Equal(0, http.Calls);
+    }
+
+    private sealed class UnexpectedFeedHttp : IFeedHttp
+    {
+        public int Calls { get; private set; }
+
+        public FeedReply Get(string url, string? etag, CancellationToken stop = default)
+        {
+            Calls++;
+            return new FeedReply(404);
+        }
+    }
+
     private static readonly DateTimeOffset T0 = new(2026, 11, 2, 12, 0, 0, TimeSpan.Zero);
 
     private AutoMode Mode() => new(_rig.Editor, _rig.World.Env(), _rig.Status, _rig.Log, _rig.Settings);

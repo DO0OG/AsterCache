@@ -66,6 +66,7 @@ fn query(number: u32, handle: HANDLE) -> Option<DiskCounters> {
         disk_number: number,
         read_bytes: perf.BytesRead as u64,
         write_bytes: perf.BytesWritten as u64,
+        requests: u64::from(perf.ReadCount) + u64::from(perf.WriteCount),
         idle_time: perf.IdleTime as u64,
         query_time: perf.QueryTime as u64,
     })

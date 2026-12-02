@@ -37,6 +37,8 @@ pub struct DiskCounters {
     pub write_bytes: u64,
     /// 읽기와 쓰기 요청 수의 누계: 쉬는 시간 비율이 믿을 만한 구간인지 가르는 데 씁니다.
     pub requests: u64,
+    /// 조회한 순간 처리 중인 요청 수: 구간을 가로지르는 긴 요청은 끝나지 않아 요청 수 누계에 잡히지 않음.
+    pub queue_depth: u64,
     pub idle_time: u64,
     pub query_time: u64,
 }
@@ -53,6 +55,7 @@ pub enum DiskState {
 /// 우리 읽기를 멈춘 구간의 앞뒤 표본으로 판정: 처리량(읽기+쓰기)이 4 MiB/초 이상이거나, 요청이 있었던 디스크의 쉬는 시간 비율이 75% 미만이면 바쁨.
 /// 쉬는 시간 누계(`IdleTime`)는 요청이 없는 디스크에서 고르게 늘지 않고 몇 초 주기로 몰아서 늘어나, 읽기·쓰기가 하나도 없는 0.8 초 구간에서도 0~90% 로 읽힙니다
 /// (이 PC 의 게임 디스크 실측: 요청·바이트가 모두 0 인 0.8 초 구간 23 개 가운데 19 개가 75% 미만). 그래서 요청이 하나도 없던 구간은 쉬는 시간 비율을 보지 않고 한가함으로 봅니다.
+/// 앞뒤 표본 가운데 하나라도 처리 중인 요청(대기열 깊이)이 있으면 요청이 없던 구간으로 보지 않습니다.
 /// shortcut: 탐색이 드는 디스크(HDD)인지 가리지 않고 쉬는 시간 비율을 모든 디스크에 적용합니다 (SSD 는 병렬 처리라 한가해도 바쁨으로 읽힐 수 있음). SSD 게임 디스크를 다루게 되면 탐색 비용 조회를 더할 것.
 pub fn disk_state(before: &[DiskCounters], after: &[DiskCounters]) -> DiskState {
     if before.is_empty() || before.len() != after.len() {
@@ -76,7 +79,7 @@ pub fn disk_state(before: &[DiskCounters], after: &[DiskCounters]) -> DiskState 
 
         bytes = bytes.saturating_add(dr).saturating_add(dw);
         seconds = seconds.max(dq as f64 / 1e7);
-        if requests > 0 {
+        if requests > 0 || a.queue_depth > 0 || b.queue_depth > 0 {
             worst_idle = worst_idle.min((di as f64 / dq as f64 * 100.0).min(100.0));
         }
     }
@@ -155,7 +158,7 @@ mod tests {
 
     /// 요청 수는 읽고 쓴 바이트 수와 같다고 둠 (바이트가 있으면 요청도 있음).
     fn disk(read: u64, write: u64, idle_100ns: u64, query_100ns: u64) -> DiskCounters {
-        DiskCounters { disk_number: 1, read_bytes: read, write_bytes: write, requests: read + write, idle_time: idle_100ns, query_time: query_100ns }
+        DiskCounters { disk_number: 1, read_bytes: read, write_bytes: write, requests: read + write, queue_depth: 0, idle_time: idle_100ns, query_time: query_100ns }
     }
 
     #[test]
@@ -188,6 +191,13 @@ mod tests {
         let mut one_request = disk(0, 0, 0, 8_000_000);
         one_request.requests = 1;
         assert_eq!(disk_state(&[b], &[one_request]), DiskState::Busy);
+        // 끝난 요청은 없어도 처리 중인 요청이 있으면 (대기열 깊이 1) 쉬는 시간 비율을 그대로 봄
+        let mut in_flight = disk(0, 0, 0, 8_000_000);
+        in_flight.queue_depth = 1;
+        assert_eq!(disk_state(&[b], &[in_flight]), DiskState::Busy);
+        let mut in_flight_before = b;
+        in_flight_before.queue_depth = 1;
+        assert_eq!(disk_state(&[in_flight_before], &[disk(0, 0, 0, 8_000_000)]), DiskState::Busy);
     }
 
     #[test]

@@ -35,6 +35,8 @@ pub struct Signals {
     /// 같은 이름의 프로세스가 여럿이라 어느 것이 게임인지 가를 수 없음.
     pub ambiguous: bool,
     pub overlap: bool,
+    /// 게임이 뜬 순간의 만지기만: 그 게임의 업데이트 프로세스 사건이 쌓임.
+    pub update_process: bool,
     /// 게임 프로세스 읽기 누계가 최근 5초에 80 MiB 를 넘음.
     pub big_read: bool,
     /// 그 게임의 집합 파일 변경 알림이나 감시 실패.
@@ -50,6 +52,10 @@ pub struct Signals {
 pub fn stop_reason(kind: Kind, s: &Signals) -> Option<StopReason> {
     if s.service_stopping {
         return Some(StopReason::ServiceStopping);
+    }
+
+    if kind == Kind::Start && s.update_process {
+        return Some(StopReason::UpdateProcess);
     }
 
     if s.files_changed {
@@ -286,6 +292,14 @@ mod tests {
         ] {
             assert_eq!(stop_reason(Kind::Start, &signals), Some(expected));
         }
+    }
+
+    #[test]
+    fn r9_an_update_process_stops_only_the_start_touch_not_the_walks_that_run_without_a_game() {
+        let both = Signals { update_process: true, ..calm() };
+        assert_eq!(stop_reason(Kind::Start, &both), Some(StopReason::UpdateProcess));
+        assert_eq!(stop_reason(Kind::Idle, &both), None);
+        assert!(!StopReason::UpdateProcess.keeps_views());
     }
 
     #[test]

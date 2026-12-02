@@ -56,10 +56,10 @@ impl PlanFile {
         now != self.cached.as_ref().map(|(stamp, _)| *stamp)
     }
 
-    /// 길이·수정 시각이 바뀐 파일을 다시 읽어, `plan` 과 세대·설정 표시가 같은 새로 찍기인지 봅니다 (옛 서비스가 10분마다 시각만 새로 찍음).
-    /// 다시 읽은 것은 캐시에 남으므로 다음 `read` 가 새로 찍힌 시각을 그대로 받습니다. 세대나 설정 표시가 다르거나 읽지 못하면 false.
+    /// 길이·수정 시각이 바뀐 파일을 다시 읽어, `plan` 과 세대·설정 표시·게임마다의 집합(있는지와 지문, 버려진 까닭)이 같은 새로 찍기인지 봅니다 (옛 서비스가 10분마다 시각만 새로 찍음).
+    /// 다시 읽은 것은 캐시에 남으므로 다음 `read` 가 새로 찍힌 시각을 그대로 받습니다. 하나라도 다르거나 읽지 못하면 false.
     pub fn is_restamp_of(&mut self, plan: &Plan) -> bool {
-        matches!(self.read(), PlanRead::Ok(p) if p.generation == plan.generation && p.config_stamp == plan.config_stamp)
+        matches!(self.read(), PlanRead::Ok(p) if p.generation == plan.generation && p.config_stamp == plan.config_stamp && same_sets(&p, plan))
     }
 
     /// 열린 핸들에서 크기를 보고 읽기 자체도 64 MiB + 1 바이트까지만 합니다 (경로의 크기를 본 뒤 파일이 바뀌어도 상한을 넘겨 읽지 않음).
@@ -89,6 +89,11 @@ fn read_capped(reader: impl Read, length: u64, max: u64) -> Result<Vec<u8>, std:
     }
 
     Ok(bytes)
+}
+
+fn same_sets(a: &Plan, b: &Plan) -> bool {
+    let key = |g: &crate::plan::Game| (g.name.clone(), g.set.as_ref().map(|s| s.fingerprint), g.set_problem.clone());
+    a.games.len() == b.games.len() && a.games.iter().zip(&b.games).all(|(x, y)| key(x) == key(y))
 }
 
 fn to_read(result: &Result<Arc<Plan>, String>) -> PlanRead {

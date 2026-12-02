@@ -101,11 +101,13 @@ impl Tracker {
         self.last_sample_ms = Some(now_ms);
         let running = running_games(plan, procs);
 
+        let mut new_updates = Vec::new();
         if !self.first_observed {
             self.first_observed = true;
             self.waiting_for_clear = !running.is_empty();
         } else {
             self.emit_new_helpers(plan, procs, &mut out.events);
+            new_updates = self.new_update_games(plan, procs);
         }
 
         self.known = interesting_keys(plan, procs);
@@ -116,6 +118,11 @@ impl Tracker {
         }
 
         self.update_play(now_ms, now_filetime, procs, &running, &mut out);
+        // 플레이 사건 뒤에 둡니다: 같은 표본에서 시작한 플레이가 대기 중인 이 사건을 보고 시작 만지기를 하지 않게
+        if let Some(play) = &self.play {
+            out.events.extend(new_updates.into_iter().filter(|g| *g == play.game).map(|game| Event::UpdateProcessStarted { game }));
+        }
+
         out
     }
 
@@ -125,13 +132,15 @@ impl Tracker {
                 if g.launcher_names.contains(&p.name) {
                     events.push(Event::LauncherStarted { game: g.name.clone() });
                 }
-
-                // 업데이트 프로세스 이름은 모든 게임에 같은 런처 목록이므로 플레이 중인 게임에만 알립니다 (게임이 없을 때는 쓸 곳이 없음).
-                if g.update_process_names.contains(&p.name) && self.play.as_ref().is_some_and(|play| play.game == g.name) {
-                    events.push(Event::UpdateProcessStarted { game: g.name.clone() });
-                }
             }
         }
+    }
+
+    /// 새로 뜬 업데이트 프로세스마다 그 이름을 목록에 둔 게임 (프로세스가 여럿이면 되풀이됨). 업데이트 프로세스 이름은 모든 게임에 같은 런처 목록이므로,
+    /// 사건은 플레이 중인 게임에만 냅니다 (게임이 없을 때는 쓸 곳이 없음).
+    fn new_update_games(&self, plan: &Plan, procs: &[ProcSample]) -> Vec<String> {
+        let new = procs.iter().filter(|p| !self.known.contains(&p.key()));
+        new.flat_map(|p| plan.games.iter().filter(|g| g.update_process_names.contains(&p.name)).map(|g| g.name.clone())).collect()
     }
 
     fn update_play(&mut self, now_ms: u64, now_filetime: u64, procs: &[ProcSample], running: &[RunningGame<'_>], out: &mut Observation) {
@@ -379,11 +388,11 @@ mod tests {
         let _ = obs(&mut t, SEC, &with(vec![p(500, "cod.exe", NOW_FT, 0)]));
         let e = obs(&mut t, 2 * SEC, &with(vec![p(500, "cod.exe", NOW_FT, 0), p(11, "Battle.net.exe", 8, 0)]));
         assert_eq!(e.events, [Event::UpdateProcessStarted { game: "Call of Duty".into() }]);
-        // 같은 표본에서 게임이 처음 보이면 아직 플레이 중이 아니므로 알리지 않음
+        // 같은 표본에서 게임이 처음 보여도 알림: 시작 사건 뒤에 나와, 그 플레이가 시작 만지기를 하지 않게 함
         let mut t = Tracker::default();
         let _ = obs(&mut t, 0, &idle());
         let e = obs(&mut t, SEC, &with(vec![p(500, "cod.exe", NOW_FT, 0), p(11, "Battle.net.exe", 8, 0)]));
-        assert!(matches!(e.events[..], [Event::PlayStarted { .. }]), "{:?}", e.events);
+        assert!(matches!(e.events[..], [Event::PlayStarted { .. }, Event::UpdateProcessStarted { .. }]), "{:?}", e.events);
     }
 
     #[test]

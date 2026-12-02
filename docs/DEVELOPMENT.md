@@ -30,6 +30,8 @@ The release workflow attaches the installer `.exe` to the GitHub release. The in
 ISCC.exe /DAppDir=<gui publish path> /DAppVersion=<version> csharp\packaging\windows\aster.iss
 ```
 
+The resident service executable `AsterCache.Resident.exe` must also be in the `/DAppDir` folder to be included in the installer.
+
 ## Build and test
 
 ```bat
@@ -42,6 +44,18 @@ py -3.12 -m unittest discover -s tests
 - `Category=Live` tests need `D:\AsterBench` and the Python reference implementation, so they are excluded above.
 - The Python reference implementation requires Python 3.11 or later and has no external packages. It was validated on Python 3.11.4 and 3.12.10. For commands and layout see [PYTHON_TOOLS.md](PYTHON_TOOLS.md).
 - To recreate the README screenshots, run `AsterCache.Tray.exe --smoke --screenshot <png> [--tab 0..3] [--theme light|dark] [--lang ko|en] [--data-dir <folder>]`. Details are in [csharp/README.md](../csharp/README.md).
+
+The Rust resident service (`rust/`, toolchain 1.81) is tested and built in the `rust` folder in the same order as CI:
+
+```bat
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+cargo build --release --locked
+```
+
+- Rename the output `rust\target\release\astercache-resident.exe` to `AsterCache.Resident.exe` and put it in the gui publish folder (`csharp\publish\gui`). The installer takes its files from that folder (`AppDir`).
+- The release workflow runs the same build with Rust 1.81.0 (`.github/workflows/csharp-release.yml`). Cargo does not accept a dot in a target name, so the build name and the shipped name differ.
 
 ## Projects
 
@@ -76,6 +90,7 @@ Files in `csharp/src/AsterCache.Service/`.
 | Part | Main files | What it does |
 |---|---|---|
 | Service core | `Program.cs`, `Worker.cs` | Stays resident as the Windows service `AsterCache`. Runs game start detection, the periodic layout check and reapply (only with `auto.relocate` on; with it off, only the wrap-up of an interrupted move), and config reloading (every 5 seconds), and attaches the parts below. It has no channel (IPC) for outside commands; besides the config file and the plans folder it reads only its own state files in the data folder (listed under "The data folder" below). |
+| Resident service (Rust) | `engine.rs`, `plan_io.rs`, `plan.rs`, `touch_walk.rs`, `hold_rules.rs`, `refresh_rules.rs`, `measure.rs` in `rust/resident/src/` | The Windows service `AsterCacheResident` (executable `AsterCache.Resident.exe`). It reads the plan file `resident_plan.json`, puts the first-load set into memory while no game runs, and touches the set when a game starts. Holding lasts up to 300 seconds, and only in plays assigned to it. Cache refresh is measured with the `measure-refresh` command before its default is set. In this release, tracing and recording stay with the old service. |
 | Start detection | `ProcessWatching.cs`, `EtwProcessWatcher.cs` | Notices the start of registered games and launchers by polling (default) or ETW. If an anti-cheat game is registered, polling is used even when the setting is `etw`. |
 | Automatic mode | `AutoMode.cs` | Bundles discovery, the tracer, relocation, and SSD assist storage. |
 | Discovery | `AutoRegistry.cs`, `ProfileFeed.cs`, `ProfileSupplement.cs` | Finds games through launcher libraries (hourly) and a read-volume heuristic (every 2 seconds) and registers them in `config.json`. Layout information for a game without a recording is looked up in this order: shared profile, Windows prefetch record, engine profile, whole folder. |
@@ -130,6 +145,8 @@ Files in `%ProgramData%\AsterCache`. The service runs as SYSTEM, and only admini
 | `quick_exit.json` | service | Per game, the quick-exit streak count and run lengths, its back-off result, and the kernel drivers listed at the last normal run. Safe to delete (the counts start again). |
 | `plans\<game>.trace.json.stages.json`, `.stages.tried` | service | The stage index built next to the merged trace, and the number of extra traces tried to build it. Safe to delete. |
 | `orbit_mode.json`, `disk_model.json`, `benchmark_samples.json` | service | The ORBIT mode, per-disk calibration samples, and loading time samples. |
+| `resident_plan.json` | service | The plan file for the resident service. For each game it holds the executable names, the permission for each feature, and the first-load set (the files and ranges in physical disk order). Format version 1; the field list is in `rust/resident/src/plan.rs`. It is written at service start, after learning at a game's exit, and on a settings reload, and is re-stamped every 10 minutes. It is replaced atomically. |
+| `resident\state.json`, `resident\resident.log`, `resident\plays.jsonl` | resident service | The state, log, and per-play record of the resident service. Only the resident service writes them. `resident.log` is rotated once when it reaches its size limit. |
 | `tray.json` | tray | Tray-only settings (`notifications.enabled`). An old `update_feed_url` key is ignored. Update behavior is `update.mode` and `update.prerelease` in `config.json`. |
 | `logs\service.log`, `logs\tray.log` | service, tray | Logs. If the tray cannot write to the data folder, it writes to `%LocalAppData%\AsterCache\logs`. |
 

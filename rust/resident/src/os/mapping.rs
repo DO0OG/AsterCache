@@ -280,7 +280,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("astercache_resident_map_{}_{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        std::fs::canonicalize(&dir).unwrap() // 실행기의 임시 폴더는 8.3 짧은 경로일 수 있어 최종 경로와 맞춤
     }
 
     fn write_file(path: &std::path::Path, mib: u64) {

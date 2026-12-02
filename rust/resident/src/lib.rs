@@ -1,7 +1,7 @@
 //! AsterCache 상주 서비스.
 //!
 //! 판단 규칙 모듈(`plan`, `plan_watch`, `tracker`, `load_monitor`, `hold_rules`, `budget`, `warm_rules`,
-//! `probe_rules`, `refresh_rules`, `touch_walk`, `records`)은 운영체제를 부르지 않는 순수 코드이고,
+//! `probe_rules`, `refresh_rules`, `touch_walk`, `walk_stops`, `records`)은 운영체제를 부르지 않는 순수 코드이고,
 //! `unsafe` 와 Windows API 호출은 `os` 모듈에만 있습니다. `engine` 이 둘을 이어 한 걸음씩 돌립니다.
 
 pub mod budget;
@@ -22,4 +22,5 @@ pub mod store;
 pub mod timefmt;
 pub mod touch_walk;
 pub mod tracker;
+pub mod walk_stops;
 pub mod warm_rules;

@@ -59,6 +59,8 @@ pub struct Tracker {
     known: HashSet<Key>,
     play: Option<Play>,
     overlap: bool,
+    /// 진행 중인 플레이의 게임 프로세스가 가장 최근의 완전한 표본에 하나라도 있었는가 (20초 유예와 별개로, 만지기를 바로 멈추는 데 씀).
+    present_now: bool,
     read_last: HashMap<Key, u64>,
     last_sample_ms: Option<u64>,
 }
@@ -66,6 +68,16 @@ pub struct Tracker {
 impl Tracker {
     pub fn play(&self) -> Option<&Play> {
         self.play.as_ref()
+    }
+
+    /// 완전한 표본을 한 번이라도 받았는가. 받기 전에는 "게임이 없음" 을 알 수 없으므로 유휴 작업을 시작하지 않습니다 (R-10).
+    pub fn observed(&self) -> bool {
+        self.first_observed
+    }
+
+    /// 진행 중인 플레이의 게임 프로세스가 가장 최근의 완전한 표본에 있었는가 (플레이가 없으면 false).
+    pub fn game_present_now(&self) -> bool {
+        self.play.is_some() && self.present_now
     }
 
     /// 지금 등록 게임이 하나라도 떠 있는가 (진행 중인 플레이, 시작 때 이미 떠 있던 게임, 끝난 뒤 남은 게임).
@@ -133,12 +145,14 @@ impl Tracker {
             let started_ms = now_ms.saturating_sub(age_ms);
             let ambiguous = first.ambiguous;
             self.play = Some(Play { game: first.game.name.clone(), started_ms, last_seen_ms: now_ms, ambiguous });
+            self.present_now = true;
             self.read_last.clear();
             out.events.push(Event::PlayStarted { game: first.game.name.clone(), started_ms, ambiguous });
         }
 
         let Some(play) = self.play.as_mut() else { return };
         let mine = running.iter().find(|r| r.game.name == play.game);
+        self.present_now = mine.is_some();
         self.overlap = running.iter().any(|r| r.game.name != play.game);
         if let Some(r) = mine {
             play.last_seen_ms = now_ms;
@@ -148,6 +162,7 @@ impl Tracker {
             let ran_ms = play.last_seen_ms.saturating_sub(play.started_ms);
             out.events.push(Event::PlayEnded { game: play.game.clone(), ran_ms, fast_exit: ran_ms < FAST_EXIT_MS });
             self.play = None;
+            self.present_now = false;
             self.overlap = false;
             self.read_last.clear();
             // 끝난 뒤에도 남아 있는 다른 게임은 이미 시작을 놓친 것이므로 모두 끝날 때까지 다루지 않음
@@ -370,6 +385,50 @@ mod tests {
         assert_eq!(swapped.game_read_delta, 5 * MIB);
         let reused = obs(&mut t, 4 * SEC, &with(vec![p(501, "sp26-cod.exe", NOW_FT + 9, 6 * MIB)]));
         assert_eq!(reused.game_read_delta, MIB);
+    }
+
+    #[test]
+    fn r10_the_same_pid_with_another_creation_time_is_a_new_process_and_its_reads_do_not_continue_the_old_total() {
+        let mut t = Tracker::default();
+        let _ = obs(&mut t, 0, &idle());
+        let first = obs(&mut t, SEC, &with(vec![p(500, "cod.exe", NOW_FT, 900 * MIB)]));
+        assert_eq!(first.game_read_delta, 900 * MIB);
+        // 번호 500 이 다른 생성 시각으로 다시 나타남: 누계가 900 MiB 에서 이어지지 않고 새 프로세스의 읽기 전체가 증가분
+        let reused = obs(&mut t, 2 * SEC, &with(vec![p(500, "cod.exe", NOW_FT + 5_000_000, 7 * MIB)]));
+        assert_eq!(reused.game_read_delta, 7 * MIB);
+        // 같은 번호·같은 생성 시각이면 이어지는 누계
+        let same = obs(&mut t, 3 * SEC, &with(vec![p(500, "cod.exe", NOW_FT + 5_000_000, 9 * MIB)]));
+        assert_eq!(same.game_read_delta, 2 * MIB);
+    }
+
+    #[test]
+    fn r10_a_reused_pid_after_the_grace_is_a_new_play() {
+        let mut t = Tracker::default();
+        let _ = obs(&mut t, 0, &idle());
+        let started = obs(&mut t, SEC, &with(vec![p(500, "cod.exe", NOW_FT, 0)]));
+        assert!(matches!(started.events[..], [Event::PlayStarted { .. }]));
+        let ended = obs(&mut t, 30 * SEC, &idle());
+        assert!(matches!(ended.events[..], [Event::PlayEnded { .. }]));
+        let again = obs(&mut t, 40 * SEC, &with(vec![p(500, "cod.exe", NOW_FT + 300_000_000, 0)]));
+        assert!(matches!(again.events[..], [Event::PlayStarted { .. }]), "{:?}", again.events);
+        assert!(t.game_present_now());
+    }
+
+    #[test]
+    fn r10_the_tracker_knows_whether_it_has_seen_a_complete_listing_and_whether_the_game_is_there_right_now() {
+        let mut t = Tracker::default();
+        assert!(!t.observed() && !t.game_present_now());
+        let _ = obs(&mut t, 0, &[]); // 빈 목록은 표본이 아님
+        assert!(!t.observed());
+        let _ = obs(&mut t, SEC, &idle());
+        assert!(t.observed() && !t.game_present_now());
+        let _ = obs(&mut t, 2 * SEC, &with(vec![p(500, "cod.exe", NOW_FT, 0)]));
+        assert!(t.game_present_now());
+        // 20초 유예 안이라 플레이는 이어지지만 지금 프로세스는 없음: 만지기를 바로 멈추는 데 씀
+        let _ = obs(&mut t, 3 * SEC, &idle());
+        assert!(t.play().is_some() && !t.game_present_now());
+        let _ = obs(&mut t, 4 * SEC, &with(vec![p(501, "sp26-cod.exe", NOW_FT + 9, 0)]));
+        assert!(t.game_present_now());
     }
 
     #[test]

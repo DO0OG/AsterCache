@@ -193,24 +193,28 @@ begin
   Result := Exec(ExpandConstant('{sys}\schtasks.exe'), '/Query /TN {#AppName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
 end;
 
-// Stops and deletes one earlier service so it does not hold the old files. A non-empty result is the message that stops Setup.
-function RemoveService(const Name: String): String;
+// Stops one earlier service (no-op when it is not installed). A non-empty result is the message that stops Setup.
+function StopExistingService(const Name: String): String;
 begin
   Result := '';
   if not ServiceExists(Name) then Exit;
   RunTool(ExpandConstant('{sys}\net.exe'), 'stop ' + Name, False);
   if not WaitService(Name, True) then
-  begin
     Result := 'The existing ' + Name + ' service did not stop. Stop it (net stop ' + Name + ') and run Setup again.';
-    Exit;
-  end;
+end;
+
+// Deletes one earlier service that is already stopped. A non-empty result is the message that stops Setup.
+function DeleteExistingService(const Name: String): String;
+begin
+  Result := '';
+  if not ServiceExists(Name) then Exit;
   RunTool(ExpandConstant('{sys}\sc.exe'), 'delete ' + Name, False);
   if not WaitService(Name, False) then
     Result := 'The existing ' + Name + ' service could not be deleted. Close programs that use it (for example Services or Task Manager) and run Setup again.';
 end;
 
 // Before file copy: an earlier install's services must not hold the old files. A non-empty result stops Setup with that message (nothing has been copied yet).
-// The resident service goes first, then the old service.
+// Both services are stopped and confirmed stopped first, and only then are both deleted, so one that will not stop leaves every registration in place.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
@@ -218,9 +222,13 @@ begin
   RelaunchTray := WizardSilent and FileExists(ExpandConstant('{app}\{#TrayExe}')) and TrayTaskExists();
   // The running tray keeps its files locked, so it is closed before the copy. It may not be running.
   RunTool(ExpandConstant('{sys}\taskkill.exe'), '/IM {#TrayExe} /F', False);
-  Result := RemoveService('{#ResidentName}');
+  Result := StopExistingService('{#ResidentName}');
   if Result <> '' then Exit;
-  Result := RemoveService('{#ServiceName}');
+  Result := StopExistingService('{#ServiceName}');
+  if Result <> '' then Exit;
+  Result := DeleteExistingService('{#ResidentName}');
+  if Result <> '' then Exit;
+  Result := DeleteExistingService('{#ServiceName}');
 end;
 
 procedure ReplaceToken(var Text: AnsiString; const OldTok, NewTok: String);
@@ -275,10 +283,10 @@ begin
   Args := 'create {#ServiceName} binPath= "\"' + App + '\{#ServiceExe}\" --data-dir \"' + Common + '\{#AppName}\"" start= auto obj= LocalSystem DisplayName= {#AppName}';
   RunRequired(ExpandConstant('{sys}\sc.exe'), Args);
   RunTool(ExpandConstant('{sys}\sc.exe'), 'description {#ServiceName} "AsterCache game detection, prefetch and layout maintenance"', False);
-  // The resident service (same quoting, same data folder). A failure here is shown but must not undo the old service.
+  // The resident service (same quoting, same data folder). Without it the first-load set is never lifted, so a failure stops Setup like the old service's.
   Args := 'create {#ResidentName} binPath= "\"' + App + '\{#ResidentExe}\" --data-dir \"' + Common + '\{#AppName}\"" start= auto obj= LocalSystem DisplayName= "{#AppName} Resident"';
-  if RunTool(ExpandConstant('{sys}\sc.exe'), Args, True) then
-    RunTool(ExpandConstant('{sys}\sc.exe'), 'description {#ResidentName} "AsterCache resident warm-up of the first-load set (reads the plan file written by the AsterCache service)"', False);
+  RunRequired(ExpandConstant('{sys}\sc.exe'), Args);
+  RunTool(ExpandConstant('{sys}\sc.exe'), 'description {#ResidentName} "AsterCache resident warm-up of the first-load set (reads the plan file written by the AsterCache service)"', False);
 end;
 
 procedure SetDataAcl();
@@ -362,8 +370,9 @@ begin
     begin
       RegisterService();
       // The old service first (it writes the plan file), then the resident service.
-      RunTool(ExpandConstant('{sys}\sc.exe'), 'start {#ServiceName}', False);
-      RunTool(ExpandConstant('{sys}\sc.exe'), 'start {#ResidentName}', False);
+      // A start failure shows its message and Setup goes on (the service can be started later), like the old service's start.
+      RunTool(ExpandConstant('{sys}\sc.exe'), 'start {#ServiceName}', True);
+      RunTool(ExpandConstant('{sys}\sc.exe'), 'start {#ResidentName}', True);
     end;
   end;
 end;

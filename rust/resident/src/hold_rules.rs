@@ -45,8 +45,10 @@ pub enum ReleaseReason {
     SetChanged,
     /// (마) 업데이트 프로세스가 새로 뜸.
     UpdateProcess,
-    /// (마) 집합 파일이 바뀜.
+    /// (마) 집합 파일이 바뀌거나 변경 감시가 끊김.
     FilesChanged,
+    /// (R-10) 같은 이름의 프로세스가 여럿이라 어느 것이 게임인지 가를 수 없게 됨.
+    Ambiguous,
 }
 
 impl ReleaseReason {
@@ -61,6 +63,7 @@ impl ReleaseReason {
             ReleaseReason::SetChanged => "set_changed",
             ReleaseReason::UpdateProcess => "update_process",
             ReleaseReason::FilesChanged => "files_changed",
+            ReleaseReason::Ambiguous => "ambiguous_game_process",
         }
     }
 }
@@ -89,6 +92,7 @@ pub struct ReleaseInput {
     pub set_changed: bool,
     pub update_process_started: bool,
     pub files_changed: bool,
+    pub ambiguous: bool,
 }
 
 /// 먼저 올 때를 가립니다. 같은 순간에 겹치면 메모리 → 종료 → (마) → 기한 → 로딩 끝 순으로 까닭을 적습니다.
@@ -107,6 +111,8 @@ pub fn release_reason(i: &ReleaseInput) -> Option<ReleaseReason> {
         Some(ReleaseReason::UpdateProcess)
     } else if i.files_changed {
         Some(ReleaseReason::FilesChanged)
+    } else if i.ambiguous {
+        Some(ReleaseReason::Ambiguous)
     } else if i.now_ms.saturating_sub(i.play_started_ms) >= HOLD_DEADLINE_MS {
         Some(ReleaseReason::Deadline)
     } else if i.first_long_load_ended {
@@ -134,6 +140,7 @@ mod tests {
             set_changed: false,
             update_process_started: false,
             files_changed: false,
+            ambiguous: false,
         }
     }
 
@@ -172,6 +179,20 @@ mod tests {
         let mut i = calm();
         i.files_changed = true;
         assert_eq!(release_reason(&i), Some(ReleaseReason::FilesChanged));
+        let mut i = calm();
+        i.ambiguous = true;
+        assert_eq!(release_reason(&i), Some(ReleaseReason::Ambiguous));
+    }
+
+    #[test]
+    fn r6_a_drop_below_the_floor_is_released_at_the_next_one_second_check_so_within_two_seconds() {
+        // 가용 메모리를 1초마다 보므로 바닥 아래로 내려간 다음 확인에서 곧바로 풂 (한 걸음 1초 + 처리 시간 < 2초)
+        let mut i = calm();
+        assert_eq!(release_reason(&i), None);
+        i.now_ms += crate::constants::PROCESS_SAMPLE_MS;
+        i.available_mib = Some(AVAIL_FLOOR_MIB - 1);
+        assert_eq!(release_reason(&i), Some(ReleaseReason::LowMemory));
+        const { assert!(crate::constants::PROCESS_SAMPLE_MS < 2000) };
     }
 
     #[test]

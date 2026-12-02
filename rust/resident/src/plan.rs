@@ -38,7 +38,7 @@ pub struct SetFile {
     pub file_ref: u64,
     pub length: u64,
     pub mtime_filetime: u64,
-    /// `allowed_roots` 아래의 파일인가. 아니면 건너뜁니다.
+    /// 경로가 절대 경로이고 `.`·`..` 구성 요소가 없으며 `allowed_roots` 아래인가. 아니면 건너뜁니다 (열린 뒤의 최종 경로 대조는 `os::mapping`).
     pub in_roots: bool,
 }
 
@@ -107,6 +107,16 @@ impl Game {
     pub fn is_exe(&self, lower_name: &str) -> bool {
         self.exe_names.iter().any(|n| n == lower_name)
     }
+
+    /// 대조용으로 정규화한 허용 폴더 (절대 경로가 아니거나 `.`·`..` 가 든 폴더는 뺌).
+    pub fn normalized_roots(&self) -> Vec<String> {
+        normalized_roots(&self.allowed_roots)
+    }
+}
+
+/// 허용 폴더를 대조용 정규형으로 바꿉니다. 절대 경로가 아니거나 `.`·`..` 구성 요소가 있는 폴더는 믿을 수 없어 뺍니다.
+pub fn normalized_roots(roots: &[String]) -> Vec<String> {
+    roots.iter().filter(|r| is_clean_absolute(r)).map(|r| normalize_path(r)).collect()
 }
 
 // ---- 원본 JSON 꼴 ----
@@ -168,6 +178,9 @@ fn required<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Opti
     Option::<T>::deserialize(d)
 }
 
+/// `allow_reasons` 의 필수 키 (형식 문서 5절: `allow` 와 같은 키). 모르는 키는 더 있어도 됩니다.
+const REQUIRED_REASONS: [&str; 4] = ["idle_warm", "start_touch", "hold", "trace"];
+
 /// 파일 내용을 읽어 검증합니다. 집합 하나가 검증에 실패하면 그 게임의 `set` 만 버립니다 (형식 문서 8절).
 pub fn parse(bytes: &[u8]) -> Result<Plan, PlanError> {
     if bytes.len() as u64 > PLAN_MAX_BYTES {
@@ -184,6 +197,12 @@ pub fn parse(bytes: &[u8]) -> Result<Plan, PlanError> {
         return Err(PlanError::Malformed("generation must be >= 1".into()));
     }
 
+    for g in &raw.games {
+        if let Some(key) = REQUIRED_REASONS.iter().find(|k| !g.allow_reasons.contains_key(**k)) {
+            return Err(PlanError::Malformed(format!("game {}: allow_reasons.{key} is missing", g.name)));
+        }
+    }
+
     let games = raw.games.into_iter().map(convert_game).collect();
     Ok(Plan {
         generation: raw.generation,
@@ -196,7 +215,7 @@ pub fn parse(bytes: &[u8]) -> Result<Plan, PlanError> {
 }
 
 fn convert_game(raw: RawGame) -> Game {
-    let roots: Vec<String> = raw.allowed_roots.iter().map(|r| normalize_path(r)).collect();
+    let roots = normalized_roots(&raw.allowed_roots);
     let (set, set_problem) = match raw.set {
         None => (None, None),
         Some(s) => match convert_set(s, &roots) {
@@ -234,7 +253,7 @@ fn convert_set(raw: RawSet, roots: &[String]) -> Result<SetData, String> {
     let mut files = Vec::with_capacity(raw.files.len());
     for f in raw.files {
         let file_ref = parse_file_ref(&f.file_ref).ok_or_else(|| format!("bad file_ref {}", f.file_ref))?;
-        let in_roots = roots.iter().any(|r| is_under(&f.path, r));
+        let in_roots = is_clean_absolute(&f.path) && roots.iter().any(|r| is_under(&f.path, r));
         files.push(SetFile { path: f.path, file_ref, length: f.length, mtime_filetime: f.mtime_filetime, in_roots });
     }
 
@@ -260,7 +279,7 @@ fn convert_set(raw: RawSet, roots: &[String]) -> Result<SetData, String> {
         return Err("ranges overlap inside a file".into());
     }
 
-    let fingerprint = fingerprint(raw.built_at_filetime, raw.bytes, &files, &ranges);
+    let fingerprint = fingerprint(raw.built_at_filetime, raw.bytes, roots, &files, &ranges);
     Ok(SetData { built_at_filetime: raw.built_at_filetime, plays: raw.plays, cap_bytes: raw.cap_bytes, bytes: raw.bytes, files, ranges, fingerprint })
 }
 
@@ -286,7 +305,8 @@ fn parse_file_ref(text: &str) -> Option<u64> {
     }
 }
 
-fn fingerprint(built_at: u64, bytes: u64, files: &[SetFile], ranges: &[Range]) -> u64 {
+/// 허용 폴더도 지문에 넣어, 새 세대에서 허용 폴더만 바뀌어도 집합이 바뀐 것으로 보고 쥔 뷰를 풀게 합니다.
+fn fingerprint(built_at: u64, bytes: u64, roots: &[String], files: &[SetFile], ranges: &[Range]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut feed = |data: &[u8]| {
         for b in data {
@@ -296,8 +316,14 @@ fn fingerprint(built_at: u64, bytes: u64, files: &[SetFile], ranges: &[Range]) -
     };
     feed(&built_at.to_le_bytes());
     feed(&bytes.to_le_bytes());
+    for r in roots {
+        feed(r.as_bytes());
+        feed(&[0]);
+    }
+
     for f in files {
         feed(f.path.as_bytes());
+        feed(&[u8::from(f.in_roots)]);
         feed(&f.file_ref.to_le_bytes());
         feed(&f.length.to_le_bytes());
         feed(&f.mtime_filetime.to_le_bytes());
@@ -312,11 +338,26 @@ fn fingerprint(built_at: u64, bytes: u64, files: &[SetFile], ranges: &[Range]) -
     h
 }
 
-/// 소문자, `/` 를 `\` 로, `\\?\` 접두사와 끝의 `\` 제거 (경로 대조용).
+/// 소문자, `/` 를 `\` 로, `\\?\` 접두사(`\\?\UNC\` 는 `\\`)와 끝의 `\` 제거 (경로 대조용).
 pub fn normalize_path(path: &str) -> String {
     let lower = path.to_lowercase().replace('/', "\\");
-    let trimmed = lower.strip_prefix("\\\\?\\").unwrap_or(&lower);
+    let trimmed = match lower.strip_prefix("\\\\?\\unc\\") {
+        Some(rest) => format!("\\\\{rest}"),
+        None => lower.strip_prefix("\\\\?\\").unwrap_or(&lower).to_string(),
+    };
     trimmed.trim_end_matches('\\').to_string()
+}
+
+/// 절대 경로(드라이브나 UNC)이고 `.`·`..` 구성 요소가 없는가. 문자열만 보는 순수 검사입니다.
+pub fn is_clean_absolute(path: &str) -> bool {
+    let p = path.replace('/', "\\");
+    let (body, device_unc) = match p.get(..8) {
+        Some(head) if head.eq_ignore_ascii_case("\\\\?\\UNC\\") => (&p[8..], true),
+        _ => (p.strip_prefix("\\\\?\\").unwrap_or(&p), false),
+    };
+    let drive = body.as_bytes().get(..3).is_some_and(|b| b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\');
+    let unc = device_unc || (body.starts_with("\\\\") && !body.starts_with("\\\\\\"));
+    (drive || unc) && !body.split('\\').any(|part| part == "." || part == "..")
 }
 
 /// `path` 가 정규화된 `root` 와 같거나 그 아래인가.
@@ -438,6 +479,58 @@ mod tests {
         v["games"][0]["set"]["files"][0]["path"] = json!("D:\\Other\\data.pak");
         let plan = parse_value(&v).unwrap();
         assert!(!plan.games[0].set.as_ref().unwrap().files[0].in_roots);
+    }
+
+    #[test]
+    fn r1_a_relative_or_dotted_file_path_is_rejected_even_under_an_allowed_root() {
+        for bad in ["data\\x.pak", "\\Windows\\x.pak", "D:\\Other\\..\\Games\\X\\x.pak", "D:\\Games\\X\\.\\x.pak", "D:data.pak", "D:\\Games\\X\\..\\..\\Windows\\x.pak"] {
+            let mut v = example();
+            v["games"][0]["allowed_roots"] = json!(["D:\\Games\\X", "D:\\Other", "D:\\"]);
+            v["games"][0]["set"]["files"][0]["path"] = json!(bad);
+            let plan = parse_value(&v).unwrap();
+            assert!(!plan.games[0].set.as_ref().unwrap().files[0].in_roots, "{bad}");
+        }
+
+        let mut v = example();
+        v["games"][0]["allowed_roots"] = json!(["D:\\Games\\X"]);
+        v["games"][0]["set"]["files"][0]["path"] = json!("D:\\Games\\X\\data.pak");
+        assert!(parse_value(&v).unwrap().games[0].set.as_ref().unwrap().files[0].in_roots);
+    }
+
+    #[test]
+    fn r1_a_relative_or_dotted_allowed_root_is_ignored() {
+        assert!(normalized_roots(&["games\\x".into(), "D:\\Games\\..\\X".into(), "D:\\Games\\Y".into()]) == ["d:\\games\\y"]);
+        assert!(is_clean_absolute("\\\\server\\share\\a\\b.bin") && is_clean_absolute("\\\\?\\D:\\a\\b.bin") && is_clean_absolute("\\\\?\\UNC\\server\\share\\a"));
+        assert!(!is_clean_absolute("\\\\?\\D:\\a\\..\\b.bin") && !is_clean_absolute("") && !is_clean_absolute("\\\\\\x"));
+        assert_eq!(normalize_path("\\\\?\\UNC\\Server\\Share\\A\\"), "\\\\server\\share\\a");
+    }
+
+    #[test]
+    fn r1_a_new_generation_with_other_allowed_roots_changes_the_set_fingerprint() {
+        let a = parse(EXAMPLE.as_bytes()).unwrap();
+        let mut v = example();
+        v["games"][0]["allowed_roots"] = json!(["D:\\SteamLibrary\\steamapps\\common\\Call of Duty\\sp26"]);
+        let b = parse_value(&v).unwrap();
+        assert_ne!(a.games[0].set.as_ref().unwrap().fingerprint, b.games[0].set.as_ref().unwrap().fingerprint);
+    }
+
+    #[test]
+    fn r1_all_four_allow_reasons_are_required_and_unknown_ones_are_allowed() {
+        for key in ["idle_warm", "start_touch", "hold", "trace"] {
+            let mut v = example();
+            v["games"][0]["allow_reasons"].as_object_mut().unwrap().remove(key);
+            assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))), "missing allow_reasons.{key}");
+        }
+
+        let mut v = example();
+        v["games"][1]["allow_reasons"] = json!({});
+        assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))));
+        let mut v = example();
+        v["games"][0]["allow_reasons"]["future_feature"] = json!("later");
+        assert!(parse_value(&v).is_ok());
+        let mut v = example();
+        v["games"][0]["allow_reasons"]["hold"] = json!(1);
+        assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))));
     }
 
     #[test]

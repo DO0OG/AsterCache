@@ -1,14 +1,16 @@
 //! 집합 파일의 변경 알림 (R-9): 게임 폴더를 `ReadDirectoryChangesW` 로 지켜보고, 집합에 든 파일의 크기·수정 시각·이름 바꿈·삭제만 알립니다.
+//! 감시를 세우지 못하거나 도중에 끊기면 변경을 알 수 없으므로 `Notice::WatchFailed` 로 알려, 호출한 쪽이 그 게임의 올리기·만지기·쥐기를 하지 않게 합니다.
 //! shortcut: 폴더 이름 바꿈은 알리지 않습니다 (그 아래 파일은 다음에 열 때 파일 신원 대조가 걸러 냄). 필요해지면 DIR_NAME 알림과 접두사 대조를 더할 것.
 
 use super::wide;
 use crate::plan::normalize_path;
 use std::collections::HashSet;
 use std::mem::zeroed;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -16,17 +18,32 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
-/// 변경 알림이 온 게임의 이름.
-pub struct Changed(pub String);
+/// 감시 스레드가 알리는 것.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Notice {
+    /// 집합 파일이 바뀜 (그 게임의 이름).
+    Changed(String),
+    /// 감시 요청을 제출하지 못하거나 대기가 실패해 더는 변경을 알 수 없음.
+    WatchFailed(String),
+}
+
+impl Notice {
+    pub fn game(&self) -> &str {
+        match self {
+            Notice::Changed(g) | Notice::WatchFailed(g) => g,
+        }
+    }
+}
 
 pub struct DirWatcher {
-    stop_event: usize,
+    stop_event: Arc<OwnedHandle>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl DirWatcher {
-    /// `root` 아래를 지켜봅니다. `files` 는 정규화한 집합 파일 경로 (`plan::normalize_path`). 폴더를 열지 못하면 None.
-    pub fn spawn(game: String, root: &str, files: Arc<HashSet<String>>, tx: Sender<Changed>) -> Option<DirWatcher> {
+    /// `root` 아래를 지켜봅니다. `files` 는 정규화한 집합 파일 경로 (`plan::normalize_path`). 폴더를 열지 못하거나 사건·스레드를 만들지 못하면 None.
+    /// 핸들은 만들자마자 소유 타입에 담아, 어느 단계에서 실패해도 먼저 만든 핸들이 닫힙니다.
+    pub fn spawn(game: String, root: &str, files: Arc<HashSet<String>>, tx: Sender<Notice>) -> Option<DirWatcher> {
         let path = wide(root);
         // SAFETY: path 는 NUL 로 끝나는 UTF-16. 폴더를 목록 읽기 권한과 모든 공유 모드로 엶 (게임·런처의 파일 접근을 막지 않음).
         let dir = unsafe {
@@ -44,36 +61,43 @@ impl DirWatcher {
             return None;
         }
 
-        // SAFETY: 이름 없는 수동 재설정 사건 두 개.
-        let (io_event, stop_event) = unsafe { (CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()), CreateEventW(std::ptr::null(), 1, 0, std::ptr::null())) };
+        // SAFETY: 방금 연, 아직 아무도 갖지 않은 핸들.
+        let dir = unsafe { OwnedHandle::from_raw_handle(dir) };
+        let io_event = manual_reset_event()?;
+        let stop_event = Arc::new(manual_reset_event()?);
         let root = normalize_path(root);
-        let (dir_addr, io_addr, stop_addr) = (dir as usize, io_event as usize, stop_event as usize);
-        let thread = std::thread::Builder::new().name("dir-watch".into()).spawn(move || watch(game, root, files, tx, dir_addr, io_addr, stop_addr)).ok()?;
-        Some(DirWatcher { stop_event: stop_addr, thread: Some(thread) })
+        let thread_stop = Arc::clone(&stop_event);
+        let thread = std::thread::Builder::new().name("dir-watch".into()).spawn(move || watch(game, root, files, tx, dir, io_event, thread_stop)).ok()?;
+        Some(DirWatcher { stop_event, thread: Some(thread) })
     }
 }
 
 impl Drop for DirWatcher {
     fn drop(&mut self) {
-        // SAFETY: stop_event 는 이 구조체가 가진 핸들이고 스레드가 끝난 뒤에야 닫음.
-        unsafe { SetEvent(self.stop_event as HANDLE) };
+        // SAFETY: stop_event 는 이 구조체가 공유 소유한 살아 있는 핸들.
+        unsafe { SetEvent(self.stop_event.as_raw_handle() as HANDLE) };
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-
-        // SAFETY: 스레드가 끝났으므로 아무도 쓰지 않는 핸들을 한 번 닫음.
-        unsafe { CloseHandle(self.stop_event as HANDLE) };
     }
 }
 
-fn watch(game: String, root: String, files: Arc<HashSet<String>>, tx: Sender<Changed>, dir: usize, io_event: usize, stop_event: usize) {
-    let (dir, io_event, stop_event) = (dir as HANDLE, io_event as HANDLE, stop_event as HANDLE);
+/// 이름 없는 수동 재설정 사건. 만들지 못하면 None.
+fn manual_reset_event() -> Option<OwnedHandle> {
+    // SAFETY: 이름 없는 수동 재설정 사건.
+    let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    // SAFETY: 방금 만든, 아직 아무도 갖지 않은 핸들 (null 은 위에서 걸러 냄).
+    (!event.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(event) })
+}
+
+fn watch(game: String, root: String, files: Arc<HashSet<String>>, tx: Sender<Notice>, dir: OwnedHandle, io_event: OwnedHandle, stop_event: Arc<OwnedHandle>) {
+    let (dir, io, stop) = (dir.as_raw_handle() as HANDLE, io_event.as_raw_handle() as HANDLE, stop_event.as_raw_handle() as HANDLE);
     let mut buffer = vec![0u32; 16 * 1024]; // 64 KiB, DWORD 정렬
-    let waits = [io_event, stop_event];
+    let waits = [io, stop];
     loop {
         // SAFETY: OVERLAPPED 는 0 으로 채워도 유효. 이 루프가 완료를 기다리는 동안 살아 있음.
         let mut overlapped: OVERLAPPED = unsafe { zeroed() };
-        overlapped.hEvent = io_event;
+        overlapped.hEvent = io;
         let mut bytes = 0u32;
         // SAFETY: 버퍼와 OVERLAPPED 는 완료(또는 취소) 확인 전까지 이동·해제되지 않음.
         let started = unsafe {
@@ -90,10 +114,11 @@ fn watch(game: String, root: String, files: Arc<HashSet<String>>, tx: Sender<Cha
         } != 0
             || unsafe { GetLastError() } == ERROR_IO_PENDING;
         if !started {
-            break;
+            let _ = tx.send(Notice::WatchFailed(game));
+            return;
         }
 
-        // SAFETY: 두 사건 핸들은 이 스레드가 살아 있는 동안 유효.
+        // SAFETY: 두 사건 핸들은 이 스레드가 소유한 핸들이고 이 함수가 끝날 때까지 유효.
         let which = unsafe { WaitForMultipleObjects(2, waits.as_ptr(), 0, INFINITE) };
         if which != WAIT_OBJECT_0 {
             // SAFETY: 걸어 둔 요청을 취소하고 완료를 기다려 버퍼가 더는 쓰이지 않게 함.
@@ -102,23 +127,21 @@ fn watch(game: String, root: String, files: Arc<HashSet<String>>, tx: Sender<Cha
                 GetOverlappedResult(dir, &overlapped, &mut bytes, 1);
             }
 
-            break;
+            if which != WAIT_OBJECT_0 + 1 {
+                let _ = tx.send(Notice::WatchFailed(game)); // 대기 자체가 실패함 (멈춤 사건이 아님)
+            }
+
+            return;
         }
 
         // SAFETY: 완료된 요청의 결과를 읽음.
         let ok = unsafe { GetOverlappedResult(dir, &overlapped, &mut bytes, 0) } != 0;
         if !ok || bytes == 0 || notified(&buffer, bytes as usize, &root, &files) {
             // 0 바이트는 알림 버퍼가 넘친 것: 어느 파일이 바뀌었는지 모르므로 바뀐 것으로 봄
-            if tx.send(Changed(game.clone())).is_err() {
-                break;
+            if tx.send(Notice::Changed(game.clone())).is_err() {
+                return;
             }
         }
-    }
-
-    // SAFETY: 이 스레드가 쓰던 폴더·입출력 사건 핸들을 한 번씩 닫음 (멈춤 사건은 DirWatcher 가 닫음).
-    unsafe {
-        CloseHandle(dir);
-        CloseHandle(io_event);
     }
 }
 
@@ -154,6 +177,8 @@ fn notified(buffer: &[u32], bytes: usize, root: &str, files: &HashSet<String>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
 
     /// FILE_NOTIFY_INFORMATION 한 줄 (다음 항목 오프셋, 동작, 이름 길이, UTF-16 이름).
     fn entry(name: &str, last: bool) -> Vec<u8> {
@@ -183,5 +208,33 @@ mod tests {
         assert!(notified(&buffer, list.len(), &root, &files));
         let other = entry(r"logs\a.txt", true);
         assert!(!notified(&words(&other), other.len(), &root, &files));
+    }
+
+    #[test]
+    fn r9_a_watch_that_cannot_be_set_up_is_reported_as_none_so_the_game_is_not_acted_on() {
+        let (tx, _rx) = channel();
+        let missing = std::env::temp_dir().join(format!("astercache_resident_nowatch_{}", std::process::id()));
+        assert!(DirWatcher::spawn("g".into(), &missing.to_string_lossy(), Arc::new(HashSet::new()), tx).is_none());
+    }
+
+    #[test]
+    fn r9_a_real_change_to_a_set_file_is_notified_and_an_unrelated_file_is_not() {
+        let dir = std::env::temp_dir().join(format!("astercache_resident_watch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (set_file, other) = (dir.join("set.bin"), dir.join("other.txt"));
+        std::fs::write(&set_file, b"1").unwrap();
+        std::fs::write(&other, b"1").unwrap();
+        let (tx, rx) = channel();
+        let files: Arc<HashSet<String>> = Arc::new([normalize_path(&set_file.to_string_lossy())].into());
+        let watcher = DirWatcher::spawn("g".into(), &dir.to_string_lossy(), files, tx).expect("watch");
+        std::fs::write(&other, b"22").unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(700)).is_err(), "unrelated file must not notify");
+        std::fs::write(&set_file, b"333").unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Notice::Changed("g".into()));
+        let started = std::time::Instant::now();
+        drop(watcher); // 멈춤 사건으로 스레드가 끝나고 핸들이 닫힘
+        assert!(started.elapsed() < Duration::from_secs(5));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

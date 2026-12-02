@@ -23,10 +23,11 @@ pub struct PlayRecord {
     pub touch_stop_reason: Option<String>,
     /// 틈에서 읽은 양 (MiB): 만지기가 일으킨 폴트 수 × 64 KiB 로 어림한 값이며 디스크 읽기량을 직접 잰 것이 아님.
     pub gap_read_mib_fault_estimate: f64,
-    /// 만진 뒤 쥔 뷰의 매핑 바이트와, `QueryWorkingSetEx` 로 본 그 뷰의 페이지 가운데 작업 집합에 실제로 남은 바이트 (따로).
+    /// 만진 뒤 쥔 뷰의 매핑 바이트(뷰 길이의 합)와, `QueryWorkingSetEx` 로 본 그 뷰의 페이지 가운데 작업 집합에 실제로 남은 바이트 (따로).
     pub mapped_bytes: u64,
     pub working_set_bytes_after_touch: Option<u64>,
-    pub working_set_bytes_at_release: Option<u64>,
+    /// 쥐는 동안 마지막으로 잰 값 (해제를 늦추지 않으려고 풀 때는 재지 않음).
+    pub working_set_bytes_last_sampled_while_holding: Option<u64>,
     pub held_seconds: f64,
     pub release_reason: Option<String>,
     /// 쥐는 동안 본 가용 메모리의 최소 (MiB)와 그동안 시스템이 페이지 파일에 쓴 바이트.
@@ -90,7 +91,7 @@ mod tests {
             "gap_read_mib_fault_estimate",
             "mapped_bytes",
             "working_set_bytes_after_touch",
-            "working_set_bytes_at_release",
+            "working_set_bytes_last_sampled_while_holding",
             "held_seconds",
             "release_reason",
             "available_min_mib_while_holding",

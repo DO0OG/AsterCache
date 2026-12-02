@@ -5,7 +5,7 @@ use crate::constants::SERVICE_NAME;
 use crate::stop::StopSignal;
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use windows_sys::Win32::Foundation::{GetLastError, NO_ERROR};
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR};
 use windows_sys::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT};
 use windows_sys::Win32::System::Services::{
     RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN,
@@ -14,7 +14,10 @@ use windows_sys::Win32::System::Services::{
 
 static STOP: StopSignal = StopSignal::new();
 static STATUS_HANDLE: OnceLock<usize> = OnceLock::new();
-static MAIN: OnceLock<fn(&StopSignal)> = OnceLock::new();
+/// 서비스 본체: 초기화가 끝나면 `ready` 를 불러 `RUNNING` 을 알리게 하고, 멈춤 신호가 오거나 스스로 끝날 때 돌아옵니다. 0 이 아닌 값은 초기화 실패 등의 종료 코드.
+pub type ServiceMain = fn(&StopSignal, &dyn Fn()) -> u32;
+
+static MAIN: OnceLock<ServiceMain> = OnceLock::new();
 
 /// 콘솔 개발 모드: Ctrl+C·창 닫기를 멈춤 신호로 바꿉니다. 그 신호를 돌려줍니다.
 pub fn console_stop_signal() -> &'static StopSignal {
@@ -32,8 +35,8 @@ unsafe extern "system" fn console_handler(kind: u32) -> i32 {
     0
 }
 
-/// 서비스로 돕니다 (`main` 은 멈춤 신호가 오거나 스스로 끝낼 때 돌아옴). 제어 관리자에 연결하지 못하면 오류 번호.
-pub fn run(main: fn(&StopSignal)) -> Result<(), u32> {
+/// 서비스로 돕니다. 제어 관리자에 연결하지 못하면 오류 번호.
+pub fn run(main: ServiceMain) -> Result<(), u32> {
     let _ = MAIN.set(main);
     let mut name = wide(SERVICE_NAME);
     let table = [SERVICE_TABLE_ENTRYW { lpServiceName: name.as_mut_ptr(), lpServiceProc: Some(service_main) }, SERVICE_TABLE_ENTRYW { lpServiceName: std::ptr::null_mut(), lpServiceProc: None }];
@@ -55,19 +58,16 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     }
 
     let _ = STATUS_HANDLE.set(handle as usize);
-    report(SERVICE_START_PENDING, 0, 3000);
-    report(SERVICE_RUNNING, SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN, 0);
-    if let Some(main) = MAIN.get() {
-        main(&STOP);
-    }
-
-    report(SERVICE_STOPPED, 0, 0);
+    report(SERVICE_START_PENDING, 0, 3000, 0);
+    // 초기화(상태 폴더 열기 등)가 끝난 뒤에야 RUNNING 을 알리고, 실패하면 0 이 아닌 서비스 종료 코드로 STOPPED 를 알립니다.
+    let code = MAIN.get().map_or(1, |main| main(&STOP, &|| report(SERVICE_RUNNING, SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN, 0, 0)));
+    report(SERVICE_STOPPED, 0, 0, code);
 }
 
 unsafe extern "system" fn control_handler(control: u32, _event: u32, _data: *mut c_void, _context: *mut c_void) -> u32 {
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
-            report(SERVICE_STOP_PENDING, 0, 10_000);
+            report(SERVICE_STOP_PENDING, 0, 10_000, 0);
             STOP.stop();
             NO_ERROR
         }
@@ -76,14 +76,15 @@ unsafe extern "system" fn control_handler(control: u32, _event: u32, _data: *mut
     }
 }
 
-fn report(state: u32, accepted: u32, wait_hint_ms: u32) {
+/// `exit_code` 가 0 이 아니면 서비스 고유 오류(`ERROR_SERVICE_SPECIFIC_ERROR`)와 그 코드를 함께 알립니다.
+fn report(state: u32, accepted: u32, wait_hint_ms: u32, exit_code: u32) {
     let Some(&handle) = STATUS_HANDLE.get() else { return };
     let status = SERVICE_STATUS {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
         dwControlsAccepted: accepted,
-        dwWin32ExitCode: 0,
-        dwServiceSpecificExitCode: 0,
+        dwWin32ExitCode: if exit_code == 0 { NO_ERROR } else { ERROR_SERVICE_SPECIFIC_ERROR },
+        dwServiceSpecificExitCode: exit_code,
         dwCheckPoint: 0,
         dwWaitHint: wait_hint_ms,
     };

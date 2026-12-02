@@ -76,6 +76,24 @@ pub const BIG_READ_WINDOW_MS: u64 = 5000;
 pub const BIG_READ_BYTES: u64 = 80 * MIB;
 /// 만지는 동안 프로세스 표본을 다시 뜨는 간격: 한 번에 약 수 ms 의 CPU 가 들므로 묶음마다 뜨지 않습니다.
 pub const TOUCH_POLL_MS: u64 = 500;
+/// 만지는 동안 지시 파일의 길이·수정 시각을 보는 최소 간격 (가벼운 메타데이터 조회, 1초에 한 번 이하).
+pub const PLAN_STAMP_CHECK_MS: u64 = 1000;
+
+// ---- R-11 하드 폴트 조회 주기 (StandbyTouch.cs 38~60행과 같은 값) ----
+// 하드 폴트 조회(`NtQuerySystemInformation(SystemProcessInformation)` 한 번)는 약 수 ms 의 CPU 가 들어 묶음마다 하지 않습니다.
+/// 이만큼 만질 때마다 한 번 조회합니다 (`StandbyTouch.FaultCheckBytes`).
+pub const FAULT_CHECK_BYTES: u64 = 64 * MIB;
+/// 의심 조각이 나오면 앞의 조회 뒤 이만큼 이상 만졌을 때 조회합니다 (`SuspectCheckBytes`).
+pub const SUSPECT_CHECK_BYTES: u64 = 8 * MIB;
+/// 당겨진 조회는 앞의 조회 뒤 만지는 데 이 시간(ms) 이상 걸렸을 때만 합니다 (`SuspectCheckMinMs`).
+pub const SUSPECT_CHECK_MIN_MS: f64 = 100.0;
+/// 1 MiB 당 이 시간(ms) 보다 오래 걸린 조각은 의심 조각 (`SuspectMsPerMib`), 작은 조각은 아래 하한 아래면 의심하지 않음 (`SuspectMinMs`).
+pub const SUSPECT_MS_PER_MIB: f64 = 2.0;
+pub const SUSPECT_MIN_MS: f64 = 2.0;
+/// 걸음 도중 읽기 예산을 저장하는 간격 (읽은 양이 이만큼 늘 때마다).
+pub const PROGRESS_SAVE_BYTES: u64 = 64 * MIB;
+/// 쥐는 동안 작업 집합을 재는 간격 (해제를 늦추지 않게 해제 때는 재지 않고 마지막 값을 기록).
+pub const WORKING_SET_SAMPLE_MS: u64 = 60_000;
 
 // ---- R-6 쥐기와 놓기 ----
 /// 그 플레이의 첫 프로세스가 뜬 때부터 이만큼 지나면 놓습니다 (5.6).
@@ -108,10 +126,13 @@ mod tests {
 
     #[test]
     fn r11_resource_limits_stay_small() {
-        // 읽기 한 번은 1 MiB 묶음, 뷰 하나는 64 MiB 이하, 프로세스 표본은 1초에 한 번보다 잦지 않음
+        // 읽기 한 번은 1 MiB 묶음, 폴트 조회는 64 MiB 마다, 프로세스 표본은 1초에 한 번보다 잦지 않음
         const {
             assert!(BUNDLE_BYTES <= MIB);
-            assert!(crate::touch_walk::VIEW_BYTES <= 64 * MIB);
+            assert!(FAULT_CHECK_BYTES >= 64 * MIB && SUSPECT_CHECK_BYTES >= 8 * MIB);
+            assert!(TOUCH_POLL_MS >= 500 && PLAN_STAMP_CHECK_MS >= 1000);
+            // 한 걸음(표본 주기)은 가용 메모리가 바닥 아래로 내려간 뒤 2초 안에 뷰를 풀 수 있는 길이
+            assert!(PROCESS_SAMPLE_MS + 500 <= 2000);
             assert!(PROCESS_SAMPLE_MS >= 1000);
             assert!(PLAN_CHECK_MS >= 60_000);
             // 올리기는 가용 메모리가 바닥(4 GiB) 아래로 내려가지 않게 하고 집합은 2560 MiB 를 넘지 않음

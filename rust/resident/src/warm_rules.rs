@@ -2,11 +2,11 @@
 //! 디스크 한가함 판정은 `Prewarm.DiskGate.cs`·`SystemProbes.cs` 의 `DiskActivity` 를 옮긴 것입니다.
 
 use crate::constants::{AVAIL_FLOOR_MIB, DISK_BUSY_BYTES_PER_SEC, DISK_BUSY_IDLE_PERCENT, DISK_OBSERVE_EVERY_MS, MIB};
-use crate::plan::Plan;
+use crate::plan::{Game, Plan};
 
-/// 올릴 게임 하나: 런처가 새로 떴으면 그 런처의 게임, 아니면 가장 최근에 한 게임. 올릴 집합과 `idle_warm` 이 있는 게임만 후보입니다.
-pub fn choose_target(plan: &Plan, launcher_game: Option<&str>) -> Option<usize> {
-    let eligible = |i: &usize| plan.games[*i].warm_set().is_some();
+/// 올릴 게임 하나: 런처가 새로 떴으면 그 런처의 게임, 아니면 가장 최근에 한 게임. 올릴 집합과 `idle_warm` 이 있는 게임 가운데 `usable`(변경 감시가 서 있고 쉬는 중이 아님 등)인 것만 후보입니다.
+pub fn choose_target(plan: &Plan, launcher_game: Option<&str>, usable: &dyn Fn(&Game) -> bool) -> Option<usize> {
+    let eligible = |i: &usize| plan.games[*i].warm_set().is_some() && usable(&plan.games[*i]);
     if let Some(i) = launcher_game.and_then(|name| plan.game_index(name)).filter(eligible) {
         return Some(i);
     }
@@ -104,26 +104,34 @@ mod tests {
 
     #[test]
     fn r2_target_is_the_game_played_most_recently() {
-        assert_eq!(choose_target(&plan_with((true, Some(5)), (true, Some(9))), None), Some(1));
-        assert_eq!(choose_target(&plan_with((true, Some(9)), (true, Some(5))), None), Some(0));
-        assert_eq!(choose_target(&plan_with((true, Some(9)), (true, None)), None), Some(0));
+        assert_eq!(choose_target(&plan_with((true, Some(5)), (true, Some(9))), None, &|_| true), Some(1));
+        assert_eq!(choose_target(&plan_with((true, Some(9)), (true, Some(5))), None, &|_| true), Some(0));
+        assert_eq!(choose_target(&plan_with((true, Some(9)), (true, None)), None, &|_| true), Some(0));
     }
 
     #[test]
     fn r2_target_skips_games_without_idle_warm_or_set() {
-        assert_eq!(choose_target(&plan_with((true, Some(5)), (false, Some(9))), None), Some(0));
-        assert_eq!(choose_target(&plan_with((false, Some(5)), (false, Some(9))), None), None);
+        assert_eq!(choose_target(&plan_with((true, Some(5)), (false, Some(9))), None, &|_| true), Some(0));
+        assert_eq!(choose_target(&plan_with((false, Some(5)), (false, Some(9))), None, &|_| true), None);
         let example = parse(include_bytes!("../tests/data/plan_v1_example.json")).unwrap();
-        assert_eq!(choose_target(&example, None), Some(0)); // VALORANT 은 집합이 없음
+        assert_eq!(choose_target(&example, None, &|_| true), Some(0)); // VALORANT 은 집합이 없음
+    }
+
+    #[test]
+    fn r2_target_skips_games_the_caller_cannot_use_such_as_unwatched_or_paused_ones() {
+        let plan = plan_with((true, Some(5)), (true, Some(9)));
+        assert_eq!(choose_target(&plan, None, &|g| g.name != "VALORANT"), Some(0));
+        assert_eq!(choose_target(&plan, Some("VALORANT"), &|g| g.name != "VALORANT"), Some(0)); // 런처의 게임을 쓸 수 없으면 가장 최근 게임
+        assert_eq!(choose_target(&plan, None, &|_| false), None);
     }
 
     #[test]
     fn r2_a_new_launcher_overrides_the_most_recent_game_when_that_game_can_warm() {
         let plan = plan_with((true, Some(5)), (true, Some(9)));
-        assert_eq!(choose_target(&plan, Some("Call of Duty")), Some(0));
+        assert_eq!(choose_target(&plan, Some("Call of Duty"), &|_| true), Some(0));
         let plan = plan_with((false, Some(5)), (true, Some(9)));
-        assert_eq!(choose_target(&plan, Some("Call of Duty")), Some(1)); // 그 게임이 올릴 수 없으면 가장 최근 게임
-        assert_eq!(choose_target(&plan, Some("unknown")), Some(1));
+        assert_eq!(choose_target(&plan, Some("Call of Duty"), &|_| true), Some(1)); // 그 게임이 올릴 수 없으면 가장 최근 게임
+        assert_eq!(choose_target(&plan, Some("unknown"), &|_| true), Some(1));
     }
 
     #[test]

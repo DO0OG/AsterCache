@@ -59,6 +59,18 @@ impl Ledger {
         d.read_bytes_today = d.read_bytes_today.saturating_add(bytes);
     }
 
+    /// 게임이 걸친 물리 디스크 모두에서 더 읽어도 되는 양: 그중 가장 적은 몫입니다 (하나라도 예산이 없으면 0). 디스크를 모르는 게임(빈 목록)은 0.
+    pub fn read_room_of(&self, disks: &[String]) -> u64 {
+        disks.iter().map(|d| self.read_room(d)).min().unwrap_or(0)
+    }
+
+    /// 읽은 양을 걸친 물리 디스크 모두에 더합니다.
+    pub fn add_read_to(&mut self, disks: &[String], bytes: u64) {
+        for d in disks {
+            self.add_read(d, bytes);
+        }
+    }
+
     /// 플레이가 끝났을 때: 빠른 종료 연속 수와 누적 쥐지 않은 팔 횟수를 기록합니다.
     pub fn note_play_end(&mut self, game: &str, fast_exit: bool, no_hold: bool) {
         let g = self.games.entry(game.to_string()).or_default();
@@ -93,6 +105,20 @@ mod tests {
         l.add_read("disk 1", 5 * 1024 * MIB);
         assert_eq!(l.read_room("disk 1"), 0);
         assert_eq!(l.read_room("disk 2"), DAILY_DISK_READ_BYTES); // 디스크마다 따로 셈
+    }
+
+    #[test]
+    fn r9_a_game_on_several_disks_charges_each_and_stops_when_any_of_them_has_no_room_left() {
+        let (both, one) = (["disk 0".to_string(), "disk 1".to_string()], ["disk 1".to_string()]);
+        let mut l = Ledger::default();
+        l.add_read_to(&both, 5 * 1024 * MIB);
+        assert_eq!((l.read_room("disk 0"), l.read_room("disk 1")), (7 * 1024 * MIB, 7 * 1024 * MIB));
+        // 같은 물리 디스크는 어떤 게임에서 불러도 한 몫: `disk 1` 만 쓰는 게임이 12 GiB 를 더 얻지 않음
+        l.add_read_to(&one, 6 * 1024 * MIB);
+        assert_eq!((l.read_room_of(&one), l.read_room_of(&both), l.read_room("disk 0")), (MIB * 1024, MIB * 1024, 7 * 1024 * MIB));
+        l.add_read_to(&one, 6 * 1024 * MIB);
+        assert_eq!((l.read_room_of(&both), l.read_room("disk 0")), (0, 7 * 1024 * MIB), "한쪽 디스크의 예산이 없으면 걸친 게임은 읽지 않음");
+        assert_eq!(l.read_room_of(&[]), 0, "디스크를 모르는 게임에는 예산이 없음");
     }
 
     #[test]

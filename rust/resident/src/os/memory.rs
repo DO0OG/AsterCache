@@ -47,12 +47,12 @@ impl LowMemoryNotice {
         (!handle.is_null()).then(|| LowMemoryNotice(unsafe { OwnedHandle::from_raw_handle(handle) }))
     }
 
-    /// 지금 부족 상태인가. 조회에 실패하면 false (가용 메모리 조회가 따로 지킴).
-    pub fn is_low(&self) -> bool {
+    /// 지금 부족 상태인가. 조회에 실패하면 None (정상 `Some(false)` 와 구별해, 부르는 쪽이 모름으로 다룸).
+    pub fn is_low(&self) -> Option<bool> {
         let mut state = 0;
         // SAFETY: 핸들은 살아 있는 알림 핸들이고 state 는 유효한 출력 값.
         let ok = unsafe { QueryMemoryResourceNotification(self.0.as_raw_handle(), &mut state) } != 0;
-        ok && state != 0
+        ok.then_some(state != 0)
     }
 }
 /// 시스템이 지금까지 페이지 파일에 쓴 바이트 (쥐는 동안의 증가분을 기록하는 데 씀).
@@ -73,6 +73,6 @@ mod tests {
         assert!(s.available_mib > 0 && s.commit_headroom_mib > 0);
         assert!(available_mib().is_some());
         let notice = LowMemoryNotice::create().expect("notification");
-        let _ = notice.is_low(); // 이 PC 의 상태에 따라 값이 달라 값은 보지 않음: 조회가 죽지 않는지만 봄
+        assert!(notice.is_low().is_some()); // 이 PC 의 상태에 따라 값이 달라 값은 보지 않음: 조회가 성공하는지만 봄
     }
 }

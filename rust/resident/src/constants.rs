@@ -19,6 +19,8 @@ pub const MAX_GRADE: u8 = 7;
 /// 지시 파일 머리 `limits.hold_floor_mib` 가 가질 수 있는 값 (MiB).
 pub const HOLD_FLOOR_MIN_MIB: u64 = 1024;
 pub const HOLD_FLOOR_MAX_MIB: u64 = 16384;
+/// 한 게임의 집합이 가질 수 있는 범위 수의 상한 (형식 문서 8절 검증 실패): 넘으면 그 게임의 집합을 버립니다.
+pub const SET_MAX_RANGES: usize = 16_384;
 /// 범위 오프셋의 배수 (형식 문서 7절).
 pub const RANGE_ALIGN: u64 = 4096;
 
@@ -48,6 +50,8 @@ pub const RELEASE_HYSTERESIS_MIB: u64 = 256;
 pub const RELEASE_BATCH_BYTES: u64 = 64 * MIB;
 /// 한 걸음(1초)에 풀 묶음 수의 상한: 매핑 해제가 초 단위 점검 걸음을 막지 않게 한 걸음에 풀 양을 512 MiB 로 제한합니다. 모자라면 다음 걸음에 이어서 풉니다.
 pub const RELEASE_MAX_BATCHES_PER_STEP: u32 = 8;
+/// 한 걸음(1초)에 풀 뷰 수의 상한 (긴급 전부 놓기에는 적용하지 않음): 작은 뷰가 많아도 `UnmapViewOfFile` 호출이 한 걸음을 오래 막지 않게 하고, 모자라면 다음 걸음에 이어서 풉니다. 판단값입니다.
+pub const RELEASE_MAX_VIEWS_PER_STEP: usize = 1024;
 /// 커밋 여유(커밋 한도 − 커밋 사용)가 이 값 아래면 쥔 것을 전부 놓습니다. 읽기 전용 파일 뷰는 커밋을 쓰지 않으므로, 이 값이 모자란 것은
 /// 다른 프로그램이 메모리를 할당하지 못할 수 있는 시스템 압박 신호입니다. 1 GiB 는 판단값입니다.
 pub const COMMIT_HEADROOM_MIN_MIB: u64 = 1024;

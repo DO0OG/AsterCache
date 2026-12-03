@@ -181,6 +181,11 @@ impl TouchBackend for Mapper<'_> {
 
     fn open_section(&mut self, file_index: usize) -> Result<SectionHandle, SkipReason> {
         let expect = &self.set.files[file_index];
+        // 호출한 쪽이 `plan_windows` 를 거치지 않아도 쥘 수 없는 파일(`hold: false`)에는 섹션을 만들지 않음 (만들면 그 파일의 캐시가 버려짐).
+        if !expect.hold {
+            return Err(SkipReason::HoldNotAllowed);
+        }
+
         let file = open_shared(&expect.path)?;
         match file_identity(&file) {
             Some((reference, length, mtime)) if reference == expect.file_ref && length == expect.length && mtime == expect.mtime_filetime => {}
@@ -348,14 +353,19 @@ impl HeldViews {
 }
 
 impl Releasable for HeldViews {
-    fn release_lowest(&mut self, bytes: u64) -> u64 {
-        let mut released = 0u64;
-        while released < bytes {
+    fn release_lowest(&mut self, bytes: u64, max_views: usize) -> u64 {
+        let (mut released, mut count) = (0u64, 0usize);
+        while released < bytes && count < max_views {
             let Some(v) = self.views.pop() else { break };
             released += v.view.byte_len() as u64;
+            count += 1;
         }
 
         released
+    }
+
+    fn view_count(&self) -> usize {
+        HeldViews::view_count(self)
     }
 
     fn is_empty(&self) -> bool {
@@ -523,6 +533,18 @@ mod tests {
     }
 
     #[test]
+    fn r5_open_section_itself_refuses_a_file_that_may_not_be_held_even_without_plan_windows() {
+        let dir = temp_dir("holdflag");
+        write_file(&dir.join("a.bin"), 1);
+        let mut set = set_for(&dir.join("a.bin"));
+        let roots = vec![normalize_path(&dir.to_string_lossy())];
+        assert!(Mapper::new(&set, roots.clone()).open_section(0).is_ok());
+        set.files[0].hold = false;
+        assert_eq!(Mapper::new(&set, roots).open_section(0).err(), Some(SkipReason::HoldNotAllowed));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn r5_only_a_known_non_sparse_attribute_set_allows_a_section() {
         assert_eq!(mapping_allowed(Some(0x20)), Ok(())); // ARCHIVE
         assert_eq!(mapping_allowed(Some(0x20 | FILE_ATTRIBUTE_SPARSE_FILE)), Err(SkipReason::Sparse));
@@ -570,12 +592,12 @@ mod tests {
         held.extend(walk(&mut mapper, &plan_windows(&set), WalkOptions::unlimited(true, u64::MAX), &mut Never).held);
         assert_eq!(held.mapped_bytes(), 6 * MIB);
         assert_eq!(held.grade_span(), Some((3, 7)));
-        assert_eq!(held.release_lowest(MIB), 2 * MIB); // 등급 3 (파일 b) 한 뷰가 먼저 풀림
+        assert_eq!(held.release_lowest(MIB, usize::MAX), 2 * MIB); // 등급 3 (파일 b) 한 뷰가 먼저 풀림
         assert_eq!(held.grade_span(), Some((5, 7)));
         assert_eq!(held.mapped_bytes(), 4 * MIB);
         assert_eq!(held.release_files(&HashSet::from([0])), 2 * MIB); // 파일 a (등급 7) 만 풀림
         assert_eq!(held.mapped_bytes(), 2 * MIB);
-        assert_eq!(Releasable::release_lowest(&mut held, u64::MAX), 2 * MIB);
+        assert_eq!(Releasable::release_lowest(&mut held, u64::MAX, usize::MAX), 2 * MIB);
         assert!(held.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }

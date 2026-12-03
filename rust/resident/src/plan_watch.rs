@@ -7,8 +7,10 @@ use crate::plan::ConfigStamp;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
     Missing,
-    /// 읽을 수 없거나 형식 오류, 모르는 판.
+    /// 읽을 수 없거나 형식 오류.
     Invalid,
+    /// 이 서비스가 받지 않는 형식 이름이나 판 (예: 판 2): 오래됨으로 세지 않고 받을 수 있는 판을 기다림.
+    Unsupported,
     Plan {
         generation: u64,
         stamped_at_filetime: u64,
@@ -20,6 +22,8 @@ pub enum Input {
 pub enum IdleReason {
     NoPlan,
     Invalid,
+    /// 받지 않는 판의 지시 파일이 놓여 있음: 받을 수 있는 판이 올 때까지 기다림 (스스로 끝내지 않음).
+    Unsupported,
     /// 30분 넘게 새로 찍히지 않았거나 처음 읽을 때 너무 오래됨·미래.
     Stale,
     /// `config.json` 의 길이·수정 시각이 지시 파일의 `config_stamp` 와 다름: 새 세대까지 기다림.
@@ -56,6 +60,13 @@ impl PlanWatch {
 
     /// `now_ms`: 단조 시계, `now_filetime`: UTC. `current_config`: 지금 `config.json` 의 길이·수정 시각 (읽을 수 없으면 None).
     pub fn observe(&mut self, now_ms: u64, now_filetime: u64, input: Input, current_config: Option<ConfigStamp>) -> Verdict {
+        // 설치본을 올린 직후 옛 서비스가 판 3 을 늦게 찍어도 상주 서비스가 살아 있게: 받지 않는 판은 오래됨으로 세지 않음
+        if input == Input::Unsupported {
+            self.stale_since_ms = None;
+            self.stale_checks = 0;
+            return Verdict::Idle(IdleReason::Unsupported);
+        }
+
         if let Input::Plan { stamped_at_filetime, .. } = input {
             if self.last_stamp != Some(stamped_at_filetime) {
                 let first = self.last_stamp.is_none();
@@ -76,6 +87,7 @@ impl PlanWatch {
         match input {
             Input::Missing => Verdict::Idle(IdleReason::NoPlan),
             Input::Invalid => Verdict::Idle(IdleReason::Invalid),
+            Input::Unsupported => Verdict::Idle(IdleReason::Unsupported), // 위에서 먼저 걸러짐
             Input::Plan { generation, config_stamp, .. } => {
                 if self.blocked_generation != Some(generation) {
                     self.blocked_generation = None;
@@ -231,6 +243,33 @@ mod tests {
     fn r1_unreadable_config_counts_as_mismatch() {
         let mut w = PlanWatch::new(0);
         assert_eq!(w.observe(0, NOW_FT, plan(1, NOW_FT), None), Verdict::Idle(IdleReason::ConfigChanged));
+    }
+
+    #[test]
+    fn r10_an_unaccepted_version_waits_for_an_accepted_one_and_never_counts_toward_the_exit() {
+        let mut w = PlanWatch::new(0);
+        for minute in 0..=180 {
+            assert_eq!(w.observe(minute * MIN_MS, NOW_FT, Input::Unsupported, Some(CFG)), Verdict::Idle(IdleReason::Unsupported), "{minute}");
+        }
+
+        // 세 시간 뒤 판 3 이 새로 찍혀 오면 바로 받음
+        let late = NOW_FT + 180 * MIN_FT;
+        assert!(matches!(w.observe(181 * MIN_MS, late, plan(1, late), Some(CFG)), Verdict::Active { generation: 1 }));
+    }
+
+    #[test]
+    fn r10_a_stale_version_3_plan_still_ends_the_service_but_an_unaccepted_one_in_between_resets_the_count() {
+        let mut w = PlanWatch::new(0);
+        let _ = w.observe(0, NOW_FT, plan(1, NOW_FT), Some(CFG));
+        assert_eq!(w.observe(30 * MIN_MS, NOW_FT, plan(1, NOW_FT), Some(CFG)), Verdict::Idle(IdleReason::Stale));
+        let _ = w.observe(40 * MIN_MS, NOW_FT, plan(1, NOW_FT), Some(CFG));
+        let _ = w.observe(50 * MIN_MS, NOW_FT, plan(1, NOW_FT), Some(CFG)); // 두 번째 확인
+                                                                            // 받지 않는 판이 끼면 센 횟수를 지움: 같은 오래된 판 3 이 돌아와도 처음부터 다시 셈
+        assert_eq!(w.observe(55 * MIN_MS, NOW_FT, Input::Unsupported, Some(CFG)), Verdict::Idle(IdleReason::Unsupported));
+        assert_eq!(w.observe(60 * MIN_MS, NOW_FT, plan(1, NOW_FT), Some(CFG)), Verdict::Idle(IdleReason::Stale));
+        assert_ne!(w.observe(70 * MIN_MS, NOW_FT, plan(1, NOW_FT), Some(CFG)), Verdict::Exit);
+        assert_ne!(w.observe(80 * MIN_MS, NOW_FT, plan(1, NOW_FT), Some(CFG)), Verdict::Exit);
+        assert_eq!(w.observe(90 * MIN_MS, NOW_FT, plan(1, NOW_FT), Some(CFG)), Verdict::Exit);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! 지시 파일 읽기와 검증 (형식 문서 2·4~8절). 운영체제를 부르지 않는 순수 코드입니다.
 
-use crate::constants::{HOLD_FLOOR_MAX_MIB, HOLD_FLOOR_MIN_MIB, HOLD_SET_CAP_BYTES, MAX_GRADE, PLAN_FORMAT, PLAN_MAX_BYTES, PLAN_VERSION, RANGE_ALIGN, SET_CAP_BYTES};
+use crate::constants::{HOLD_FLOOR_MAX_MIB, HOLD_FLOOR_MIN_MIB, HOLD_SET_CAP_BYTES, MAX_GRADE, PLAN_FORMAT, PLAN_MAX_BYTES, PLAN_VERSION, RANGE_ALIGN, SET_CAP_BYTES, SET_MAX_RANGES};
 use serde::{Deserialize, Deserializer};
 use std::collections::{BTreeMap, HashSet};
 
@@ -145,16 +145,13 @@ impl SetData {
 }
 
 impl Game {
-    /// 하루 읽기 예산을 세는 물리 디스크의 이름: 디스크 번호들(정렬)이고, 번호를 모르면 볼륨입니다. 같은 디스크의 게임은 같은 몫을 씁니다.
-    pub fn disk_key(&self) -> String {
-        if self.disk_numbers.is_empty() {
-            return format!("volume {}", self.volume.to_lowercase());
-        }
-
+    /// 하루 읽기 예산을 세는 물리 디스크마다의 이름 (`disk 번호`, 번호 순서·중복 없음). 게임이 디스크 여러 개에 걸치면 그 모두에 읽은 양을 더하고, 하나라도 예산이 없으면 읽지 않습니다.
+    /// 디스크 번호를 모르면 빈 목록입니다: 볼륨 이름으로 따로 예산을 열면 같은 물리 디스크가 두 몫을 받으므로, 식별하지 못한 게임에는 예산을 주지 않습니다.
+    pub fn disk_keys(&self) -> Vec<String> {
         let mut numbers = self.disk_numbers.clone();
         numbers.sort_unstable();
         numbers.dedup();
-        format!("disk {}", numbers.iter().map(u32::to_string).collect::<Vec<_>>().join(","))
+        numbers.iter().map(|n| format!("disk {n}")).collect()
     }
 
     /// 이 게임의 집합과 허락이 모두 있어 올리기를 할 수 있는가 (`idle_warm` 만 봄).
@@ -322,11 +319,20 @@ fn convert_set(raw: RawSet, roots: &[String]) -> Result<SetData, String> {
         return Err(format!("bytes {} is over cap_bytes {}", raw.bytes, raw.cap_bytes));
     }
 
+    if raw.ranges.len() > SET_MAX_RANGES {
+        return Err(format!("{} ranges is over the {SET_MAX_RANGES} range limit", raw.ranges.len()));
+    }
+
     let mut files = Vec::with_capacity(raw.files.len());
     for f in raw.files {
         let file_ref = parse_file_ref(&f.file_ref).ok_or_else(|| format!("bad file_ref {}", f.file_ref))?;
         let in_roots = is_clean_absolute(&f.path) && roots.iter().any(|r| is_under(&f.path, r));
         files.push(SetFile { path: f.path, file_ref, length: f.length, mtime_filetime: f.mtime_filetime, in_roots, hold: f.hold });
+    }
+
+    // 올리기 전용 집합(`prior_ranges`)은 쥘 수 있는 파일을 담을 수 없음: 쥐지 않으려는 근거가 없는 집합은 버림
+    if raw.source == SetSource::PriorRanges && files.iter().any(|f| f.hold) {
+        return Err("prior_ranges set has a file with hold true".into());
     }
 
     let mut ranges = Vec::with_capacity(raw.ranges.len());
@@ -522,8 +528,9 @@ mod tests {
 
     #[test]
     fn r2_requires_a_known_set_source_and_keeps_it_as_metadata() {
-        let original = parse_value(&example()).unwrap();
         let mut v = example();
+        v["games"][0]["set"]["files"][0]["hold"] = json!(false); // `prior_ranges` 는 쥘 수 있는 파일을 담지 않음
+        let original = parse_value(&v).unwrap();
         v["games"][0]["set"]["source"] = json!("prior_ranges");
         let changed_source = parse_value(&v).unwrap();
         assert_eq!(changed_source.games[0].set.as_ref().unwrap().source, SetSource::PriorRanges);
@@ -737,15 +744,41 @@ mod tests {
     }
 
     #[test]
-    fn r6_the_read_budget_disk_is_named_by_the_sorted_disk_numbers_or_else_the_volume() {
+    fn r6_the_read_budget_is_counted_on_each_physical_disk_and_a_game_without_disk_numbers_gets_none() {
         let mut game = parse(EXAMPLE.as_bytes()).unwrap().games.remove(0);
         game.disk_numbers = vec![2, 1, 2];
-        assert_eq!(game.disk_key(), "disk 1,2");
+        assert_eq!(game.disk_keys(), ["disk 1", "disk 2"]);
         game.disk_numbers = vec![1];
-        assert_eq!(game.disk_key(), "disk 1");
+        assert_eq!(game.disk_keys(), ["disk 1"]);
         game.disk_numbers.clear();
         game.volume = "D:".into();
-        assert_eq!(game.disk_key(), "volume d:");
+        assert!(game.disk_keys().is_empty(), "디스크 번호를 모르면 볼륨 이름으로 예산을 열지 않음");
+    }
+
+    #[test]
+    fn r1_a_set_over_16384_ranges_is_dropped_and_exactly_16384_is_kept() {
+        let ranges_of = |n: u64| {
+            move |s: &mut Value| {
+                s["files"][0]["length"] = json!(n * 8192);
+                s["bytes"] = json!(n * 4096);
+                s["ranges"] = Value::Array((0..n).map(|i| json!([0, i * 8192, 4096, 0])).collect());
+            }
+        };
+        assert!(set_problem_of(ranges_of(SET_MAX_RANGES as u64)).is_none());
+        assert!(set_problem_of(ranges_of(SET_MAX_RANGES as u64 + 1)).unwrap().contains("range limit"));
+    }
+
+    #[test]
+    fn r1_a_prior_ranges_set_with_a_holdable_file_is_dropped() {
+        let source = |source: &'static str, hold: bool| {
+            set_problem_of(move |s| {
+                s["source"] = json!(source);
+                s["files"][0]["hold"] = json!(hold);
+            })
+        };
+        assert!(source("prior_ranges", true).unwrap().contains("hold true"));
+        assert!(source("prior_ranges", false).is_none());
+        assert!(source("load_phases", true).is_none());
     }
 
     #[test]

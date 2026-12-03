@@ -97,6 +97,8 @@ pub enum SkipReason {
     Sparse,
     /// 열린 핸들의 속성을 조회하지 못해 스파스인지 알 수 없음: 건너뜁니다.
     AttributesUnknown,
+    /// 지시 파일에서 `hold: false` 인 파일: 섹션을 만들지 않습니다.
+    HoldNotAllowed,
     /// 섹션 만들기나 뷰 매핑 실패 (오류 번호).
     Map(i32),
     OplockNotGranted(i32),
@@ -114,6 +116,7 @@ impl SkipReason {
             SkipReason::OutsideRoots => "outside_allowed_roots",
             SkipReason::Sparse => "sparse_file",
             SkipReason::AttributesUnknown => "attributes_unknown",
+            SkipReason::HoldNotAllowed => "hold_not_allowed",
             SkipReason::Map(_) => "map_failed",
             SkipReason::OplockNotGranted(_) => "oplock_not_granted",
             SkipReason::OplockBroken => "oplock_broken",
@@ -133,6 +136,8 @@ pub enum StopReason {
     LowMemory,
     /// 가용 메모리를 조회하지 못함.
     MemoryUnknown,
+    /// 시스템의 메모리 부족 알림이 켜졌거나 커밋 여유가 모자람: 만든 뷰를 쥐지 않고 모두 풂.
+    MemoryEmergency,
     /// 처음 쥘 때의 한도(가용 − 바닥 − 여유)만큼 만짐.
     TouchCap,
     /// 쥔 뷰 수가 상한에 닿음: 등급이 낮은 쪽은 쥐지 않습니다.
@@ -170,6 +175,7 @@ impl StopReason {
             StopReason::GameReadRate => "game_process_read_total_over_80MiB_in_5s_(cache_hits_included)",
             StopReason::LowMemory => "low_available_memory",
             StopReason::MemoryUnknown => "available_memory_unknown",
+            StopReason::MemoryEmergency => "system_low_memory_or_commit_low",
             StopReason::TouchCap => "first_grab_cap_reached",
             StopReason::ViewCap => "held_view_cap_reached",
             StopReason::Deadline => "deadline",
@@ -348,6 +354,44 @@ enum RunEnd {
 }
 
 impl<B: TouchBackend> Walk<'_, B> {
+    /// 다음 묶음(`len` 바이트)을 시작해도 되는가: 멈춤 신호 → 처음 쥘 때의 한도 → 뷰 수 상한 → 읽기 예산 순으로 보고, 안 되면 까닭을 `report.stop` 에 둡니다.
+    /// 파일을 열고 섹션을 만들기 전에도 같은 판정을 하려고 `touch_run` 에서 떼어 냈습니다.
+    fn admit(&mut self, len: u64, new_view: bool) -> bool {
+        if let Some(why) = self.stop.should_stop(self.report.touched_bytes, len) {
+            self.report.stop = why;
+            return false;
+        }
+
+        if self.report.touched_bytes + len > self.opts.touch_cap_bytes {
+            self.report.stop = StopReason::TouchCap;
+            return false;
+        }
+
+        if new_view && self.opts.keep_views && self.report.held.len() >= self.opts.max_views {
+            self.report.stop = StopReason::ViewCap;
+            return false;
+        }
+
+        // 다음 묶음이 전부 디스크 읽기라도 남은 예산 안인지: 아니면 앞 구간의 읽기를 먼저 재서 확정한 뒤 다시 따짐
+        if self.report.est_read_bytes + self.meter.since_bytes + len > self.opts.read_budget_bytes {
+            if self.meter.since_bytes > 0 {
+                let outcome = self.meter.check(self.backend, &mut self.report);
+                self.stop.on_read_progress(self.report.est_read_bytes);
+                if let Some(why) = outcome {
+                    self.report.stop = why;
+                    return false;
+                }
+            }
+
+            if self.report.est_read_bytes + len > self.opts.read_budget_bytes {
+                self.report.stop = StopReason::BudgetExhausted;
+                return false;
+            }
+        }
+
+        true
+    }
+
     /// 이어지는 묶음 하나의 뷰를 한 번 매핑하고 묶음마다 만집니다 (멈춘 뒤에는 새 묶음을 시작하지 않고, 만지지 못한 나머지는 쥐지 않음).
     /// 쥐는 팔이면 만진 앞부분만 쥔 뷰로 남기고, 아니면 풉니다.
     fn touch_run(&mut self, w: &Window, section: &B::Section, run: &[(u64, u64)]) -> RunEnd {
@@ -358,36 +402,8 @@ impl<B: TouchBackend> Walk<'_, B> {
         let mut touched = 0u64;
         let mut end = RunEnd::Done;
         for &(offset, len) in run {
-            if let Some(why) = self.stop.should_stop(self.report.touched_bytes, len) {
-                self.report.stop = why;
+            if !self.admit(len, view.is_none()) {
                 break;
-            }
-
-            if self.report.touched_bytes + len > self.opts.touch_cap_bytes {
-                self.report.stop = StopReason::TouchCap;
-                break;
-            }
-
-            if view.is_none() && self.opts.keep_views && self.report.held.len() >= self.opts.max_views {
-                self.report.stop = StopReason::ViewCap;
-                break;
-            }
-
-            // 다음 묶음이 전부 디스크 읽기라도 남은 예산 안인지: 아니면 앞 구간의 읽기를 먼저 재서 확정한 뒤 다시 따짐
-            if self.report.est_read_bytes + self.meter.since_bytes + len > self.opts.read_budget_bytes {
-                if self.meter.since_bytes > 0 {
-                    let outcome = self.meter.check(self.backend, &mut self.report);
-                    self.stop.on_read_progress(self.report.est_read_bytes);
-                    if let Some(why) = outcome {
-                        self.report.stop = why;
-                        break;
-                    }
-                }
-
-                if self.report.est_read_bytes + len > self.opts.read_budget_bytes {
-                    self.report.stop = StopReason::BudgetExhausted;
-                    break;
-                }
             }
 
             if view.is_none() {
@@ -464,6 +480,11 @@ pub fn walk<B: TouchBackend>(backend: &mut B, windows: &[Window], opts: WalkOpti
     'windows: for w in windows {
         if state.bad_files.contains(&w.file) {
             continue;
+        }
+
+        // 허락·멈춤·한도·예산 판정은 파일을 열고 섹션을 만들기 전에 (이 창의 첫 묶음 기준)
+        if !state.admit(w.bundles.first().map_or(0, |b| b.1), true) {
+            break;
         }
 
         let section = match state.backend.open_section(w.file) {
@@ -697,6 +718,7 @@ mod tests {
         let mut b = Fake::default();
         let r = walk(&mut b, &four_mib(), WalkOptions { keep_views: true, ..OPTS }, &mut StopAfter(0, StopReason::LowMemory));
         assert!(r.held.is_empty() && b.touched.is_empty() && b.views.is_empty());
+        assert!(b.sections.is_empty(), "멈춤 판정은 파일을 열고 섹션을 만들기 전에 함");
     }
 
     #[test]
@@ -717,6 +739,7 @@ mod tests {
         for released in [
             StopReason::Deadline,
             StopReason::MemoryUnknown,
+            StopReason::MemoryEmergency,
             StopReason::ServiceStopping,
             StopReason::GameAbsent,
             StopReason::GameEnded,
@@ -916,6 +939,11 @@ mod tests {
         let mut b = Fake::default();
         let r = walk(&mut b, &plan_windows(&s), WalkOptions { keep_views: true, touch_cap_bytes: 0, ..OPTS }, &mut Never);
         assert_eq!((r.stop, r.touched_bytes, b.views.len()), (StopReason::TouchCap, 0, 0));
+        assert!(b.sections.is_empty(), "한도가 0 이면 파일도 열지 않음");
+        // 읽기 예산이 0 이어도 섹션을 만들지 않음
+        let mut b = Fake::default();
+        let r = walk(&mut b, &plan_windows(&s), WalkOptions { read_budget_bytes: 0, ..OPTS }, &mut Never);
+        assert_eq!((r.stop, b.sections.len()), (StopReason::BudgetExhausted, 0));
     }
 
     #[test]

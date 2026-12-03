@@ -18,13 +18,22 @@ type Stamp = (u64, u64);
 pub enum PlanRead {
     Missing,
     Invalid(String),
+    /// 이 서비스가 받지 않는 형식 이름이나 판 (예: 판 2): 받을 수 있는 판이 올 때까지 기다림.
+    Unsupported(String),
     Ok(Arc<Plan>),
+}
+
+/// 읽지 못한 까닭의 종류 (캐시에 같이 둠).
+#[derive(Clone)]
+enum Failure {
+    Invalid(String),
+    Unsupported(String),
 }
 
 /// 길이·수정 시각이 같으면 다시 읽지 않는 지시 파일 읽기 (형식 문서 8절).
 pub struct PlanFile {
     path: PathBuf,
-    cached: Option<(Stamp, Result<Arc<Plan>, String>)>,
+    cached: Option<(Stamp, Result<Arc<Plan>, Failure>)>,
 }
 
 impl PlanFile {
@@ -63,7 +72,7 @@ impl PlanFile {
         now != self.cached.as_ref().map(|(stamp, _)| *stamp)
     }
 
-    /// 길이·수정 시각이 바뀐 파일을 `max_bytes` 까지만 다시 읽어, `plan` 과 세대·설정 표시·가용 메모리 바닥·게임마다의 집합(있는지와 지문, 버려진 까닭)과 허락이 같은
+    /// 길이·수정 시각이 바뀐 파일을 `max_bytes` 까지만 다시 읽어, `plan` 과 세대·설정 표시·가용 메모리 바닥·게임마다의 모든 항목(실행 파일 이름, 업데이트 프로세스 목록, 허락, 집합)이 같은
     /// 새로 찍기인지 봅니다 (옛 서비스가 10분마다 시각만 새로 찍음). 다시 읽은 것은 캐시에 남으므로 다음 `read` 가 새로 찍힌 시각을 그대로 받습니다.
     /// 하나라도 다르거나, 읽지 못하거나, 파일이 `max_bytes` 를 넘으면 false (넘은 파일은 읽지도 캐시하지도 않음).
     pub fn is_restamp_of(&mut self, plan: &Plan, max_bytes: u64) -> bool {
@@ -72,24 +81,24 @@ impl PlanFile {
 
     /// 열린 핸들에서 크기를 보고 읽기 자체도 `max_bytes + 1` 바이트까지만 합니다 (경로의 크기를 본 뒤 파일이 바뀌어도 상한을 넘겨 읽지 않음).
     /// 형식 상한보다 작은 `max_bytes` 를 넘는 파일은 None (형식 오류로 보지 않음).
-    fn load(&self, max_bytes: u64) -> Option<Result<Arc<Plan>, String>> {
+    fn load(&self, max_bytes: u64) -> Option<Result<Arc<Plan>, Failure>> {
         let file = match OpenOptions::new().read(true).share_mode(SHARE_ALL).open(&self.path) {
             Ok(f) => f,
-            Err(e) => return Some(Err(format!("open failed: {e}"))),
+            Err(e) => return Some(Err(Failure::Invalid(format!("open failed: {e}")))),
         };
         let length = match file.metadata() {
             Ok(m) => m.len(),
-            Err(e) => return Some(Err(format!("read failed: {e}"))),
+            Err(e) => return Some(Err(Failure::Invalid(format!("read failed: {e}")))),
         };
         let bytes = match read_capped(file, length, max_bytes) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData && max_bytes < PLAN_MAX_BYTES => return None,
-            Err(e) => return Some(Err(e.to_string())),
+            Err(e) => return Some(Err(Failure::Invalid(e.to_string()))),
         };
         Some(parse(&bytes).map(Arc::new).map_err(|e| match e {
-            PlanError::TooLarge => "plan file is over 64 MiB".to_string(),
-            PlanError::Malformed(m) => format!("malformed: {m}"),
-            PlanError::Unsupported(m) => format!("unsupported: {m}"),
+            PlanError::TooLarge => Failure::Invalid("plan file is over 64 MiB".to_string()),
+            PlanError::Malformed(m) => Failure::Invalid(format!("malformed: {m}")),
+            PlanError::Unsupported(m) => Failure::Unsupported(format!("unsupported: {m}")),
         }))
     }
 }
@@ -110,20 +119,16 @@ fn read_capped(reader: impl Read, length: u64, max: u64) -> Result<Vec<u8>, std:
     Ok(bytes)
 }
 
-/// 새로 찍기만 한 것인가: 세대·설정 표시·바닥이 같고, 게임마다 집합(지문에 파일별 `hold`·등급·허용 폴더가 듦)과 허락이 같음.
+/// 새로 찍기만 한 것인가: 찍은 시각 말고는 다 같음 (세대·설정 표시·바닥, 게임마다 실행 파일·업데이트 프로세스·허락·집합(지문에 파일별 `hold`·등급·허용 폴더가 듦)·바닥 포함 모든 항목).
 fn same_plan(a: &Plan, b: &Plan) -> bool {
-    a.generation == b.generation && a.config_stamp == b.config_stamp && a.hold_floor_mib == b.hold_floor_mib && same_sets(a, b)
+    a.generation == b.generation && a.config_stamp == b.config_stamp && a.hold_floor_mib == b.hold_floor_mib && a.games == b.games
 }
 
-fn same_sets(a: &Plan, b: &Plan) -> bool {
-    let key = |g: &crate::plan::Game| (g.name.clone(), g.set.as_ref().map(|s| s.fingerprint), g.set_problem.clone(), g.allow);
-    a.games.len() == b.games.len() && a.games.iter().zip(&b.games).all(|(x, y)| key(x) == key(y))
-}
-
-fn to_read(result: &Result<Arc<Plan>, String>) -> PlanRead {
+fn to_read(result: &Result<Arc<Plan>, Failure>) -> PlanRead {
     match result {
         Ok(p) => PlanRead::Ok(Arc::clone(p)),
-        Err(why) => PlanRead::Invalid(why.clone()),
+        Err(Failure::Invalid(why)) => PlanRead::Invalid(why.clone()),
+        Err(Failure::Unsupported(why)) => PlanRead::Unsupported(why.clone()),
     }
 }
 
@@ -188,6 +193,44 @@ mod tests {
 
         std::fs::write(&path, b"nope").unwrap();
         assert!(!f.is_restamp_of(&plan, cap));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r7_a_changed_executable_or_update_process_list_in_the_same_generation_is_not_a_restamp() {
+        let dir = temp_dir("restamp_fields");
+        let path = dir.join("resident_plan.json");
+        std::fs::write(&path, include_bytes!("../tests/data/plan_v3_example.json")).unwrap();
+        let mut f = PlanFile::new(&dir);
+        let PlanRead::Ok(plan) = f.read() else { panic!("plan should read") };
+        let cap = crate::constants::PLAN_START_REREAD_MAX_BYTES;
+        for (from, to) in [
+            ("\"exe_names\": [\"cod.exe\", \"sp26-cod.exe\"]", "\"exe_names\": [\"cod.exe\", \"sp26-cod.exe\", \"x.exe\"]"),
+            ("\"update_process_names\": [\"steam.exe\", \"Battle.net.exe\"]", "\"update_process_names\": [\"steam.exe\"]"),
+            ("\"launcher_names\": [\"steam.exe\"]", "\"launcher_names\": [\"steam.exe\", \"a.exe\"]"),
+            ("\"disk_numbers\": [1]", "\"disk_numbers\": [1, 2]"),
+        ] {
+            let bytes = example_with(from, to);
+            assert_ne!(bytes, include_bytes!("../tests/data/plan_v3_example.json"), "{from}");
+            std::fs::write(&path, bytes).unwrap();
+            assert!(!f.is_restamp_of(&plan, cap), "{from}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r10_a_plan_of_an_unaccepted_version_is_told_apart_from_a_broken_file() {
+        let dir = temp_dir("unsupported");
+        let path = dir.join("resident_plan.json");
+        let mut f = PlanFile::new(&dir);
+        std::fs::write(&path, example_with("\"version\": 3", "\"version\": 2")).unwrap();
+        assert!(matches!(f.read(), PlanRead::Unsupported(why) if why.contains("version=2")));
+        std::fs::write(&path, br#"{"format":"other","version":3}"#).unwrap();
+        assert!(matches!(f.read(), PlanRead::Unsupported(_)));
+        std::fs::write(&path, b"nope").unwrap();
+        assert!(matches!(f.read(), PlanRead::Invalid(_)));
+        std::fs::write(&path, include_bytes!("../tests/data/plan_v3_example.json")).unwrap();
+        assert!(matches!(f.read(), PlanRead::Ok(_)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

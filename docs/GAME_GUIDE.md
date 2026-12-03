@@ -82,10 +82,12 @@ What each feature does to the drive that holds the game:
 Many current games run kernel-level anti-cheat. What AsterCache does and does not do, the per-kind policy, and the usage records are in [Anti-cheat compatibility](ANTICHEAT.md). In short: it reads game files read-only from its own process, observes reads with a live ETW session, and moves file clusters only after the game has fully exited.
 It does no code injection, no hooking, and no kernel driver. Anti-cheat games have only usage records (one Vanguard game and one Ricochet game) and no controlled validation, and no guarantee is made about account sanctions.
 
+Automatic disk trace and resident start-touch/hold (hold: keeping read-only mappings of game files open) are now allowed for Easy Anti-Cheat and BattlEye only. The trace uses system-wide process I/O counters, and resident actions use service-side read-only mappings; neither opens a game, launcher, or anti-cheat process. Manual trace, frame-time recording, pinning, `memory.keep_hold`, and SSD assist storage remain blocked for those kinds. Vendor reactions are unverified. Set `auto.trace=false` to disable automatic trace, or set one game's `mode=relocate_only` to disable resident start-touch/hold while keeping trace; `mode=off` or `paused=true` stops that game's new work.
+
 <details>
 <summary>Details: advice for anti-cheat games</summary>
 
-- Automatic mode is on by default. For a game with anti-cheat, turn automatic mode off in the Settings tab, or add the game's exe to `auto.ignore_exes`, before you play. For a game that is already registered, also pause it or set its policy to **Off** on the Games tab.
+- Automatic mode is on by default. To disable automatic trace globally, set `auto.trace=false`. For a registered game, **Paused** or policy **Off** stops its new work; `relocate_only` keeps trace available while stopping resident prewarm actions.
 - **Using Procmon with Ricochet games is not recommended.** No public report of using Procmon with Ricochet was found, and that is not evidence that it is safe. With other anti-cheats such as BattlEye, there are reports that the Procmon driver caused the game to refuse to launch, or stayed loaded after Procmon was closed so that a reboot was needed; the source of these reports is not recorded in this repository, so treat them as unconfirmed.
   The alternative is Windows built-in ETW (`wpr`, `logman`). "ETW is safer" is a guess, and no report on whether Ricochet conflicts with ETW was found either.
 - **Call of Duty: Modern Warfare 4** (released 2026-10-23) requires TPM 2.0, Secure Boot, and the Ricochet kernel anti-cheat driver. Ricochet monitors and reports applications that interact with the game, and there is no public list of allowed tools.

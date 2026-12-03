@@ -18,7 +18,7 @@ public sealed partial class AutoRelocator
         Note(g, AutoStage.Relocating, "planning");
         try
         {
-            string tracePath = AutoTracer.PlanTracePath(g, _env.FileExists) ?? AutoTracer.RawTracePath(g);
+            string tracePath = AutoTracer.PlanTracePath(g, _env) ?? (_env.IsAutoTraceScopedKind(g) ? AutoTracer.BootTracePath(g) : AutoTracer.RawTracePath(g)); // Easy Anti-Cheat·BattlEye 게임은 자동 추적 원시 트레이스로 계획하지 않음
             bool boot = tracePath == AutoTracer.BootTracePath(g);
             bool prefetch = boot && _env.TraceSource(tracePath) == PlanSourcePrefetch;
             IReadOnlyDictionary<string, string> marks = _env.LoadVolatile(AutoTracer.VolatilePath(g)); // 계획에 반영한 표시 수를 남기려고 한 번만 읽음

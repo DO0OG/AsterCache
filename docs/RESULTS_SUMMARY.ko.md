@@ -501,6 +501,10 @@ bounded 와 같되, 최근 500 ms 의 게임 읽기 처리량이 80 MiB/s 이상
 - 블록 단위 접근 순서 재배치라는 개념은 BORG(FAST'09)가 먼저 제시했습니다. 출처와 Windows API 제약은 `docs/prior_art_and_windows_api.md` 에 있습니다.
 - SMR 영향은 아직 분리하지 않았습니다. 대량 이동 쓰기가 쓰기 정체를 일으킬 수 있어, 작은 청크와 쓰기 상한으로 나눠 실측합니다.
 
+## 안티치트 정책 변경 (2026-12-03, 측정 결과 아님)
+
+자동 디스크 기록과 상주 지시 파일의 시작 만지기·쥐기(읽기 전용 매핑을 유지하는 것) 게이트에 Easy Anti-Cheat·BattlEye 전용 허용을 추가했습니다. 자동 기록의 읽기 상한은 시스템 전체 프로세스 I/O 표본으로 얻고, 상주 서비스는 자기 프로세스에서 게임 파일을 매핑합니다. 수동 기록, 프레임 간격 기록, 고정, `memory.keep_hold`, SSD 보조 저장은 기존 게이트를 유지합니다. Vanguard, kernel, unknown, 금지 흔적 혼합, 불완전한 탐지는 계속 막습니다. 이번 변경에서 Easy Anti-Cheat·BattlEye 실제 게임은 시험하지 않았고 제조사의 반응도 확인하지 못했습니다. 이 항목은 정책 구현 기록이며 측정 결과가 아닙니다.
+
 ## 참고 문헌
 
 - Microsoft, File Caching: https://learn.microsoft.com/en-us/windows/win32/fileio/file-caching

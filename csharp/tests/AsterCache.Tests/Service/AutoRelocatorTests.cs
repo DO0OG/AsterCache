@@ -313,8 +313,6 @@ public sealed partial class AutoRelocatorTests : ApplyTestBase
 
     // 동작 고정: 재배치 계획 경로는 안티치트 종류와 상관없이 막지 않습니다. Capabilities.Relocate 는 unknown·빈 문자열을 막으므로 (결과가 달라짐) 이 경로에 연결하지 않았습니다.
     [Theory]
-    [InlineData("eac")]
-    [InlineData("battleye")]
     [InlineData("kernel")]
     [InlineData("ricochet")]
     [InlineData("unknown")]
@@ -329,6 +327,20 @@ public sealed partial class AutoRelocatorTests : ApplyTestBase
 
         Assert.True(_w.PlanZones.Count >= 2); // 탐색 계획과 일반 재배치 계획
         Assert.True(File.Exists(_game.Plan));
+    }
+
+    // 자동 추적이 만든 원시 트레이스를 Easy Anti-Cheat·BattlEye 게임의 옛 배치 계획이 쓰지 않음 (가져온 boot 트레이스가 없으면 계획할 자료가 없음)
+    [Theory]
+    [InlineData("eac")]
+    [InlineData("battleye")]
+    public void TheAutomaticTraceOfTheTwoAllowedKindsIsNotUsedByTheLegacyPlanPath(string antiCheatKind)
+    {
+        _settings = _settings with { Games = [_game with { AntiCheat = antiCheatKind }] };
+
+        Tick();
+
+        Assert.False(File.Exists(_game.Plan));
+        Assert.Empty(_w.PlanZones);
     }
 
     [Fact]

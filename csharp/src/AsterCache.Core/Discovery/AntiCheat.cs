@@ -37,7 +37,48 @@ public static class AntiCheat
         return leaves.Any(HasUnknownMarker) ? "unknown" : null;
     }
 
+    /// 이름 목록의 모든 종류를 돌려줍니다. 여러 흔적이 있으면 하나만 고르는 기존 Detect 와 달리 결과를 합칩니다.
+    public static IReadOnlyList<string> DetectKinds(IEnumerable<string> names)
+    {
+        List<string> leaves = names.Select(n => n.TrimEnd('\\', '/')).Select(n => n[(n.LastIndexOfAny(['\\', '/']) + 1)..]).Where(n => n.Length > 0).ToList();
+        var kinds = new List<string>(6);
+        if (leaves.Any(n => IsEac(n) || Starts(n, "EasyAntiCheat"))) // EasyAntiCheat_x64.dll 같은 구성요소 파일도 같은 종류의 흔적
+        {
+            kinds.Add("eac");
+        }
+
+        if (leaves.Any(IsBattlEye))
+        {
+            kinds.Add("battleye");
+        }
+
+        if (leaves.Any(IsVanguard))
+        {
+            kinds.Add("vanguard");
+        }
+
+        if (leaves.Any(IsKernel))
+        {
+            kinds.Add("kernel");
+        }
+
+        if (leaves.Any(n => Has(n, "ricochet") || Same(n, "randgrid.sys")))
+        {
+            kinds.Add("ricochet");
+        }
+
+        if (leaves.Any(n => HasUnknownMarker(n) && !IsClassified(n))) // 일반 이름 패턴은 구체적인 종류로 분류되지 않은 항목에만 적용
+        {
+            kinds.Add("unknown");
+        }
+
+        return kinds;
+    }
+
     private static readonly string[] UnknownMarkers = ["anticheat", "anti-cheat", "xigncode", "nprotect", "gameguard"];
+
+    private static bool IsClassified(string n) =>
+        IsEac(n) || Starts(n, "EasyAntiCheat") || IsBattlEye(n) || IsVanguard(n) || IsKernel(n) || Has(n, "ricochet") || Same(n, "randgrid.sys");
 
     private static bool HasUnknownMarker(string n) => UnknownMarkers.Any(p => Has(n, p));
 

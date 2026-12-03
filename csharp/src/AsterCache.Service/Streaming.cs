@@ -1508,6 +1508,9 @@ public sealed record DispatchEnv
     /// 추적이 금지된 게임인가 (등록값 또는 폴더 탐지): 집합을 만드는 쪽과 쓰는 쪽이 같은 게이트를 씁니다. 기본은 아님.
     public Func<GameSettings, bool> TraceBlocked { get; init; } = _ => false;
 
+    /// 등록값이나 탐지값에 Easy Anti-Cheat·BattlEye 의 증거가 있는 게임인가 (더 엄한 증거가 함께 있어도 참): 자동 추적이 만든 자료를 입력으로 받아 대상 프로세스의 읽기량을 조회하는 시작·단계 스트림을 시작하지 않습니다. 기본은 아님.
+    public Func<GameSettings, bool> AutoTraceOnly { get; init; } = _ => false;
+
     /// 물리 메모리 (MiB): 구간 읽기의 예산 상한과 게임이 더 가져갈 양의 추정에 씀.
     public Func<double> PhysicalRamMib { get; init; } = () => 16384;
 
@@ -1761,6 +1764,13 @@ public sealed partial class GameDispatcher
             string policy = g.Paused ? "paused" : GamePolicy.ModeName(g.Mode);
             _log.Info($"{g.Name}: start stream skipped (game policy: {policy})");
             ReportStream(start, "skipped", "game policy", null, null, null);
+            return false;
+        }
+
+        if (_env.AutoTraceOnly(g))
+        {
+            _log.Info($"{g.Name}: start stream skipped (anti-cheat: only the automatic disk trace is allowed, no stream that queries the game's processes)");
+            ReportStream(start, "skipped", "anti-cheat", null, null, null);
             return false;
         }
 

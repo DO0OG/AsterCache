@@ -32,6 +32,9 @@ public sealed class AutoTracer
     private readonly List<Run> _stopped = []; // 상한에 닿아 세션을 멈췄지만 게임이 끝나길 기다리는 기록 (저장 전)
     private readonly List<Run> _ioDeferred = []; // 끝난 플레이 중 같은 디스크의 다른 게임이 떠 있어 I/O 집계를 미룬 것 (그 게임이 끝나면 만듦), _lock 으로 보호. 서비스가 다시 시작되면 사라짐 (원시 읽기 요청은 메모리에만 있음)
     private readonly HashSet<string> _cheatLogged = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _startedSinceOpen = new(StringComparer.OrdinalIgnoreCase); // 세션을 열려고 확인한 뒤 감시기가 알린 프로세스 시작 (_lock 으로 보호). 점검 사이에 떴다가 사라진 금지 게임도 놓치지 않음
+    private const int MaxSampleFailures = 5; // 읽기량 표본이 이만큼 연속으로 실패하면 읽기 상한에 닿은 것으로 처리
+    private static readonly TimeSpan MaxSampleFailureSpan = TimeSpan.FromSeconds(10); // 또는 첫 실패 뒤 이 시간이 지나도 계속 실패하면
     private readonly HashSet<string> _policyLogged = new(StringComparer.OrdinalIgnoreCase); // 게임 정책으로 추적을 시작하지 않은 것을 이미 로그한 게임 (다시 허용되면 지움), _lock 으로 보호
     private readonly Dictionary<string, int> _ioSummaryAttempts = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _ioSummaryPersistenceFailed = new(StringComparer.OrdinalIgnoreCase);
@@ -529,7 +532,7 @@ public sealed class AutoTracer
     public static int StageTraceAttempt(GameSettings g, AutoSettings a, AutoEnv env)
     {
         string raw = RawTracePath(g);
-        if (!a.Trace || LastRunNumber(g, env.FileExists) >= MaxRunFiles || !env.FileExists(raw) || env.FileExists(TraceStageIndex.IndexPath(raw)) || env.TraceBlocker(g) is not null)
+        if (!a.Trace || LastRunNumber(g, env.FileExists) >= MaxRunFiles || !env.FileExists(raw) || env.FileExists(TraceStageIndex.IndexPath(raw)) || env.AutoTraceBlocker(g) is not null)
         {
             return 0;
         }
@@ -544,7 +547,7 @@ public sealed class AutoTracer
     public static int IoSummaryAttempt(GameSettings g, AutoSettings a, AutoEnv env)
     {
         string raw = RawTracePath(g);
-        if (!a.Trace || !a.IoSummaryEnabled || !env.FileExists(raw) || env.TraceBlocker(g) is not null)
+        if (!a.Trace || !a.IoSummaryEnabled || !env.FileExists(raw) || env.AutoTraceBlocker(g) is not null)
         {
             return 0;
         }
@@ -612,7 +615,7 @@ public sealed class AutoTracer
     public static int LoadListAttempt(GameSettings g, AutoSettings a, AutoEnv env)
     {
         string raw = RawTracePath(g);
-        if (!a.Trace || !a.IoSummaryEnabled || !env.FileExists(raw) || env.TraceBlocker(g) is not null || TimedPlays(g, env) >= MinTimedPlays)
+        if (!a.Trace || !a.IoSummaryEnabled || !env.FileExists(raw) || env.AutoTraceBlocker(g) is not null || TimedPlays(g, env) >= MinTimedPlays)
         {
             return 0;
         }
@@ -698,6 +701,10 @@ public sealed class AutoTracer
     public static string? PlanTracePath(GameSettings g, Func<string, bool> exists) =>
         exists(RawTracePath(g)) ? RawTracePath(g) : exists(BootTracePath(g)) ? BootTracePath(g) : null;
 
+    /// 옛 경로 (배치 계획·재계획·예열) 가 쓰는 트레이스 경로: Easy Anti-Cheat·BattlEye 증거가 있는 게임은 자동 추적이 만든 원시 트레이스를 쓰지 않고 가져온 boot 트레이스만 봅니다.
+    public static string? PlanTracePath(GameSettings g, AutoEnv env) =>
+        env.IsAutoTraceScopedKind(g) ? env.FileExists(BootTracePath(g)) ? BootTracePath(g) : null : PlanTracePath(g, env.FileExists);
+
     /// boot 트레이스 파일의 "source" 표시 (프리페치 기록으로 만든 것이면 "prefetch", 가져온 프로필 등 표시가 없으면 null). 읽을 수 없으면 null.
     public static string? TraceSourceOf(string path)
     {
@@ -744,8 +751,90 @@ public sealed class AutoTracer
         }
     }
 
-    // 안티치트 게임은 ETW 커널 트레이스를 걸지 않음 (보호 드라이버가 세션을 보고 클라이언트를 끊음). 등록 정보 (설정을 읽을 때 Riot 규칙으로 채워짐), 폴더 이름 순으로 보고 (폴더 열거는 한 번만) 탐지 실패도 막음.
-    private string? TraceBlocker(GameSettings g) => _env.TraceBlocker(g);
+    // 자동 디스크 추적은 전용 기능 판정을 씁니다. 다른 기능의 공통 트레이스 판정은 바꾸지 않습니다.
+    private string? TraceBlocker(GameSettings g) => _env.AutoTraceBlocker(g);
+
+    // ETW 는 시스템 전체 세션이므로, 허용되지 않은 등록 게임이 하나라도 실행 중이면 열지 않습니다. 프로세스 목록이 끝까지 열거되지 않아 없다고 확인하지 못해도 실행 중으로 봅니다.
+    // includeStartNotices: 세션을 연 뒤에는 감시기가 알린 시작도 함께 봐서, 점검 사이에 떴다가 사라진 게임도 놓치지 않음.
+    private string? BlockingConcurrentGame(bool includeStartNotices = false)
+    {
+        try
+        {
+            HashSet<string> noticed;
+            lock (_lock)
+            {
+                noticed = includeStartNotices ? new HashSet<string>(_startedSinceOpen, StringComparer.OrdinalIgnoreCase) : [];
+            }
+
+            (IReadOnlySet<string> Names, bool Complete)? snapshot = _env.ProcessNamesChecked?.Invoke();
+            foreach (GameSettings game in _settings().Games)
+            {
+                bool? running = snapshot is { } taken
+                    ? game.ExeNames.Any(taken.Names.Contains) ? true : taken.Complete ? false : null
+                    : _env.AnyRunning(game.ExeNames);
+                bool started = game.ExeNames.Any(noticed.Contains);
+                if (running == false && !started)
+                {
+                    continue;
+                }
+
+                if (TraceBlocker(game) is { } kind)
+                {
+                    return running is null && !started ? $"{game.Name} ({kind}, process list incomplete)" : $"{game.Name} ({kind})";
+                }
+            }
+        }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+        {
+            return $"unknown (process check failed: {e.GetType().Name})";
+        }
+
+        return null;
+    }
+
+    /// 감시기가 알린 프로세스 시작 (게임 실행 파일이든 아니든 모두). 열려 있는 세션이 있으면 다음 점검에서 금지 게임의 시작인지 봅니다.
+    public void NoteProcessStart(string exe)
+    {
+        lock (_lock)
+        {
+            if (_startedSinceOpen.Count < 256)
+            {
+                _ = _startedSinceOpen.Add(exe);
+            }
+        }
+    }
+
+    // 저장 직전의 최신 판정: 설정을 다시 읽은 게임 항목으로 봅니다 (없으면 세션을 연 때의 항목).
+    private string? PublishBlocker(Run run) =>
+        TraceBlocker(_settings().Games.FirstOrDefault(x => string.Equals(x.Name, run.Game.Name, StringComparison.OrdinalIgnoreCase)) ?? run.Game);
+
+    private int ExistingRunFiles(GameSettings g)
+    {
+        string raw = RawTracePath(g);
+        return Enumerable.Range(1, MaxRunFiles).Count(number => _env.FileExists(TraceWriter.RunPath(raw, number)));
+    }
+
+    private void CloseAndDiscard(Run run)
+    {
+        lock (_lock)
+        {
+            if (ReferenceEquals(_run, run))
+            {
+                _run = null;
+            }
+        }
+
+        try
+        {
+            run.Session?.Dispose();
+        }
+        finally
+        {
+            run.Session = null;
+            run.Learn?.Dispose();
+            run.Finished.TrySetResult(true);
+        }
+    }
 
     // 게임별 정책이 추적 (ETW 세션·학습) 을 막는가: 끄거나 일시 중지한 게임. 설정을 다시 읽은 최신 항목으로 봅니다.
     private bool PolicyBlocksTracking(GameSettings g, out GameSettings latest)
@@ -782,6 +871,7 @@ public sealed class AutoTracer
             _ = _policyLogged.Remove(g.Name);
         }
 
+        _env.RefreshAutoTraceVerdict(g); // 게임이 뜰 때마다 안티치트 탐지를 새로 함: 같은 경로에 나중에 설치된 것도 세션을 열기 전에 반영 (탐지가 끝나기 전에는 열지 않음)
         if (TraceBlocker(g) is { } cheat)
         {
             bool first;
@@ -795,6 +885,12 @@ public sealed class AutoTracer
                 _log.Info($"{g.Name}: trace skipped (anti-cheat: {cheat})");
             }
 
+            return false;
+        }
+
+        if (BlockingConcurrentGame() is { } blockedGame)
+        {
+            _log.Info($"{g.Name}: trace skipped (a blocked game is running: {blockedGame})");
             return false;
         }
 
@@ -850,36 +946,52 @@ public sealed class AutoTracer
                 return false;
             }
 
-            refused = _env.Capabilities(g.OriginRoot).PrewarmRefusal; // 시스템 SSD·SSD·종류를 모르는 드라이브는 건드리지 않음 (시스템 HDD 는 읽기 전용 트레이스만)
+            _startedSinceOpen.Clear(); // 이 확인부터 감시기가 알린 시작을 모음
+            string? blockedAtOpen = BlockingConcurrentGame();
+            refused = blockedAtOpen is null
+                ? _env.Capabilities(g.OriginRoot).PrewarmRefusal
+                : $"a blocked game is running: {blockedAtOpen}";
             if (refused is null)
             {
                 try
                 {
-                    if (LastRunNumber(g, _env.FileExists) >= MaxRunFiles)
+                    bool compactAtPublish = LastRunNumber(g, _env.FileExists) >= MaxRunFiles;
+                    if (compactAtPublish)
                     {
-                        CompactRunsForRelearn(g);
-                        done = RunCount(g, _env.FileExists, _env.RunReadBytes, MinRunBytes);
+                        // 가장 오래된 회차는 새 회차를 게시할 때 지움: 열기 전에 지우면 금지 게임이 뜨는 등으로 새 회차를 버릴 때 기록만 잃음
+                        done = Math.Max(0, RunCount(g, _env.FileExists, _env.RunReadBytes, MinRunBytes) - 1);
                         AutoSettings current = _settings().Auto;
                         int configuredLimit = Math.Max(current.TraceRuns, current.TraceRunsMax);
                         next = next with { Valid = done, Limit = Math.Max(configuredLimit, done + 1) };
                     }
 
                     LearnSettings ls = _settings().Auto.Learn;
-                    learn = !_recordOnly && ls.Enabled && firstRun && GamePolicy.AllowsPrewarm(latest) ? AutoLearn.Create(g, ls, _env.PhysicalRamBytes(), _learn) : null; // 시스템 SSD·SSD 는 위에서 이미 걸러짐. 기록 전용에서는 선행 읽기 엔진 (게임 파일 읽기) 을 만들지 않음, ETW 수집과 종료 뒤 학습은 그대로
+                    learn = !_recordOnly && _env.TraceBlocker(g) is null && ls.Enabled && firstRun && GamePolicy.AllowsPrewarm(latest)
+                        ? AutoLearn.Create(g, ls, _env.PhysicalRamBytes(), _learn)
+                        : null; // 별도 허용 경로에서는 기록만 하고 게임 중 선행 읽기는 시작하지 않음
                     var exits = new GameExitTracker(_env.Now);
                     exits.ObserveStarted(g);
                     ring = auto.IoSummaryEnabled ? _env.DiskRequests?.Open(g.Name) : null;
-                    _run = new Run(g, _env.StartTrace(g.ExeNames, learn is null ? null : AutoLearn.Listener(learn), auto.IoSummaryEnabled ? g.AllowedRoots : null, ring), _env.Now(), exits)
+                    Run opened = new(g, _env.StartTrace(g.ExeNames, learn is null ? null : AutoLearn.Listener(learn), auto.IoSummaryEnabled ? g.AllowedRoots : null, ring), _env.Now(), exits)
                     {
                         Ring = ring,
                         ReleaseRing = r => _env.DiskRequests?.Release(g.Name, r),
                         Learn = learn,
-                        Number = LastRunNumber(g, _env.FileExists) + 1,
+                        Number = compactAtPublish ? ExistingRunFiles(g) : LastRunNumber(g, _env.FileExists) + 1, // 게시할 때 가장 오래된 회차가 빠지면 남는 회차 수가 곧 이 회차의 번호
+                        CompactBeforePublish = compactAtPublish,
                         RawWrittenAtStart = _env.FileWriteTime(RawTracePath(g)),
                         IoSummaryEnabled = auto.IoSummaryEnabled,
                     }; // 번호는 유효 회차 수가 아니라 있는 run 파일 기준 (덮어쓰기 금지)
-                    runNumber = _run.Number;
-                    _run.Session?.NoteTriggerStart(); // Start 는 등록 실행 파일의 시작을 감지한 직후에만 불림 (게임 시작·재실행 대기 뒤 재시도)
+                    _run = opened;
+                    if (BlockingConcurrentGame(includeStartNotices: true) is { } blockedDuringOpen)
+                    {
+                        CloseAndDiscard(opened);
+                        _log.Info($"{g.Name}: trace session closed (a blocked game started: {blockedDuringOpen})");
+                        return false;
+                    }
+
+                    runNumber = opened.Number;
+                    opened.Session?.NoteTriggerStart(); // Start 는 등록 실행 파일의 시작을 감지한 직후에만 불림 (게임 시작·재실행 대기 뒤 재시도)
                     learn?.Start();
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
@@ -1010,6 +1122,22 @@ public sealed class AutoTracer
             return;
         }
 
+        if (BlockingConcurrentGame(includeStartNotices: true) is { } blockedGame)
+        {
+            if (run.RawEnded && run.IoSummaryEnabled && run.Session is not null)
+            {
+                // 겹치기 전에 이미 확정된 원시 기록은 지키고, 겹친 구간을 본 디스크 요약·쓰기 기록만 버림
+                run.IoObservationDiscarded = true;
+                _log.Info($"{run.Game.Name}: disk observation discarded (a blocked game is running: {blockedGame}); the raw trace recorded before it is kept");
+                Finish(run, run.RawWhy ?? "blocked game started", defer: true);
+                return;
+            }
+
+            CloseAndDiscard(run);
+            _log.Info($"{run.Game.Name}: trace stopped and discarded (a blocked game is running: {blockedGame})");
+            return;
+        }
+
         if (run.EndRequested)
         {
             Finish(run, run.RawWhy ?? GameExited);
@@ -1023,10 +1151,7 @@ public sealed class AutoTracer
                 _run = null;
             }
 
-            run.Session?.Dispose(); // 설정이 바뀌어 지금은 금지된 게임: 기록은 버리고 세션을 닫음
-            run.Session = null;
-            run.Learn?.Dispose();
-            run.Finished.TrySetResult(true);
+            CloseAndDiscard(run); // 설정이 바뀌어 지금은 금지된 게임: 기록은 버리고 세션을 닫음
             _log.Info($"{run.Game.Name}: trace stopped (anti-cheat: {cheat})");
             return;
         }
@@ -1040,20 +1165,56 @@ public sealed class AutoTracer
 
         AsterSettings all = _settings();
         AutoSettings a = all.Auto;
-        IReadOnlyList<(int Pid, long ReadBytes)> procs = _env.GameProcesses(run.Game.ExeNames);
-        foreach ((int pid, long bytes) in procs)
+        if (!run.RawEnded)
         {
-            // 첫 표본의 프로세스는 지금 값이 기준, 그 뒤에 나타난 프로세스는 세션이 열린 뒤에 시작했으므로 0 이 기준
-            long before = run.Last.TryGetValue(pid, out long last) ? last : run.Primed ? 0 : bytes;
-            if (run.Collecting)
+            IReadOnlyList<(int Pid, long ReadBytes)>? procs;
+            try
             {
-                run.Read += Math.Max(0, bytes - before); // 수집하지 않는 구간의 읽기는 상한에 세지 않음
+                procs = _env.GameProcesses(run.Game.ExeNames);
+            }
+            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+            {
+                procs = null;
             }
 
-            run.Last[pid] = bytes;
-        }
+            if (procs is null)
+            {
+                // 표본 한 번의 실패로 기록을 끝내지 않음: 마지막 유효 누계를 그대로 쓰고, 연속 실패가 횟수나 시간을 넘으면 그때 읽기 상한에 닿은 것으로 취급. 프로세스를 여는 대체 경로는 없음
+                DateTimeOffset failedAt = _env.Now();
+                run.SampleFailures++;
+                run.FirstSampleFailureAt ??= failedAt;
+                if (run.SampleFailures == 1)
+                {
+                    _log.Warn($"{run.Game.Name}: process I/O snapshot unavailable; keeping the last totals and retrying (no process is opened)");
+                }
 
-        run.Primed = true;
+                if (run.SampleFailures >= MaxSampleFailures || failedAt - run.FirstSampleFailureAt.Value >= MaxSampleFailureSpan)
+                {
+                    run.Read = (long)ReadCapMib(run, _settings()) << 20;
+                    _log.Warn($"{run.Game.Name}: process I/O snapshot kept failing ({run.SampleFailures} samples); applying the read cap without opening a process");
+                    EndRawCapture(run, "read cap (process I/O snapshot unavailable)");
+                    return;
+                }
+            }
+            else
+            {
+                run.SampleFailures = 0;
+                run.FirstSampleFailureAt = null;
+                foreach ((int pid, long bytes) in procs)
+                {
+                    // 첫 표본의 프로세스는 지금 값이 기준, 그 뒤에 나타난 프로세스는 세션이 열린 뒤에 시작했으므로 0 이 기준
+                    long before = run.Last.TryGetValue(pid, out long last) ? last : run.Primed ? 0 : bytes;
+                    if (run.Collecting)
+                    {
+                        run.Read += Math.Max(0, bytes - before); // 표본 사이에 조회가 실패했으면 다음 누계가 지난 읽기량까지 함께 포함
+                    }
+
+                    run.Last[pid] = bytes;
+                }
+
+                run.Primed = true;
+            }
+        }
         if (run.Learn is { } learn && !run.LearningEnded && _env.Now() - run.LastStatusAt >= AutoLearn.StatusEvery)
         {
             run.LastStatusAt = _env.Now();
@@ -1440,6 +1601,13 @@ public sealed class AutoTracer
                 EndLearn(run);
             }
 
+            if (PublishBlocker(run) is { } blockedKind)
+            {
+                // 종료 요청·보류 저장 모두 저장 직전에 최신 판정을 다시 봄: 막힌 게임의 회차는 원시 기록·색인·I/O 요약·구간별 집합 어느 것도 게시하지 않음
+                _log.Info($"{g.Name}: auto trace ({why}) discarded, nothing is published (anti-cheat: {blockedKind})");
+                return false;
+            }
+
             if (defer)
             {
                 run.Held = records;
@@ -1525,6 +1693,12 @@ public sealed class AutoTracer
                     return;
                 }
 
+                if (run.CompactBeforePublish)
+                {
+                    CompactRunsForRelearn(g); // 새 회차를 게시하는 이 순간에만 가장 오래된 회차를 지움
+                    run.CompactBeforePublish = false;
+                }
+
                 if (run.Number == 1)
                 {
                     string rawPath = RawTracePath(g);
@@ -1574,7 +1748,7 @@ public sealed class AutoTracer
                 LogIoSummary(run);
                 SaveVolatile(g, marks);
                 run.RawWrittenAtStart = _env.FileWriteTime(RawTracePath(g)); // 이 저장이 바꾼 원시 트레이스 시각: 미룬 집계가 그 사이 정리가 바꾸지 않았는지 보는 기준
-                if (run.Number > 1 && TraceBlocker(g) is null)
+                if (run.Number > 1 && _env.TraceBlocker(g) is null)
                 {
                     lock (_lock)
                     {
@@ -1587,7 +1761,7 @@ public sealed class AutoTracer
 
                 if (replanGeneration is { } generation)
                 {
-                    _shadow.Schedule(g.Name, canonical, TraceBlocker(g), generation); // 병합 뒤 메모리의 이번 회차 읽기로 그림자 계획 (트레이스 루프 스레드, 계산은 낮은 우선순위 별도 스레드)
+                    _shadow.Schedule(g.Name, canonical, _env.TraceBlocker(g), generation); // 병합 뒤 메모리의 이번 회차 읽기로 그림자 계획 (트레이스 루프 스레드, 계산은 낮은 우선순위 별도 스레드)
                 }
                 _log.Info($"{g.Name}: auto trace ended ({why}), {canonical.Count} read events saved" + (run.Number == 1 ? string.Empty : $" (run {run.Number}, merged)"));
             }
@@ -1902,6 +2076,12 @@ public sealed class AutoTracer
                 _ = _ioDeferred.Remove(run);
             }
 
+            if (PublishBlocker(run) is { } blockedKind)
+            {
+                _log.Info($"{g.Name}: deferred I/O summary discarded (anti-cheat: {blockedKind})");
+                continue;
+            }
+
             if (run.IoSummaryResolved)
             {
                 continue; // 그 사이 다른 경로 (잠금 대기로 보류했다가 다시 저장) 가 이미 집계를 만들어 저장했음: 같은 플레이를 두 번 세지 않음
@@ -2154,7 +2334,7 @@ public sealed class AutoTracer
     // 구간별 집합 파일 (기록 전용 서비스는 늘, 일반 경로는 auto.load_phase_prewarm_enabled 가 켜졌을 때만): 같은 때 새로 만들고, 마지막 구간마다 그 플레이의 제때 비율 한 줄을 남김. 실패해도 기록 저장은 계속.
     private void RebuildLoadPhases(GameSettings g, string logSuffix = "", string? sessionId = null)
     {
-        if (!(_recordOnly || _settings().Auto.LoadPhasePrewarmEnabled) || _env.TraceBlocker(g) is not null) // 추적이 금지된 게임은 집합을 만들지 않음 (쓰는 쪽도 같은 게이트)
+        if (!(_recordOnly || _settings().Auto.LoadPhasePrewarmEnabled) || _env.AutoTraceBlocker(g) is not null) // 자동 트레이스를 막는 게임은 집합을 만들지 않음 (쓰는 쪽도 같은 게이트)
         {
             return;
         }
@@ -2708,7 +2888,7 @@ public sealed class AutoTracer
         try
         {
             records = session.Stop();
-            run.IoRequests = session.IoRequests;
+            run.IoRequests = run.IoObservationDiscarded ? null : session.IoRequests; // 금지 게임과 겹친 관찰은 요약·쓰기 기록으로 남기지 않음
         }
         catch
         {
@@ -2801,6 +2981,17 @@ public sealed class AutoTracer
         public bool InitialWindowEnded { get; set; }
 
         public bool IoSummaryEnabled { get; init; }
+
+        /// 읽기량 표본이 연속으로 실패한 횟수와 첫 실패 시각 (성공하면 지움).
+        public int SampleFailures { get; set; }
+
+        public DateTimeOffset? FirstSampleFailureAt { get; set; }
+
+        /// 가장 오래된 회차를 새 회차를 게시할 때 지워야 하는지 (회차 수 상한에서 다시 학습할 때).
+        public bool CompactBeforePublish { get; set; }
+
+        /// 금지 게임과 겹쳐 디스크 요약·쓰기 기록을 버리는 중 (이미 확정된 원시 기록은 지킴).
+        public bool IoObservationDiscarded { get; set; }
 
         public bool RawEnded { get; set; }
 

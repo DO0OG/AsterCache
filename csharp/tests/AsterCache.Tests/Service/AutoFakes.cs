@@ -209,6 +209,8 @@ internal sealed class FakeWorld
 
     public List<(int Pid, long ReadBytes)> Procs { get; set; } = [];
 
+    public bool ProcessCountersAvailable { get; set; } = true;
+
     public bool Running { get; set; }
 
     /// 이 exe 이름이 도는 중인 것으로 침 (Running 은 이름과 상관없이 모두).
@@ -216,6 +218,9 @@ internal sealed class FakeWorld
 
     /// AnyRunning 을 부를 때마다 (넘긴 이름 목록과 함께) 불리는 관찰용 후크.
     public Action<IReadOnlyCollection<string>>? OnAnyRunning { get; set; }
+
+    /// 참이면 프로세스 목록이 끝까지 열거되지 않은 것으로 흉내 냄 (이름은 RunningExes 만 보임).
+    public bool ProcessListIncomplete { get; set; }
 
     /// 변경 저널·파일 참조 번호·플레이 기록의 가짜 (기본은 모름).
     public Func<string, IReadOnlySet<ulong>, CancellationToken, UsnRead?> ReadUsn { get; set; } = (_, _, _) => null;
@@ -440,6 +445,7 @@ internal sealed class FakeWorld
             return Reads.TryGetValue(p, out long v) ? v : null;
         },
         AntiCheatOf = d => AntiCheats.GetValueOrDefault(d),
+        AutoTraceVerdictOf = g => AutoTraceVerdict.FromKind(AntiCheats.GetValueOrDefault(g.OriginRoot)),
         DescribeBlockers = g => DescribeBlockers(g),
         PhysicalRamBytes = () => PhysicalRam,
         WindowsDir = WindowsDir,
@@ -467,7 +473,8 @@ internal sealed class FakeWorld
             return BuildIoSummary(snapshot, roots, ct);
         },
         TraceFingerprint = p => TraceFingerprint(p),
-        GameProcesses = _ => Procs,
+        GameProcesses = _ => ProcessCountersAvailable ? Procs : null,
+        ProcessNamesChecked = () => ProcessListIncomplete ? ((IReadOnlySet<string> Names, bool Complete)?)(new HashSet<string>(RunningExes, StringComparer.OrdinalIgnoreCase), false) : null,
         AnyRunning = exes =>
         {
             OnAnyRunning?.Invoke(exes);

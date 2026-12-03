@@ -86,7 +86,7 @@ public sealed partial class AutoRelocator
     {
         foreach (GameSettings g in s.Games)
         {
-            if (!HeavyWorkAllowed(g) || !GamePolicy.AllowsTracking(g) || _status.Get(g.Name)?.RelocatedAt is null || !_env.FileExists(g.Plan) || AnyGameRunning(g)
+            if (!HeavyWorkAllowed(g) || !GamePolicy.AllowsTracking(g) || _env.IsAutoTraceScopedKind(g) || _status.Get(g.Name)?.RelocatedAt is null || !_env.FileExists(g.Plan) || AnyGameRunning(g) // Easy Anti-Cheat·BattlEye 게임의 자동 추적 자료는 옛 재계획이 쓰지 않음
                 || _staleChecked.TryGetValue(g.Name, out DateTimeOffset at) && _env.Now() - at < StaleCheckEvery)
             {
                 continue;

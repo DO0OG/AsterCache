@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using AsterCache.Windows;
 
 namespace AsterCache.Service;
 
@@ -268,6 +269,35 @@ public static unsafe partial class ProcessSnapshot
         return result;
     }
 
+    /// 프로세스별 시스템 I/O 표본에서 이름이 맞는 읽기 누계를 고릅니다. 실패하면 null이며 PID 를 열지 않습니다.
+    public static IReadOnlyList<(int Pid, long ReadBytes)>? ReadCountersWithoutOpeningProcesses(IEnumerable<string> exeNames)
+    {
+        var processes = new List<ProcessUsage>();
+        return ProcessFaults.Snapshot(processes) ? SelectReadCountersWithoutOpeningProcesses(processes, exeNames) : null;
+    }
+
+    internal static IReadOnlyList<(int Pid, long ReadBytes)>? SelectReadCountersWithoutOpeningProcesses(
+        IReadOnlyList<ProcessUsage> processes,
+        IEnumerable<string> exeNames)
+    {
+        var names = new HashSet<string>(exeNames, StringComparer.OrdinalIgnoreCase);
+        var result = new List<(int, long)>();
+        foreach (ProcessUsage process in processes)
+        {
+            if (names.Contains(process.Name))
+            {
+                if (process.ReadBytes < 0)
+                {
+                    return null;
+                }
+
+                result.Add((process.Pid, process.ReadBytes));
+            }
+        }
+
+        return result;
+    }
+
     /// 이름이 맞는 실행 중인 프로세스의 (PID, exe 이름, 읽은 누적 바이트).
     public static IReadOnlyList<(int Pid, string ExeName, long ReadBytes)> ReadCountersWithExeNames(IEnumerable<string> exeNames) =>
         SelectReadCountersWithExeNames(Take(), exeNames, ReadBytes);
@@ -292,6 +322,13 @@ public static unsafe partial class ProcessSnapshot
     {
         var names = new HashSet<string>(exeNames, StringComparer.OrdinalIgnoreCase);
         return TakeShared().Any(p => names.Contains(p.Exe));
+    }
+
+    /// 실행 중인 프로세스 이름 전체를 새 스냅샷 한 번으로 찍고, 목록이 끝까지 열거됐는지 함께 돌려줍니다 (열거가 중간에 실패했으면 목록에 없는 것을 없다고 볼 수 없음).
+    public static (IReadOnlySet<string> Names, bool Complete) NamesChecked()
+    {
+        IReadOnlyList<(int Pid, string Exe)> list = TakeChecked(out bool complete);
+        return (new HashSet<string>(list.Select(p => p.Exe), StringComparer.OrdinalIgnoreCase), complete);
     }
 
     [StructLayout(LayoutKind.Sequential)]

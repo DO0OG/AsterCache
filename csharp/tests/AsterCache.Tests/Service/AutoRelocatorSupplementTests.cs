@@ -94,7 +94,7 @@ public sealed partial class AutoRelocatorTests
     [Fact]
     public void ForbiddenGameWithoutAProfileKeepsTheTraceOnlyPlan()
     {
-        UseAntiCheat("eac");
+        UseAntiCheat("kernel");
         ReportFullMoves();
         var seen = CaptureSessions();
 

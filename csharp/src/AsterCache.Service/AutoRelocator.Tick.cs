@@ -262,7 +262,7 @@ public sealed partial class AutoRelocator
         IReadOnlyDictionary<string, DateTimeOffset> played = _status.LastPlayed();
         foreach (GameSettings g in s.Games.OrderByDescending(g => played.GetValueOrDefault(g.Name, DateTimeOffset.MinValue)).ThenBy(g => g.Name, StringComparer.Ordinal))
         {
-            if (!HeavyWorkAllowed(g) || !GamePolicy.AllowsTracking(g) || AutoTracer.PlanTracePath(g, _env.FileExists) is not null || _prefetchTried.TryGetValue(g.Name, out DateTimeOffset at) && _env.Now() - at < RetryEvery
+            if (!HeavyWorkAllowed(g) || !GamePolicy.AllowsTracking(g) || AutoTracer.PlanTracePath(g, _env) is not null || _prefetchTried.TryGetValue(g.Name, out DateTimeOffset at) && _env.Now() - at < RetryEvery
                 || !_env.Capabilities(g.OriginRoot).CanPrewarm || AnyGameRunning(g))
             {
                 continue;
@@ -317,12 +317,12 @@ public sealed partial class AutoRelocator
         // 이번 실행의 실패 시각은 Fail 이 남김 (같은 트레이스로는 되풀이하지 않음).
         DateTimeOffset failedAt = _planFailedAt.GetValueOrDefault(g.Name, DateTimeOffset.MinValue);
         bool reopened = e is { Stage: AutoStage.Failed, RelocatedAt: null }
-            && (AutoTracer.PlanTracePath(g, _env.FileExists) is { } latest && _env.FileWriteTime(latest) is { } written && written > failedAt
+            && (AutoTracer.PlanTracePath(g, _env) is { } latest && _env.FileWriteTime(latest) is { } written && written > failedAt
                 || IsRetriedHourly(e.Detail) && _env.Now() - failedAt >= StoppedRecheck); // 무결성 실패 (data check failed) 가 아닌 모든 실패는 새 트레이스가 없어도 (트레이스 금지 게임) StoppedRecheck 마다 다시 평가
         bool stageOpen = reopened || e is null || e.Stage is not (AutoStage.Done or AutoStage.Failed)
             && !(e.Stage == AutoStage.Skipped && !relocateOn)
             && e.RelocatedAt is null;
-        if (!stageOpen || AutoTracer.PlanTracePath(g, _env.FileExists) is null)
+        if (!stageOpen || AutoTracer.PlanTracePath(g, _env) is null)
         {
             if (stageOpen && ReplanKept(_status, g.Name)) // 트레이스를 유지한 채 재계획을 기다리다 트레이스가 사라진 경우 (삭제·격리): 보류가 영영 풀리지 않게 다음 플레이에서 다시 트레이스하는 상태로
             {

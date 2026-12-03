@@ -102,6 +102,13 @@ public sealed class AntiCheatTests
     [InlineData(@"Binaries\Win64\EasyAntiCheat", "eac")]
     public void SingleNamesAndPathsAreMatchedByLeafIgnoringCase(string name, string expected) => Assert.Equal(expected, AntiCheat.Detect([name]));
 
+    [Fact]
+    public void DetectKindsKeepsEveryMarkerSoAnAllowedKindCannotHideAVanguardOrKernelMarker()
+    {
+        Assert.Equal(["eac", "battleye", "vanguard", "kernel", "ricochet", "unknown"], AntiCheat.DetectKinds(
+            ["EasyAntiCheat_EOS", "BattlEye", "vgk.sys", "BlackCipher", "randgrid.sys", "anti-cheat"]));
+    }
+
     [Theory]
     [InlineData("Game.exe")]
     [InlineData("mavgcfoo.exe")]
@@ -114,6 +121,22 @@ public sealed class AntiCheatTests
 
     [Fact]
     public void IncompleteListingWithNothingFoundIsUnknown() => Assert.Equal(LauncherScan.AntiCheatUnknown, LauncherScan.DetectAntiCheat("X", Lister(false, "Game.exe")));
+
+    [Fact]
+    public void ScopedDetectorPrioritizesProhibitedEvidenceWithoutChangingTheExistingDetector()
+    {
+        Func<string, int, (List<string>, bool)> mixed = Lister(true, "EasyAntiCheat_EOS", "vgk.sys");
+
+        Assert.Equal("eac", LauncherScan.DetectAntiCheat("X", mixed));
+        Assert.Equal("vanguard", LauncherScan.DetectAutoTraceAntiCheat("X", mixed));
+    }
+
+    [Fact]
+    public void ScopedDetectorTreatsIncompleteListingAsUnknownEvenWhenItFoundAnAllowedKind()
+    {
+        Assert.Equal("unknown", LauncherScan.DetectAutoTraceAntiCheat("X", Lister(false, "EasyAntiCheat_EOS")));
+        Assert.Equal("vanguard", LauncherScan.DetectAutoTraceAntiCheat("X", Lister(false, "EasyAntiCheat_EOS", "vgk.sys")));
+    }
 
     [Fact]
     public void IncompleteListingThatFoundSomethingKeepsThatValue() => Assert.Equal("eac", LauncherScan.DetectAntiCheat("X", Lister(false, "Game.exe", "EasyAntiCheat")));
@@ -219,4 +242,36 @@ public sealed class AntiCheatTests
     [InlineData("ricochet", true)]
     [InlineData(null, false)]
     public void RicochetForbidsPinningButNotATrace(string? kind, bool expected) => Assert.Equal(expected, AntiCheat.ForbidsPin(kind));
+
+    [Theory]
+    [InlineData("eac", "EasyAntiCheat_EOS")]
+    [InlineData("eac", "EasyAntiCheat", "EasyAntiCheat_x64.dll", "EasyAntiCheat_Launcher.exe")]
+    [InlineData("battleye", "BattlEye", "BEService_x64.exe", "BEClient_x64.dll")]
+    public void AGenuineEasyAntiCheatOrBattlEyeInstallIsOnlyItsOwnKindAndNeverTheGenericUnknown(string expected, params string[] names)
+    {
+        Assert.Equal([expected], AntiCheat.DetectKinds(names));
+    }
+
+    [Fact]
+    public void AnUnclassifiedAntiCheatTraceNextToEasyAntiCheatStillAddsUnknown()
+    {
+        Assert.Equal(["eac", "unknown"], AntiCheat.DetectKinds(["EasyAntiCheat_EOS", "SomeVendor-AntiCheat.dll"]));
+    }
+
+    [Fact]
+    public void TheExistingDetectKeepsItsResultForTheEasyAntiCheatComponentFile()
+    {
+        Assert.Equal("unknown", AntiCheat.Detect(["EasyAntiCheat_x64.dll"])); // 다른 기능이 쓰는 판정은 바뀌지 않음
+        Assert.Equal("eac", AntiCheat.Detect(["EasyAntiCheat_EOS"]));
+    }
+
+    [Fact]
+    public void AnEntryWhoseKindCannotBeReadMakesTheScopedListingIncompleteInsteadOfBeingSkippedSilently()
+    {
+        (IReadOnlyList<string> kinds, bool complete) = LauncherScan.DetectAutoTraceKinds("X", (_, _) => (["EasyAntiCheat_EOS"], false));
+
+        Assert.Equal(["eac"], kinds);
+        Assert.False(complete);
+        Assert.Equal("unknown", LauncherScan.DetectAutoTraceAntiCheat("X", (_, _) => (["EasyAntiCheat_EOS"], false)));
+    }
 }

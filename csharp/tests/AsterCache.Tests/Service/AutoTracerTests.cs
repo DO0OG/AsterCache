@@ -78,6 +78,256 @@ public sealed class AutoTracerTests : IDisposable
         Assert.Equal(1, _rig.World.TraceStarts); // 원시 트레이스가 이미 있음
     }
 
+    [Theory]
+    [InlineData("eac")]
+    [InlineData("battleye")]
+    public void AutomaticTraceStartsForTheTwoNewlyAllowedKinds(string antiCheat)
+    {
+        _rig.World.AntiCheats[_game.OriginRoot] = antiCheat;
+
+        _tracer.Start(_game);
+
+        Assert.True(_tracer.Active);
+        Assert.Equal(1, _rig.World.TraceStarts);
+        _tracer.Shutdown();
+    }
+
+    [Theory]
+    [InlineData("eac")]
+    [InlineData("battleye")]
+    public void TheCommonTraceGateStillBlocksTheTwoKindsWhileTheAutomaticTraceGateAllowsThem(string antiCheat)
+    {
+        _rig.World.AntiCheats[_game.OriginRoot] = antiCheat;
+        AutoEnv env = _rig.World.Env();
+
+        Assert.Equal(antiCheat, env.TraceBlocker(_game)); // 프레임 기록·읽기 선행·단계 예열 등이 쓰는 공통 판정은 그대로
+        Assert.Null(env.AutoTraceBlocker(_game));
+    }
+
+    [Fact]
+    public void TheScopedTracePermissionDoesNotStartReadAheadLearningForEac()
+    {
+        int opened = 0;
+        _rig.Settings = _rig.Settings with { Auto = _rig.Settings.Auto with { Learn = LearnSettings.Default with { Enabled = true } } };
+        _rig.World.AntiCheats[_game.OriginRoot] = "eac";
+        var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings,
+            new LearnEnv { OpenIo = () => { opened++; throw new InvalidOperationException("read ahead must stay blocked"); } })
+        { MinRunBytes = 0 };
+
+        tracer.Start(_game);
+
+        Assert.True(tracer.Active);
+        Assert.Equal(1, _rig.World.TraceStarts);
+        Assert.Equal(0, opened);
+        tracer.Shutdown();
+    }
+
+    [Fact]
+    public void ARegisteredForbiddenGameRunningPreventsTheSystemWideTraceSessionFromOpening()
+    {
+        GameSettings target = _game with { AntiCheat = "eac" };
+        GameSettings blocked = _game with { Name = "blocked", ExeNames = ["blocked.exe"], AntiCheat = "vanguard" };
+        _rig.Settings = _rig.Settings with { Games = [target, blocked] };
+        _rig.World.RunningExes.Add("blocked.exe");
+
+        _tracer.Start(target);
+
+        Assert.False(_tracer.Active);
+        Assert.Equal(0, _rig.World.TraceStarts);
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("a blocked game is running: blocked (vanguard)", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AForbiddenGameStartingDuringAnAllowedTraceClosesAndDiscardsTheSystemWideSession()
+    {
+        GameSettings target = _game with { AntiCheat = "battleye" };
+        GameSettings blocked = _game with { Name = "blocked", ExeNames = ["blocked.exe"], AntiCheat = "kernel" };
+        _rig.Settings = _rig.Settings with { Games = [target, blocked] };
+        _rig.World.RunningExes.Add("foo.exe");
+        _tracer.Start(target);
+        Assert.True(_tracer.Active);
+
+        _rig.World.RunningExes.Add("blocked.exe");
+        _tracer.Step();
+
+        Assert.False(_tracer.Active);
+        Assert.True(_trace.Disposed);
+        Assert.False(File.Exists(AutoTracer.RawTracePath(target)));
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("trace stopped and discarded (a blocked game is running: blocked (kernel))", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AFailedSystemProcessSnapshotKeepsTheLastTotalsAndOnlyEndsTheRecordingAfterRepeatedFailures()
+    {
+        _rig.World.RunningExes.Add("foo.exe");
+        _tracer.Start(_game);
+        _rig.World.ProcessCountersAvailable = false;
+
+        for (int i = 0; i < 4; i++)
+        {
+            _rig.World.Now += TimeSpan.FromSeconds(1);
+            _tracer.Step();
+            Assert.True(_tracer.Active); // 표본 한 번의 실패로는 끝나지 않음
+        }
+
+        _rig.World.Now += TimeSpan.FromSeconds(1);
+        _tracer.Step();
+
+        Assert.False(_tracer.Active);
+        Assert.True(_trace.Stopped);
+        Assert.False(File.Exists(Raw));
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("kept failing (5 samples); applying the read cap without opening a process", StringComparison.Ordinal));
+        Assert.Empty(_rig.World.ReadOpens);
+    }
+
+    [Fact]
+    public void AFailedSystemProcessSnapshotThatLastsTooLongInTimeEndsTheRecordingEvenWithFewSamples()
+    {
+        _rig.World.RunningExes.Add("foo.exe");
+        _tracer.Start(_game);
+        _rig.World.ProcessCountersAvailable = false;
+
+        for (int i = 0; i < 2; i++)
+        {
+            _rig.World.Now += TimeSpan.FromSeconds(6);
+            _tracer.Step();
+            Assert.True(_tracer.Active); // 첫 실패 뒤 6 초까지는 계속 이어 감
+        }
+
+        _rig.World.Now += TimeSpan.FromSeconds(6);
+        _tracer.Step();
+
+        Assert.False(_tracer.Active);
+        Assert.Empty(_rig.World.ReadOpens);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("ricochet")]
+    public void ATransientSnapshotFailureDoesNotEndTheTraceForGamesWithoutAntiCheatOrRicochet(string? antiCheat)
+    {
+        _rig.World.AntiCheats[_game.OriginRoot] = antiCheat;
+        _rig.World.RunningExes.Add("foo.exe");
+        _rig.World.Procs = [(100, 1L << 20)];
+        _tracer.Start(_game);
+
+        _rig.World.ProcessCountersAvailable = false;
+        for (int i = 0; i < 3; i++)
+        {
+            _rig.World.Now += TimeSpan.FromSeconds(1);
+            _tracer.Step();
+        }
+
+        _rig.World.ProcessCountersAvailable = true;
+        _rig.World.Procs = [(100, 2L << 20)];
+        _rig.World.Now += TimeSpan.FromSeconds(1);
+        _tracer.Step();
+
+        Assert.True(_tracer.Active); // 전처럼 끝까지 이어짐
+        Assert.Empty(_rig.World.ReadOpens);
+        _tracer.Shutdown();
+    }
+
+    [Fact]
+    public void AForbiddenGameThatStartedAndLeftBetweenTwoChecksIsStillSeenThroughTheStartNotice()
+    {
+        GameSettings target = _game with { AntiCheat = "eac" };
+        GameSettings blocked = _game with { Name = "blocked", ExeNames = ["blocked.exe"], AntiCheat = "vanguard" };
+        _rig.Settings = _rig.Settings with { Games = [target, blocked] };
+        _rig.World.RunningExes.Add("foo.exe");
+        _tracer.Start(target);
+        Assert.True(_tracer.Active);
+
+        _tracer.NoteProcessStart("blocked.exe"); // 이미 끝난 뒤라 실행 목록에는 없음
+        _tracer.Step();
+
+        Assert.False(_tracer.Active);
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("trace stopped and discarded (a blocked game is running: blocked (vanguard))", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AnIncompleteProcessListIsTreatedAsABlockedGameRunningOnlyWhenABlockedGameIsRegistered()
+    {
+        GameSettings target = _game with { AntiCheat = "eac" };
+        GameSettings blocked = _game with { Name = "blocked", ExeNames = ["blocked.exe"], AntiCheat = "vanguard" };
+        _rig.Settings = _rig.Settings with { Games = [target, blocked] };
+        _rig.World.RunningExes.Add("foo.exe");
+        _rig.World.ProcessListIncomplete = true;
+
+        _tracer.Start(target);
+
+        Assert.False(_tracer.Active);
+        Assert.Equal(0, _rig.World.TraceStarts);
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("process list incomplete", StringComparison.Ordinal));
+
+        _rig.Settings = _rig.Settings with { Games = [target] };
+        _tracer.Start(target);
+
+        Assert.True(_tracer.Active); // 금지 게임이 등록돼 있지 않으면 목록이 불완전해도 찾을 것이 없음
+        _tracer.Shutdown();
+    }
+
+    [Fact]
+    public void AHeldTraceIsNotPublishedWhenTheLatestJudgmentForbidsItBeforeTheGameEnds()
+    {
+        Reads((0, 65536));
+        GameSettings target = _game with { AntiCheat = "eac" };
+        _rig.Settings = _rig.Settings with { Games = [target] };
+        _tracer.Start(target);
+        _rig.World.Procs = [(100, 1L << 20)];
+        _rig.World.Running = true;
+        _rig.World.Now += TimeSpan.FromSeconds(30);
+        _tracer.Step(); // 시간 상한: 기록을 멈추고 게임이 끝난 뒤 저장하려고 보류
+        Assert.False(_tracer.Active);
+
+        _rig.Settings = _rig.Settings with { Games = [target with { AntiCheat = "vanguard" }] }; // 보류 중에 더 엄한 값으로 바뀜
+        EndAfterExitGrace();
+
+        Assert.False(File.Exists(Raw));
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("discarded, nothing is published (anti-cheat: vanguard)", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ARawTraceConfirmedBeforeTheOverlapIsKeptWhileTheOverlappingDiskObservationIsDropped()
+    {
+        Reads((0, 65536));
+        GameSettings target = _game with { AntiCheat = "eac" };
+        GameSettings blocked = _game with { Name = "blocked", ExeNames = ["blocked.exe"], AntiCheat = "vanguard" };
+        _rig.Settings = _rig.Settings with { Games = [target, blocked], Auto = _rig.Settings.Auto with { IoSummaryEnabled = true } };
+        _trace.IoRequests = IoRequests();
+        _rig.World.RunningExes.Add("foo.exe");
+        _tracer.Start(target);
+        _rig.World.Procs = [(100, 1L << 20)];
+        _rig.World.Now += TimeSpan.FromSeconds(30);
+        _tracer.Step(); // 원시 기록이 먼저 확정되고 디스크 관찰만 이어짐
+        Assert.True(_tracer.Active);
+
+        _tracer.NoteProcessStart("blocked.exe"); // 그 뒤에 금지 게임이 겹침
+        _tracer.Step();
+        _rig.World.RunningExes.Clear();
+        EndAfterExitGrace();
+
+        Assert.True(File.Exists(Raw)); // 겹치기 전에 확정된 원시 기록은 남음
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("disk observation discarded", StringComparison.Ordinal));
+        Assert.DoesNotContain(_rig.World.Files, path => path.EndsWith(".io.json", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ALaterInstalledKindIsPickedUpWhenTheGameStartsBecauseTheDetectionIsRedoneBeforeTheSessionOpens()
+    {
+        GameSettings target = _game;
+        _rig.World.AntiCheats[target.OriginRoot] = "eac";
+        _tracer.Start(target);
+        Assert.True(_tracer.Active);
+        _tracer.Shutdown();
+
+        _rig.World.AntiCheats[target.OriginRoot] = "vanguard"; // 같은 경로에 나중에 설치됨
+        _tracer.Start(target);
+
+        Assert.False(_tracer.Active);
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("trace skipped (anti-cheat: vanguard)", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void TheStartThatOpenedTheSessionIsHandedToItAsAnExeStartTime()
     {
@@ -881,8 +1131,8 @@ public sealed class AutoTracerTests : IDisposable
     [Fact]
     public void AHeldTraceDiscardsTheDiskWriteSeriesWhenTheLatestAntiCheatForbidsTracing()
     {
-        Assert.Empty(RunHeldWithDiskIoSeries(g => g with { AntiCheat = "eac" }, shutdownWhileRunning: false));
-        Assert.Contains(_rig.Log.Lines, line => line.Contains("disk write series discarded (anti-cheat: eac)", StringComparison.Ordinal));
+        Assert.Empty(RunHeldWithDiskIoSeries(g => g with { AntiCheat = "vanguard" }, shutdownWhileRunning: false));
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("discarded, nothing is published (anti-cheat: vanguard)", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -926,7 +1176,7 @@ public sealed class AutoTracerTests : IDisposable
 
     [Theory]
     [InlineData("registered", "vanguard")]
-    [InlineData("folder", "eac")]
+    [InlineData("folder", "vanguard")]
     [InlineData("riot", "vanguard")]
     [InlineData("registered", "kernel")]
     [InlineData("folder", "kernel")]
@@ -2153,14 +2403,15 @@ public sealed class AutoTracerTests : IDisposable
         _tracer.Start(_game);
 
         Assert.True(_tracer.Active);
-        Assert.Equal(AutoTracer.MaxRunFiles - 1, AutoTracer.LastRunNumber(_game, File.Exists)); // 병합본을 기준으로 run 파일 번호를 당김
-        Assert.Equal(ioStarted.AddMinutes(2), IoSummaryStore.Read(IoSummaryStore.RunPath(TraceWriter.RunPath(Raw, 1)))!.ObservedAtUtc);
-        Assert.False(File.Exists(IoSummaryStore.RunPath(TraceWriter.RunPath(Raw, AutoTracer.MaxRunFiles)))); // 가장 오래된 회차의 집계도 함께 버림
+        Assert.Equal(AutoTracer.MaxRunFiles, AutoTracer.LastRunNumber(_game, File.Exists)); // 세션을 여는 때에는 가장 오래된 회차를 지우지 않음 (새 회차를 게시할 때 지움)
+        Assert.Equal(ioStarted.AddMinutes(1), IoSummaryStore.Read(IoSummaryStore.RunPath(TraceWriter.RunPath(Raw, 1)))!.ObservedAtUtc);
         _rig.World.Running = false;
         _tracer.Step();
         _rig.World.Now += GameExitTracker.Grace;
         _tracer.Step();
 
+        Assert.Equal(ioStarted.AddMinutes(2), IoSummaryStore.Read(IoSummaryStore.RunPath(TraceWriter.RunPath(Raw, 1)))!.ObservedAtUtc); // 병합본을 기준으로 run 파일 번호를 당김
+        Assert.False(File.Exists(IoSummaryStore.RunPath(TraceWriter.RunPath(Raw, AutoTracer.MaxRunFiles)))); // 가장 오래된 회차의 집계도 함께 버림
         Assert.True(File.Exists(TraceWriter.RunPath(Raw, AutoTracer.MaxRunFiles)));
         Assert.False(File.Exists(TraceWriter.RunPath(Raw, AutoTracer.MaxRunFiles + 1)));
         Assert.Equal(AutoTracer.MaxRunFiles, AutoTracer.LastRunNumber(_game, File.Exists));
@@ -2486,7 +2737,14 @@ public sealed class AutoTracerTests : IDisposable
         _tracer.Start(_game);
 
         Assert.True(_tracer.Active);
-        Assert.Equal(AutoTracer.MaxRunFiles - 1, AutoTracer.LastRunNumber(_game, File.Exists)); // 집계 파일을 못 지워도 회전은 끝남
+        Assert.Equal(AutoTracer.MaxRunFiles, AutoTracer.LastRunNumber(_game, File.Exists)); // 세션을 여는 때에는 회전하지 않음
+        _rig.World.Running = false;
+        _tracer.Step();
+        _rig.World.Now += GameExitTracker.Grace;
+        _tracer.Step();
+
+        Assert.Equal(AutoTracer.MaxRunFiles, AutoTracer.LastRunNumber(_game, File.Exists)); // 집계 파일을 못 지워도 새 회차를 게시할 때 회전은 끝남
+        Assert.False(File.Exists(TraceWriter.RunPath(Raw, AutoTracer.MaxRunFiles + 1)));
         Assert.Contains(_rig.Log.Lines, l => l.Contains("I/O summary file not removed", StringComparison.Ordinal));
     }
 

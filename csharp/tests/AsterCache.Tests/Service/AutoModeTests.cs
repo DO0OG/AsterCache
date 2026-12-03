@@ -399,7 +399,7 @@ public sealed class AutoModeTests : IDisposable
     [Fact]
     public async Task GameStartDoesNotStartAfterWaitingWhenAnAntiCheatBlocksTheTrace()
     {
-        Assert.False(await StartsAfterWaitingWhile(mode => mode.SetSettings(_rig.Settings with { Games = _rig.Settings.Games.Select(g => g.Name == "bar" ? g with { AntiCheat = "eac" } : g).ToList() })));
+        Assert.False(await StartsAfterWaitingWhile(mode => mode.SetSettings(_rig.Settings with { Games = _rig.Settings.Games.Select(g => g.Name == "bar" ? g with { AntiCheat = "vanguard" } : g).ToList() })));
     }
 
     [Fact]

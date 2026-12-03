@@ -95,16 +95,17 @@ public static class ResidentPlanBuilder
         Func<ResidentPlanGameInput, string, bool>? fileAllowed,
         Func<bool>? cancelled)
     {
-        CapabilityDecision trace = DecideBoth(CapabilityFeature.Trace, game.RegisteredAntiCheat, game.DetectedAntiCheat);
+        CapabilityDecision trace = DecideBoth(CapabilityFeature.AutoTrace, game.RegisteredAntiCheat, game.DetectedAntiCheat);
         CapabilityDecision baseline = DecideBoth(CapabilityFeature.BaselineRead, game.RegisteredAntiCheat, game.DetectedAntiCheat);
-        CapabilityDecision hold = DecideBoth(CapabilityFeature.Hold, game.RegisteredAntiCheat, game.DetectedAntiCheat);
+        CapabilityDecision startTouch = DecideBoth(CapabilityFeature.ResidentStartTouch, game.RegisteredAntiCheat, game.DetectedAntiCheat);
+        CapabilityDecision hold = DecideBoth(CapabilityFeature.ResidentHold, game.RegisteredAntiCheat, game.DetectedAntiCheat);
         List<TraceEvent>? rows = trace.Outcome == CapabilityOutcome.Allow && game.Rows is { Count: > 0 } ? [.. game.Rows] : null;
         (JObject? set, string? noSetReason) = BuildSet(plan, game, trace.Outcome == CapabilityOutcome.Allow, rows, fileInfo, headBytes, layout, fileAllowed, cancelled);
 
         bool idle = set is not null && baseline.Outcome == CapabilityOutcome.Allow && game.LegacyPrewarmEnabled;
         // 옛 예열 범위로 만든 집합은 쥐기용 제외 판정(캐시 없는 읽기, 순위 뒤 수정)을 거치지 않으므로 게임이 뜬 뒤에는 매핑하지 않습니다.
         bool learned = set is not null && Equals(set["source"], "load_phases");
-        bool start = learned && trace.Outcome == CapabilityOutcome.Allow && baseline.Outcome == CapabilityOutcome.Allow && game.LegacyPrewarmEnabled;
+        bool start = learned && startTouch.Outcome == CapabilityOutcome.Allow && baseline.Outcome == CapabilityOutcome.Allow && game.LegacyPrewarmEnabled;
         bool canHold = start && hold.Outcome == CapabilityOutcome.Allow;
         string idleReason = set is null ? noSetReason ?? "no set"
             : baseline.Outcome != CapabilityOutcome.Allow ? baseline.Reason
@@ -112,10 +113,10 @@ public static class ResidentPlanBuilder
             : baseline.Reason;
         string startReason = set is null ? noSetReason ?? "no set"
             : !learned ? "set source is prior_ranges"
-            : trace.Outcome != CapabilityOutcome.Allow ? trace.Reason
+            : startTouch.Outcome != CapabilityOutcome.Allow ? startTouch.Reason
             : baseline.Outcome != CapabilityOutcome.Allow ? baseline.Reason
             : !game.LegacyPrewarmEnabled ? "game settings disable prewarm"
-            : trace.Reason;
+            : startTouch.Reason;
         string holdReason = hold.Outcome != CapabilityOutcome.Allow ? hold.Reason : startReason;
 
         var allow = new JObject

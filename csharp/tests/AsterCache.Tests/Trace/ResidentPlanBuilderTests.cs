@@ -188,18 +188,41 @@ public sealed class ResidentPlanBuilderTests
     }
 
     [Theory]
-    [InlineData("eac")]
-    [InlineData("battleye")]
-    [InlineData("vanguard")]
-    [InlineData("kernel")]
-    [InlineData("unknown")]
-    public void IdleWarmUsesBaselineReadForTraceForbiddenGamesWhileOtherPermissionsStayBlocked(string antiCheat)
+    [InlineData("eac", true)]
+    [InlineData("battleye", true)]
+    [InlineData("vanguard", false)]
+    [InlineData("kernel", false)]
+    [InlineData("unknown", false)]
+    public void ResidentPermissionsAreScopedWhileIdleWarmKeepsTheBaselineRule(string antiCheat, bool scopedAllowed)
     {
         const string path = @"D:\game\good.pak";
         var exclusions = new Dictionary<string, string?> { [path] = null };
-        ResidentPlanGameInput game = Game(null, null, exclusions, BlockBytes) with
+        ResidentPlanGameInput game = Game(SetFile(path), [new TraceEvent(path, 0, BlockBytes)], exclusions, BlockBytes) with
         {
             RegisteredAntiCheat = antiCheat,
+            PriorRows = [new TraceEvent(path, 0, BlockBytes)],
+            PriorBuiltAtFileTime = 1234,
+        };
+
+        JObject document = ResidentPlanBuilder.Build(Input(game), _ => Info(32 * Mib), _ => [0, 0], _ => Layout(1));
+
+        JObject exportedGame = Assert.IsType<JObject>(Assert.IsType<List<object?>>(document["games"])[0]);
+        JObject allow = Assert.IsType<JObject>(exportedGame["allow"]);
+        Assert.Equal(true, allow["idle_warm"]);
+        Assert.Equal(scopedAllowed, allow["start_touch"]);
+        Assert.Equal(scopedAllowed, allow["hold"]);
+        Assert.Equal(scopedAllowed, allow["trace"]);
+        Assert.Equal("existing read-only path", Assert.IsType<JObject>(exportedGame["allow_reasons"])["idle_warm"]);
+    }
+
+    [Fact]
+    public void AProhibitedDetectedKindOverridesAnAllowedRegisteredKindForResidentPermissions()
+    {
+        const string path = @"D:\game\good.pak";
+        ResidentPlanGameInput game = Game(SetFile(path), [new TraceEvent(path, 0, BlockBytes)], new Dictionary<string, string?> { [path] = null }, BlockBytes) with
+        {
+            RegisteredAntiCheat = "eac",
+            DetectedAntiCheat = "vanguard",
             PriorRows = [new TraceEvent(path, 0, BlockBytes)],
             PriorBuiltAtFileTime = 1234,
         };
@@ -212,7 +235,6 @@ public sealed class ResidentPlanBuilderTests
         Assert.Equal(false, allow["start_touch"]);
         Assert.Equal(false, allow["hold"]);
         Assert.Equal(false, allow["trace"]);
-        Assert.Equal("existing read-only path", Assert.IsType<JObject>(exportedGame["allow_reasons"])["idle_warm"]);
     }
 
     [Fact]

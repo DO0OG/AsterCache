@@ -60,7 +60,7 @@ public sealed partial class AutoRelocatorTests
     [Fact]
     public void UpdateOfATraceForbiddenGameWhoseTraceHasNothingLeftFallsBackToTheStaleTrace()
     {
-        UseAntiCheat("eac");
+        UseAntiCheat("kernel");
         DoneAndReadyToReplan(out string trace);
         _w.LoadSessions = () => [[]]; // 트레이스의 파일이 모두 없어짐: 읽으면 남는 블록 없음
 

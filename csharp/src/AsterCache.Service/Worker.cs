@@ -123,6 +123,7 @@ public sealed class Worker : BackgroundService
             StageStreamEnabled = () => _settings.Auto.StageStreamEnabled,
             LoadPhasePrewarmEnabled = () => _settings.Auto.LoadPhasePrewarmEnabled,
             TraceBlocked = g => Detected.Of(g) is not null, // 추적이 금지된 게임 (등록값 또는 폴더 탐지): 집합을 만드는 쪽·쓰는 쪽 모두 같은 게이트
+            AutoTraceOnly = g => _auto?.IsAutoTraceScopedKind(g) == true, // 등록값이나 탐지값에 두 종류의 증거가 있으면 더 엄한 증거가 함께 있어도 막음
             OtherGameQueued = _queuedStarts.AnyOther,
             IsWarm = _prewarm is null ? dispatch.IsWarm : _prewarm.AlreadyWarm,
             RecentWarmProbeAt = _prewarm is null ? dispatch.RecentWarmProbeAt : _prewarm.RecentWarmProbeAt,
@@ -469,9 +470,11 @@ public sealed class Worker : BackgroundService
             }
         }
 
+        _auto?.Tracer.NoteProcessStart(s.ExeName); // 열려 있는 추적 세션과 함께 금지 게임이 뜨는 것을 다음 점검 사이에도 놓치지 않음 (게임 exe 이든 아니든 감시기가 주는 모든 시작)
         if (LauncherExes.Is(s.ExeName))
         {
             _prewarm?.ReleasePins($"launcher {s.ExeName} started"); // 런처 업데이트가 파일을 고칠 수 있게
+            _auto?.NoteLauncherStart(); // 런처가 안티치트를 더했을 수 있으므로 자동 추적 판정을 다시 탐지
         }
 
         if (game is not null)

@@ -32,6 +32,17 @@ public sealed class CapabilityDecisionTests
         Assert.Equal(AntiCheat.ForbidsTrace(antiCheatKind), AntiCheat.ForbidsHold(antiCheatKind)); // 붙들기 게이트는 트레이스 게이트와 같은 범위
     }
 
+    [Theory]
+    [MemberData(nameof(AllAntiCheatKinds))]
+    public void ScopedTraceAndResidentPermissionsOnlyAllowEacBattlEyeRicochetAndNoAntiCheat(string? antiCheatKind)
+    {
+        bool expected = antiCheatKind is null or "eac" or "battleye" or "ricochet";
+        foreach (CapabilityFeature feature in new[] { CapabilityFeature.AutoTrace, CapabilityFeature.ResidentStartTouch, CapabilityFeature.ResidentHold })
+        {
+            Assert.Equal(expected ? CapabilityOutcome.Allow : CapabilityOutcome.Block, Capabilities.Decide(feature, antiCheatKind).Outcome);
+        }
+    }
+
     [Fact]
     public void RicochetIsAllowedToHoldWhilePinningStaysForbidden()
     {
@@ -102,6 +113,15 @@ public sealed class CapabilityDecisionTests
             CapabilityOutcome.Allow, CapabilityOutcome.Block, CapabilityOutcome.Allow, CapabilityOutcome.Allow, CapabilityOutcome.Allow,
             CapabilityOutcome.Allow, CapabilityOutcome.Allow, CapabilityOutcome.Allow, CapabilityOutcome.Allow, CapabilityOutcome.Allow,
         ]);
+        CapabilityOutcome[] scopedRead =
+        [
+            CapabilityOutcome.Allow, CapabilityOutcome.Allow, CapabilityOutcome.Allow, CapabilityOutcome.Block, CapabilityOutcome.Block,
+            CapabilityOutcome.Allow, CapabilityOutcome.Block, CapabilityOutcome.Block, CapabilityOutcome.Block, CapabilityOutcome.Block,
+            CapabilityOutcome.Block, CapabilityOutcome.Block, CapabilityOutcome.Block, CapabilityOutcome.Block, CapabilityOutcome.Block,
+        ];
+        AddCases(data, CapabilityFeature.AutoTrace, scopedRead);
+        AddCases(data, CapabilityFeature.ResidentStartTouch, scopedRead);
+        AddCases(data, CapabilityFeature.ResidentHold, scopedRead);
         AddCases(data, CapabilityFeature.Pin,
         [
             CapabilityOutcome.Allow, CapabilityOutcome.Block, CapabilityOutcome.Block, CapabilityOutcome.Block, CapabilityOutcome.Block,

@@ -190,7 +190,7 @@ public sealed partial class AutoRelocator
         AsterSettings s = _settings();
         if (!(s.Auto.Enabled && s.Auto.Relocate && s.Auto.MaxRelocationsPerDay > 0) || _env.ReplanResidual is null || IsExtending(g)
             || _status.Get(g.Name) is not { RelocatedAt: not null } e || e.Stage == AutoStage.Failed && !IsRetriedHourly(e.Detail)
-            || AutoTracer.PlanTracePath(g, _env.FileExists) is null)
+            || AutoTracer.PlanTracePath(g, _env) is null)
         {
             return false;
         }

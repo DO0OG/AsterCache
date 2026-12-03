@@ -112,10 +112,11 @@ if (LoadBoundaryWatch.Recorder is { } recorder)
 }
 // 자동 모드는 기록·추적·학습에 필요하고, 재배치 호출은 기록 전용 모드에서 막습니다.
 AutoMode? auto = canApply ? new AutoMode(new ConfigEditor(dataDir), autoEnv!, orbitStatus!, log, settings, prewarm, recordOnly: LegacyServiceMode.RecordOnly) : null;
-ResidentPlanExporter? residentPlan = canApply ? new ResidentPlanExporter(dataDir, configPath, ReadChecked, log) : null;
+ResidentPlanExporter? residentPlan = canApply ? new ResidentPlanExporter(dataDir, configPath, ReadChecked, log, verdictOf: autoEnv!.DetectAutoTraceVerdictFresh) : null;
 if (auto is not null && residentPlan is { } exporter)
 {
     auto.SettingsChanged = exporter.Rebuild;
+    autoEnv!.AutoTraceVerdictChanged = () => _ = Task.Run(exporter.Rebuild); // 안티치트 탐지 결과가 바뀌면 지시 파일을 곧바로 새로 만듦 (탐지 스레드를 막지 않게)
     auto.Tracer.LoadPhaseRebuilt = _ => exporter.Rebuild();
     knownGameFolders = () => [.. auto.Registry.LastScan.Select(g => g.InstallDir)];
     reapplyEnv.Gate = auto.ReapplyBlock; // 정기 재적용도 자동 재배치와 같은 게이트를 지남

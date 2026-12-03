@@ -16,7 +16,7 @@ namespace AsterCache.Service;
 
 /// C# 서비스가 상주 서비스에 넘길 지시 파일을 만듭니다.
 public sealed class ResidentPlanExporter(string dataDir, string configPath, Func<AsterSettings> settings, ILog log,
-    Func<(IReadOnlyList<(int Pid, string Exe)> Processes, bool Complete)>? processes = null)
+    Func<(IReadOnlyList<(int Pid, string Exe)> Processes, bool Complete)>? processes = null, Func<GameSettings, AutoTraceVerdict>? verdictOf = null)
 {
     public static readonly TimeSpan StampEvery = TimeSpan.FromMinutes(10);
     private readonly object _gate = new();
@@ -26,6 +26,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
     private readonly ILog _log = log;
     private readonly Func<(IReadOnlyList<(int Pid, string Exe)> Processes, bool Complete)> _processes = processes ?? TakeProcesses;
     private readonly ResidentFileQueries _queries = new();
+    private readonly Func<GameSettings, AutoTraceVerdict>? _verdictOf = verdictOf; // 서비스는 자기 판정 캐시를 새로 맞추는 탐지를 넘김
     private JObject? _document;
 
     /// 형식 문서 2절: 상주 서비스는 이보다 큰 파일을 읽지 않습니다.
@@ -106,7 +107,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
             }
 
             long generation = ReadGeneration(_document) + 1;
-            JObject next = BuildDocument(current, configPath, _samplesPath, generation, DateTimeOffset.UtcNow, _queries, before, () => AnyGameRunning(current.Games));
+            JObject next = BuildDocument(current, configPath, _samplesPath, generation, DateTimeOffset.UtcNow, _queries, before, () => AnyGameRunning(current.Games), _verdictOf);
             if (ConfigMark(configPath) != before)
             {
                 _log.Info("resident plan not published: config changed while building");
@@ -149,14 +150,14 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
 
     /// CLI는 호출자가 지정한 출력 파일에만 씁니다.
     public static JObject BuildDocument(AsterSettings settings, string configPath, string samplesPath, long generation, DateTimeOffset now, ResidentFileQueries? queries = null,
-        ResidentPlanConfigStamp? configStamp = null, Func<bool>? gameStarted = null)
+        ResidentPlanConfigStamp? configStamp = null, Func<bool>? gameStarted = null, Func<GameSettings, AutoTraceVerdict>? verdictOf = null)
     {
         ResidentFileQueries source = queries ?? new ResidentFileQueries();
         Func<bool> abort = gameStarted ?? (() => AnyGameRunning(settings.Games, TakeProcesses()));
         source.Abort = abort; // CLI도 서비스와 같은 실행 판정을 씁니다.
         try
         {
-            return BuildDocumentCore(settings, samplesPath, generation, now, source, configStamp ?? ConfigMark(configPath), abort);
+            return BuildDocumentCore(settings, samplesPath, generation, now, source, configStamp ?? ConfigMark(configPath), abort, verdictOf ?? (g => AutoEnv.DetectAutoTraceVerdict(g)));
         }
         finally
         {
@@ -165,7 +166,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
     }
 
     private static JObject BuildDocumentCore(AsterSettings settings, string samplesPath, long generation, DateTimeOffset now,
-        ResidentFileQueries source, ResidentPlanConfigStamp stamp, Func<bool> gameStarted)
+        ResidentFileQueries source, ResidentPlanConfigStamp stamp, Func<bool> gameStarted, Func<GameSettings, AutoTraceVerdict> verdictOf)
     {
         ResidentFileQueries.Batch queries = source.BeginBatch();
         var games = new List<ResidentPlanGameInput>(settings.Games.Count);
@@ -177,9 +178,9 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                 throw new PlanAbortedException();
             }
 
-            string? detected = AutoEnv.DetectAntiCheat(game.OriginRoot);
-            bool traceAllowed = Capabilities.Decide(CapabilityFeature.Trace, game.AntiCheat).Outcome == CapabilityOutcome.Allow
-                && Capabilities.Decide(CapabilityFeature.Trace, detected).Outcome == CapabilityOutcome.Allow;
+            string? detected = verdictOf(game).Blocked; // 허용하지 않는 종류 (없으면 null): 등록값과 폴더·Riot 탐지값을 모두 반영
+            bool traceAllowed = Capabilities.Decide(CapabilityFeature.AutoTrace, game.AntiCheat).Outcome == CapabilityOutcome.Allow
+                && Capabilities.Decide(CapabilityFeature.AutoTrace, detected).Outcome == CapabilityOutcome.Allow;
             // 집합을 쓸 수 없는 게임(게임별 예열이 꺼짐, 게임이 없을 때의 읽기가 막힘)은 집합이 필요 없으므로 파일 목록·메타데이터를 조회하지 않습니다.
             string? noSetReason = !GamePolicy.AllowsPrewarm(game) ? "game settings disable prewarm"
                 : new[] { Capabilities.Decide(CapabilityFeature.BaselineRead, game.AntiCheat), Capabilities.Decide(CapabilityFeature.BaselineRead, detected) }

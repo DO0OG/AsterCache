@@ -26,7 +26,7 @@ use crate::timefmt::{day_number, utc_string};
 use crate::touch_walk::{plan_windows, walk, StopCheck, StopReason, WalkOptions, WalkReport};
 use crate::tracker::{Event, Tracker};
 use crate::walk_stops::{idle_may_start, start_blocker, stop_reason, IdleGate, Kind, SampleState, Signals, StartGate};
-use crate::warm_rules::{choose_launcher_target, choose_target, disk_state, observe_due, warm_allowance, DiskReadDelayWindow, DiskState};
+use crate::warm_rules::{choose_launcher_target, choose_target, disk_state, observe_due, warm_allowance, DiskReadDelayWindow, DiskState, ForeignLoadWindow};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -506,16 +506,21 @@ impl<'a> Engine<'a> {
         check.load = Some(&mut play.load);
         check.play_started_ms = play.started_ms;
         let report = walk(&mut mapper, &plan_windows(set), opts, &mut check);
-        self.finish_touch(game, report, set.source.label(), started.elapsed().as_secs_f64(), play);
+        // 게임이 뜬 순간의 만지기는 전처럼 하드 폴트 수로 어림한 읽기량을 예산에 답니다 (유휴 읽기의 직접 센 값과 섞지 않음).
+        check.spend.settle(report.est_read_bytes);
+        let save_failed = check.spend.save_failed;
+        self.finish_touch(game, report, set.source.label(), started.elapsed().as_secs_f64(), save_failed, play);
     }
 
-    fn finish_touch(&mut self, game: &Game, report: WalkReport<crate::os::mapping::MappedView>, source: &str, seconds: f64, play: &mut PlayState) {
+    fn finish_touch(&mut self, game: &Game, report: WalkReport<crate::os::mapping::MappedView>, source: &str, seconds: f64, save_failed: bool, play: &mut PlayState) {
         let set_bytes = game.set.as_ref().map_or(0, |s| s.bytes);
         let r = &mut play.record;
         r.touch_bytes = report.touched_bytes;
         r.touch_hard_faults = report.hard_faults;
         r.touch_seconds = seconds;
         r.touch_stop_reason = Some(report.stop.label().to_string());
+        r.gap_read_mib_fault_estimate = report.est_read_bytes as f64 / MIB as f64;
+        r.resident_share_by_touch_faults = (report.touched_bytes > 0).then(|| 1.0 - report.est_read_bytes as f64 / report.touched_bytes as f64);
         r.skipped_files = report.skipped.len() as u32;
         for why in report.skipped.values() {
             *r.skipped_reasons.entry(why.label().to_string()).or_default() += 1;
@@ -540,16 +545,20 @@ impl<'a> Engine<'a> {
         }
 
         self.log(&format!(
-            "start touch {} source={source}: touched {} MiB, {} hard faults (diagnostic), {:.1} s, stopped: {}, held {} MiB, arm {}, daily read budget left {} MiB",
+            "start touch {} source={source}: touched {} MiB, {} hard faults, read {} KiB (hard faults x 64 KiB estimate), {:.1} s, stopped: {}, held {} MiB, arm {}, daily read budget left {} MiB",
             game.name,
             report.touched_bytes >> 20,
             report.hard_faults,
+            report.est_read_bytes >> 10,
             seconds,
             report.stop.label(),
             play.held.mapped_bytes() >> 20,
             play.record.arm.as_deref().unwrap_or("none"),
             self.ledger.read_room(&game.name, set_bytes) >> 20
         ));
+        if save_failed {
+            self.log("state file write failed");
+        }
     }
 
     fn on_play_ended(&mut self, game: &str, ran_ms: u64, fast_exit: bool) {
@@ -562,7 +571,8 @@ impl<'a> Engine<'a> {
 
         play.record.fast_exit = fast_exit;
         play.record.ran_seconds = ran_ms as f64 / 1000.0;
-        let no_hold = play.record.arm.as_deref() == Some(Arm::NoHold.label());
+        // 쥐지 않는 팔의 횟수는 만지기를 실제로 한 플레이만 셉니다 (우선순위 설정 실패 등으로 건너뛴 플레이는 비교에 쓸 수 없음).
+        let no_hold = play.record.arm.as_deref() == Some(Arm::NoHold.label()) && play.record.touch_bytes > 0;
         self.ledger.note_play_end(game, fast_exit, no_hold);
         self.store.append_play(&play.record);
         self.save_ledger();
@@ -668,6 +678,9 @@ impl<'a> Engine<'a> {
             disk: None,
             last_observed_ms: 0,
             read_delay: DiskReadDelayWindow::default(),
+            foreign: ForeignLoadWindow::default(),
+            next_foreign_ms: 0,
+            own_read_bytes: 0,
         }
     }
 
@@ -725,10 +738,12 @@ impl<'a> Engine<'a> {
         check.spend.settle(report.read_bytes);
         let save_failed = check.spend.save_failed;
         self.after_idle_walk(&format!("lift source={}", set.source.label()), &game.name, set.bytes, &report, started.elapsed().as_secs_f64(), save_failed);
+        // 재시도 시각은 읽기를 시작한 때가 아니라 멈춘 때부터 셉니다 (긴 순회가 끝난 뒤 이미 만료돼 있지 않게).
+        let stopped_at_ms = self.world.now_ms();
         match report.stop {
             StopReason::Completed | StopReason::BudgetExhausted => self.finish_warm_request(),
-            StopReason::DiskBusy => self.warm_retry_at_ms = now_ms + BUSY_RETRY_MS,
-            StopReason::LowMemory => self.warm_retry_at_ms = now_ms + NO_MEMORY_RETRY_MS,
+            StopReason::DiskBusy => self.warm_retry_at_ms = stopped_at_ms + BUSY_RETRY_MS,
+            StopReason::LowMemory => self.warm_retry_at_ms = stopped_at_ms + NO_MEMORY_RETRY_MS,
             _ => {} // 게임이 뜨거나 멈춤·변경: 쉬는 게 끝나거나 게임이 끝난 뒤 이어서
         }
     }
@@ -744,7 +759,7 @@ impl<'a> Engine<'a> {
         let game = &plan.games[target];
         let Some(set) = game.warm_set() else { return };
         let room = self.ledger.read_room(&game.name, set.bytes);
-        if room < PROBE_BYTES {
+        if room < PROBE_MISS_COST_BYTES {
             self.log_once(&format!("{}: probe skipped, today's read budget is used up", game.name));
             return;
         }
@@ -920,6 +935,10 @@ struct WalkCheck<'a> {
     disk: Option<&'a DiskMonitor>,
     last_observed_ms: u64,
     read_delay: DiskReadDelayWindow,
+    /// 10초 관측 사이의 다른 프로그램 디스크 작업 감지: 표본 창, 다음 표본 시각, 지금까지 우리가 디스크 읽기로 센 바이트.
+    foreign: ForeignLoadWindow,
+    next_foreign_ms: u64,
+    own_read_bytes: u64,
 }
 
 impl WalkCheck<'_> {
@@ -962,10 +981,23 @@ impl StopCheck for WalkCheck<'_> {
             return Some(why);
         }
 
-        let monitor = self.disk.filter(|_| observe_due(self.world.now_ms(), self.last_observed_ms))?;
+        let monitor = self.disk?;
+        let now = self.world.now_ms();
+        if !observe_due(now, self.last_observed_ms) {
+            // 10초 관측 사이에도 100 ms 마다 디스크 성능 누계를 읽어(읽기를 멈추지 않음) 다른 프로그램의 읽기·쓰기를 알아챕니다.
+            if now >= self.next_foreign_ms {
+                self.next_foreign_ms = now + FOREIGN_SAMPLE_EVERY_MS;
+                if monitor.foreign_busy(&mut self.foreign, now, self.own_read_bytes) {
+                    return Some(StopReason::DiskBusy);
+                }
+            }
+            return None;
+        }
         {
             let state = observe_disk(monitor, self.stop);
             self.last_observed_ms = self.world.now_ms();
+            // 읽기를 멈춘 구간이 끼어 있으므로 다른 프로그램 감지 창을 새로 쌓습니다.
+            self.foreign.clear();
             // 관측 대기 동안 게임이 떴거나 멈춤 신호가 왔을 수 있으므로 표본을 바로 다시 떠서 확인합니다.
             self.world.last_poll_ms = 0;
             if let Some(why) = self.signals_stop(next_bundle_bytes, true) {
@@ -986,10 +1018,11 @@ impl StopCheck for WalkCheck<'_> {
 
     fn on_read_progress(&mut self, read_bytes: u64) {
         self.spend.progress(read_bytes);
+        self.own_read_bytes = read_bytes;
     }
 
-    fn on_cache_read(&mut self, cache_hit: bool, bytes: u64, elapsed_ms: f64) {
-        self.read_delay.observe(bytes, cache_hit, elapsed_ms);
+    fn on_cache_read(&mut self, cache_hit: bool, _bytes: u64, elapsed_ms: f64) {
+        self.read_delay.observe(cache_hit, elapsed_ms);
     }
 
     fn stop_for_read_delay(&mut self) -> Option<StopReason> {

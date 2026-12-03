@@ -41,17 +41,23 @@ pub const HOLD_WATCH_MS: u64 = 1000;
 pub const DAILY_READ_MULTIPLE: u64 = 4;
 /// 비켜 주는 읽기와 빠짐 확인의 단위.
 pub const GUARDED_READ_BYTES: u64 = 64 * KIB;
+/// `ReadFile` 호출부터 `OVERLAPPED.Internal` 을 읽은 직후까지 이 시간 이상 걸렸으면, 펜딩이 아니어도 디스크 읽기로 셉니다 (읽는 스레드가 밀린 사이에 끝난 읽기를 적중으로 세지 않음).
+pub const CACHE_HIT_MAX_MS: f64 = 1.0;
 /// 최근 읽기 가운데 이 지연이 두 번 나오면 디스크가 바쁜 것으로 봅니다.
 pub const READ_DELAY_LIMIT_MS: f64 = 250.0;
 pub const READ_DELAY_WINDOW: usize = 64;
 pub const READ_DELAY_LIMIT: usize = 2;
 /// 올리기·만지기의 묶음 크기 (5.1).
 pub const BUNDLE_BYTES: u64 = MIB;
+/// 한 번의 디스크 읽기가 읽는 양의 상한 (StandbyTouch.FaultReadBytes): 폴트 수로 읽은 양을 어림할 때 씀.
+pub const FAULT_READ_BYTES: u64 = 64 * KIB;
 /// 게임이 없을 때 빠짐을 확인하는 주기 (R-3).
 pub const PROBE_EVERY_MS: u64 = 10 * 60_000;
 /// 표본 수와 표본 크기 (R-3).
 pub const PROBE_SAMPLES: usize = 64;
 pub const PROBE_BYTES: u64 = 4 * KIB;
+/// 캐시에 없던 4 KiB 표본 하나는 미리 읽기까지 합쳐 이만큼의 디스크 읽기로 예산에 답니다 (W262: 식은 읽기 하나가 주변 64 KiB 까지 올림).
+pub const PROBE_MISS_COST_BYTES: u64 = GUARDED_READ_BYTES;
 /// 빠진 몫이 이 비율을 넘으면 올리기로 넘깁니다 (R-3).
 pub const MISS_RATIO_LIMIT: f64 = 0.10;
 
@@ -60,6 +66,13 @@ pub const MISS_RATIO_LIMIT: f64 = 0.10;
 pub const DISK_BUSY_BYTES_PER_SEC: f64 = 4.0 * MIB as f64;
 /// 쉬는 시간 비율이 이 값 미만이면 처리량이 낮아도 바쁨.
 pub const DISK_BUSY_IDLE_PERCENT: f64 = 75.0;
+/// 읽는 도중 디스크 성능 누계를 이 간격마다 한 번 읽어(읽기를 멈추지 않음) 지난 창에서 다른 프로그램의 읽기·쓰기를 가늠합니다.
+pub const FOREIGN_SAMPLE_EVERY_MS: u64 = 100;
+/// 그 창의 길이: 가장 오래된 표본이 이 범위에 들어야 판정합니다 (0.5~1초).
+pub const FOREIGN_WINDOW_MIN_MS: u64 = 500;
+pub const FOREIGN_WINDOW_MAX_MS: u64 = 1000;
+/// 창 안에서 (디스크 읽기 − 우리가 센 읽기) + 디스크 쓰기가 초당 이 이상이면 다른 프로그램이 디스크를 쓰는 중으로 보고 멈춥니다.
+pub const FOREIGN_BUSY_BYTES_PER_SEC: f64 = 2.0 * MIB as f64;
 /// 읽는 도중 이 간격마다 읽기를 멈추고 외부 부하를 잽니다 (DiskObserveEvery).
 pub const DISK_OBSERVE_EVERY_MS: u64 = 10_000;
 /// 멈춘 관측 구간: 앞 200 ms 는 진행 중 읽기가 빠져나가게 비우고 나머지 800 ms 만 잼.

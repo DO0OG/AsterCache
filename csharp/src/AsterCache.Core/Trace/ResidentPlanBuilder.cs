@@ -94,13 +94,16 @@ public static class ResidentPlanBuilder
         (JObject? set, string? noSetReason) = BuildSet(plan, game, trace.Outcome == CapabilityOutcome.Allow, rows, fileInfo, headBytes, layout, fileAllowed);
 
         bool idle = set is not null && baseline.Outcome == CapabilityOutcome.Allow && game.LegacyPrewarmEnabled;
-        bool start = set is not null && trace.Outcome == CapabilityOutcome.Allow && baseline.Outcome == CapabilityOutcome.Allow && game.LegacyPrewarmEnabled;
+        // 옛 예열 범위로 만든 집합은 쥐기용 제외 판정(캐시 없는 읽기, 순위 뒤 수정)을 거치지 않으므로 게임이 뜬 뒤에는 매핑하지 않습니다.
+        bool learned = set is not null && Equals(set["source"], "load_phases");
+        bool start = learned && trace.Outcome == CapabilityOutcome.Allow && baseline.Outcome == CapabilityOutcome.Allow && game.LegacyPrewarmEnabled;
         bool canHold = start && hold.Outcome == CapabilityOutcome.Allow;
         string idleReason = set is null ? noSetReason ?? "no set"
             : baseline.Outcome != CapabilityOutcome.Allow ? baseline.Reason
             : !game.LegacyPrewarmEnabled ? "game settings disable prewarm"
             : baseline.Reason;
         string startReason = set is null ? noSetReason ?? "no set"
+            : !learned ? "set source is prior_ranges"
             : trace.Outcome != CapabilityOutcome.Allow ? trace.Reason
             : baseline.Outcome != CapabilityOutcome.Allow ? baseline.Reason
             : !game.LegacyPrewarmEnabled ? "game settings disable prewarm"
@@ -411,12 +414,12 @@ public static class ResidentPlanBuilder
                 return result;
             }
 
+            // 게임이 뜬 뒤 매핑하지 않는 출처라 작은 파일과 쥐기 판정(없으면 탈락)은 보지 않고, 제외 목록에 사유가 있는 가변 파일만 뺍니다.
             if (!IsAllowed(game, path, fileAllowed)
                 || Info(path) is not { FileReference: > 0 } info
-                || FileHoldRules.IsSmall(info.Length, plan.MinFileBytes)
                 || FileHoldRules.IsCompressed(info.Attributes)
                 || FileHoldRules.IsSparse(info.Attributes)
-                || !game.HoldExclusions.TryGetValue(path, out string? excluded) || excluded is not null
+                || (game.HoldExclusions.TryGetValue(path, out string? excluded) && excluded is not null)
                 || AntiCheat.IsProcessName(Path.GetFileName(path))
                 || !IsAllowed(game, path, fileAllowed))
             {

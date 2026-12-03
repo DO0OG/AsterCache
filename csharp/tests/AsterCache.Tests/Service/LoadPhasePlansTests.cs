@@ -216,6 +216,22 @@ public sealed class LoadPhasePlansTests : IDisposable
     }
 
     [Fact]
+    public void WithoutSetsOrAnyRawTraceTheOldPrewarmListGivesAPriorRangeSetThatKeepsSmallFilesAndLeavesOutOnlyVolatileMarks()
+    {
+        string a = Path.Combine(_root, "a.bin");
+        string b = Path.Combine(_root, "b.bin");
+        static string Row(string path) => $"{{\"path\":\"{path.Replace("\\", "\\\\", StringComparison.Ordinal)}\",\"offset\":0,\"length\":1048576}}";
+        File.WriteAllText(_game.Trace, $"[{Row(a)},{Row(b)}]"); // 파일은 4 MiB 라 16 MiB 미만이고 원시 기록(쥐기 판정의 바탕)은 없음
+        File.WriteAllText(AutoTracer.VolatilePath(_game), $"{{\"{b.Replace("\\", "\\\\", StringComparison.Ordinal)}\":\"changed between runs\"}}");
+
+        JObject set = Assert.IsType<JObject>(ExportedGame(_game)["set"]);
+
+        Assert.Equal("prior_ranges", set["source"]);
+        Assert.Equal([a], Assert.IsType<List<object?>>(set["files"]).Select(row => Assert.IsType<JObject>(row)["path"]));
+        Assert.Equal(1L << 20, set["bytes"]);
+    }
+
+    [Fact]
     public void ATraceForbiddenGameKeepsNoSetAndEveryPermissionFalseEvenWithTheSetFileLeftOver()
     {
         LearnFromTwoPlaysOfBigFiles();

@@ -148,27 +148,32 @@ public sealed class ResidentPlanBuilderTests
         List<object?> files = Assert.IsType<List<object?>>(set["files"]);
         Assert.Equal([earlier, later], files.Select(row => Assert.IsType<JObject>(row)["path"]));
         Assert.Equal(9000L, Assert.IsType<JObject>(files[1])["mtime_filetime"]);
+        JObject allow = Assert.IsType<JObject>(exportedGame["allow"]);
+        Assert.Equal(true, allow["idle_warm"]);
+        Assert.Equal(false, allow["start_touch"]); // 옛 예열 범위는 올리기만 하고 게임이 뜬 뒤에는 매핑하지 않음
+        Assert.Equal(false, allow["hold"]);
+        Assert.Equal("set source is prior_ranges", Assert.IsType<JObject>(exportedGame["allow_reasons"])["start_touch"]);
         Assert.Equal(new object?[] { 0L, 0L, 32 * 1024L }, Assert.IsType<List<object?>>(Assert.IsType<List<object?>>(set["ranges"])[0]));
         Assert.Equal(new object?[] { 1L, 0L, 96 * 1024L }, Assert.IsType<List<object?>>(Assert.IsType<List<object?>>(set["ranges"])[1]));
     }
 
     [Fact]
-    public void PriorRangesUseTheSameFileExclusionsAndSkipPathsOutsideTheAllowedVolume()
+    public void PriorRangesKeepSmallFilesAndPathsWithoutAHoldVerdictButDropImagesSparseCompressedVolatileAndOutsidePaths()
     {
         string[] paths =
         [
             @"D:\game\small.pak", @"D:\game\image.pak", @"D:\game\Randgrid.sys", @"D:\game\sparse.pak",
             @"D:\game\compressed.pak", @"D:\game\variable.pak", @"D:\elsewhere\outside.pak", @"D:\game\good.pak",
         ];
-        var exclusions = paths.ToDictionary(path => path, _ => (string?)null, StringComparer.OrdinalIgnoreCase);
-        exclusions[paths[5]] = "volatile";
+        // 가변 목록에 사유가 있는 파일만 제외 목록에 있고, 나머지는 판정이 아예 없음 (쥐기 판정이 없어도 탈락하지 않아야 함)
+        var exclusions = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { [paths[5]] = "volatile" };
         ResidentPlanGameInput game = Game(null, null, exclusions, 8 * BlockBytes) with
         {
             PriorRows = [.. paths.Select(path => new TraceEvent(path, 0, BlockBytes))],
             PriorBuiltAtFileTime = 1234,
         };
 
-        JObject document = ResidentPlanBuilder.Build(Input(game), path => new ResidentPlanFileInfo(42, path == paths[0] ? 1 : 32 * Mib, 123, 456, path switch
+        JObject document = ResidentPlanBuilder.Build(Input(game), path => new ResidentPlanFileInfo(42, path == paths[0] ? 1 * Mib : 32 * Mib, 123, 456, path switch
         {
             var p when p == paths[3] => FileHoldRules.SparseAttribute,
             var p when p == paths[4] => FileHoldRules.CompressedAttribute,
@@ -178,7 +183,8 @@ public sealed class ResidentPlanBuilderTests
 
         JObject exportedGame = Assert.IsType<JObject>(Assert.IsType<List<object?>>(document["games"])[0]);
         JObject set = Assert.IsType<JObject>(exportedGame["set"]);
-        Assert.Equal([paths[7]], Assert.IsType<List<object?>>(set["files"]).Select(row => Assert.IsType<JObject>(row)["path"]));
+        Assert.Equal("prior_ranges", set["source"]);
+        Assert.Equal([paths[7], paths[0]], Assert.IsType<List<object?>>(set["files"]).Select(row => Assert.IsType<JObject>(row)["path"]).Order());
     }
 
     [Theory]

@@ -185,7 +185,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                 ? LoadPriorRanges(game, queries, gameStarted)
                 : (null, null, null);
             var exclusions = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-            string[] rangePaths = (rows ?? []).Concat(priorRows ?? []).Select(row => row.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            string[] rangePaths = (rows ?? []).Select(row => row.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             if (rangePaths.Length > 0)
             {
                 HoldFileRules? rules = PrewarmEnv.HoldRules(game, false, static (_, _, _) => null);
@@ -205,6 +205,17 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                     {
                         exclusions[path] = "hold rules unavailable";
                     }
+                }
+            }
+
+            if (priorRows is not null)
+            {
+                // 옛 예열 범위로 만든 집합은 게임이 뜬 뒤 매핑하지 않으므로 쥐기 판정(원시 추적 필요, 순위 뒤 수정, 캐시 없는 읽기)은 쓰지 않고 가변 파일 표시와 이름 규칙만 봅니다.
+                IReadOnlyDictionary<string, string> marked = AutoTracer.ReadVolatile(AutoTracer.VolatilePath(game));
+                foreach (string path in priorRows.Select(row => row.Path).Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    cachedPaths.Add(path);
+                    exclusions[path] = VolatileFiles.Reason(path, marked);
                 }
             }
 

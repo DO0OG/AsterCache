@@ -37,11 +37,12 @@ pub fn pick_samples(set: &SetData, count: usize) -> Vec<Sample> {
     picks
 }
 
-/// 표본마다 실제 읽기의 캐시 미스 여부로 빠진 몫을 셉니다. 판정된 표본이 하나도 없으면 None.
+/// 표본마다 실제 읽기의 캐시 미스 여부로 빠진 몫을 셉니다. 실제로 본 표본이 전체의 절반(64개면 32개)에 못 미치면 None(모름):
+/// 열지 못한 표본이 많을 때 일부만으로 다시 올리기를 정하지 않으려는 것입니다.
 pub fn missing_ratio(samples: &[Option<bool>]) -> Option<f64> {
     let probed = samples.iter().flatten().count();
     let missing = samples.iter().flatten().filter(|missing| **missing).count();
-    (probed > 0).then(|| missing as f64 / probed as f64)
+    (probed > 0 && probed * 2 >= samples.len()).then(|| missing as f64 / probed as f64)
 }
 
 /// 빠진 몫이 10% 를 넘으면 올리기로 넘깁니다 (R-3).
@@ -102,6 +103,14 @@ mod tests {
         assert_eq!(missing_ratio(&f), Some(2.0 / 63.0));
         assert_eq!(missing_ratio(&[None, None]), None);
         assert_eq!(missing_ratio(&[]), None);
+        // 실제로 본 표본이 절반(32개)에 못 미치면 모름: 63개를 못 열고 하나만 적중해도 0% 라고 하지 않음
+        let mut few: Vec<Option<bool>> = vec![None; 64];
+        few[0] = Some(false);
+        assert_eq!(missing_ratio(&few), None);
+        few[..31].fill(Some(true));
+        assert_eq!(missing_ratio(&few), None);
+        few[31] = Some(true);
+        assert_eq!(missing_ratio(&few), Some(1.0));
     }
 
     #[test]

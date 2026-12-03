@@ -2,10 +2,11 @@
 //! 만지기가 운영체제에서 하는 일(열기·매핑·읽기·하드 폴트 수 조회)은 `TouchBackend` 로 받고, 이 모듈은 순서·멈춤·예산 규칙만 가집니다.
 //! 시계도 읽지 않습니다: 묶음마다 걸린 시간은 백엔드가 재어 돌려주고, 걸음 전체의 경과 시간은 호출한 쪽이 잽니다.
 //!
-//! 유휴 올리기와 빠짐 확인은 `guarded_walk` 에서 실제 파일 읽기로 처리합니다. 이 모듈은 게임 시작 시 터치만 맡습니다.
-//! 하드 폴트 조회는 진단용으로 약 수 ms 의 CPU 가 들므로 묶음마다 하지 않고 64 MiB 마다 (느린 조각이 나오면 8 MiB 마다) 합니다.
+//! 유휴 올리기와 빠짐 확인은 `guarded_walk` 에서 실제 파일 읽기로 처리하고, 이 모듈은 게임이 뜬 순간의 만지기만 맡습니다.
+//! 만지기가 일으킨 읽기는 하드 폴트 수로 어림해 예산에 넣습니다: 메모리에 있던 묶음은 예산을 쓰지 않고, 식은 파일을 만지면 하루 누계에 반영합니다.
+//! 하드 폴트 조회는 약 수 ms 의 CPU 가 들므로 묶음마다 하지 않고 64 MiB 마다 (느린 조각이 나오면 8 MiB 마다) 합니다 (`StandbyTouch.cs` 와 같은 방식, R-11).
 
-use crate::constants::{BUNDLE_BYTES, FAULT_CHECK_BYTES, MIB, SUSPECT_CHECK_BYTES, SUSPECT_CHECK_MIN_MS, SUSPECT_MIN_MS, SUSPECT_MS_PER_MIB};
+use crate::constants::{BUNDLE_BYTES, FAULT_CHECK_BYTES, FAULT_READ_BYTES, MIB, SUSPECT_CHECK_BYTES, SUSPECT_CHECK_MIN_MS, SUSPECT_MIN_MS, SUSPECT_MS_PER_MIB};
 use crate::plan::SetData;
 use std::collections::{BTreeMap, HashSet};
 
@@ -115,8 +116,10 @@ pub enum StopReason {
     FilesChanged,
     /// 지시 파일의 길이·수정 시각이 바뀜: 걸음이 끝난 뒤 바로 다시 읽음.
     PlanChanged,
-    /// 터치 상한 또는 유휴 읽기 예산을 다 씀.
+    /// 읽기 예산(하루 상한이나 이번 허용량)을 다 씀.
     BudgetExhausted,
+    /// 하드 폴트 수를 읽을 수 없어 읽은 양을 가릴 수 없음.
+    FaultCountUnavailable,
 }
 
 impl StopReason {
@@ -139,6 +142,7 @@ impl StopReason {
             StopReason::FilesChanged => "set_file_changed_or_watch_failed",
             StopReason::PlanChanged => "plan_file_changed",
             StopReason::BudgetExhausted => "read_budget_exhausted",
+            StopReason::FaultCountUnavailable => "fault_count_unavailable",
         }
     }
 
@@ -193,7 +197,7 @@ pub trait StopCheck {
 pub struct WalkOptions {
     /// 만진 뷰를 풀지 않고 쥠 (매핑 유지 팔).
     pub keep_views: bool,
-    /// 터치할 수 있는 최대 바이트. 다음 묶음을 더하면 예산을 넘는 경우 그 묶음은 시작하지 않습니다.
+    /// 읽기로 어림한 양이 이 값을 넘지 않게 멈춤. 다음 묶음의 최악(전부 디스크 읽기) 비용이 남은 예산을 넘으면 그 묶음을 시작하지 않습니다.
     pub read_budget_bytes: u64,
 }
 
@@ -213,6 +217,8 @@ pub struct WalkReport<V> {
     pub touched_bytes: u64,
     pub bundles: u64,
     pub hard_faults: u64,
+    /// 하드 폴트 수로 어림한 읽은 양 (조회 구간마다 `min(폴트 수 × 64 KiB, 그 구간에서 만진 양)` 을 더함).
+    pub est_read_bytes: u64,
     /// 하드 폴트 조회를 한 횟수 (R-11 의 CPU 어림에 씀).
     pub checks: u64,
     /// 1 MiB 당 2 ms 보다 오래 걸린 의심 조각의 수.
@@ -220,6 +226,10 @@ pub struct WalkReport<V> {
     pub read_errors: u32,
     pub skipped: BTreeMap<usize, SkipReason>,
     pub held: Vec<HeldView<V>>,
+}
+
+pub fn estimate_read_bytes(fault_delta: u32, touched_bytes: u64) -> u64 {
+    (u64::from(fault_delta) * FAULT_READ_BYTES).min(touched_bytes)
 }
 
 /// 하드 폴트 조회 구간의 셈: 앞의 조회 뒤 만진 양과 걸린 시간.
@@ -230,23 +240,46 @@ struct Meter {
 }
 
 impl Meter {
-    /// 하드 폴트 수를 진단용으로 조회합니다. 조회 실패는 터치를 중단하지 않습니다.
-    fn check<B: TouchBackend>(&mut self, backend: &mut B, report: &mut WalkReport<B::View>) {
-        self.since_bytes = 0;
+    /// 폴트 수를 조회해 앞의 조회 뒤 읽은 양을 어림해 보고에 더합니다. 조회에 실패하면 그 구간을 모두 읽은 것으로 셉니다 (읽은 양을 잴 수 없음).
+    fn check<B: TouchBackend>(&mut self, backend: &mut B, report: &mut WalkReport<B::View>) -> Option<StopReason> {
+        let unmeasured = std::mem::take(&mut self.since_bytes);
         self.since_ms = 0.0;
         report.checks += 1;
         let now = backend.hard_faults();
         let before = std::mem::replace(&mut self.before, now);
-        if let (Some(now), Some(before)) = (now, before) {
-            report.hard_faults += u64::from(now.wrapping_sub(before));
-        }
+        let (Some(now), Some(before)) = (now, before) else {
+            report.est_read_bytes += unmeasured;
+            return Some(StopReason::FaultCountUnavailable);
+        };
+
+        let delta = now.wrapping_sub(before);
+        let est = estimate_read_bytes(delta, unmeasured);
+        report.hard_faults += u64::from(delta);
+        report.est_read_bytes += est;
+        None
     }
 }
 
 /// 창을 순서대로 만집니다. 멈춘 뒤에는 새 묶음을 시작하지 않고, 만지지 못한 나머지는 뷰를 만들지도 쥐지도 않습니다 (5.1).
 pub fn walk<B: TouchBackend>(backend: &mut B, windows: &[Window], opts: WalkOptions, stop: &mut dyn StopCheck) -> WalkReport<B::View> {
-    let mut report = WalkReport { stop: StopReason::Completed, touched_bytes: 0, bundles: 0, hard_faults: 0, checks: 0, suspect_pieces: 0, read_errors: 0, skipped: BTreeMap::new(), held: Vec::new() };
+    let mut report = WalkReport {
+        stop: StopReason::Completed,
+        touched_bytes: 0,
+        bundles: 0,
+        hard_faults: 0,
+        est_read_bytes: 0,
+        checks: 0,
+        suspect_pieces: 0,
+        read_errors: 0,
+        skipped: BTreeMap::new(),
+        held: Vec::new(),
+    };
     let mut meter = Meter { before: backend.hard_faults(), since_bytes: 0, since_ms: 0.0 };
+    if meter.before.is_none() {
+        report.stop = StopReason::FaultCountUnavailable;
+        return report;
+    }
+
     let mut bad_files: HashSet<usize> = HashSet::new();
     'windows: for w in windows {
         if bad_files.contains(&w.file) {
@@ -268,10 +301,21 @@ pub fn walk<B: TouchBackend>(backend: &mut B, windows: &[Window], opts: WalkOpti
                 break 'windows;
             }
 
-            // 다음 묶음을 만지면 터치 상한을 넘는지 확인합니다.
-            if report.touched_bytes + len > opts.read_budget_bytes {
-                report.stop = StopReason::BudgetExhausted;
-                break 'windows;
+            // 다음 묶음이 전부 디스크 읽기라도 남은 예산 안인지: 아니면 앞 구간의 읽기를 먼저 재서 확정한 뒤 다시 따짐
+            if report.est_read_bytes + meter.since_bytes + len > opts.read_budget_bytes {
+                if meter.since_bytes > 0 {
+                    let outcome = meter.check(backend, &mut report);
+                    stop.on_read_progress(report.est_read_bytes);
+                    if let Some(why) = outcome {
+                        report.stop = why;
+                        break 'windows;
+                    }
+                }
+
+                if report.est_read_bytes + len > opts.read_budget_bytes {
+                    report.stop = StopReason::BudgetExhausted;
+                    break 'windows;
+                }
             }
 
             let (view_start, view_len) = view_span(offset, len);
@@ -305,14 +349,23 @@ pub fn walk<B: TouchBackend>(backend: &mut B, windows: &[Window], opts: WalkOpti
 
             let due = meter.since_bytes >= FAULT_CHECK_BYTES || (suspect && meter.since_bytes >= SUSPECT_CHECK_BYTES && meter.since_ms >= SUSPECT_CHECK_MIN_MS);
             if due {
-                meter.check(backend, &mut report);
+                let outcome = meter.check(backend, &mut report);
+                stop.on_read_progress(report.est_read_bytes);
+                if let Some(why) = outcome {
+                    report.stop = why;
+                    break 'windows;
+                }
             }
         }
     }
 
-    // 마지막 조회 뒤 만진 몫의 폴트 수를 진단용으로 더합니다.
+    // 마지막 조회 뒤 만진 몫도 예산에 넣음 (멈춘 까닭이 무엇이든)
     if meter.since_bytes > 0 {
-        meter.check(backend, &mut report);
+        let outcome = meter.check(backend, &mut report);
+        stop.on_read_progress(report.est_read_bytes);
+        if report.stop == StopReason::Completed {
+            report.stop = outcome.unwrap_or(StopReason::Completed);
+        }
     }
 
     report
@@ -530,19 +583,21 @@ mod tests {
             StopReason::PlanChanged,
             StopReason::PlanIdle,
             StopReason::ProcessSampleUnavailable,
+            StopReason::FaultCountUnavailable,
         ] {
             assert!(!released.keeps_views(), "{released:?}");
         }
     }
 
     #[test]
-    fn hard_faults_are_reported_as_diagnostics_without_converting_them_to_read_bytes() {
+    fn r5_hard_faults_between_checks_become_the_read_estimate_capped_at_what_was_touched() {
         let mut b = Fake { fault_plan: vec![0, 3, 100, 1], ..Fake::default() };
         let r = walk(&mut b, &four_mib(), OPTS, &mut Never);
         assert_eq!(r.hard_faults, 104);
+        assert_eq!(r.est_read_bytes, 4 * MIB); // 104 × 64 KiB = 6.5 MiB 이지만 만진 양(4 MiB)을 넘을 수 없음
         let mut b = Fake { fault_plan: vec![0, 3, 0, 1], ..Fake::default() };
         let r = walk(&mut b, &four_mib(), OPTS, &mut Never);
-        assert_eq!(r.hard_faults, 4);
+        assert_eq!((r.hard_faults, r.est_read_bytes), (4, 4 * FAULT_READ_BYTES));
     }
 
     #[test]
@@ -582,7 +637,8 @@ mod tests {
         let r = walk(&mut b, &four_mib(), WalkOptions { read_budget_bytes: MIB + 1, ..OPTS }, &mut Never);
         assert_eq!(r.stop, StopReason::BudgetExhausted);
         assert_eq!(b.touched.len(), 1); // 1 바이트 남았는데 1 MiB 묶음을 더 시작하지 않음
-                                        // 첫 묶음의 최악(전부 디스크 읽기)부터 예산을 넘으면 하나도 만지지 않음
+        assert!(r.est_read_bytes <= MIB + 1);
+        // 첫 묶음의 최악(전부 디스크 읽기)부터 예산을 넘으면 하나도 만지지 않음
         let mut b = Fake::default();
         assert_eq!(walk(&mut b, &four_mib(), WalkOptions { read_budget_bytes: MIB - 1, ..OPTS }, &mut Never).touched_bytes, 0);
         let mut b = Fake::default();
@@ -591,10 +647,32 @@ mod tests {
     }
 
     #[test]
-    fn touch_budget_caps_the_number_of_bytes_touched_even_when_pages_are_cached() {
+    fn r2_a_budget_of_one_bundle_still_lets_cached_memory_be_touched_to_the_end() {
+        // 폴트가 없으면(메모리에 있음) 읽기 추정이 늘지 않으므로 예산이 작아도 끝까지 만짐
         let mut b = Fake::default();
         let r = walk(&mut b, &four_mib(), WalkOptions { read_budget_bytes: MIB, ..OPTS }, &mut Never);
-        assert_eq!((r.stop, r.touched_bytes), (StopReason::BudgetExhausted, MIB));
+        assert_eq!((r.stop, r.touched_bytes), (StopReason::Completed, 4 * MIB));
+    }
+
+    #[test]
+    fn r2_the_read_estimate_is_reported_during_the_walk_and_at_its_end() {
+        struct Progress(Vec<u64>);
+        impl StopCheck for Progress {
+            fn should_stop(&mut self, _: u64, _: u64) -> Option<StopReason> {
+                None
+            }
+
+            fn on_read_progress(&mut self, est: u64) {
+                self.0.push(est);
+            }
+        }
+
+        let mut b = Fake { fault_plan: vec![1; 130], ..Fake::default() };
+        let mut progress = Progress(Vec::new());
+        let r = walk(&mut b, &one_file(130), OPTS, &mut progress);
+        assert_eq!(progress.0.len() as u64, r.checks); // 조회마다 알림 (64 MiB, 128 MiB, 마지막)
+        assert_eq!(*progress.0.last().unwrap(), r.est_read_bytes);
+        assert!(progress.0.windows(2).all(|w| w[0] <= w[1]) && progress.0[0] > 0);
     }
 
     #[test]
@@ -629,17 +707,17 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_fault_count_does_not_block_start_touch() {
+    fn r5_without_a_fault_count_the_walk_does_not_start() {
         let mut b = Fake { faults_unavailable: true, ..Fake::default() };
         let r = walk(&mut b, &four_mib(), OPTS, &mut Never);
-        assert_eq!((r.stop, r.bundles), (StopReason::Completed, 4));
-        assert_eq!(b.touched.len(), 4);
+        assert_eq!((r.stop, r.bundles), (StopReason::FaultCountUnavailable, 0));
+        assert!(b.touched.is_empty() && b.sections.is_empty());
     }
 
     #[test]
-    fn a_failed_fault_query_stops_touch_without_inventing_read_bytes() {
+    fn r5_a_failed_query_midway_counts_everything_since_the_last_check_as_read_and_stops() {
         let mut b = Fake { fail_queries_from: Some(1), ..Fake::default() }; // 처음 조회만 성공
         let r = walk(&mut b, &four_mib(), OPTS, &mut Never);
-        assert_eq!((r.stop, r.touched_bytes), (StopReason::Completed, 4 * MIB));
+        assert_eq!((r.stop, r.est_read_bytes), (StopReason::FaultCountUnavailable, 4 * MIB));
     }
 }

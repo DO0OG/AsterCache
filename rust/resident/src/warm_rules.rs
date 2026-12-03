@@ -1,7 +1,10 @@
 //! 게임이 없을 때의 올리기(R-2)를 정하는 규칙: 대상 고르기, 읽을 양, 디스크가 한가한지. 순수 코드입니다.
 //! 디스크 한가함 판정은 `Prewarm.DiskGate.cs`·`SystemProbes.cs` 의 `DiskActivity` 를 옮긴 것입니다.
 
-use crate::constants::{AVAIL_FLOOR_MIB, DISK_BUSY_BYTES_PER_SEC, DISK_BUSY_IDLE_PERCENT, DISK_OBSERVE_EVERY_MS, GUARDED_READ_BYTES, MIB, READ_DELAY_LIMIT, READ_DELAY_LIMIT_MS, READ_DELAY_WINDOW};
+use crate::constants::{
+    AVAIL_FLOOR_MIB, DISK_BUSY_BYTES_PER_SEC, DISK_BUSY_IDLE_PERCENT, DISK_OBSERVE_EVERY_MS, FOREIGN_BUSY_BYTES_PER_SEC, FOREIGN_WINDOW_MAX_MS, FOREIGN_WINDOW_MIN_MS, MIB, READ_DELAY_LIMIT,
+    READ_DELAY_LIMIT_MS, READ_DELAY_WINDOW,
+};
 use crate::plan::{Game, Plan};
 use std::collections::VecDeque;
 
@@ -47,8 +50,9 @@ pub struct DiskReadDelayWindow {
 }
 
 impl DiskReadDelayWindow {
-    pub fn observe(&mut self, bytes: u64, cache_hit: bool, elapsed_ms: f64) {
-        if bytes != GUARDED_READ_BYTES || cache_hit {
+    /// 캐시에 없던 읽기의 지연을 셉니다 (64 KiB 올리기와 4 KiB 빠짐 확인 모두: 크기와 상관없이 250 ms 이상 걸린 읽기는 느린 읽기).
+    pub fn observe(&mut self, cache_hit: bool, elapsed_ms: f64) {
+        if cache_hit {
             return;
         }
 
@@ -62,6 +66,56 @@ impl DiskReadDelayWindow {
 
     pub fn disk_busy(&self) -> bool {
         self.slow_count >= READ_DELAY_LIMIT
+    }
+}
+
+/// 읽는 도중 짧은 간격으로 쌓는 표본: 디스크 성능 누계(읽은·쓴 바이트)와 우리가 "디스크 읽기"로 센 바이트의 누계.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadSample {
+    pub at_ms: u64,
+    pub disk_read_bytes: u64,
+    pub disk_write_bytes: u64,
+    pub own_read_bytes: u64,
+}
+
+/// 10초 관측 사이에도 다른 프로그램의 디스크 작업을 알아채는 창. 지난 창(0.5~1초)에서 디스크가 읽은 바이트에서 우리가 센 바이트를 뺀 값과 쓴 바이트의 합이
+/// 초당 문턱 이상이면 바쁨입니다 (혼자 읽을 때 디스크 읽기 ÷ 센 바이트가 0.997~1.0005 였으므로 뺀 값은 거의 0).
+#[derive(Debug, Default, Clone)]
+pub struct ForeignLoadWindow {
+    samples: VecDeque<LoadSample>,
+}
+
+impl ForeignLoadWindow {
+    pub fn clear(&mut self) {
+        self.samples.clear();
+    }
+
+    /// 새 표본을 더하고 다른 프로그램이 디스크를 쓰고 있는지 돌려줍니다. 창이 0.5초에 못 미치거나 누계가 줄었으면(드라이버가 다시 켜짐) 모름이라 false.
+    pub fn push(&mut self, now: LoadSample) -> bool {
+        self.push_rate(now).is_some_and(|rate| rate >= FOREIGN_BUSY_BYTES_PER_SEC)
+    }
+
+    /// `push` 의 값: 지난 창에서 다른 프로그램이 일으킨 디스크 읽기·쓰기(바이트/초). 판정할 수 없으면 None (문턱을 정하는 실측에도 씁니다).
+    pub fn push_rate(&mut self, now: LoadSample) -> Option<f64> {
+        self.samples.push_back(now);
+        while self.samples.front().is_some_and(|s| now.at_ms.saturating_sub(s.at_ms) > FOREIGN_WINDOW_MAX_MS) {
+            self.samples.pop_front();
+        }
+
+        let oldest = self.samples.front().copied()?;
+        let span_ms = now.at_ms.saturating_sub(oldest.at_ms);
+        if span_ms < FOREIGN_WINDOW_MIN_MS {
+            return None;
+        }
+
+        let (Some(read), Some(write), Some(own)) =
+            (now.disk_read_bytes.checked_sub(oldest.disk_read_bytes), now.disk_write_bytes.checked_sub(oldest.disk_write_bytes), now.own_read_bytes.checked_sub(oldest.own_read_bytes))
+        else {
+            self.samples.clear();
+            return None;
+        };
+        let foreign = read.saturating_sub(own).saturating_add(write);
+        Some(foreign as f64 * 1000.0 / span_ms as f64)
     }
 }
 
@@ -208,19 +262,66 @@ mod tests {
     #[test]
     fn read_delay_stops_after_two_slow_misses_in_the_latest_64_64k_reads() {
         let mut window = DiskReadDelayWindow::default();
-        window.observe(GUARDED_READ_BYTES, false, READ_DELAY_LIMIT_MS);
+        window.observe(false, READ_DELAY_LIMIT_MS);
         assert!(!window.disk_busy());
-        window.observe(GUARDED_READ_BYTES, true, 500.0);
+        window.observe(true, 500.0);
         assert!(!window.disk_busy());
-        window.observe(GUARDED_READ_BYTES, false, READ_DELAY_LIMIT_MS + 1.0);
+        window.observe(false, READ_DELAY_LIMIT_MS + 1.0);
         assert!(window.disk_busy());
 
         for _ in 0..READ_DELAY_WINDOW {
-            window.observe(GUARDED_READ_BYTES, false, 1.0);
+            window.observe(false, 1.0);
         }
         assert!(!window.disk_busy());
-        window.observe(GUARDED_READ_BYTES / 16, false, 500.0);
+        // 4 KiB 빠짐 확인 읽기도 같은 규칙: 느린 읽기 두 번이면 바쁨
+        window.observe(false, 500.0);
         assert!(!window.disk_busy());
+        window.observe(false, 500.0);
+        assert!(window.disk_busy());
+    }
+
+    fn sample(at_ms: u64, disk_read: u64, disk_write: u64, own: u64) -> LoadSample {
+        LoadSample { at_ms, disk_read_bytes: disk_read, disk_write_bytes: disk_write, own_read_bytes: own }
+    }
+
+    #[test]
+    fn our_own_reads_alone_never_look_like_another_program() {
+        let mut window = ForeignLoadWindow::default();
+        // 100 MiB/초로 읽고, 디스크는 우리가 센 것의 1.0005 배(미리 읽기 몫)를 읽음
+        for i in 0..40u64 {
+            let own = i * 10 * MIB;
+            assert!(!window.push(sample(i * 100, own + own / 2000, 0, own)), "false stop at {i}");
+        }
+    }
+
+    #[test]
+    fn a_reader_or_writer_appearing_during_the_read_is_noticed_within_a_second() {
+        for (extra_read, extra_write) in [(4 * MIB, 0), (0, 3 * MIB)] {
+            // extra_* 는 100 ms 당 늘어나는 양: 초당 40 MiB 읽기 또는 30 MiB 쓰기
+            let mut window = ForeignLoadWindow::default();
+            let mut noticed_at = None;
+            for i in 0..40u64 {
+                let late = i.saturating_sub(10);
+                let own = i * 10 * MIB;
+                let busy = window.push(sample(i * 100, own + late * extra_read, late * extra_write, own));
+                if busy && noticed_at.is_none() {
+                    noticed_at = Some(i * 100);
+                }
+            }
+            // 1000 ms 에 시작: 1초 안(2000 ms 이전)에 알아챔
+            let at = noticed_at.expect("noticed");
+            assert!(at > 1000 && at <= 2000, "{at}");
+        }
+    }
+
+    #[test]
+    fn a_window_shorter_than_half_a_second_or_a_counter_that_goes_back_decides_nothing() {
+        let mut window = ForeignLoadWindow::default();
+        assert!(!window.push(sample(0, 0, 0, 0)));
+        assert!(!window.push(sample(400, 400 * MIB, 0, 0))); // 아직 0.4초
+        let mut window = ForeignLoadWindow::default();
+        window.push(sample(0, 500 * MIB, 0, 0));
+        assert!(!window.push(sample(600, 10 * MIB, 0, 0))); // 누계가 줄어듦
     }
 
     #[test]

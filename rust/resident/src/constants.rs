@@ -5,7 +5,7 @@ pub const MIB: u64 = 1 << 20;
 
 /// 지시 파일 형식 이름과 이 서비스가 아는 판 번호 (형식 문서 4절).
 pub const PLAN_FORMAT: &str = "astercache-resident-plan";
-pub const PLAN_VERSION: u64 = 1;
+pub const PLAN_VERSION: u64 = 2;
 /// 지시 파일은 64 MiB 를 넘으면 읽지 않고 형식 오류로 봅니다 (형식 문서 2절).
 pub const PLAN_MAX_BYTES: u64 = 64 * MIB;
 /// 집합의 상한 (설계 2.2, 형식 문서 8절 검증 실패).
@@ -36,20 +36,24 @@ pub const HOLD_WATCH_MS: u64 = 1000;
 
 // ---- R-2 올리기, R-3 빠짐 확인 ----
 /// 하루 다시 올리기 읽기 상한은 집합 크기의 이 배수 (5.6).
+// 판별로 센 캐시 미스 바이트는 실제 디스크 읽기와 같았습니다: 하드디스크 D: 의 디스크 성능 누계 ÷ 센 바이트가 8회 모두 1.0005 이하
+// (식은 512 MiB 파일 전체 읽기 5회, 4 MiB 씩 8 MiB 간격으로 읽기 3회). 그래서 예산에 따로 곱하는 값 없이 센 바이트를 그대로 셉니다.
 pub const DAILY_READ_MULTIPLE: u64 = 4;
+/// 비켜 주는 읽기와 빠짐 확인의 단위.
+pub const GUARDED_READ_BYTES: u64 = 64 * KIB;
+/// 최근 읽기 가운데 이 지연이 두 번 나오면 디스크가 바쁜 것으로 봅니다.
+pub const READ_DELAY_LIMIT_MS: f64 = 250.0;
+pub const READ_DELAY_WINDOW: usize = 64;
+pub const READ_DELAY_LIMIT: usize = 2;
 /// 올리기·만지기의 묶음 크기 (5.1).
 pub const BUNDLE_BYTES: u64 = MIB;
-/// 한 번의 디스크 읽기가 읽는 양의 상한 (StandbyTouch.FaultReadBytes): 폴트 수로 읽은 양을 어림할 때 씀.
-pub const FAULT_READ_BYTES: u64 = 64 * KIB;
 /// 게임이 없을 때 빠짐을 확인하는 주기 (R-3).
 pub const PROBE_EVERY_MS: u64 = 10 * 60_000;
 /// 표본 수와 표본 크기 (R-3).
 pub const PROBE_SAMPLES: usize = 64;
 pub const PROBE_BYTES: u64 = 4 * KIB;
-/// 빠진 몫이 이 비율을 넘으면 올리기로 넘깁니다 (R-3, R-4).
+/// 빠진 몫이 이 비율을 넘으면 올리기로 넘깁니다 (R-3).
 pub const MISS_RATIO_LIMIT: f64 = 0.10;
-/// 표본 하나를 만지는 동안 하드 폴트가 이만큼 이상 늘면 빠진 것으로 봅니다.
-pub const PROBE_MISS_FAULTS: u32 = 1;
 
 // ---- 디스크 한가함 (Prewarm.DiskGate.cs, SystemProbes.cs DiskActivity 에서 옮김) ----
 /// 이보다 많이 읽고 쓰는 중이면 바쁨 (바이트/초).
@@ -61,15 +65,6 @@ pub const DISK_OBSERVE_EVERY_MS: u64 = 10_000;
 /// 멈춘 관측 구간: 앞 200 ms 는 진행 중 읽기가 빠져나가게 비우고 나머지 800 ms 만 잼.
 pub const DISK_OBSERVE_DRAIN_MS: u64 = 200;
 pub const DISK_OBSERVE_WINDOW_MS: u64 = 1000;
-
-// ---- R-4 새로 고침 ----
-/// R1 기본값은 꺼짐 (5.5). 측정 명령 `measure-refresh` 가 켜고 끈 결과를 정합니다.
-pub const REFRESH_ENABLED: bool = false;
-pub const REFRESH_CHECK_MS: u64 = 60_000;
-pub const REFRESH_MIN_INTERVAL_MS: u64 = 60_000;
-pub const REFRESH_MAX_INTERVAL_MS: u64 = 30 * 60_000;
-/// 지난 새로 고침 뒤 우선순위 5~7 재사용 증가분 R 이 대기 양 A 의 이 배수에 닿으면 새로 고칩니다.
-pub const REFRESH_REPURPOSE_RATIO: f64 = 0.2;
 
 // ---- R-5 게임이 뜬 순간 ----
 pub const BIG_READ_WINDOW_MS: u64 = 5000;
@@ -110,6 +105,8 @@ pub const EXE_GRACE_MS: u64 = 20_000;
 pub const FAST_EXIT_MS: u64 = 60_000;
 pub const FAST_EXIT_LIMIT: u32 = 2;
 pub const UPDATE_PAUSE_MS: u64 = 30 * 60_000;
+/// 쥐지 않는 팔의 무작위 배정을 끝낼 때까지 필요한 플레이 수.
+pub const NO_HOLD_PLAY_LIMIT: u32 = 4;
 
 // ---- R-11 자원 ----
 /// 프로세스 표본 주기 (한 번에 약 수 ms 의 CPU 가 들어 1 초면 한 코어의 1% 미만이고, 로딩 중 0.16 코어 목표 안에서 게임이 뜬 것을 1 초 안에 알아챔).

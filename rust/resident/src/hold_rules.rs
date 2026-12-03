@@ -1,6 +1,6 @@
 //! 쥐기와 놓기의 판단 (R-6, 5.6, 5.8). 시각·가용 메모리·신호를 인자로 받는 순수 코드입니다.
 
-use crate::constants::{AVAIL_FLOOR_MIB, AVAIL_MARGIN_MIB, HOLD_DEADLINE_MS, MIB};
+use crate::constants::{AVAIL_FLOOR_MIB, AVAIL_MARGIN_MIB, HOLD_DEADLINE_MS, MIB, NO_HOLD_PLAY_LIMIT};
 
 /// 매핑 유지 팔: 게임이 뜬 순간 무작위로 반반 배정하고 기록합니다 (5.8). 유지하지 않는 팔은 만진 뷰를 바로 풉니다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +24,17 @@ impl Arm {
             Arm::Hold => "hold",
             Arm::NoHold => "no_hold",
         }
+    }
+}
+
+/// 쥐기가 허용된 게임만 팔을 배정하고, 쥐지 않은 플레이가 네 번 쌓이면 항상 쥡니다.
+pub fn choose_arm(hold_allowed: bool, no_hold_plays: u32, random_byte: Option<u8>) -> Option<Arm> {
+    if !hold_allowed {
+        None
+    } else if no_hold_plays >= NO_HOLD_PLAY_LIMIT {
+        Some(Arm::Hold)
+    } else {
+        random_byte.map(Arm::from_random)
     }
 }
 
@@ -125,6 +136,15 @@ pub fn release_reason(i: &ReleaseInput) -> Option<ReleaseReason> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn four_no_hold_plays_force_hold_and_earlier_plays_keep_the_random_split() {
+        assert_eq!(choose_arm(true, 0, Some(0)), Some(Arm::NoHold));
+        assert_eq!(choose_arm(true, 3, Some(0)), Some(Arm::NoHold));
+        assert_eq!(choose_arm(true, 4, Some(0)), Some(Arm::Hold));
+        assert_eq!(choose_arm(true, 99, None), Some(Arm::Hold));
+        assert_eq!(choose_arm(false, 99, Some(1)), None);
+    }
 
     type Mutator = fn(&mut ReleaseInput);
 

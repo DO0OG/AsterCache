@@ -127,7 +127,7 @@ mod tests {
         assert!(matches!(f.read(), PlanRead::Missing));
         std::fs::write(dir.join("resident_plan.json"), b"nope").unwrap();
         assert!(matches!(f.read(), PlanRead::Invalid(_)));
-        std::fs::write(dir.join("resident_plan.json"), include_bytes!("../tests/data/plan_v1_example.json")).unwrap();
+        std::fs::write(dir.join("resident_plan.json"), include_bytes!("../tests/data/plan_v2_example.json")).unwrap();
         assert!(matches!(f.read(), PlanRead::Ok(p) if p.generation == 7));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -138,11 +138,11 @@ mod tests {
         let path = dir.join("resident_plan.json");
         let mut f = PlanFile::new(&dir);
         assert!(!f.changed_since_read()); // 파일이 없고 읽은 적도 없음
-        std::fs::write(&path, include_bytes!("../tests/data/plan_v1_example.json")).unwrap();
+        std::fs::write(&path, include_bytes!("../tests/data/plan_v2_example.json")).unwrap();
         assert!(f.changed_since_read());
         assert!(matches!(f.read(), PlanRead::Ok(_)));
         assert!(!f.changed_since_read());
-        let mut longer = include_bytes!("../tests/data/plan_v1_example.json").to_vec();
+        let mut longer = include_bytes!("../tests/data/plan_v2_example.json").to_vec();
         longer.push(b'\n');
         std::fs::write(&path, longer).unwrap();
         assert!(f.changed_since_read());
@@ -152,7 +152,7 @@ mod tests {
     #[test]
     fn an_unchanged_file_is_not_parsed_again() {
         let dir = temp_dir("cache");
-        std::fs::write(dir.join("resident_plan.json"), include_bytes!("../tests/data/plan_v1_example.json")).unwrap();
+        std::fs::write(dir.join("resident_plan.json"), include_bytes!("../tests/data/plan_v2_example.json")).unwrap();
         let mut f = PlanFile::new(&dir);
         let (PlanRead::Ok(a), PlanRead::Ok(b)) = (f.read(), f.read()) else { panic!("plan should read") };
         assert!(Arc::ptr_eq(&a, &b));

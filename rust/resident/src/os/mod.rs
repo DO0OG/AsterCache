@@ -6,6 +6,7 @@
 
 pub mod clock;
 pub mod disk;
+pub mod guarded_read;
 pub mod io_priority;
 pub mod mapping;
 pub mod memory;

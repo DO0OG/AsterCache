@@ -227,7 +227,7 @@ mod tests {
     const NOW_FT: u64 = 134_090_208_000_000_000;
 
     fn plan() -> Plan {
-        parse(include_bytes!("../tests/data/plan_v1_example.json")).unwrap()
+        parse(include_bytes!("../tests/data/plan_v2_example.json")).unwrap()
     }
 
     fn p(pid: u32, name: &str, create: u64, read: u64) -> ProcSample {

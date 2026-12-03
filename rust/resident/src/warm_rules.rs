@@ -1,8 +1,9 @@
 //! 게임이 없을 때의 올리기(R-2)를 정하는 규칙: 대상 고르기, 읽을 양, 디스크가 한가한지. 순수 코드입니다.
 //! 디스크 한가함 판정은 `Prewarm.DiskGate.cs`·`SystemProbes.cs` 의 `DiskActivity` 를 옮긴 것입니다.
 
-use crate::constants::{AVAIL_FLOOR_MIB, DISK_BUSY_BYTES_PER_SEC, DISK_BUSY_IDLE_PERCENT, DISK_OBSERVE_EVERY_MS, MIB};
+use crate::constants::{AVAIL_FLOOR_MIB, DISK_BUSY_BYTES_PER_SEC, DISK_BUSY_IDLE_PERCENT, DISK_OBSERVE_EVERY_MS, GUARDED_READ_BYTES, MIB, READ_DELAY_LIMIT, READ_DELAY_LIMIT_MS, READ_DELAY_WINDOW};
 use crate::plan::{Game, Plan};
+use std::collections::VecDeque;
 
 /// 올릴 게임 하나: 런처가 새로 떴으면 그 런처의 게임, 아니면 가장 최근에 한 게임. 올릴 집합과 `idle_warm` 이 있는 게임 가운데 `usable`(변경 감시가 서 있고 쉬는 중이 아님 등)인 것만 후보입니다.
 pub fn choose_target(plan: &Plan, launcher_game: Option<&str>, usable: &dyn Fn(&Game) -> bool) -> Option<usize> {
@@ -20,6 +21,48 @@ pub fn choose_target(plan: &Plan, launcher_game: Option<&str>, usable: &dyn Fn(&
     }
 
     best.map(|(i, _)| i)
+}
+
+/// 한 표본에 여러 런처가 있으면 올릴 수 있는 게임 중 마지막 플레이가 가장 최근인 게임을 고릅니다.
+pub fn choose_launcher_target(plan: &Plan, launcher_games: &[String], usable: &dyn Fn(&Game) -> bool) -> Option<usize> {
+    let mut best: Option<(usize, u64)> = None;
+    for (i, game) in plan.games.iter().enumerate() {
+        if !launcher_games.iter().any(|name| name == &game.name) || game.warm_set().is_none() || !usable(game) {
+            continue;
+        }
+
+        let played = game.last_play_end_filetime.unwrap_or(0);
+        if best.map_or(true, |(_, previous)| played > previous) {
+            best = Some((i, played));
+        }
+    }
+
+    best.map(|(i, _)| i)
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct DiskReadDelayWindow {
+    slow: VecDeque<bool>,
+    slow_count: usize,
+}
+
+impl DiskReadDelayWindow {
+    pub fn observe(&mut self, bytes: u64, cache_hit: bool, elapsed_ms: f64) {
+        if bytes != GUARDED_READ_BYTES || cache_hit {
+            return;
+        }
+
+        let slow = elapsed_ms >= READ_DELAY_LIMIT_MS;
+        self.slow.push_back(slow);
+        self.slow_count += usize::from(slow);
+        if self.slow.len() > READ_DELAY_WINDOW {
+            self.slow_count -= usize::from(self.slow.pop_front().unwrap_or(false));
+        }
+    }
+
+    pub fn disk_busy(&self) -> bool {
+        self.slow_count >= READ_DELAY_LIMIT
+    }
 }
 
 /// 이번에 읽어도 되는 양의 상한: 집합 크기, 올린 뒤에도 가용 메모리가 4,096 MiB 밑으로 내려가지 않을 양, 오늘 남은 예산 가운데 가장 작은 값.
@@ -99,11 +142,18 @@ pub fn observe_due(now_ms: u64, last_observed_ms: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r2_observe_every_10_seconds() {
+        assert!(!observe_due(9_999, 0));
+        assert!(observe_due(10_000, 0));
+    }
+
     use crate::plan::parse;
     use serde_json::json;
 
     fn plan_with(a: (bool, Option<u64>), b: (bool, Option<u64>)) -> Plan {
-        let mut v: serde_json::Value = serde_json::from_str(include_str!("../tests/data/plan_v1_example.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!("../tests/data/plan_v2_example.json")).unwrap();
         let cod_set = v["games"][0]["set"].clone();
         v["games"][1]["set"] = cod_set;
         for (i, (warm, played)) in [a, b].into_iter().enumerate() {
@@ -125,7 +175,7 @@ mod tests {
     fn r2_target_skips_games_without_idle_warm_or_set() {
         assert_eq!(choose_target(&plan_with((true, Some(5)), (false, Some(9))), None, &|_| true), Some(0));
         assert_eq!(choose_target(&plan_with((false, Some(5)), (false, Some(9))), None, &|_| true), None);
-        let example = parse(include_bytes!("../tests/data/plan_v1_example.json")).unwrap();
+        let example = parse(include_bytes!("../tests/data/plan_v2_example.json")).unwrap();
         assert_eq!(choose_target(&example, None, &|_| true), Some(0)); // VALORANT 은 집합이 없음
     }
 
@@ -144,6 +194,33 @@ mod tests {
         let plan = plan_with((false, Some(5)), (true, Some(9)));
         assert_eq!(choose_target(&plan, Some("Call of Duty"), &|_| true), Some(1)); // 그 게임이 올릴 수 없으면 가장 최근 게임
         assert_eq!(choose_target(&plan, Some("unknown"), &|_| true), Some(1));
+    }
+
+    #[test]
+    fn r2_multiple_launcher_matches_choose_the_most_recent_eligible_game() {
+        let plan = plan_with((true, Some(5)), (true, Some(9)));
+        let matches = ["Call of Duty".to_string(), "VALORANT".to_string()];
+        assert_eq!(choose_launcher_target(&plan, &matches, &|_| true), Some(1));
+        assert_eq!(choose_launcher_target(&plan, &matches, &|g| g.name != "VALORANT"), Some(0));
+        assert_eq!(choose_launcher_target(&plan, &matches, &|_| false), None);
+    }
+
+    #[test]
+    fn read_delay_stops_after_two_slow_misses_in_the_latest_64_64k_reads() {
+        let mut window = DiskReadDelayWindow::default();
+        window.observe(GUARDED_READ_BYTES, false, READ_DELAY_LIMIT_MS);
+        assert!(!window.disk_busy());
+        window.observe(GUARDED_READ_BYTES, true, 500.0);
+        assert!(!window.disk_busy());
+        window.observe(GUARDED_READ_BYTES, false, READ_DELAY_LIMIT_MS + 1.0);
+        assert!(window.disk_busy());
+
+        for _ in 0..READ_DELAY_WINDOW {
+            window.observe(GUARDED_READ_BYTES, false, 1.0);
+        }
+        assert!(!window.disk_busy());
+        window.observe(GUARDED_READ_BYTES / 16, false, 500.0);
+        assert!(!window.disk_busy());
     }
 
     #[test]
@@ -218,11 +295,5 @@ mod tests {
         let busy = disk(9 * MIB, 0, 9_900_000, 10_000_000);
         let quiet = disk(0, 0, 9_900_000, 10_000_000);
         assert_eq!(disk_state(&[b, b], &[quiet, busy]), DiskState::Busy);
-    }
-
-    #[test]
-    fn r2_observe_every_10_seconds() {
-        assert!(!observe_due(9_999, 0));
-        assert!(observe_due(10_000, 0));
     }
 }

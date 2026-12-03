@@ -1,7 +1,6 @@
-//! 빠짐 확인(R-3)의 표본 고르기와 판정. `KeepProbe`·`StandbyTouch.Probe` 의 방식(목록 전체에서 고르게 고른 곳을 만져 하드 폴트로 판정)을 옮겼고,
-//! 표본은 4 KiB 64 개입니다. 순수 코드입니다.
+//! 빠짐 확인(R-3)의 표본 고르기와 판정. 집합 전체에서 고르게 4 KiB 표본 64 개를 고르고 실제 읽기의 캐시 적중 여부로 판정합니다.
 
-use crate::constants::{MISS_RATIO_LIMIT, PROBE_BYTES, PROBE_MISS_FAULTS};
+use crate::constants::{MISS_RATIO_LIMIT, PROBE_BYTES};
 use crate::plan::SetData;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,10 +37,10 @@ pub fn pick_samples(set: &SetData, count: usize) -> Vec<Sample> {
     picks
 }
 
-/// 표본마다 만지는 동안 늘어난 하드 폴트 수 (열 수 없거나 조회 실패면 None) 로 빠진 몫을 셈합니다. 판정된 표본이 하나도 없으면 None.
-pub fn missing_ratio(faults: &[Option<u32>]) -> Option<f64> {
-    let probed = faults.iter().flatten().count();
-    let missing = faults.iter().flatten().filter(|f| **f >= PROBE_MISS_FAULTS).count();
+/// 표본마다 실제 읽기의 캐시 미스 여부로 빠진 몫을 셉니다. 판정된 표본이 하나도 없으면 None.
+pub fn missing_ratio(samples: &[Option<bool>]) -> Option<f64> {
+    let probed = samples.iter().flatten().count();
+    let missing = samples.iter().flatten().filter(|missing| **missing).count();
     (probed > 0).then(|| missing as f64 / probed as f64)
 }
 
@@ -53,7 +52,7 @@ pub fn needs_rewarm(ratio: Option<f64>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::{Range, SetFile};
+    use crate::plan::{Range, SetFile, SetSource};
 
     fn file(in_roots: bool) -> SetFile {
         SetFile { path: "x".into(), file_ref: 1, length: 1 << 40, mtime_filetime: 0, in_roots }
@@ -61,7 +60,7 @@ mod tests {
 
     fn set(ranges: Vec<Range>, files: Vec<SetFile>) -> SetData {
         let bytes = ranges.iter().map(|r| r.length).sum();
-        SetData { built_at_filetime: 0, plays: 1, cap_bytes: bytes, bytes, files, ranges, fingerprint: 0 }
+        SetData { source: SetSource::LoadPhases, built_at_filetime: 0, plays: 1, cap_bytes: bytes, bytes, files, ranges, fingerprint: 0 }
     }
 
     #[test]
@@ -93,11 +92,11 @@ mod tests {
     }
 
     #[test]
-    fn r3_missing_ratio_counts_samples_with_hard_faults() {
-        let mut f: Vec<Option<u32>> = vec![Some(0); 64];
+    fn r3_missing_ratio_counts_cache_miss_samples() {
+        let mut f: Vec<Option<bool>> = vec![Some(false); 64];
         assert_eq!(missing_ratio(&f), Some(0.0));
-        f[3] = Some(1);
-        f[4] = Some(5);
+        f[3] = Some(true);
+        f[4] = Some(true);
         assert_eq!(missing_ratio(&f), Some(2.0 / 64.0));
         f[5] = None; // 열 수 없는 표본은 세지 않음
         assert_eq!(missing_ratio(&f), Some(2.0 / 63.0));
@@ -110,10 +109,10 @@ mod tests {
         assert!(!needs_rewarm(Some(0.10)));
         assert!(needs_rewarm(Some(0.11)));
         assert!(!needs_rewarm(None));
-        let mut f: Vec<Option<u32>> = vec![Some(0); 64];
-        f[..6].fill(Some(2));
+        let mut f: Vec<Option<bool>> = vec![Some(false); 64];
+        f[..6].fill(Some(true));
         assert!(!needs_rewarm(missing_ratio(&f))); // 6/64 = 9.4%
-        f[6] = Some(2);
+        f[6] = Some(true);
         assert!(needs_rewarm(missing_ratio(&f))); // 7/64 = 10.9%
     }
 }

@@ -1,6 +1,6 @@
 {
   "format": "astercache-resident-plan",
-  "version": 1,
+  "version": 2,
   "generation": 7,
   "service_version": "1.0.7-dev.19",
   "stamped_at_filetime": 134090208000000000,
@@ -20,6 +20,7 @@
       "allow": {"idle_warm": true, "start_touch": true, "hold": true, "trace": true},
       "allow_reasons": {"idle_warm": "current trace policy allows this anti-cheat kind", "start_touch": "current trace policy allows this anti-cheat kind", "hold": "current hold policy allows this anti-cheat kind", "trace": "current trace policy allows this anti-cheat kind"},
       "set": {
+        "source": "load_phases",
         "built_at_filetime": 134090150000000000,
         "plays": 8,
         "cap_bytes": 2684354560,

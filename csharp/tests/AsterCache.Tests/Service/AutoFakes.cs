@@ -143,6 +143,10 @@ internal sealed class FakeTrace : IAutoTrace
         }
 
         Disposed = true;
+        if (!Stopped)
+        {
+            PerReadDiskReads?.Release(); // 실제 세션과 같이: 멈추지 못한 채 정리되면 버퍼 예산을 돌려줌
+        }
     }
 }
 
@@ -206,7 +210,10 @@ internal sealed class FakeWorld
 
     public Func<IoRequestSnapshot, IReadOnlyCollection<string>, CancellationToken, IoLayoutScan.DetailedResult?>? BuildIoSummaryWithLayout { get; set; }
 
-    public Action<string, PerReadDiskReadSnapshot, string, DateTimeOffset, IReadOnlyCollection<string>, IoReadLayout?>? WritePerReadDiskLog { get; set; }
+    public AutoEnv.PerReadLogWriter? WritePerReadDiskLog { get; set; }
+
+    /// 플레이 기록 세션 시작 (기본: 없음 = 추적을 연 시각이 원점).
+    public Func<string, PlayOrigin?>? PlayOriginOf { get; set; }
 
     public int BuildIoSummaryCalls { get; private set; }
 
@@ -486,8 +493,9 @@ internal sealed class FakeWorld
                 ? detailed(snapshot, roots, ct)
                 : BuildIoSummary(snapshot, roots, ct) is { } summary ? new IoLayoutScan.DetailedResult(summary, new IoReadLayout([], [])) : null;
         },
-        WritePerReadDiskLog = (runPath, reads, session, playStartedAt, roots, layout) =>
-            (WritePerReadDiskLog ?? PerReadDiskReadLogStore.WriteForRun)(runPath, reads, session, playStartedAt, roots, layout),
+        WritePerReadDiskLog = (runPath, reads, session, origin, roots, layout, mayPublish) =>
+            (WritePerReadDiskLog ?? PerReadDiskReadLogStore.WriteForRun)(runPath, reads, session, origin, roots, layout, mayPublish),
+        PlayOriginOf = game => PlayOriginOf?.Invoke(game),
         TraceFingerprint = p => TraceFingerprint(p),
         GameProcesses = _ => ProcessCountersAvailable ? Procs : null,
         ProcessNamesChecked = () => ProcessListIncomplete ? ((IReadOnlySet<string> Names, bool Complete)?)(new HashSet<string>(RunningExes, StringComparer.OrdinalIgnoreCase), false) : null,

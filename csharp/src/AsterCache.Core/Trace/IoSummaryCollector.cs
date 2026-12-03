@@ -241,7 +241,8 @@ public sealed class IoSummaryCollector
         }
     }
 
-    public void AddDiskRead(uint disk, long offset, long bytes, long latencyUs, long sessionTimeUs, bool paging)
+    /// 완료 하나를 더합니다. 게임 디스크의 완료이면 true (읽기별 기록이 같은 판정을 다시 조회하지 않게), 다른 디스크의 것이면 false.
+    public bool AddDiskRead(uint disk, long offset, long bytes, long latencyUs, long sessionTimeUs, bool paging)
     {
         bytes = Math.Max(0, bytes);
         latencyUs = Math.Max(0, latencyUs);
@@ -257,13 +258,13 @@ public sealed class IoSummaryCollector
         if (_gameDisks is not null && !_gameDisks.Contains(disk))
         {
             _otherDisk = _otherDisk.Plus(1, bytes, latencyUs);
-            return;
+            return false;
         }
 
         if (bytes == 0 || offset < 0 || offset > long.MaxValue - bytes)
         {
             _noFile = _noFile.Plus(1, bytes, latencyUs); // 위치를 알 수 없는 완료는 변환할 수 없음
-            return;
+            return true;
         }
 
         var key = new RequestKey(disk, offset, bytes);
@@ -271,22 +272,20 @@ public sealed class IoSummaryCollector
         if (!Unsafe.IsNullRef(ref totals))
         {
             totals.Add(latencyUs, sessionTimeUs, paging);
-            return;
+            return true;
         }
 
         if (_requests.Count >= _maxRequests)
         {
             _dropped = _dropped.Plus(1, bytes, latencyUs); // 넘친 요청은 0회로 취급하지 않고 건수·바이트·지연 합을 남김
-            return;
+            return true;
         }
 
         var first = default(RequestTotals);
         first.Add(latencyUs, sessionTimeUs, paging);
         _requests.Add(key, first);
+        return true;
     }
-
-    /// 요청 표에 넣는 디스크 번호가 게임 허용 루트의 디스크에 속하는가. 볼륨 조회가 불가능하면 기존처럼 모든 디스크를 대상으로 봅니다.
-    public bool TracksDisk(uint disk) => _gameDisks is null || _gameDisks.Contains(disk);
 
     public IoRequestSnapshot Snapshot(DateTimeOffset endedAtUtc, IReadOnlyList<IoSummaryWindow> rawWindows, long eventsLost, long? rawTraceZeroUs)
     {

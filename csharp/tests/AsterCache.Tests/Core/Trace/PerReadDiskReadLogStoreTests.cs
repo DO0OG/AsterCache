@@ -7,6 +7,11 @@ namespace AsterCache.Tests.Core.Trace;
 public sealed class PerReadDiskReadLogStoreTests
 {
     private static readonly DateTimeOffset PlayStart = new(2026, 11, 12, 12, 0, 0, TimeSpan.Zero);
+    private const long Tick0 = 5_000_000_000; // 플레이 세션 시작 틱 (임의)
+    private static readonly PlayOrigin Origin = new(PlayStart, Tick0);
+
+    // 원점에서 us 마이크로초 뒤의 QPC 틱.
+    private static long Ticks(long us) => Tick0 + (long)((Int128)us * System.Diagnostics.Stopwatch.Frequency / 1_000_000);
 
     [Fact]
     public void WriteAndReadRoundTripPreservesTheHeaderPathAndRecordFields()
@@ -15,10 +20,10 @@ public sealed class PerReadDiskReadLogStoreTests
         string runPath = Path.Combine(dir.Path, "foo.trace.run1.json");
         string session = Guid.NewGuid().ToString("N");
         var snapshot = new PerReadDiskReadSnapshot(PlayStart.AddSeconds(1), PlayStart.AddSeconds(3),
-            [new PerReadDiskRead(250_000, 100, 3, 4, 500, 0x03, ReadProcessAttribution.GameTree)], 2);
+            [new PerReadDiskRead(Ticks(1_250_000), 100, 3, 4, 500, 0x03, ReadProcessAttribution.GameTree)], 2);
         var layout = new IoReadLayout([new IoSummaryFile(@"D:\Games\a.bin")], [new IoReadLayoutRange(3, 100, 12, 4, 0)]);
 
-        PerReadDiskReadLogStore.WriteForRun(runPath, snapshot, session, PlayStart, [@"D:\Games"], layout);
+        PerReadDiskReadLogStore.WriteForRun(runPath, snapshot, session, Origin, [@"D:\Games"], layout);
         PerReadDiskReadLog log = PerReadDiskReadLogStore.Read(PerReadDiskReadLogStore.RunPath(runPath));
 
         Assert.Equal(session, log.SessionId);
@@ -44,7 +49,7 @@ public sealed class PerReadDiskReadLogStoreTests
             [new IoSummaryFile(@"D:\Games\a.bin"), new IoSummaryFile(@"D:\Games\b.bin")],
             [new IoReadLayoutRange(3, 100, 10, 4, 0), new IoReadLayoutRange(3, 104, 20, 2, 1)]);
 
-        PerReadDiskReadLogStore.WriteForRun(runPath, snapshot, Guid.NewGuid().ToString("N"), PlayStart, [@"D:\Games"], layout);
+        PerReadDiskReadLogStore.WriteForRun(runPath, snapshot, Guid.NewGuid().ToString("N"), Origin, [@"D:\Games"], layout);
         PerReadDiskReadLog log = PerReadDiskReadLogStore.Read(PerReadDiskReadLogStore.RunPath(runPath));
 
         Assert.Equal([1u, 1, 1], log.Records.Select(r => r.RequestNumber));
@@ -65,7 +70,7 @@ public sealed class PerReadDiskReadLogStoreTests
             [new IoSummaryFile(@"D:\Games\allowed.bin"), new IoSummaryFile(@"D:\Other\private.bin")],
             [new IoReadLayoutRange(3, 100, 0, 16, 0), new IoReadLayoutRange(3, 200, 4096, 16, 1)]);
 
-        PerReadDiskReadLogStore.WriteForRun(runPath, snapshot, Guid.NewGuid().ToString("N"), PlayStart, [@"D:\Games"], layout);
+        PerReadDiskReadLogStore.WriteForRun(runPath, snapshot, Guid.NewGuid().ToString("N"), Origin, [@"D:\Games"], layout);
         PerReadDiskReadLog log = PerReadDiskReadLogStore.Read(PerReadDiskReadLogStore.RunPath(runPath));
 
         Assert.Equal([@"D:\Games\allowed.bin"], log.Files);
@@ -80,7 +85,7 @@ public sealed class PerReadDiskReadLogStoreTests
         var snapshot = new PerReadDiskReadSnapshot(PlayStart, PlayStart.AddSeconds(1),
             [new PerReadDiskRead(0, 12345, 7, 4096, 20, 0, ReadProcessAttribution.Other)], 0);
 
-        PerReadDiskReadLogStore.WriteForRun(runPath, snapshot, Guid.NewGuid().ToString("N"), PlayStart, [@"D:\Games"], null);
+        PerReadDiskReadLogStore.WriteForRun(runPath, snapshot, Guid.NewGuid().ToString("N"), Origin, [@"D:\Games"], null);
         PerReadDiskReadRow row = Assert.Single(PerReadDiskReadLogStore.Read(PerReadDiskReadLogStore.RunPath(runPath)).Records);
 
         Assert.Equal((12345L, 0u, 4096u), (row.Offset, row.FileNumber, row.Length));
@@ -100,7 +105,7 @@ public sealed class PerReadDiskReadLogStoreTests
         ];
         var snapshot = new PerReadDiskReadSnapshot(PlayStart, PlayStart.AddSeconds(1), reads, 7);
 
-        PerReadDiskReadLogStore.WriteForRun(runPath, snapshot, Guid.NewGuid().ToString("N"), PlayStart, [], null,
+        PerReadDiskReadLogStore.WriteForRun(runPath, snapshot, Guid.NewGuid().ToString("N"), Origin, [], null, null,
             PerReadDiskReadLogStore.HeaderSize + PerReadDiskReadLogStore.RecordSize);
         PerReadDiskReadLog log = PerReadDiskReadLogStore.Read(PerReadDiskReadLogStore.RunPath(runPath));
 
@@ -108,6 +113,55 @@ public sealed class PerReadDiskReadLogStoreTests
         Assert.Equal((7UL, 2UL), (log.MissingReads, log.TruncatedRecords));
         Assert.Equal(PerReadDiskReadLogStore.HeaderSize + PerReadDiskReadLogStore.RecordSize,
             new FileInfo(PerReadDiskReadLogStore.RunPath(runPath)).Length);
+    }
+
+    [Fact]
+    public void ACompletionBeforeThePlayStartKeepsItsNegativeTime()
+    {
+        using var dir = new TestDirectory();
+        string runPath = Path.Combine(dir.Path, "foo.trace.run1.json");
+        var snapshot = new PerReadDiskReadSnapshot(PlayStart, PlayStart.AddSeconds(1),
+            [new PerReadDiskRead(Ticks(-250_000), 0, 3, 4096, 10, 0, ReadProcessAttribution.GameTree)], 0);
+
+        PerReadDiskReadLogStore.WriteForRun(runPath, snapshot, Guid.NewGuid().ToString("N"), Origin, [], null);
+
+        Assert.Equal(-250_000L, Assert.Single(PerReadDiskReadLogStore.Read(PerReadDiskReadLogStore.RunPath(runPath)).Records).CompletionUs);
+    }
+
+    [Fact]
+    public void ARequestThatDoesNotFitWithAllItsRowsIsOmittedWholeAndCountedInTheHeader()
+    {
+        using var dir = new TestDirectory();
+        string runPath = Path.Combine(dir.Path, "foo.trace.run1.json");
+        PerReadDiskRead[] reads =
+        [
+            new(Ticks(1), 500, 3, 4, 4, 0, ReadProcessAttribution.Unknown),
+            new(Ticks(2), 100, 3, 8, 8, 0, ReadProcessAttribution.Unknown), // 두 구간에 걸쳐 두 행이 됨
+        ];
+        var snapshot = new PerReadDiskReadSnapshot(PlayStart, PlayStart.AddSeconds(1), reads, 0);
+        var layout = new IoReadLayout([new IoSummaryFile(@"D:\Games.bin")],
+            [new IoReadLayoutRange(3, 100, 0, 4, 0), new IoReadLayoutRange(3, 104, 4, 4, 0)]);
+
+        PerReadDiskReadLogStore.WriteForRun(runPath, snapshot, Guid.NewGuid().ToString("N"), Origin, [], layout, null,
+            PerReadDiskReadLogStore.HeaderSize + (2 * PerReadDiskReadLogStore.RecordSize));
+        PerReadDiskReadLog log = PerReadDiskReadLogStore.Read(PerReadDiskReadLogStore.RunPath(runPath));
+
+        Assert.Equal(1u, Assert.Single(log.Records).RequestNumber); // 둘째 요청의 한 행만 남지 않음
+        Assert.Equal(2UL, log.TruncatedRecords);
+    }
+
+    [Fact]
+    public void AFalseFinalCheckPublishesNothingAndRemovesTheTemporaryFile()
+    {
+        using var dir = new TestDirectory();
+        string runPath = Path.Combine(dir.Path, "foo.trace.run1.json");
+        var snapshot = new PerReadDiskReadSnapshot(PlayStart, PlayStart.AddSeconds(1),
+            [new PerReadDiskRead(Ticks(1), 0, 3, 4096, 10, 0, ReadProcessAttribution.Unknown)], 0);
+
+        bool published = PerReadDiskReadLogStore.WriteForRun(runPath, snapshot, Guid.NewGuid().ToString("N"), Origin, [], null, () => false);
+
+        Assert.False(published);
+        Assert.Empty(Directory.GetFiles(dir.Path));
     }
 
     [Fact]

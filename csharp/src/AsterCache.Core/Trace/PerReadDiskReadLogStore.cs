@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -11,10 +12,10 @@ public enum ReadProcessAttribution : byte
     Other = 2,
 }
 
-/// 완료 시각은 입출력 관찰 시작 기준 마이크로초입니다. 배열에 미리 담기므로 참조 필드는 두지 않습니다.
+/// 완료 시각은 이벤트의 QPC 틱 (Stopwatch 와 같은 시계) 입니다. 배열에 미리 담기므로 참조 필드는 두지 않습니다.
 [StructLayout(LayoutKind.Sequential, Pack = 1, Size = 40)]
 public readonly record struct PerReadDiskRead(
-    long CompletionSessionUs,
+    long CompletionTimestamp,
     long DiskOffset,
     uint DiskNumber,
     uint Length,
@@ -22,12 +23,19 @@ public readonly record struct PerReadDiskRead(
     uint IrpFlags,
     ReadProcessAttribution Process);
 
-/// 추적 세션이 끝난 뒤의 개별 디스크 읽기 완료입니다.
+/// 플레이 기록 (PlayRecorder) 의 그 플레이 세션 시작: 읽기별 기록의 시각 원점입니다 (play_series 의 t_s 와 같은 원점).
+public readonly record struct PlayOrigin(DateTimeOffset StartedAtUtc, long StartedTick);
+
+/// 추적 세션이 끝난 뒤의 개별 디스크 읽기 완료입니다. Lease 는 이 읽기들이 쥔 서비스 전체 버퍼 예산이고, 더 쓰지 않게 되면 Release 로 돌려줍니다.
 public sealed record PerReadDiskReadSnapshot(
     DateTimeOffset ObservedAtUtc,
     DateTimeOffset EndedAtUtc,
     IReadOnlyList<PerReadDiskRead> Reads,
-    long DroppedReads);
+    long DroppedReads,
+    PerReadBufferLease? Lease = null)
+{
+    public void Release() => Lease?.Release();
+}
 
 public readonly record struct PerReadDiskReadRow(
     long CompletionUs,
@@ -69,13 +77,15 @@ public static class PerReadDiskReadLogStore
 
     public static string RunPath(string runPath) => runPath + Suffix;
 
-    public static void WriteForRun(string runPath, PerReadDiskReadSnapshot snapshot, string sessionId, DateTimeOffset playStartedAtUtc,
-        IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout) =>
-        WriteForRun(runPath, snapshot, sessionId, playStartedAtUtc, allowedRoots, layout, MaxFileBytes);
+    /// 임시 파일에 쓴 뒤 바꿔 끼웁니다. mayPublish 는 바꿔 끼우기 직전에 다시 확인하고, 거짓이면 임시 파일을 지우고 게시하지 않습니다 (false 반환).
+    public static bool WriteForRun(string runPath, PerReadDiskReadSnapshot snapshot, string sessionId, PlayOrigin origin,
+        IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, Func<bool>? mayPublish = null) =>
+        WriteForRun(runPath, snapshot, sessionId, origin, allowedRoots, layout, mayPublish, MaxFileBytes);
 
-    internal static void WriteForRun(string runPath, PerReadDiskReadSnapshot snapshot, string sessionId, DateTimeOffset playStartedAtUtc,
-        IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, int maxFileBytes)
+    internal static bool WriteForRun(string runPath, PerReadDiskReadSnapshot snapshot, string sessionId, PlayOrigin origin,
+        IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, Func<bool>? mayPublish, int maxFileBytes)
     {
+        DateTimeOffset playStartedAtUtc = origin.StartedAtUtc;
         ArgumentNullException.ThrowIfNull(snapshot);
         ArgumentNullException.ThrowIfNull(allowedRoots);
         if (!Guid.TryParseExact(sessionId, "N", out Guid sessionGuid))
@@ -134,14 +144,26 @@ public static class PerReadDiskReadLogStore
                 uint writtenRows = 0;
                 ulong truncatedRows = 0;
                 Dictionary<uint, IoReadLayoutRange[]> rangesByDisk = RangesByDisk(layout);
+                var rows = new List<PerReadDiskReadRow>();
                 uint requestNumber = 0;
-                long originOffsetUs = RelativeUs(snapshot.ObservedAtUtc, playStartedAtUtc);
                 for (int i = 0; i < snapshot.Reads.Count; i++)
                 {
                     requestNumber++;
                     PerReadDiskRead read = snapshot.Reads[i];
-                    WriteRequest(writer, read, requestNumber, AddSaturated(read.CompletionSessionUs, originOffsetUs), rangesByDisk,
-                        fileNumbers, maxRows, ref writtenRows, ref truncatedRows);
+                    rows.Clear();
+                    RowsOf(rows, read, requestNumber, RelativeUs(read.CompletionTimestamp, origin.StartedTick), rangesByDisk, fileNumbers);
+                    if (writtenRows + (long)rows.Count > maxRows)
+                    {
+                        // 한 요청의 일부 행만 남지 않게 요청 단위로 적고, 못 들어간 행은 머리의 잘린 수에 더함
+                        truncatedRows += (ulong)rows.Count;
+                        continue;
+                    }
+
+                    foreach (PerReadDiskReadRow row in rows)
+                    {
+                        WriteRow(writer, row);
+                        writtenRows++;
+                    }
                 }
 
                 stream.Position = 0;
@@ -154,7 +176,14 @@ public static class PerReadDiskReadLogStore
                 }
             }
 
+            if (mayPublish is not null && !mayPublish())
+            {
+                File.Delete(temp);
+                return false;
+            }
+
             File.Move(temp, path, overwrite: true);
+            return true;
         }
         catch
         {
@@ -359,16 +388,15 @@ public static class PerReadDiskReadLogStore
             .GroupBy(r => r.DiskNumber)
             .ToDictionary(g => g.Key, g => g.OrderBy(r => r.DiskOffset).ToArray());
 
-    private static void WriteRequest(BinaryWriter writer, PerReadDiskRead read, uint requestNumber, long completionUs,
-        IReadOnlyDictionary<uint, IoReadLayoutRange[]> rangesByDisk, IReadOnlyList<int> fileNumbers, long maxRows,
-        ref uint writtenRows, ref ulong truncatedRows)
+    // 요청 하나를 파일 구간별 행으로 나눠 rows 에 더합니다 (나뉜 행은 같은 요청 순번, 길이·지연의 합은 보존).
+    private static void RowsOf(List<PerReadDiskReadRow> rows, PerReadDiskRead read, uint requestNumber, long completionUs,
+        IReadOnlyDictionary<uint, IoReadLayoutRange[]> rangesByDisk, IReadOnlyList<int> fileNumbers)
     {
         uint flags = EncodeFlags(read);
         if (read.Length == 0 || read.DiskOffset < 0 || read.DiskOffset > long.MaxValue - read.Length
             || !rangesByDisk.TryGetValue(read.DiskNumber, out IoReadLayoutRange[]? ranges))
         {
-            WriteRow(writer, new PerReadDiskReadRow(completionUs, read.DiskOffset, requestNumber, read.DiskNumber, 0, read.Length, read.LatencyUs, flags),
-                maxRows, ref writtenRows, ref truncatedRows);
+            rows.Add(new PerReadDiskReadRow(completionUs, read.DiskOffset, requestNumber, read.DiskNumber, 0, read.Length, read.LatencyUs, flags));
             return;
         }
 
@@ -398,8 +426,7 @@ public static class PerReadDiskReadLogStore
             }
 
             uint latency = LatencyPart(read.LatencyUs, read.Length, consumed, length);
-            WriteRow(writer, new PerReadDiskReadRow(completionUs, offset, requestNumber, read.DiskNumber, fileNumber, length, latency, flags),
-                maxRows, ref writtenRows, ref truncatedRows);
+            rows.Add(new PerReadDiskReadRow(completionUs, offset, requestNumber, read.DiskNumber, fileNumber, length, latency, flags));
             consumed += length;
             position = partEnd;
         }
@@ -445,14 +472,8 @@ public static class PerReadDiskReadLogStore
             _ => 0,
         });
 
-    private static void WriteRow(BinaryWriter writer, PerReadDiskReadRow row, long maxRows, ref uint writtenRows, ref ulong truncatedRows)
+    private static void WriteRow(BinaryWriter writer, PerReadDiskReadRow row)
     {
-        if (writtenRows >= maxRows)
-        {
-            truncatedRows = truncatedRows == ulong.MaxValue ? truncatedRows : truncatedRows + 1;
-            return;
-        }
-
         writer.Write(row.CompletionUs);
         writer.Write(row.Offset);
         writer.Write(row.RequestNumber);
@@ -461,7 +482,6 @@ public static class PerReadDiskReadLogStore
         writer.Write(row.Length);
         writer.Write(row.LatencyUs);
         writer.Write(row.Flags);
-        writtenRows++;
     }
 
     private static void WriteHeader(BinaryWriter writer, string sessionId, DateTimeOffset playStartedAtUtc, long observationStartedUs,
@@ -483,7 +503,7 @@ public static class PerReadDiskReadLogStore
     private static long RelativeUs(DateTimeOffset value, DateTimeOffset origin) =>
         (value.UtcDateTime.Ticks - origin.UtcDateTime.Ticks) / TimeSpan.TicksPerMicrosecond;
 
-    private static long AddSaturated(long left, long right) => right > 0 && left > long.MaxValue - right ? long.MaxValue
-        : right < 0 && left < long.MinValue - right ? long.MinValue
-        : left + right;
+    // 플레이 세션 시작 틱을 원점으로 한 부호 있는 마이크로초 (원점보다 앞선 완료는 음수).
+    private static long RelativeUs(long timestamp, long originTick) =>
+        (long)((Int128)(timestamp - originTick) * 1_000_000 / Stopwatch.Frequency);
 }

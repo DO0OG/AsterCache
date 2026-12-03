@@ -171,8 +171,17 @@ public sealed class PlayRecorder : IDisposable
         _periodSeconds = Math.Max(1, periodSeconds);
     }
 
+    /// 그 게임의 지금 플레이 세션 시작 (UTC 와 틱): play_series 의 t_s 와 같은 원점입니다. 세션이 없으면 null.
+    internal PlayOrigin? SessionOrigin(string gameName)
+    {
+        lock (_gate)
+        {
+            return _active.TryGetValue(gameName, out Session? session) ? new PlayOrigin(session.StartedAt, session.StartedTick) : null;
+        }
+    }
+
     /// 시작 이벤트 시각으로 세션을 만듭니다. 같은 게임의 후속 exe 는 현재 세션에 연결합니다.
-    internal bool ObserveStart(GameSettings game, ProcessStart start, PlayWarmSnapshot? warm, DateTimeOffset? startedAtUtc = null)
+    internal bool ObserveStart(GameSettings game, ProcessStart start, PlayWarmSnapshot? warm)
     {
         StopFramesIfBlocked(game);
         ProcessKey key = new(start.Pid, start.Timestamp);
@@ -189,7 +198,7 @@ public sealed class PlayRecorder : IDisposable
             {
                 long startedTick = start.Timestamp > 0 ? start.Timestamp : _timestamp();
                 long ram = SafeAvailableRam();
-                session = new Session(game, startedAtUtc ?? _now(), startedTick, ram, warm, _checkpoints, _sampleInterval.TotalSeconds, observedAfterGameStart: false, stageCheckpoints: _stageCheckpoints, periodSeconds: _periodSeconds);
+                session = new Session(game, _now(), startedTick, ram, warm, _checkpoints, _sampleInterval.TotalSeconds, observedAfterGameStart: false, stageCheckpoints: _stageCheckpoints, periodSeconds: _periodSeconds);
                 _active.Add(game.Name, session);
                 session.AddProcess(start.Pid, Math.Max(0, start.Timestamp));
                 session.NoteExeStart();

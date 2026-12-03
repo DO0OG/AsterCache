@@ -427,7 +427,7 @@ public sealed class Worker : BackgroundService
 
                 if (_playRecorder is { } recorder)
                 {
-                    TryPlayRecording("start", () => recorder.ObserveStart(game, s, _prewarm?.PlayStartSnapshot(game.Name, DateTimeOffset.UtcNow), startAt));
+                    TryPlayRecording("start", () => recorder.ObserveStart(game, s, _prewarm?.PlayStartSnapshot(game.Name, DateTimeOffset.UtcNow)));
                 }
 
                 _prewarm?.NoteGameStart(game.Name); // 그 게임을 예열하던 스트림은 아래 취소에도 끝까지 (다른 게임의 예열은 묶음 경계에서 멈춤), 기록 없는 예열의 예산은 풂

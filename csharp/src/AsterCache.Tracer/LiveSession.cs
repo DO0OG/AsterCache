@@ -110,7 +110,7 @@ public sealed class LiveSession : IDisposable
             IoSummaryCollector? ioSummary = ioSummaryRoots is { Count: > 0 }
                 ? new IoSummaryCollector(DateTimeOffset.UtcNow, gameDisks, readModeRoots: ioSummaryRoots)
                 : null;
-            var collector = new KernelCollector(session.Source.Kernel, exeNames, devices ?? DevicePaths.FromSystem(), listener, ioSummary, requestRing);
+            var collector = new KernelCollector(session.Source.Kernel, exeNames, devices ?? DevicePaths.FromSystem(), listener, ioSummary, requestRing, PerReadBufferBudget.Shared);
             Task pump = Task.Run(() => session.Source.Process());
             // 실시간 알림을 받는 쪽은 버퍼가 차기를 기다리지 않도록 짧은 간격으로 내려 보냄 (SessionFlush)
             Timer? flusher = flushInterval is { } every ? new Timer(_ => SessionFlush.Flush(sessionName), null, every, every) : null;
@@ -243,6 +243,11 @@ public sealed class LiveSession : IDisposable
         if (Interlocked.Exchange(ref _disposeRequested, 1) != 0)
         {
             return;
+        }
+
+        if (PerReadDiskReads is null)
+        {
+            _collector.ReleasePerReadBuffer(); // 스냅샷을 내주지 못한 채 정리되면 예산을 바로 돌려줌 (내준 쪽은 쓰기를 마친 뒤 직접 돌려줌)
         }
 
         _requestRing?.Close(System.Diagnostics.Stopwatch.GetTimestamp()); // 정상 종료 (Stop) 에서 이미 닫았으면 그 시각이 남음: 비정상 종료에서도 관찰이 끝났음을 알림

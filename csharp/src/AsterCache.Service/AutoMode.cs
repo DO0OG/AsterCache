@@ -144,9 +144,9 @@ public sealed class AutoMode
             bool tracking = GamePolicy.AllowsTracking(g); // 끄거나 일시 중지한 게임은 추적·학습·게임 중 로딩 경계 읽기를 모두 하지 않음 (last_played 기록은 계속)
             if (a.Trace && tracking && _tracer.WantsRun(g))
             {
-                if (!_tracer.Start(g, out Task? previousFinish, playStartedAt: sessionStartedAt) && previousFinish is not null)
+                if (!_tracer.Start(g, out Task? previousFinish) && previousFinish is not null)
                 {
-                    traceRetry = WaitAndRetryTraceStartAsync(g, previousFinish, isLatestRunningStart, sessionStartedAt);
+                    traceRetry = WaitAndRetryTraceStartAsync(g, previousFinish, isLatestRunningStart);
                 }
             }
             else if (a.Trace && tracking && _tracer.NotNeededLine(g) is var notNeeded && _notNeededLogged.GetValueOrDefault(g.Name) != notNeeded)
@@ -284,7 +284,7 @@ public sealed class AutoMode
         _ = _tracer.EndGameSessionAsync(g, exitedAt); // 새 시작 작업이 같은 완료 신호를 한 번만 기다리게 종료 요청만 전달
     }
 
-    private async Task<bool> WaitAndRetryTraceStartAsync(GameSettings g, Task previousFinish, Func<bool>? isLatestRunningStart, DateTimeOffset playStartedAt)
+    private async Task<bool> WaitAndRetryTraceStartAsync(GameSettings g, Task previousFinish, Func<bool>? isLatestRunningStart)
     {
         bool finished;
         try
@@ -343,7 +343,7 @@ public sealed class AutoMode
         }
 
         // 게임 시작 시점의 WantsRun 판정을 유지: 대기 중 직전 실행이 저장되며 값이 바뀌어도 다시 판정하지 않음 (안티치트 게이트는 Start 안에서 그대로 확인)
-        bool started = _tracer.Start(latest, out _, wantedAtGameStart: true, playStartedAt: playStartedAt);
+        bool started = _tracer.Start(latest, out _, wantedAtGameStart: true);
         _log.Info(started
             ? $"{g.Name}: auto trace start resumed after waiting for the previous trace"
             : $"{g.Name}: auto trace start abandoned after waiting for the previous trace (retry is no longer eligible)");

@@ -302,8 +302,15 @@ public sealed class AutoEnv
     /// 집계와 읽기별 매핑 표를 같은 파일 배치 조회에서 만듭니다. 시험용 기본값은 null입니다.
     public Func<IoRequestSnapshot, IReadOnlyCollection<string>, CancellationToken, IoLayoutScan.DetailedResult?>? BuildIoSummaryWithLayout { get; init; }
 
-    /// 회차별 읽기 로그 저장. 부가 파일이므로 AutoTracer 가 예외를 기록하고 기존 산출물 저장을 계속합니다.
-    public Action<string, PerReadDiskReadSnapshot, string, DateTimeOffset, IReadOnlyCollection<string>, IoReadLayout?> WritePerReadDiskLog { get; init; } = PerReadDiskReadLogStore.WriteForRun;
+    /// 회차별 읽기 로그 저장. 부가 파일이므로 AutoTracer 가 예외를 기록하고 기존 산출물 저장은 이미 끝난 뒤입니다. 게시하면 true.
+    public PerReadLogWriter WritePerReadDiskLog { get; init; } = PerReadDiskReadLogStore.WriteForRun;
+
+    /// 그 게임의 지금 플레이 기록 세션 시작 (UTC 와 틱). 플레이 기록이 연결하며, 없거나 세션이 없으면 null (추적을 연 시각을 원점으로 씀).
+    public Func<string, PlayOrigin?>? PlayOriginOf { get; set; }
+
+    /// 읽기별 기록을 쓰는 함수: 바꿔 끼우기 직전에 mayPublish 를 다시 확인해 거짓이면 게시하지 않고 false 를 돌려줍니다.
+    public delegate bool PerReadLogWriter(string runPath, PerReadDiskReadSnapshot reads, string sessionId, PlayOrigin origin,
+        IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, Func<bool> mayPublish);
 
     /// 원시 트레이스의 병합 결과 지문 (블록 집합·순서 해시), 읽을 수 없으면 null. 시험 기본값은 null.
     public Func<string, string?> TraceFingerprint { get; init; } = _ => null;
@@ -563,6 +570,11 @@ public sealed class AutoEnv
             {
                 ThreadIoPriority.TrySet(IoPriority.Low);
                 return IoLayoutScan.BuildDetailed(snapshot, roots, ct);
+            },
+            WritePerReadDiskLog = (runPath, reads, session, origin, roots, layout, mayPublish) =>
+            {
+                ThreadIoPriority.TrySet(IoPriority.Low); // 쓰기 스레드 전용: 배치 조회와 같이 낮은 I/O 우선순위
+                return PerReadDiskReadLogStore.WriteForRun(runPath, reads, session, origin, roots, layout, mayPublish);
             },
             TraceFingerprint = AutoTracer.TraceFingerprint,
             ProfileEvents = (g, budget) => PlanGuards.Inside(g.OriginRoot, g.AllowedRoots, RealPaths.Real) ? ProfileSupplement.EventsFor(g.OriginRoot, g.ExeNames, budget, RealPaths.Resolve) : [],

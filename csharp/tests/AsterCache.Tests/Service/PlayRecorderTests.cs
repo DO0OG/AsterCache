@@ -178,12 +178,11 @@ public sealed class PlayRecorderTests
             return counter;
         }, () => 8192, TimeSpan.FromMilliseconds(10), checkpoints: [1]);
         GameSettings game = Games.Make("Full game name", "launcher-game.exe", "main-game.exe");
-        DateTimeOffset playStartedAt = DateTimeOffset.UtcNow.AddSeconds(-3);
         ProcessStart first = new(21, game.ExeNames[0], Stopwatch.GetTimestamp());
         ProcessStart second = new(22, game.ExeNames[1], Stopwatch.GetTimestamp());
         var warm = new PlayWarmSnapshot("profile Unity", "ok", null, 8173, 10218, 38 * 60);
 
-        Assert.True(recorder.ObserveStart(game, first, warm, playStartedAt));
+        Assert.True(recorder.ObserveStart(game, first, warm));
         Assert.True(recorder.ObserveStart(game, second, null));
         await WaitUntil(() => Volatile.Read(ref opened) == 1 && counter.Reads > 0);
         recorder.RecordStartStream(first, new PlayStreamResult("completed", null, 2_254L << 20, 61.6, 36.6));
@@ -192,7 +191,6 @@ public sealed class PlayRecorderTests
         using JsonDocument json = JsonDocument.Parse(File.ReadAllText(dir.Combine("play_samples.json")));
         JsonElement sample = Assert.Single(json.RootElement.GetProperty("games").GetProperty(game.Name).EnumerateArray());
         Assert.Equal("Full game name", sample.GetProperty("game").GetString());
-        Assert.Equal(playStartedAt, sample.GetProperty("startedAt").GetDateTimeOffset());
         Assert.Equal("complete", sample.GetProperty("status").GetString());
         Assert.Equal(8192, sample.GetProperty("availableRamMib").GetInt64());
         Assert.Equal("profile Unity", sample.GetProperty("startWarm").GetProperty("mode").GetString());

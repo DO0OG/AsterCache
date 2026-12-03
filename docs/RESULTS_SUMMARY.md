@@ -32,6 +32,7 @@ This page is the home of the measurement records: how each figure was measured, 
 | [ORBIT prewarm order bench](#orbit-prewarm-order-bench-2026-11-09) | Value-weighted prep time down 18.8%; worst-episode p95 up 13.1 s (the no-late-episode check, flag 4, failed) | One game, one drive, one session |
 | [E8 general HDD I/O](#e8-general-hdd-io-2026-11-03) | First cold read after 3 GB of scattered writes 58.8 s (normally 24 s) | SMR drive |
 | [E10](#e10e16-hdd-general-io-2026-11-03) | Relocation work 186 s → 88 s (fewer samples, batched journal) → 41 s with eight parallel reads (4.5× in all); SMR recovery after a 2 GB move 25 min to 1.5 h | Test HDD |
+| [Resident service reads on a hard disk](#resident-service-reads-on-a-hard-disk-2026-12) | 0 failures in 72 operations by another process during a read; stop signal to return 0.33 ms (median) | Test files on the test HDD, not a game |
 | [Real-world usage records](#real-world-usage-records) | Call of Duty whole-hot-set prewarm 128 to 416 s (7 runs) | Service log, not a benchmark |
 
 ## Results
@@ -313,6 +314,21 @@ This bench is for the method described in [ORBIT: prewarm order adjustment](ORBI
 - E15–E16: outer-zone raw bandwidth is non-monotonic and unrepresentative, so outer zones are held back. After a 2 GB move, cold reads went 19.5 → 33 s and still took 30 s 15 min after reverting (SMR slowdown).
 - E16c recovery curve: after a 2 GB move, SMR recovery took 25 min to 1.5 h.
 - Notes: [research_hdd_general.md](research_hdd_general.md)
+
+</details>
+
+### Resident service reads on a hard disk (2026-12)
+
+<details>
+<summary>Details: tables and records</summary>
+
+- **What was measured.** The reads the resident service makes while no game runs (one overlapped handle per file, an RWH oplock on it, 64 KiB reads through the file cache, no mapping), run with the real service code on cold test files on the test PC's hard disk (D:). No game was running and no game file was read.
+- **Other process during a read.** On a cold 64 MiB file, another process did one operation when 16 MiB had been read, 8 times per operation. The nine operations were shrinking the file, opening it with overwrite (two ways), deleting it, replacing it by moving another file over it, renaming a parent folder, opening without sharing, opening for reading, and opening for attributes. Result: 72 runs, 0 failures; the wait of the other process was 0.15 to 1.62 ms (median per operation) and 83 ms at most.
+- **Stop signal.** From the stop signal to the return of the read: median 0.33 ms (0.26 to 0.41 ms, 10 runs).
+- **Counted bytes.** The ratio of the drive's disk read count to the counted bytes was 0.997 to 1.0005 (8 runs: five full reads of a cold 512 MiB file and three reads of 4 MiB with 4 MiB skipped), so the daily read budget counts the bytes as counted, with no multiplier. When the thread's I/O priority was lowered instead of using the file-handle hint, the counted bytes were 0 for the same 512 MiB.
+- **Idle cost.** Over 5 minutes of idling, the average CPU was 0.57% of one core and the working set was about 6.7 MiB.
+- **How to read it.** These are values on test files, with the service code and a separate process doing the operations. They are not game plays, and no loading time or frame interval was measured. While the service holds mapped views after a game starts (at most 300 seconds), another program that shrinks the file or opens it for overwriting can still fail, and on a busy disk a wait of 100 ms or more can still rarely remain.
+- Reproduce the reads with the example `guard_lab` in `rust/resident/examples` (a measurement tool, not a product command); the operations of the other process and the disk counters are driven by a separate script.
 
 </details>
 

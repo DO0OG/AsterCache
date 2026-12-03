@@ -337,6 +337,18 @@ This bench is for the method described in [ORBIT: prewarm order adjustment](ORBI
 
 </details>
 
+### Resident service holding and release (2026-12)
+
+<details>
+<summary>Details: tables and records</summary>
+
+- **Estimates from replayed play records (not measured in real play).** Replaying the records of two Call of Duty plays, the first long loading would be shorter by 8.5 s and 1.1 s with the present method, and by 14.9 s and 25.3 s with a 4,096 MiB floor and release in steps. These are estimates from the logs, not measurements of the installed build.
+- **One isolated run with test files and a stand-in game process.** A 512 MiB test file (32 views) was held. When available memory fell under the floor, 5 batches totaling 320 MiB were released, and 192 MiB of grades 5 to 7 stayed held. For a sparse test file, after the service touched it, 64 of 64 samples were still in the cache; with direct mapping as the control, 0 of 64 were.
+- **Idle cost (test PC).** Over 5 minutes of idling, the average CPU was 0.62% of one core and the working set was 6.8 MiB.
+- **How to read it.** These are values from one isolated run on test files, not from game plays. No loading time or stutter in a real game was measured. The sparse-file result is why sparse files are only read and never mapped. Not confirmed: the release on a Windows low-memory notification and on a commit shortage under real pressure; the effect in real play.
+
+</details>
+
 ## Cautions when reading the results
 
 - **Speed by drive position.** In the first curve measurement (`results/zone_curve_20261101`) there was no difference in speed by position, so the optimization of placing the relocation zone at a particular position was dropped from the design. The later E6 run found the 90% band about 1.6 times slower than the 42% zone (see E6 above).

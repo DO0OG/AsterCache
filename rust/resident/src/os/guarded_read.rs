@@ -517,7 +517,7 @@ mod tests {
     fn expected(path: &std::path::Path) -> SetFile {
         let file = std::fs::File::open(path).unwrap();
         let (file_ref, length, mtime_filetime) = file_identity(&file).unwrap();
-        SetFile { path: path.to_string_lossy().into_owned(), file_ref, length, mtime_filetime, in_roots: true }
+        SetFile { path: path.to_string_lossy().into_owned(), file_ref, length, mtime_filetime, in_roots: true, hold: true }
     }
 
     fn set(file: SetFile, length: u64) -> SetData {
@@ -528,7 +528,7 @@ mod tests {
             cap_bytes: length,
             bytes: length,
             files: vec![file],
-            ranges: vec![Range { file: 0, offset: 0, length }],
+            ranges: vec![Range { file: 0, offset: 0, length, grade: 0 }],
             fingerprint: 0,
         }
     }

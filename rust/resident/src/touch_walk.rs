@@ -1,12 +1,13 @@
-//! 집합을 1 MiB 이하 묶음으로 물리 위치 순서로 만지는 걸음 (R-5, 5.1).
+//! 집합을 1 MiB 이하 묶음으로 등급이 높은 쪽부터(같은 등급 안에서는 물리 위치 순서로) 만지는 걸음 (R-5, 5.1).
 //! 만지기가 운영체제에서 하는 일(열기·매핑·읽기·하드 폴트 수 조회)은 `TouchBackend` 로 받고, 이 모듈은 순서·멈춤·예산 규칙만 가집니다.
 //! 시계도 읽지 않습니다: 묶음마다 걸린 시간은 백엔드가 재어 돌려주고, 걸음 전체의 경과 시간은 호출한 쪽이 잽니다.
 //!
 //! 유휴 올리기와 빠짐 확인은 `guarded_walk` 에서 실제 파일 읽기로 처리하고, 이 모듈은 게임이 뜬 순간의 만지기만 맡습니다.
+//! 쥘 수 없는 파일(`hold: false`)은 어떤 팔에서도 섹션을 만들지 않도록 입력에서 먼저 뺍니다 (섹션을 만들면 그 파일의 캐시가 버려짐).
 //! 만지기가 일으킨 읽기는 하드 폴트 수로 어림해 예산에 넣습니다: 메모리에 있던 묶음은 예산을 쓰지 않고, 식은 파일을 만지면 하루 누계에 반영합니다.
 //! 하드 폴트 조회는 약 수 ms 의 CPU 가 들므로 묶음마다 하지 않고 64 MiB 마다 (느린 조각이 나오면 8 MiB 마다) 합니다 (`StandbyTouch.cs` 와 같은 방식, R-11).
 
-use crate::constants::{BUNDLE_BYTES, FAULT_CHECK_BYTES, FAULT_READ_BYTES, MIB, SUSPECT_CHECK_BYTES, SUSPECT_CHECK_MIN_MS, SUSPECT_MIN_MS, SUSPECT_MS_PER_MIB};
+use crate::constants::{BUNDLE_BYTES, FAULT_CHECK_BYTES, FAULT_READ_BYTES, MAX_GRADE, MIB, SUSPECT_CHECK_BYTES, SUSPECT_CHECK_MIN_MS, SUSPECT_MIN_MS, SUSPECT_MS_PER_MIB, VIEW_RUN_BYTES};
 use crate::plan::SetData;
 use std::collections::{BTreeMap, HashSet};
 
@@ -14,10 +15,11 @@ use std::collections::{BTreeMap, HashSet};
 pub const VIEW_BYTES: u64 = 64 << 20;
 pub const VIEW_GRANULARITY: u64 = 64 << 10;
 
-/// 같은 파일에서 바로 이어지는 범위들을 묶은 것. 섹션(파일 열기·신원 대조)은 창마다 한 번 만들고, 뷰는 묶음마다 만듭니다.
+/// 같은 파일에서 같은 등급으로 바로 이어지는 범위들을 묶은 것. 섹션(파일 열기·신원 대조)은 창마다 한 번 만들고, 뷰는 `runs` 마다 만듭니다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Window {
     pub file: usize,
+    pub grade: u8,
     /// 할당 단위로 내린 창 시작.
     pub start: u64,
     pub end: u64,
@@ -25,20 +27,46 @@ pub struct Window {
     pub bundles: Vec<(u64, u64)>,
 }
 
-/// 집합의 범위를 순서대로 창 단위로 묶습니다. `allowed_roots` 밖 파일은 뺍니다 (건너뜀은 호출한 쪽이 따로 셈).
+impl Window {
+    /// 한 뷰로 덮는 묶음들: 파일 안에서 빈틈 없이 이어지고 합이 `VIEW_RUN_BYTES` 이하입니다 (뷰 수를 줄이되 단계 해제가 잘게 풀리게).
+    pub fn runs(&self) -> Vec<&[(u64, u64)]> {
+        let mut runs = Vec::new();
+        let (mut from, mut bytes) = (0usize, 0u64);
+        for (i, &(offset, len)) in self.bundles.iter().enumerate() {
+            let contiguous = i > from && self.bundles[i - 1].0 + self.bundles[i - 1].1 == offset;
+            if i > from && (!contiguous || bytes + len > VIEW_RUN_BYTES) {
+                runs.push(&self.bundles[from..i]);
+                (from, bytes) = (i, 0);
+            }
+
+            bytes += len;
+        }
+
+        if from < self.bundles.len() {
+            runs.push(&self.bundles[from..]);
+        }
+
+        runs
+    }
+}
+
+/// 집합의 범위를 등급이 높은 쪽부터, 같은 등급 안에서는 집합의 순서(물리 위치 순서) 그대로 창 단위로 묶습니다.
+/// `allowed_roots` 밖 파일과 쥘 수 없는 파일(`hold: false`)은 뺍니다 (건너뜀은 호출한 쪽이 따로 셈).
 pub fn plan_windows(set: &SetData) -> Vec<Window> {
     let mut windows: Vec<Window> = Vec::new();
-    for r in set.ranges.iter().filter(|r| set.files[r.file].in_roots) {
-        let start = r.offset & !(VIEW_GRANULARITY - 1);
-        let end = r.offset + r.length;
-        let bundles = split_bundles(r.offset, r.length);
-        match windows.last_mut() {
-            Some(w) if w.file == r.file && end.max(w.end) - start.min(w.start) <= VIEW_BYTES => {
-                w.start = w.start.min(start);
-                w.end = w.end.max(end);
-                w.bundles.extend(bundles);
+    for grade in (0..=MAX_GRADE).rev() {
+        for r in set.ranges.iter().filter(|r| r.grade == grade && set.files[r.file].in_roots && set.files[r.file].hold) {
+            let start = r.offset & !(VIEW_GRANULARITY - 1);
+            let end = r.offset + r.length;
+            let bundles = split_bundles(r.offset, r.length);
+            match windows.last_mut() {
+                Some(w) if w.grade == grade && w.file == r.file && end.max(w.end) - start.min(w.start) <= VIEW_BYTES => {
+                    w.start = w.start.min(start);
+                    w.end = w.end.max(end);
+                    w.bundles.extend(bundles);
+                }
+                _ => windows.push(Window { file: r.file, grade, start, end, bundles }),
             }
-            _ => windows.push(Window { file: r.file, start, end, bundles }),
         }
     }
 
@@ -65,6 +93,10 @@ pub enum SkipReason {
     IdentityChanged,
     /// 열린 핸들의 최종 경로(정션·링크를 따라간 뒤)가 허용 폴더 밖.
     OutsideRoots,
+    /// 열린 핸들의 속성에 스파스 표시가 있음: 섹션을 만들면 그 파일의 캐시가 버려지므로 매핑하지 않습니다.
+    Sparse,
+    /// 열린 핸들의 속성을 조회하지 못해 스파스인지 알 수 없음: 건너뜁니다.
+    AttributesUnknown,
     /// 섹션 만들기나 뷰 매핑 실패 (오류 번호).
     Map(i32),
     OplockNotGranted(i32),
@@ -80,6 +112,8 @@ impl SkipReason {
             SkipReason::SharingViolation => "sharing_violation",
             SkipReason::IdentityChanged => "identity_changed",
             SkipReason::OutsideRoots => "outside_allowed_roots",
+            SkipReason::Sparse => "sparse_file",
+            SkipReason::AttributesUnknown => "attributes_unknown",
             SkipReason::Map(_) => "map_failed",
             SkipReason::OplockNotGranted(_) => "oplock_not_granted",
             SkipReason::OplockBroken => "oplock_broken",
@@ -95,7 +129,14 @@ pub enum StopReason {
     Completed,
     /// 게임 프로세스 읽기 누계(캐시 적중 포함)가 최근 5초에 80 MiB 를 넘음.
     GameReadRate,
+    /// 가용 메모리가 바닥에 닿음: 쥔 것은 두고, 쥐는 동안의 단계 해제가 이어받습니다.
     LowMemory,
+    /// 가용 메모리를 조회하지 못함.
+    MemoryUnknown,
+    /// 처음 쥘 때의 한도(가용 − 바닥 − 여유)만큼 만짐.
+    TouchCap,
+    /// 쥔 뷰 수가 상한에 닿음: 등급이 낮은 쪽은 쥐지 않습니다.
+    ViewCap,
     Deadline,
     GameStarted,
     /// 걸음 도중 그 게임이 끝남 (20초 유예가 지난 플레이 종료).
@@ -128,6 +169,9 @@ impl StopReason {
             StopReason::Completed => "completed",
             StopReason::GameReadRate => "game_process_read_total_over_80MiB_in_5s_(cache_hits_included)",
             StopReason::LowMemory => "low_available_memory",
+            StopReason::MemoryUnknown => "available_memory_unknown",
+            StopReason::TouchCap => "first_grab_cap_reached",
+            StopReason::ViewCap => "held_view_cap_reached",
             StopReason::Deadline => "deadline",
             StopReason::GameStarted => "game_started",
             StopReason::GameEnded => "game_ended",
@@ -146,10 +190,23 @@ impl StopReason {
         }
     }
 
-    /// 걸음이 이 까닭으로 끝났을 때 만진 뷰를 계속 쥘 수 있는가. 기한·메모리 바닥·서비스 멈춤·게임 부재·모호성·업데이트·파일 변경처럼
+    /// 걸음이 이 까닭으로 끝났을 때 만진 뷰를 계속 쥘 수 있는가. 기한·서비스 멈춤·게임 부재·모호성·업데이트·지시 파일 변경·메모리 조회 실패처럼
     /// 곧바로 놓아야 하는 까닭이면 쥐지 않고 바로 풉니다 (쥐었다 놓는 사이의 지연도 없앰).
+    /// 가용 메모리가 바닥에 닿은 경우(`LowMemory`)는 이미 쥔 것을 전부 놓지 않고 쥐는 동안의 단계 해제가 이어받습니다.
+    /// 집합 파일 변경(`FilesChanged`)은 바뀐 파일의 뷰만 풀면 되므로 일단 쥐고, 호출한 쪽이 알림을 처리하며 그 파일의 뷰를 바로 풉니다
+    /// (변경 감시 실패나 경로를 알 수 없는 알림이면 그 게임의 뷰를 전부 풂).
     pub fn keeps_views(self) -> bool {
-        matches!(self, StopReason::Completed | StopReason::GameReadRate | StopReason::BudgetExhausted | StopReason::Overlap)
+        matches!(
+            self,
+            StopReason::Completed
+                | StopReason::GameReadRate
+                | StopReason::BudgetExhausted
+                | StopReason::Overlap
+                | StopReason::LowMemory
+                | StopReason::TouchCap
+                | StopReason::ViewCap
+                | StopReason::FilesChanged
+        )
     }
 }
 
@@ -160,7 +217,7 @@ pub trait TouchBackend {
     /// 뷰 하나. 복사할 수 없는 소유 값이라 버려지면 풀림.
     type View;
 
-    /// 집합의 파일을 열어 신원과 최종 경로를 대조하고 읽기 전용 섹션을 만듭니다. 파일 핸들은 바로 닫습니다.
+    /// 집합의 파일을 열어 신원과 최종 경로를 대조하고 스파스가 아닌지 확인한 뒤 읽기 전용 섹션을 만듭니다. 파일 핸들은 바로 닫습니다.
     fn open_section(&mut self, file: usize) -> Result<Self::Section, SkipReason>;
 
     /// 파일 안 `[start, start + len)` 를 뷰로 매핑합니다. `start` 는 할당 단위(64 KiB)의 배수.
@@ -199,14 +256,26 @@ pub struct WalkOptions {
     pub keep_views: bool,
     /// 읽기로 어림한 양이 이 값을 넘지 않게 멈춤. 다음 묶음의 최악(전부 디스크 읽기) 비용이 남은 예산을 넘으면 그 묶음을 시작하지 않습니다.
     pub read_budget_bytes: u64,
+    /// 만지는 양의 상한 (처음 쥘 때의 한도: 가용 메모리 − 바닥 − 여유). 다음 묶음을 더하면 넘는 순간 멈춥니다.
+    pub touch_cap_bytes: u64,
+    /// 쥘 뷰 수의 상한: 쥐는 팔에서 이 수만큼 쥐었으면 새 뷰를 만들지 않고 멈춥니다.
+    pub max_views: usize,
 }
 
-/// 만진 묶음 하나의 뷰. 쥐는 범위는 이 묶음(과 시작 정렬분)뿐입니다.
+impl WalkOptions {
+    /// 메모리 한도와 뷰 수 상한이 없는 설정 (시험과 실측 도구용).
+    pub const fn unlimited(keep_views: bool, read_budget_bytes: u64) -> Self {
+        Self { keep_views, read_budget_bytes, touch_cap_bytes: u64::MAX, max_views: usize::MAX }
+    }
+}
+
+/// 만진 뷰 하나. 쥐는 범위는 이 뷰 안에서 실제로 만진 앞부분뿐입니다.
 #[derive(Debug)]
 pub struct HeldView<V> {
     pub view: V,
     pub file: usize,
-    /// 뷰 안에서 만진 묶음의 시작과 길이: 작업 집합에 실제로 남은 몫을 이 구간만 셈하려고 둠.
+    pub grade: u8,
+    /// 뷰 안에서 만진 구간의 시작과 길이: 작업 집합에 실제로 남은 몫을 이 구간만 셈하려고 둠.
     pub offset_in_view: u64,
     pub bytes: u64,
 }
@@ -260,9 +329,120 @@ impl Meter {
     }
 }
 
+/// 한 걸음 동안 바뀌는 상태 (`walk` 와 `touch_run` 이 함께 씀).
+struct Walk<'a, B: TouchBackend> {
+    backend: &'a mut B,
+    report: WalkReport<B::View>,
+    meter: Meter,
+    opts: WalkOptions,
+    stop: &'a mut dyn StopCheck,
+    bad_files: HashSet<usize>,
+}
+
+/// 한 뷰(`run`)를 만든 뒤의 처리.
+enum RunEnd {
+    /// 모두 만졌거나 멈춤 (이 창의 나머지는 `Walk.report.stop` 으로 가름).
+    Done,
+    /// 매핑·읽기 실패: 이 창의 나머지는 포기.
+    WindowAbandoned,
+}
+
+impl<B: TouchBackend> Walk<'_, B> {
+    /// 이어지는 묶음 하나의 뷰를 한 번 매핑하고 묶음마다 만집니다 (멈춘 뒤에는 새 묶음을 시작하지 않고, 만지지 못한 나머지는 쥐지 않음).
+    /// 쥐는 팔이면 만진 앞부분만 쥔 뷰로 남기고, 아니면 풉니다.
+    fn touch_run(&mut self, w: &Window, section: &B::Section, run: &[(u64, u64)]) -> RunEnd {
+        let run_start = run[0].0;
+        let run_end = run[run.len() - 1].0 + run[run.len() - 1].1;
+        let (view_start, view_len) = view_span(run_start, run_end - run_start);
+        let mut view: Option<B::View> = None;
+        let mut touched = 0u64;
+        let mut end = RunEnd::Done;
+        for &(offset, len) in run {
+            if let Some(why) = self.stop.should_stop(self.report.touched_bytes, len) {
+                self.report.stop = why;
+                break;
+            }
+
+            if self.report.touched_bytes + len > self.opts.touch_cap_bytes {
+                self.report.stop = StopReason::TouchCap;
+                break;
+            }
+
+            if view.is_none() && self.opts.keep_views && self.report.held.len() >= self.opts.max_views {
+                self.report.stop = StopReason::ViewCap;
+                break;
+            }
+
+            // 다음 묶음이 전부 디스크 읽기라도 남은 예산 안인지: 아니면 앞 구간의 읽기를 먼저 재서 확정한 뒤 다시 따짐
+            if self.report.est_read_bytes + self.meter.since_bytes + len > self.opts.read_budget_bytes {
+                if self.meter.since_bytes > 0 {
+                    let outcome = self.meter.check(self.backend, &mut self.report);
+                    self.stop.on_read_progress(self.report.est_read_bytes);
+                    if let Some(why) = outcome {
+                        self.report.stop = why;
+                        break;
+                    }
+                }
+
+                if self.report.est_read_bytes + len > self.opts.read_budget_bytes {
+                    self.report.stop = StopReason::BudgetExhausted;
+                    break;
+                }
+            }
+
+            if view.is_none() {
+                match self.backend.map_view(section, view_start, view_len) {
+                    Ok(v) => view = Some(v),
+                    Err(why) => {
+                        self.bad_files.insert(w.file);
+                        self.report.skipped.entry(w.file).or_insert(why);
+                        end = RunEnd::WindowAbandoned;
+                        break;
+                    }
+                }
+            }
+
+            let Some(ms) = view.as_ref().and_then(|v| self.backend.touch(v, offset - view_start, len)) else {
+                self.report.read_errors += 1;
+                self.meter.since_bytes += len; // 복사하지 못한 요청도 디스크를 읽으려 했을 수 있으므로 다음 조회 구간에 넣음
+                touched = 0; // 읽기가 실패한 뷰는 앞서 만진 묶음까지 모두 풂 (StandbyTouch 와 같이 그 창의 나머지는 포기)
+                end = RunEnd::WindowAbandoned;
+                break;
+            };
+
+            touched += len;
+            self.report.touched_bytes += len;
+            self.report.bundles += 1;
+            self.meter.since_bytes += len;
+            self.meter.since_ms += ms;
+            let suspect = ms > SUSPECT_MIN_MS.max(SUSPECT_MS_PER_MIB * len as f64 / MIB as f64);
+            self.report.suspect_pieces += u64::from(suspect);
+            let due = self.meter.since_bytes >= FAULT_CHECK_BYTES || (suspect && self.meter.since_bytes >= SUSPECT_CHECK_BYTES && self.meter.since_ms >= SUSPECT_CHECK_MIN_MS);
+            if due {
+                let outcome = self.meter.check(self.backend, &mut self.report);
+                self.stop.on_read_progress(self.report.est_read_bytes);
+                if let Some(why) = outcome {
+                    self.report.stop = why;
+                    break;
+                }
+            }
+        }
+
+        if let Some(v) = view {
+            if self.opts.keep_views && touched > 0 {
+                self.report.held.push(HeldView { view: v, file: w.file, grade: w.grade, offset_in_view: run_start - view_start, bytes: touched });
+            } else {
+                self.backend.unmap(v);
+            }
+        }
+
+        end
+    }
+}
+
 /// 창을 순서대로 만집니다. 멈춘 뒤에는 새 묶음을 시작하지 않고, 만지지 못한 나머지는 뷰를 만들지도 쥐지도 않습니다 (5.1).
 pub fn walk<B: TouchBackend>(backend: &mut B, windows: &[Window], opts: WalkOptions, stop: &mut dyn StopCheck) -> WalkReport<B::View> {
-    let mut report = WalkReport {
+    let report = WalkReport {
         stop: StopReason::Completed,
         touched_bytes: 0,
         bundles: 0,
@@ -274,101 +454,49 @@ pub fn walk<B: TouchBackend>(backend: &mut B, windows: &[Window], opts: WalkOpti
         skipped: BTreeMap::new(),
         held: Vec::new(),
     };
-    let mut meter = Meter { before: backend.hard_faults(), since_bytes: 0, since_ms: 0.0 };
-    if meter.before.is_none() {
-        report.stop = StopReason::FaultCountUnavailable;
-        return report;
+    let meter = Meter { before: backend.hard_faults(), since_bytes: 0, since_ms: 0.0 };
+    let mut state = Walk { backend, report, meter, opts, stop, bad_files: HashSet::new() };
+    if state.meter.before.is_none() {
+        state.report.stop = StopReason::FaultCountUnavailable;
+        return state.report;
     }
 
-    let mut bad_files: HashSet<usize> = HashSet::new();
     'windows: for w in windows {
-        if bad_files.contains(&w.file) {
+        if state.bad_files.contains(&w.file) {
             continue;
         }
 
-        let section = match backend.open_section(w.file) {
+        let section = match state.backend.open_section(w.file) {
             Ok(s) => s,
             Err(why) => {
-                bad_files.insert(w.file);
-                report.skipped.entry(w.file).or_insert(why);
+                state.bad_files.insert(w.file);
+                state.report.skipped.entry(w.file).or_insert(why);
                 continue;
             }
         };
 
-        for &(offset, len) in &w.bundles {
-            if let Some(why) = stop.should_stop(report.touched_bytes, len) {
-                report.stop = why;
+        for run in w.runs() {
+            let end = state.touch_run(w, &section, run);
+            if state.report.stop != StopReason::Completed {
                 break 'windows;
             }
 
-            // 다음 묶음이 전부 디스크 읽기라도 남은 예산 안인지: 아니면 앞 구간의 읽기를 먼저 재서 확정한 뒤 다시 따짐
-            if report.est_read_bytes + meter.since_bytes + len > opts.read_budget_bytes {
-                if meter.since_bytes > 0 {
-                    let outcome = meter.check(backend, &mut report);
-                    stop.on_read_progress(report.est_read_bytes);
-                    if let Some(why) = outcome {
-                        report.stop = why;
-                        break 'windows;
-                    }
-                }
-
-                if report.est_read_bytes + len > opts.read_budget_bytes {
-                    report.stop = StopReason::BudgetExhausted;
-                    break 'windows;
-                }
-            }
-
-            let (view_start, view_len) = view_span(offset, len);
-            let view = match backend.map_view(&section, view_start, view_len) {
-                Ok(v) => v,
-                Err(why) => {
-                    bad_files.insert(w.file);
-                    report.skipped.entry(w.file).or_insert(why);
-                    break;
-                }
-            };
-
-            let Some(ms) = backend.touch(&view, offset - view_start, len) else {
-                report.read_errors += 1;
-                meter.since_bytes += len; // 복사하지 못한 요청도 디스크를 읽으려 했을 수 있으므로 다음 조회 구간에 넣음
-                backend.unmap(view);
-                break; // 읽기가 실패한 창의 나머지는 포기 (StandbyTouch 와 같음)
-            };
-
-            report.touched_bytes += len;
-            report.bundles += 1;
-            meter.since_bytes += len;
-            meter.since_ms += ms;
-            let suspect = ms > SUSPECT_MIN_MS.max(SUSPECT_MS_PER_MIB * len as f64 / MIB as f64);
-            report.suspect_pieces += u64::from(suspect);
-            if opts.keep_views {
-                report.held.push(HeldView { view, file: w.file, offset_in_view: offset - view_start, bytes: len });
-            } else {
-                backend.unmap(view);
-            }
-
-            let due = meter.since_bytes >= FAULT_CHECK_BYTES || (suspect && meter.since_bytes >= SUSPECT_CHECK_BYTES && meter.since_ms >= SUSPECT_CHECK_MIN_MS);
-            if due {
-                let outcome = meter.check(backend, &mut report);
-                stop.on_read_progress(report.est_read_bytes);
-                if let Some(why) = outcome {
-                    report.stop = why;
-                    break 'windows;
-                }
+            if matches!(end, RunEnd::WindowAbandoned) {
+                break;
             }
         }
     }
 
     // 마지막 조회 뒤 만진 몫도 예산에 넣음 (멈춘 까닭이 무엇이든)
-    if meter.since_bytes > 0 {
-        let outcome = meter.check(backend, &mut report);
-        stop.on_read_progress(report.est_read_bytes);
-        if report.stop == StopReason::Completed {
-            report.stop = outcome.unwrap_or(StopReason::Completed);
+    if state.meter.since_bytes > 0 {
+        let outcome = state.meter.check(state.backend, &mut state.report);
+        state.stop.on_read_progress(state.report.est_read_bytes);
+        if state.report.stop == StopReason::Completed {
+            state.report.stop = outcome.unwrap_or(StopReason::Completed);
         }
     }
 
-    report
+    state.report
 }
 
 #[cfg(test)]
@@ -377,11 +505,16 @@ mod tests {
     use crate::plan::{Range, SetFile, SetSource};
 
     fn file(in_roots: bool) -> SetFile {
-        SetFile { path: "x".into(), file_ref: 1, length: 1 << 40, mtime_filetime: 0, in_roots }
+        SetFile { path: "x".into(), file_ref: 1, length: 1 << 40, mtime_filetime: 0, in_roots, hold: true }
     }
 
     fn set(ranges: &[(usize, u64, u64)], files: Vec<SetFile>) -> SetData {
-        let ranges: Vec<Range> = ranges.iter().map(|&(file, offset, length)| Range { file, offset, length }).collect();
+        let graded: Vec<_> = ranges.iter().map(|&(file, offset, length)| (file, offset, length, 0)).collect();
+        set_graded(&graded, files)
+    }
+
+    fn set_graded(ranges: &[(usize, u64, u64, u8)], files: Vec<SetFile>) -> SetData {
+        let ranges: Vec<Range> = ranges.iter().map(|&(file, offset, length, grade)| Range { file, offset, length, grade }).collect();
         let bytes = ranges.iter().map(|r| r.length).sum();
         SetData { source: SetSource::LoadPhases, built_at_filetime: 0, plays: 1, cap_bytes: bytes, bytes, files, ranges, fingerprint: 0 }
     }
@@ -507,7 +640,7 @@ mod tests {
         }
     }
 
-    const OPTS: WalkOptions = WalkOptions { keep_views: false, read_budget_bytes: u64::MAX };
+    const OPTS: WalkOptions = WalkOptions::unlimited(false, u64::MAX);
 
     fn four_mib() -> Vec<Window> {
         plan_windows(&set(&[(0, 0, 2 * MIB), (1, 0, 2 * MIB)], vec![file(true), file(true)]))
@@ -524,37 +657,38 @@ mod tests {
         let r = walk(&mut b, &four_mib(), OPTS, &mut Never);
         assert_eq!((r.stop, r.touched_bytes, r.bundles), (StopReason::Completed, 4 * MIB, 4));
         assert_eq!(b.touched.len(), 4);
-        assert_eq!(b.unmapped, [0, 1, 2, 3]);
+        assert_eq!(b.unmapped, [0, 1]); // 파일마다 이어진 두 묶음이 뷰 하나
+        assert_eq!(b.views, [(0, 2 * MIB), (0, 2 * MIB)]);
         assert_eq!(b.sections, [0, 1]); // 섹션은 창마다 한 번
         assert!(r.held.is_empty());
     }
 
     #[test]
-    fn r6_the_hold_arm_keeps_one_view_per_touched_bundle_with_its_real_length() {
+    fn r6_the_hold_arm_keeps_one_view_per_run_of_touched_bundles_with_its_real_length() {
         let mut b = Fake::default();
         let r = walk(&mut b, &four_mib(), WalkOptions { keep_views: true, ..OPTS }, &mut Never);
-        assert_eq!(r.held.iter().map(|h| (h.file, h.bytes)).collect::<Vec<_>>(), [(0, MIB), (0, MIB), (1, MIB), (1, MIB)]);
-        assert_eq!(b.views, [(0, MIB), (MIB, MIB), (0, MIB), (MIB, MIB)]);
+        assert_eq!(r.held.iter().map(|h| (h.file, h.bytes)).collect::<Vec<_>>(), [(0, 2 * MIB), (1, 2 * MIB)]);
+        assert_eq!(b.views, [(0, 2 * MIB), (0, 2 * MIB)]);
         assert!(b.unmapped.is_empty());
     }
 
     #[test]
-    fn r6_the_held_range_is_only_the_touched_bundles_when_the_walk_stops_inside_a_two_mib_window() {
+    fn r6_the_held_range_is_only_the_touched_bundles_when_the_walk_stops_inside_a_two_mib_run() {
         let mut b = Fake::default();
         let r = walk(&mut b, &four_mib(), WalkOptions { keep_views: true, ..OPTS }, &mut StopAfter(MIB, StopReason::GameReadRate));
         assert_eq!((r.stop, r.touched_bytes, b.touched.len()), (StopReason::GameReadRate, MIB, 1));
-        assert_eq!(r.held.iter().map(|h| (h.file, h.bytes)).collect::<Vec<_>>(), [(0, MIB)]);
-        // 실제로 매핑한 뷰의 길이: 만진 묶음 하나(1 MiB)뿐, 같은 창의 둘째 묶음과 둘째 파일은 매핑하지도 열지도 않음
-        assert_eq!(b.views, [(0, MIB)]);
+        assert_eq!(r.held.iter().map(|h| (h.file, h.bytes)).collect::<Vec<_>>(), [(0, MIB)]); // 쥔 범위는 만진 앞부분뿐
+                                                                                              // 이어진 두 묶음이 뷰 하나라 뷰는 2 MiB 로 매핑되지만, 둘째 파일은 열지도 않음
+        assert_eq!(b.views, [(0, 2 * MIB)]);
         assert_eq!(b.sections, [0]);
     }
 
     #[test]
-    fn r6_a_bundle_that_does_not_start_on_the_allocation_granularity_maps_only_its_own_span() {
+    fn r6_a_run_that_does_not_start_on_the_allocation_granularity_maps_from_the_rounded_down_start() {
         let s = set(&[(0, 69_632, 2 * MIB)], vec![file(true)]);
         let mut b = Fake::default();
         let r = walk(&mut b, &plan_windows(&s), WalkOptions { keep_views: true, ..OPTS }, &mut StopAfter(MIB, StopReason::GameReadRate));
-        assert_eq!(b.views, [(65_536, MIB + 4096)]);
+        assert_eq!(b.views, [(65_536, 2 * MIB + 4096)]);
         assert_eq!((r.held[0].offset_in_view, r.held[0].bytes), (4096, MIB));
     }
 
@@ -567,19 +701,27 @@ mod tests {
 
     #[test]
     fn r6_which_stop_reasons_let_the_touched_views_stay_held() {
-        for kept in [StopReason::Completed, StopReason::GameReadRate, StopReason::BudgetExhausted, StopReason::Overlap] {
+        for kept in [
+            StopReason::Completed,
+            StopReason::GameReadRate,
+            StopReason::BudgetExhausted,
+            StopReason::Overlap,
+            StopReason::LowMemory,
+            StopReason::TouchCap,
+            StopReason::ViewCap,
+            StopReason::FilesChanged,
+        ] {
             assert!(kept.keeps_views(), "{kept:?}");
         }
 
         for released in [
             StopReason::Deadline,
-            StopReason::LowMemory,
+            StopReason::MemoryUnknown,
             StopReason::ServiceStopping,
             StopReason::GameAbsent,
             StopReason::GameEnded,
             StopReason::Ambiguous,
             StopReason::UpdateProcess,
-            StopReason::FilesChanged,
             StopReason::PlanChanged,
             StopReason::PlanIdle,
             StopReason::ProcessSampleUnavailable,
@@ -702,8 +844,8 @@ mod tests {
         let r = walk(&mut b, &four_mib(), WalkOptions { keep_views: true, ..OPTS }, &mut Never);
         assert_eq!((r.read_errors, r.stop), (1, StopReason::Completed));
         assert_eq!(b.touched.len(), 3); // 첫 파일의 둘째 묶음은 실패, 둘째 파일은 모두 만짐
-        assert_eq!(b.unmapped, [1]); // 실패한 묶음의 뷰는 바로 풂
-        assert_eq!(r.held.len(), 3);
+        assert_eq!(b.unmapped, [0]); // 실패한 묶음이 든 뷰는 바로 풂 (그 뷰에서 앞서 만진 묶음도 함께)
+        assert_eq!(r.held.len(), 1); // 둘째 파일의 뷰만 쥠
     }
 
     #[test]
@@ -719,5 +861,73 @@ mod tests {
         let mut b = Fake { fail_queries_from: Some(1), ..Fake::default() }; // 처음 조회만 성공
         let r = walk(&mut b, &four_mib(), OPTS, &mut Never);
         assert_eq!((r.stop, r.est_read_bytes), (StopReason::FaultCountUnavailable, 4 * MIB));
+    }
+
+    #[test]
+    fn r5_windows_are_planned_from_the_highest_grade_down_and_keep_the_set_order_inside_a_grade() {
+        let s = set_graded(&[(0, 0, MIB, 2), (0, 10 * MIB, MIB, 7), (1, 0, MIB, 7), (0, 20 * MIB, MIB, 5), (0, 30 * MIB, MIB, 7)], vec![file(true), file(true)]);
+        let w = plan_windows(&s);
+        assert_eq!(w.iter().map(|w| (w.grade, w.file, w.start)).collect::<Vec<_>>(), [(7, 0, 10 * MIB), (7, 1, 0), (7, 0, 30 * MIB), (5, 0, 20 * MIB), (2, 0, 0)]);
+        let mut b = Fake::default();
+        let r = walk(&mut b, &w, WalkOptions { keep_views: true, ..OPTS }, &mut Never);
+        assert_eq!(r.held.iter().map(|h| h.grade).collect::<Vec<_>>(), [7, 7, 7, 5, 2]);
+    }
+
+    #[test]
+    fn r5_ranges_of_different_grades_never_share_a_window_even_when_they_touch() {
+        let s = set_graded(&[(0, 0, MIB, 7), (0, MIB, MIB, 6)], vec![file(true)]);
+        let w = plan_windows(&s);
+        assert_eq!(w.iter().map(|w| w.grade).collect::<Vec<_>>(), [7, 6]);
+    }
+
+    #[test]
+    fn r5_files_that_may_not_be_held_get_no_window_so_no_section_is_ever_made_for_them() {
+        let mut not_holdable = file(true);
+        not_holdable.hold = false;
+        let s = set(&[(0, 0, MIB), (1, 0, MIB)], vec![not_holdable, file(true)]);
+        assert_eq!(plan_windows(&s).iter().map(|w| w.file).collect::<Vec<_>>(), [1]);
+        for keep_views in [true, false] {
+            let mut b = Fake::default();
+            let r = walk(&mut b, &plan_windows(&s), WalkOptions { keep_views, ..OPTS }, &mut Never);
+            assert_eq!(b.sections, [1], "keep_views {keep_views}");
+            assert!(r.skipped.is_empty());
+        }
+    }
+
+    #[test]
+    fn r5_a_view_covers_contiguous_bundles_up_to_16_mib_and_a_gap_or_the_limit_starts_a_new_view() {
+        let w = &plan_windows(&set(&[(0, 0, 20 * MIB)], vec![file(true)]))[0];
+        assert_eq!(w.runs().iter().map(|r| r.len()).collect::<Vec<_>>(), [16, 4]);
+        let w = &plan_windows(&set(&[(0, 0, 2 * MIB), (0, 3 * MIB, 2 * MIB)], vec![file(true)]))[0];
+        assert_eq!(w.runs().iter().map(|r| r.len()).collect::<Vec<_>>(), [2, 2]);
+        // 64 KiB 짜리 작은 범위가 이어지면 1 MiB 묶음 하나로 합쳐지지 않고 각자 묶음 (이어지면 한 뷰)
+        let w = &plan_windows(&set(&[(0, 0, 65_536), (0, 65_536, 65_536)], vec![file(true)]))[0];
+        assert_eq!(w.runs().len(), 1);
+    }
+
+    #[test]
+    fn r5_the_first_grab_cap_stops_before_the_bundle_that_would_pass_it_and_the_highest_grades_are_the_ones_kept() {
+        let s = set_graded(&[(0, 0, 2 * MIB, 1), (1, 0, 2 * MIB, 6)], vec![file(true), file(true)]);
+        let mut b = Fake::default();
+        let r = walk(&mut b, &plan_windows(&s), WalkOptions { keep_views: true, touch_cap_bytes: 3 * MIB, ..OPTS }, &mut Never);
+        assert_eq!((r.stop, r.touched_bytes), (StopReason::TouchCap, 3 * MIB));
+        assert_eq!(r.held.iter().map(|h| (h.file, h.grade, h.bytes)).collect::<Vec<_>>(), [(1, 6, 2 * MIB), (0, 1, MIB)]);
+        // 한도가 0 이면 하나도 만지지 않음
+        let mut b = Fake::default();
+        let r = walk(&mut b, &plan_windows(&s), WalkOptions { keep_views: true, touch_cap_bytes: 0, ..OPTS }, &mut Never);
+        assert_eq!((r.stop, r.touched_bytes, b.views.len()), (StopReason::TouchCap, 0, 0));
+    }
+
+    #[test]
+    fn r5_the_view_cap_leaves_the_lower_grades_unheld_only_for_the_arm_that_keeps_views() {
+        let s = set_graded(&[(0, 0, 2 * MIB, 6), (1, 0, 2 * MIB, 1)], vec![file(true), file(true)]);
+        let mut b = Fake::default();
+        let r = walk(&mut b, &plan_windows(&s), WalkOptions { keep_views: true, max_views: 1, ..OPTS }, &mut Never);
+        assert_eq!((r.stop, r.touched_bytes, r.held.len()), (StopReason::ViewCap, 2 * MIB, 1));
+        assert_eq!(r.held[0].grade, 6);
+        // 만지고 바로 푸는 팔은 뷰를 쌓지 않으므로 상한에 걸리지 않음
+        let mut b = Fake::default();
+        let r = walk(&mut b, &plan_windows(&s), WalkOptions { keep_views: false, max_views: 1, ..OPTS }, &mut Never);
+        assert_eq!((r.stop, r.touched_bytes), (StopReason::Completed, 4 * MIB));
     }
 }

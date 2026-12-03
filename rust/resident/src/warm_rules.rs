@@ -2,8 +2,8 @@
 //! 디스크 한가함 판정은 `Prewarm.DiskGate.cs`·`SystemProbes.cs` 의 `DiskActivity` 를 옮긴 것입니다.
 
 use crate::constants::{
-    AVAIL_FLOOR_MIB, DISK_BUSY_BYTES_PER_SEC, DISK_BUSY_IDLE_PERCENT, DISK_OBSERVE_EVERY_MS, FOREIGN_BUSY_BYTES_PER_SEC, FOREIGN_WINDOW_MAX_MS, FOREIGN_WINDOW_MIN_MS, MIB, READ_DELAY_LIMIT,
-    READ_DELAY_LIMIT_MS, READ_DELAY_WINDOW,
+    DISK_BUSY_BYTES_PER_SEC, DISK_BUSY_IDLE_PERCENT, DISK_OBSERVE_EVERY_MS, FOREIGN_BUSY_BYTES_PER_SEC, FOREIGN_WINDOW_MAX_MS, FOREIGN_WINDOW_MIN_MS, MIB, READ_DELAY_LIMIT, READ_DELAY_LIMIT_MS,
+    READ_DELAY_WINDOW,
 };
 use crate::plan::{Game, Plan};
 use std::collections::VecDeque;
@@ -119,10 +119,10 @@ impl ForeignLoadWindow {
     }
 }
 
-/// 이번에 읽어도 되는 양의 상한: 집합 크기, 올린 뒤에도 가용 메모리가 4,096 MiB 밑으로 내려가지 않을 양, 오늘 남은 예산 가운데 가장 작은 값.
+/// 이번에 읽어도 되는 양의 상한: 집합 크기, 올린 뒤에도 가용 메모리가 바닥(지시 파일의 `hold_floor_mib`) 밑으로 내려가지 않을 양, 오늘 그 디스크에 남은 예산 가운데 가장 작은 값.
 /// 가용 메모리를 모르면 0 (읽지 않음).
-pub fn warm_allowance(set_bytes: u64, available_mib: Option<u64>, daily_room: u64) -> u64 {
-    let headroom = available_mib.map_or(0, |a| a.saturating_sub(AVAIL_FLOOR_MIB).saturating_mul(MIB));
+pub fn warm_allowance(set_bytes: u64, available_mib: Option<u64>, floor_mib: u64, daily_room: u64) -> u64 {
+    let headroom = available_mib.map_or(0, |a| a.saturating_sub(floor_mib).saturating_mul(MIB));
     set_bytes.min(headroom).min(daily_room)
 }
 
@@ -207,7 +207,7 @@ mod tests {
     use serde_json::json;
 
     fn plan_with(a: (bool, Option<u64>), b: (bool, Option<u64>)) -> Plan {
-        let mut v: serde_json::Value = serde_json::from_str(include_str!("../tests/data/plan_v2_example.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!("../tests/data/plan_v3_example.json")).unwrap();
         let cod_set = v["games"][0]["set"].clone();
         v["games"][1]["set"] = cod_set;
         for (i, (warm, played)) in [a, b].into_iter().enumerate() {
@@ -229,7 +229,7 @@ mod tests {
     fn r2_target_skips_games_without_idle_warm_or_set() {
         assert_eq!(choose_target(&plan_with((true, Some(5)), (false, Some(9))), None, &|_| true), Some(0));
         assert_eq!(choose_target(&plan_with((false, Some(5)), (false, Some(9))), None, &|_| true), None);
-        let example = parse(include_bytes!("../tests/data/plan_v2_example.json")).unwrap();
+        let example = parse(include_bytes!("../tests/data/plan_v3_example.json")).unwrap();
         assert_eq!(choose_target(&example, None, &|_| true), Some(0)); // VALORANT 은 집합이 없음
     }
 
@@ -326,12 +326,13 @@ mod tests {
 
     #[test]
     fn r2_allowance_is_the_smallest_of_set_headroom_and_daily_room() {
-        assert_eq!(warm_allowance(100 * MIB, Some(10_000), 1000 * MIB), 100 * MIB);
-        assert_eq!(warm_allowance(3000 * MIB, Some(5000), 4000 * MIB), 904 * MIB); // 5000 - 4096
-        assert_eq!(warm_allowance(100 * MIB, Some(10_000), 7 * MIB), 7 * MIB);
-        assert_eq!(warm_allowance(100 * MIB, Some(4096), u64::MAX), 0);
-        assert_eq!(warm_allowance(100 * MIB, Some(100), u64::MAX), 0);
-        assert_eq!(warm_allowance(100 * MIB, None, u64::MAX), 0);
+        assert_eq!(warm_allowance(100 * MIB, Some(10_000), 4096, 1000 * MIB), 100 * MIB);
+        assert_eq!(warm_allowance(3000 * MIB, Some(5000), 4096, 4000 * MIB), 904 * MIB); // 5000 - 4096
+        assert_eq!(warm_allowance(3000 * MIB, Some(5000), 2048, 4000 * MIB), 2952 * MIB); // 바닥은 지시 파일이 정함
+        assert_eq!(warm_allowance(100 * MIB, Some(10_000), 4096, 7 * MIB), 7 * MIB);
+        assert_eq!(warm_allowance(100 * MIB, Some(4096), 4096, u64::MAX), 0);
+        assert_eq!(warm_allowance(100 * MIB, Some(100), 4096, u64::MAX), 0);
+        assert_eq!(warm_allowance(100 * MIB, None, 4096, u64::MAX), 0);
     }
 
     /// 요청 수는 읽고 쓴 바이트 수와 같다고 둠 (바이트가 있으면 요청도 있음).

@@ -28,7 +28,15 @@ pub struct PlayRecord {
     pub working_set_bytes_after_touch: Option<u64>,
     /// 쥐는 동안 마지막으로 잰 값 (해제를 늦추지 않으려고 풀 때는 재지 않음).
     pub working_set_bytes_last_sampled_while_holding: Option<u64>,
+    /// 쥔 양의 최대 (MiB): 만진 뒤 쥔 뷰의 매핑 바이트 (쥔 뒤로는 늘지 않음).
+    pub held_peak_mib: u64,
+    /// 단계 해제: 가용 메모리가 바닥 아래로 가서 등급이 낮은 뷰부터 푼 묶음 수와 푼 양 (MiB). 풀지 않았으면 0.
+    pub staged_release_batches: u32,
+    pub staged_released_mib: u64,
+    /// 플레이가 끝나거나 전부 놓일 때까지 쥐고 있던 양 (MiB): 전부 놓기 직전의 매핑 바이트.
+    pub held_at_end_mib: u64,
     pub held_seconds: f64,
+    /// 쥔 것을 전부 놓은 까닭 (쥔 것이 없었으면 없음).
     pub release_reason: Option<String>,
     /// 쥐는 동안 본 가용 메모리의 최소 (MiB)와 그동안 시스템이 페이지 파일에 쓴 바이트.
     pub available_min_mib_while_holding: Option<u64>,
@@ -92,6 +100,10 @@ mod tests {
             "resident_share_by_touch_faults",
             "gap_read_mib_fault_estimate",
             "mapped_bytes",
+            "held_peak_mib",
+            "staged_release_batches",
+            "staged_released_mib",
+            "held_at_end_mib",
             "working_set_bytes_after_touch",
             "working_set_bytes_last_sampled_while_holding",
             "held_seconds",

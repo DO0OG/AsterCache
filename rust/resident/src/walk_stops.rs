@@ -43,8 +43,10 @@ pub struct Signals {
     pub files_changed: bool,
     pub plan_changed: bool,
     pub deadline: bool,
-    /// 가용 < 4,096 MiB + 다음 묶음 + 1,024 MiB (조회 실패 포함).
+    /// 가용 < 바닥 + 다음 묶음 + 1,024 MiB.
     pub memory_low: bool,
+    /// 가용 메모리를 조회하지 못함.
+    pub memory_unknown: bool,
 }
 
 /// 묶음(표본)을 시작하기 전마다 부릅니다. 파일이 바뀔 수 있다는 신호는 다른 모든 것보다 앞서 (열린 뷰를 바로 풀 수 있게),
@@ -91,7 +93,7 @@ pub fn stop_reason(kind: Kind, s: &Signals) -> Option<StopReason> {
         }
     };
 
-    by_game.or_else(|| s.memory_low.then_some(StopReason::LowMemory))
+    by_game.or_else(|| if s.memory_unknown { Some(StopReason::MemoryUnknown) } else { s.memory_low.then_some(StopReason::LowMemory) })
 }
 
 /// 유휴 걸음(올리기·빠짐 확인)을 시작해도 되는 상황인가.
@@ -263,6 +265,7 @@ mod tests {
         assert_eq!(stop_reason(Kind::Idle, &Signals { sample: SampleState::Unavailable, ..calm() }), Some(StopReason::ProcessSampleUnavailable));
         assert_eq!(stop_reason(Kind::Idle, &Signals { game_active: true, ..calm() }), Some(StopReason::GameStarted));
         assert_eq!(stop_reason(Kind::Idle, &Signals { memory_low: true, ..calm() }), Some(StopReason::LowMemory));
+        assert_eq!(stop_reason(Kind::Idle, &Signals { memory_unknown: true, memory_low: true, ..calm() }), Some(StopReason::MemoryUnknown));
         // 표본을 뜰 때가 아니면 가장 최근의 완전한 표본이 기준: 새 신호가 없으면 계속
         assert_eq!(stop_reason(Kind::Idle, &Signals::default()), None);
     }
@@ -288,6 +291,7 @@ mod tests {
             (Signals { big_read: true, ..calm() }, StopReason::GameReadRate),
             (Signals { deadline: true, ..calm() }, StopReason::Deadline),
             (Signals { memory_low: true, ..calm() }, StopReason::LowMemory),
+            (Signals { memory_unknown: true, ..calm() }, StopReason::MemoryUnknown),
             (Signals { sample: SampleState::Unavailable, ..calm() }, StopReason::ProcessSampleUnavailable),
         ] {
             assert_eq!(stop_reason(Kind::Start, &signals), Some(expected));
@@ -311,9 +315,10 @@ mod tests {
             assert_eq!(stop_reason(kind, &Signals { service_stopping: true, files_changed: true, ..busy }), Some(StopReason::ServiceStopping));
         }
 
-        // 이 까닭들은 만진 뷰를 쥐지 않고 바로 풀게 함
-        for reason in [StopReason::FilesChanged, StopReason::PlanChanged, StopReason::ServiceStopping] {
+        // 이 까닭들은 만진 뷰를 쥐지 않고 바로 풀게 함. 집합 파일 변경은 일단 쥐고 호출한 쪽이 바뀐 파일의 뷰만 풂.
+        for reason in [StopReason::PlanChanged, StopReason::ServiceStopping] {
             assert!(!reason.keeps_views());
         }
+        assert!(StopReason::FilesChanged.keeps_views());
     }
 }

@@ -10,6 +10,7 @@ using AsterCache.Core.Prefetch;
 using AsterCache.Core.Settings;
 using AsterCache.Core.Trace;
 using AsterCache.Windows;
+using Microsoft.Win32.SafeHandles;
 
 namespace AsterCache.Service;
 
@@ -179,10 +180,14 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
             string? detected = AutoEnv.DetectAntiCheat(game.OriginRoot);
             bool traceAllowed = Capabilities.Decide(CapabilityFeature.Trace, game.AntiCheat).Outcome == CapabilityOutcome.Allow
                 && Capabilities.Decide(CapabilityFeature.Trace, detected).Outcome == CapabilityOutcome.Allow;
-            LoadPhaseSetFile? setFile = traceAllowed && LoadPhasePlans.Load(game) is { Keys.Count: > 0 } phaseSet ? phaseSet : null;
+            // 집합을 쓸 수 없는 게임(게임별 예열이 꺼짐, 게임이 없을 때의 읽기가 막힘)은 집합이 필요 없으므로 파일 목록·메타데이터를 조회하지 않습니다.
+            string? noSetReason = !GamePolicy.AllowsPrewarm(game) ? "game settings disable prewarm"
+                : new[] { Capabilities.Decide(CapabilityFeature.BaselineRead, game.AntiCheat), Capabilities.Decide(CapabilityFeature.BaselineRead, detected) }
+                    .FirstOrDefault(decision => decision.Outcome != CapabilityOutcome.Allow)?.Reason;
+            LoadPhaseSetFile? setFile = noSetReason is null && traceAllowed && LoadPhasePlans.Load(game) is { Keys.Count: > 0 } phaseSet ? phaseSet : null;
             List<TraceEvent>? rows = setFile is null ? null : LoadPhasePlans.Rows(game, gameStarted);
-            (List<TraceEvent>? priorRows, long? priorBuiltAt, string? priorProblem) = setFile is null
-                ? LoadPriorRanges(game, queries, gameStarted)
+            (List<TraceEvent>? priorRows, long? priorBuiltAt, string? priorProblem) = noSetReason is not null ? (null, null, noSetReason)
+                : setFile is null ? LoadPriorRanges(game, queries, gameStarted)
                 : (null, null, null);
             var exclusions = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
             string[] rangePaths = (rows ?? []).Select(row => row.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -257,7 +262,14 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
         long fileTime = now.UtcDateTime.ToFileTimeUtc();
         var input = new ResidentPlanInput(generation, typeof(Worker).Assembly.GetName().Version?.ToString() ?? "unknown", fileTime, fileTime,
             stamp, games, ViewHold.MinFileBytes);
-        return ResidentPlanBuilder.Build(input, queries.Info, queries.Head, queries.Layout, IsFileAllowed);
+        try
+        {
+            return ResidentPlanBuilder.Build(input, queries.Info, queries.Head, queries.Layout, IsFileAllowed, gameStarted);
+        }
+        catch (OperationCanceledException)
+        {
+            throw new PlanAbortedException(); // 긴 목록을 처리하는 도중 등록 게임이 뜸
+        }
     }
 
     private static (List<TraceEvent>? Rows, long? BuiltAtFileTime, string? Problem) LoadPriorRanges(GameSettings game, ResidentFileQueries.Batch queries, Func<bool> gameStarted)
@@ -515,13 +527,26 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
 /// 전체 생성 도중 등록 게임이 떠서 그 생성을 버립니다.
 internal sealed class PlanAbortedException : Exception;
 
-/// 한 계획 안에서 같은 파일의 정보·머리·배치를 한 번만 조회합니다.
+/// 한 계획 안에서 같은 파일의 정보·머리·배치를 한 번만 조회합니다. 정보(길이·파일 ID·수정 시각·속성)는 가볍고, 머리와 배치는 그 값이 필요할 때만 따로 읽습니다.
 public sealed class ResidentFileQueries
 {
     /// 게임 파일 조회를 시작하기 전마다 부릅니다: 참이면 조회하지 않고 PlanAbortedException.
     internal Func<bool>? Abort { get; set; }
 
-    private sealed record Snapshot(long Length, long MTimeTicks, ResidentPlanFileInfo? Info, byte[]? Head, FileLayoutInfo? Layout);
+    // 정보를 읽을 때 같은 핸들에서 확인한 신원(볼륨·파일 ID·실제 경로)을 함께 들고 있다가, 머리를 여는 핸들의 신원과 대조합니다.
+    private sealed class Snapshot(ResidentPlanFileInfo info, FileIdentity identity, string finalPath)
+    {
+        public ResidentPlanFileInfo Info { get; } = info;
+
+        public FileIdentity Identity { get; } = identity;
+
+        public string FinalPath { get; } = finalPath;
+
+        public byte[]? Head { get; set; }
+
+        public FileLayoutInfo? Layout { get; set; }
+    }
+
     private readonly Dictionary<string, Snapshot> _cache = new(StringComparer.OrdinalIgnoreCase);
 
     public Batch BeginBatch() => new(this);
@@ -529,19 +554,19 @@ public sealed class ResidentFileQueries
     public ResidentPlanFileInfo? Info(string path)
     {
         CheckAbort();
-        return Get(path)?.Info;
+        return Light(path)?.Info;
     }
 
     public byte[]? Head(string path)
     {
-        CheckAbort();
-        return Get(path)?.Head;
+        CheckAbort(); // 파일 내용을 읽기 직전
+        return Light(path) is { } snapshot ? snapshot.Head ?? ReadHead(path, snapshot) : null;
     }
 
     public FileLayoutInfo? Layout(string path)
     {
         CheckAbort();
-        return Get(path)?.Layout;
+        return Light(path) is { } snapshot ? snapshot.Layout ?? ReadLayout(path, snapshot) : null;
     }
 
     internal void Retain(IReadOnlySet<string> paths)
@@ -552,7 +577,8 @@ public sealed class ResidentFileQueries
         }
     }
 
-    private Snapshot? Get(string path)
+    // 길이·수정 시각·파일 ID·속성만 읽습니다. 같은 파일이면 앞서 읽은 머리·배치를 그대로 씁니다.
+    private Snapshot? Light(string path)
     {
         try
         {
@@ -565,30 +591,73 @@ public sealed class ResidentFileQueries
 
             long length = file.Length;
             long ticks = file.LastWriteTimeUtc.Ticks;
-            ulong? fileReference = UsnJournal.FileReference(path);
-            if (fileReference is { } currentId && _cache.TryGetValue(path, out Snapshot? cached)
-                && cached.Length == length && cached.MTimeTicks == ticks && cached.Info?.FileReference == currentId)
+            using SafeFileHandle? handle = UsnJournal.OpenAttributesOnly(path);
+            FileIdentity? identity = handle is null ? null : UsnJournal.Identity(handle);
+            string? finalPath = handle is null ? null : RealPaths.Resolve(handle);
+            if (identity is not { } id || finalPath is null)
+            {
+                _cache.Remove(path);
+                return null;
+            }
+
+            if (_cache.TryGetValue(path, out Snapshot? cached)
+                && cached.Info.Length == length && cached.Info.MTimeTicks == ticks && cached.Identity == id
+                && string.Equals(cached.FinalPath, finalPath, StringComparison.OrdinalIgnoreCase))
             {
                 return cached;
             }
 
-            uint attributes = FileGuards.FileAttributes(path);
-            byte[]? head = ReadHead(path);
-            FileLayoutInfo? layout = FileLayout.Get(path);
-            ResidentPlanFileInfo? info = fileReference is { } id
-                ? new ResidentPlanFileInfo(id, length, ticks, file.LastWriteTimeUtc.ToFileTimeUtc(), attributes)
-                : null;
-            Snapshot result = new(length, ticks, info, head, layout);
-            if (info is not null && head is { Length: 2 } && layout is { ClusterBytes: > 0, Extents.Count: > 0 })
-            {
-                _cache[path] = result;
-            }
-
-            return result;
+            var info = new ResidentPlanFileInfo(id.FileReference, length, ticks, file.LastWriteTimeUtc.ToFileTimeUtc(), FileGuards.FileAttributes(path));
+            return _cache[path] = new Snapshot(info, id, finalPath);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or Win32Exception or ArgumentException or NotSupportedException)
         {
             _cache.Remove(path);
+            return null;
+        }
+    }
+
+    private static byte[]? ReadHead(string path, Snapshot snapshot)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 2, FileOptions.RandomAccess);
+            // 경로를 검사한 뒤 열기 전에 정션 대상이 바뀌었을 수 있으므로, 연 핸들이 정보를 읽은 파일(볼륨·파일 ID·실제 경로)과 같을 때만 읽습니다.
+            if (UsnJournal.Identity(stream.SafeFileHandle) != snapshot.Identity
+                || !string.Equals(RealPaths.Resolve(stream.SafeFileHandle), snapshot.FinalPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            byte[] bytes = new byte[2];
+            if (stream.Read(bytes, 0, bytes.Length) != bytes.Length)
+            {
+                return null;
+            }
+
+            snapshot.Head = bytes;
+            return bytes;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or Win32Exception or ArgumentException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    private static FileLayoutInfo? ReadLayout(string path, Snapshot snapshot)
+    {
+        try
+        {
+            FileLayoutInfo? layout = FileLayout.Get(path);
+            if (layout is { ClusterBytes: > 0, Extents.Count: > 0 })
+            {
+                snapshot.Layout = layout;
+            }
+
+            return layout;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or Win32Exception or ArgumentException or NotSupportedException)
+        {
             return null;
         }
     }
@@ -601,34 +670,27 @@ public sealed class ResidentFileQueries
         }
     }
 
-    /// 한 전체 생성 안에서는 파일별 스냅숏을 한 번만 읽고 공유합니다.
+    /// 한 전체 생성 안에서는 파일별 조회 결과를 한 번만 읽고 공유합니다.
     public sealed class Batch(ResidentFileQueries owner)
     {
-        private readonly Dictionary<string, Snapshot?> _snapshots = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, ResidentPlanFileInfo?> _infos = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, byte[]?> _heads = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, FileLayoutInfo?> _layouts = new(StringComparer.OrdinalIgnoreCase);
 
-        public ResidentPlanFileInfo? Info(string path) => Get(path)?.Info;
+        public ResidentPlanFileInfo? Info(string path) => Memo(_infos, path, owner.Info);
 
-        public byte[]? Head(string path) => Get(path)?.Head;
+        public byte[]? Head(string path) => Memo(_heads, path, owner.Head);
 
-        public FileLayoutInfo? Layout(string path) => Get(path)?.Layout;
+        public FileLayoutInfo? Layout(string path) => Memo(_layouts, path, owner.Layout);
 
-        private Snapshot? Get(string path)
+        private static T? Memo<T>(Dictionary<string, T?> memo, string path, Func<string, T?> query)
         {
-            if (_snapshots.TryGetValue(path, out Snapshot? snapshot))
+            if (!memo.TryGetValue(path, out T? value))
             {
-                return snapshot;
+                memo[path] = value = query(path);
             }
 
-            owner.CheckAbort();
-            _snapshots[path] = snapshot = owner.Get(path);
-            return snapshot;
+            return value;
         }
-    }
-
-    private static byte[]? ReadHead(string path)
-    {
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 2, FileOptions.RandomAccess);
-        byte[] bytes = new byte[2];
-        return stream.Read(bytes, 0, bytes.Length) == bytes.Length ? bytes : null;
     }
 }

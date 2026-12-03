@@ -59,14 +59,15 @@ public static partial class RealPaths
 
     private const int StackChars = 1024; // 대부분의 경로가 들어가는 크기: 호출마다 64 KiB 배열을 만들지 않음
 
-    public static unsafe string? Resolve(string path)
+    public static string? Resolve(string path)
     {
         using SafeFileHandle h = CreateFileW(path, 0, ShareAll, 0, OpenExisting, BackupSemantics, 0);
-        if (h.IsInvalid)
-        {
-            return null;
-        }
+        return h.IsInvalid ? null : Resolve(h);
+    }
 
+    /// 이미 열린 핸들이 가리키는 파일의 실제 경로: 경로를 다시 열지 않으므로 열린 파일 그대로를 확인합니다.
+    public static unsafe string? Resolve(SafeFileHandle h)
+    {
         char* stack = stackalloc char[StackChars];
         uint n = GetFinalPathNameByHandleW(h, stack, StackChars, 0);
         if (n == 0)

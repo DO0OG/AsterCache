@@ -232,6 +232,19 @@ public sealed class LoadPhasePlansTests : IDisposable
     }
 
     [Fact]
+    public void AGameWithPrewarmTurnedOffGetsNoSetAndItsListIsNeverRead()
+    {
+        string a = Path.Combine(_root, "a.bin");
+        File.WriteAllText(_game.Trace, $"[{{\"path\":\"{a.Replace("\\", "\\\\", StringComparison.Ordinal)}\",\"offset\":0,\"length\":1048576}}]");
+
+        JObject game = ExportedGame(_game with { Mode = GameMode.RelocateOnly });
+
+        Assert.Null(game["set"]);
+        Assert.Equal("game settings disable prewarm", game["set_problem"]);
+        Assert.Equal(false, Assert.IsType<JObject>(game["allow"])["idle_warm"]);
+    }
+
+    [Fact]
     public void ATraceForbiddenGameKeepsNoSetAndEveryPermissionFalseEvenWithTheSetFileLeftOver()
     {
         LearnFromTwoPlaysOfBigFiles();

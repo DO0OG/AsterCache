@@ -227,6 +227,161 @@ public sealed class ResidentPlanBuilderTests
         Assert.Equal("prior range lists missing", exportedGame["set_problem"]);
     }
 
+    [Fact]
+    public void RangesStayOnTheFourKiBGridWhenTheFirst4KiBLiesInTwoFragmentsOf2KiBClusters()
+    {
+        const string split = @"D:\game\split.pak";
+        const string other = @"D:\game\other.pak";
+        var layouts = new Dictionary<string, FileLayoutInfo>(StringComparer.OrdinalIgnoreCase)
+        {
+            [split] = new([new Extent(0, 1000, 1), new Extent(1, 10, 4000)], 2048), // 처음 2 KiB 는 먼 곳, 나머지는 파일 밖의 가까운 곳
+            [other] = new([new Extent(0, 500, 4000)], 2048),
+        };
+        var exclusions = new Dictionary<string, string?> { [split] = null, [other] = null };
+        List<TraceEvent> rows = [new(split, 0, BlockBytes), new(other, 0, BlockBytes)];
+        var learned = Game(SetFile(split, other), rows, exclusions, 8 * BlockBytes);
+        var prior = Game(null, null, exclusions, 8 * BlockBytes) with { PriorRows = rows, PriorBuiltAtFileTime = 1234 };
+
+        foreach ((ResidentPlanGameInput game, string source) in new[] { (learned, "load_phases"), (prior, "prior_ranges") })
+        {
+            JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), _ => Info(32 * Mib), _ => [0, 0], path => layouts[path]));
+
+            Assert.Equal(source, set["source"]);
+            AssertTheResidentServiceAccepts(set);
+            List<object?> ranges = Assert.IsType<List<object?>>(set["ranges"]);
+            Assert.Equal(2, ranges.Count); // 클러스터 조각 경계(2,048)에서 자르지 않음
+            Assert.Equal(new object?[] { 0L, 0L, BlockBytes }, Assert.IsType<List<object?>>(ranges[0])); // 둘째 조각이 가장 앞선 물리 자리라 이 파일이 먼저
+            Assert.Equal(new object?[] { 1L, 0L, BlockBytes }, Assert.IsType<List<object?>>(ranges[1]));
+        }
+    }
+
+    [Fact]
+    public void PriorRangesWithUnalignedLengthsKeepEveryPieceOnTheGridAndEndAtMostAtTheFileEnd()
+    {
+        const string a = @"D:\game\a.pak";
+        const string b = @"D:\game\b.pak";
+        var exclusions = new Dictionary<string, string?> { [a] = null, [b] = null };
+        ResidentPlanGameInput game = Game(null, null, exclusions, 8 * BlockBytes) with
+        {
+            PriorRows = [new(a, 0, 100), new(a, 4096, 8192), new(a, 0, 12288), new(a, 100, 1000), new(b, 8192, 4096)],
+            PriorBuiltAtFileTime = 1234,
+        };
+
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => new ResidentPlanFileInfo(42, path == b ? 10_000 : Mib, 123, 456, 0), _ => [0, 0], _ => Layout(1)));
+
+        AssertTheResidentServiceAccepts(set);
+        Assert.Equal(
+            [new object?[] { 0L, 0L, 12288L }, new object?[] { 1L, 8192L, 1808L }],
+            Assert.IsType<List<object?>>(set["ranges"]).Select(row => Assert.IsType<List<object?>>(row).ToArray()));
+    }
+
+    [Fact]
+    public void AFortyThousandRowListInOneFileIsProcessedWithinASecondAndStopsAtTheCap()
+    {
+        const string path = @"D:\game\big.pak";
+        const int fullRows = 40_960; // 64 KiB 행 40,960개가 상한(2,560 MiB)과 같음
+        var exclusions = new Dictionary<string, string?> { [path] = null };
+        var inputs = new Dictionary<string, List<TraceEvent>>
+        {
+            ["gaps, twice the cap"] = [.. Enumerable.Range(0, 2 * fullRows).Select(i => new TraceEvent(path, i * 2 * BlockBytes, BlockBytes))],
+            ["reversed and adjacent"] = [.. Enumerable.Range(0, fullRows).Reverse().Select(i => new TraceEvent(path, i * BlockBytes, BlockBytes))],
+        };
+
+        foreach ((string label, List<TraceEvent> rows) in inputs)
+        {
+            ResidentPlanGameInput game = Game(null, null, exclusions, fullRows * BlockBytes) with { PriorRows = rows, PriorBuiltAtFileTime = 1234 };
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+
+            JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), _ => new ResidentPlanFileInfo(42, 16L << 30, 123, 456, 0), _ => [0, 0], _ => Layout(1)));
+
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(1), $"{label}: {clock.Elapsed.TotalMilliseconds:F0} ms");
+            Assert.Equal(fullRows * BlockBytes, set["bytes"]);
+            AssertTheResidentServiceAccepts(set);
+        }
+    }
+
+    [Fact]
+    public void PriorRowsPastTheCapAreNeverLookedAtAndHeadsAreReadOnlyForFilesThatReachedTheCap()
+    {
+        string[] paths = [.. Enumerable.Range(0, 10).Select(i => $@"D:\game\f{i}.pak")];
+        var exclusions = paths.ToDictionary(path => path, _ => (string?)null);
+        ResidentPlanGameInput game = Game(null, null, exclusions, 2 * BlockBytes) with
+        {
+            PriorRows = [.. paths.Select(path => new TraceEvent(path, 0, BlockBytes))],
+            PriorBuiltAtFileTime = 1234,
+        };
+        var infoCalls = new List<string>();
+        var headCalls = new List<string>();
+
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path =>
+        {
+            infoCalls.Add(path);
+            return Info(32 * Mib);
+        }, path =>
+        {
+            headCalls.Add(path);
+            return [0, 0];
+        }, _ => Layout(1)));
+
+        Assert.Equal(2 * BlockBytes, set["bytes"]);
+        Assert.Equal(paths[..2], infoCalls);
+        Assert.Equal(paths[..2], headCalls);
+    }
+
+    [Fact]
+    public void ALongPriorListChecksForARunningGameAndStopsTheBuild()
+    {
+        const string path = @"D:\game\big.pak";
+        var exclusions = new Dictionary<string, string?> { [path] = null };
+        ResidentPlanGameInput game = Game(null, null, exclusions, 1L << 30) with
+        {
+            PriorRows = [.. Enumerable.Range(0, 10_000).Select(i => new TraceEvent(path, i * 2 * BlockBytes, BlockBytes))],
+            PriorBuiltAtFileTime = 1234,
+        };
+
+        _ = Assert.Throws<OperationCanceledException>(() => ResidentPlanBuilder.Build(Input(game), _ => Info(16L << 30), _ => [0, 0], _ => Layout(1), cancelled: () => true));
+    }
+
+    private static JObject ExportedSet(JObject document) =>
+        Assert.IsType<JObject>(Assert.IsType<JObject>(Assert.IsType<List<object?>>(document["games"])[0])["set"]);
+
+    // 상주 서비스(rust/resident/src/plan.rs convert_set)의 검사: 오프셋은 4,096 의 배수, 길이는 0 보다 크고 오프셋+길이가 파일 길이 이하(파일 끝만 4,096 의 배수가 아니어도 됨),
+    // 한 파일 안에서 겹치지 않고 길이의 합이 bytes 와 같음.
+    private static void AssertTheResidentServiceAccepts(JObject set)
+    {
+        List<JObject> files = [.. Assert.IsType<List<object?>>(set["files"]).Select(row => Assert.IsType<JObject>(row))];
+        var spans = new Dictionary<long, List<(long Start, long End)>>();
+        long total = 0;
+        foreach (object? row in Assert.IsType<List<object?>>(set["ranges"]))
+        {
+            List<object?> range = Assert.IsType<List<object?>>(row);
+            long file = Assert.IsType<long>(range[0]);
+            long offset = Assert.IsType<long>(range[1]);
+            long length = Assert.IsType<long>(range[2]);
+            Assert.Equal(0, offset % 4096);
+            Assert.True(length > 0);
+            Assert.True(offset + length <= Assert.IsType<long>(files[(int)file]["length"]), $"range [{file}, {offset}, {length}] is outside the file");
+            if (!spans.TryGetValue(file, out List<(long Start, long End)>? list))
+            {
+                spans[file] = list = [];
+            }
+
+            list.Add((offset, offset + length));
+            total += length;
+        }
+
+        Assert.Equal(total, Assert.IsType<long>(set["bytes"]));
+        Assert.True(total <= Assert.IsType<long>(set["cap_bytes"]));
+        foreach (List<(long Start, long End)> list in spans.Values)
+        {
+            list.Sort();
+            for (int i = 1; i < list.Count; i++)
+            {
+                Assert.True(list[i - 1].End <= list[i].Start, "ranges overlap inside a file");
+            }
+        }
+    }
+
     private static ResidentPlanInput Input(ResidentPlanGameInput game, long minFileBytes = 16 * Mib) => new(2, "test", 111, 222, new ResidentPlanConfigStamp(8, 9), [game], minFileBytes);
 
     private static ResidentPlanGameInput Game(LoadPhaseSetFile? source, IReadOnlyList<TraceEvent>? rows, IReadOnlyDictionary<string, string?> exclusions, long capBytes) =>

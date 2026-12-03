@@ -133,6 +133,51 @@ public sealed class KernelCollectorTests
         Assert.Equal(3, requests.EventsLost);
         Assert.Equal([new IoSummaryWindow(0, 2_000_000)], requests.RawWindows);
         Assert.Single(c.Finish(), record => record.Kind == RecordKind.Read);
+        Assert.Equal(3_000_000, Assert.Single(c.FinishPerReadDiskReads(new DateTimeOffset(T0.AddSeconds(4)))!.Reads).CompletionSessionUs);
+    }
+
+    [Fact]
+    public void TwoCompletionsAtTheSameDiskOffsetStayAsTwoPerReadRecords()
+    {
+        KernelCollector c = WithSummary(out _);
+        c.AddDiskRead(3, 8192, 4096, 2.5, T0.AddSeconds(1), paging: true, pid: 10, irpFlags: 0x03);
+        c.AddDiskRead(3, 8192, 4096, 1.5, T0.AddSeconds(2), paging: false, pid: 10, irpFlags: 0x01);
+
+        IoRequestSnapshot requests = Assert.IsType<IoRequestSnapshot>(c.FinishIoRequests(new DateTimeOffset(T0.AddSeconds(3)), 0));
+        PerReadDiskReadSnapshot reads = Assert.IsType<PerReadDiskReadSnapshot>(c.FinishPerReadDiskReads(new DateTimeOffset(T0.AddSeconds(3))));
+
+        Assert.Equal(2, Assert.Single(requests.Requests).Count);
+        Assert.Equal([1_000_000L, 2_000_000L], reads.Reads.Select(r => r.CompletionSessionUs));
+        Assert.All(reads.Reads, r => Assert.Equal((8192L, 4096u), (r.DiskOffset, r.Length)));
+    }
+
+    [Fact]
+    public void PerReadBufferCountsReadsThatReachItsLimit()
+    {
+        var summary = new IoSummaryCollector(new DateTimeOffset(T0));
+        var c = new KernelCollector(["game.exe"], new DevicePaths([]), ioSummary: summary, maxPerReadReads: 1);
+        c.StartProcess(T0, 10, 1, "game.exe");
+        c.AddDiskRead(3, 0, 4096, 1.0, T0.AddSeconds(1), paging: false, pid: 10);
+        c.AddDiskRead(3, 0, 4096, 1.0, T0.AddSeconds(2), paging: false, pid: 10);
+
+        PerReadDiskReadSnapshot reads = Assert.IsType<PerReadDiskReadSnapshot>(c.FinishPerReadDiskReads(new DateTimeOffset(T0.AddSeconds(3))));
+
+        Assert.Single(reads.Reads);
+        Assert.Equal(1, reads.DroppedReads);
+    }
+
+    [Fact]
+    public void PerReadRecordsDistinguishGameOtherAndUnknownProcesses()
+    {
+        KernelCollector c = WithSummary(out _);
+        c.StartProcess(T0, 20, 1, "other.exe", alreadyRunning: true);
+        c.AddDiskRead(3, 0, 4096, 1.0, T0.AddSeconds(1), paging: false, pid: 10);
+        c.AddDiskRead(3, 4096, 4096, 1.0, T0.AddSeconds(2), paging: false, pid: 20);
+        c.AddDiskRead(3, 8192, 4096, 1.0, T0.AddSeconds(3), paging: false, pid: 99);
+
+        PerReadDiskReadSnapshot reads = Assert.IsType<PerReadDiskReadSnapshot>(c.FinishPerReadDiskReads(new DateTimeOffset(T0.AddSeconds(4))));
+
+        Assert.Equal([ReadProcessAttribution.GameTree, ReadProcessAttribution.Other, ReadProcessAttribution.Unknown], reads.Reads.Select(r => r.Process));
     }
 
     [Fact]

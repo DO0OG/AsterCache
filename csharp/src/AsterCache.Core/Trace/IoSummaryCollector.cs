@@ -285,6 +285,9 @@ public sealed class IoSummaryCollector
         _requests.Add(key, first);
     }
 
+    /// 요청 표에 넣는 디스크 번호가 게임 허용 루트의 디스크에 속하는가. 볼륨 조회가 불가능하면 기존처럼 모든 디스크를 대상으로 봅니다.
+    public bool TracksDisk(uint disk) => _gameDisks is null || _gameDisks.Contains(disk);
+
     public IoRequestSnapshot Snapshot(DateTimeOffset endedAtUtc, IReadOnlyList<IoSummaryWindow> rawWindows, long eventsLost, long? rawTraceZeroUs)
     {
         var requests = new List<IoRequest>(_requests.Count);

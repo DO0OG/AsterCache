@@ -20,6 +20,9 @@ public interface IAutoTrace : IDisposable
     /// 세션을 멈춘 뒤의 디스크 읽기 요청 표 (집계를 켜지 않았으면 null).
     IoRequestSnapshot? IoRequests => null;
 
+    /// 종료 뒤 파일 배치 로그에 쓸 개별 디스크 읽기 완료입니다.
+    PerReadDiskReadSnapshot? PerReadDiskReads => null;
+
     /// 원시 기록을 이 시점의 내용으로 확정합니다 (세션은 디스크 읽기 관찰을 계속).
     void FreezeRawRecords();
 
@@ -296,6 +299,12 @@ public sealed class AutoEnv
     /// (요청 표, 집계 루트, 취소) → 끝난 뒤 게임 폴더의 파일 배치로 바꾼 집계. 취소되거나 못 만들면 null. 시험 기본값은 null.
     public Func<IoRequestSnapshot, IReadOnlyCollection<string>, CancellationToken, IoSummary?> BuildIoSummary { get; init; } = (_, _, _) => null;
 
+    /// 집계와 읽기별 매핑 표를 같은 파일 배치 조회에서 만듭니다. 시험용 기본값은 null입니다.
+    public Func<IoRequestSnapshot, IReadOnlyCollection<string>, CancellationToken, IoLayoutScan.DetailedResult?>? BuildIoSummaryWithLayout { get; init; }
+
+    /// 회차별 읽기 로그 저장. 부가 파일이므로 AutoTracer 가 예외를 기록하고 기존 산출물 저장을 계속합니다.
+    public Action<string, PerReadDiskReadSnapshot, string, DateTimeOffset, IReadOnlyCollection<string>, IoReadLayout?> WritePerReadDiskLog { get; init; } = PerReadDiskReadLogStore.WriteForRun;
+
     /// 원시 트레이스의 병합 결과 지문 (블록 집합·순서 해시), 읽을 수 없으면 null. 시험 기본값은 null.
     public Func<string, string?> TraceFingerprint { get; init; } = _ => null;
 
@@ -550,6 +559,11 @@ public sealed class AutoEnv
                 ThreadIoPriority.TrySet(IoPriority.Low); // 배치 조회가 게임 폴더 디스크를 다투지 않게 (호출 스레드는 전용 낮은 우선순위 스레드)
                 return IoLayoutScan.Build(snapshot, roots, ct);
             },
+            BuildIoSummaryWithLayout = (snapshot, roots, ct) =>
+            {
+                ThreadIoPriority.TrySet(IoPriority.Low);
+                return IoLayoutScan.BuildDetailed(snapshot, roots, ct);
+            },
             TraceFingerprint = AutoTracer.TraceFingerprint,
             ProfileEvents = (g, budget) => PlanGuards.Inside(g.OriginRoot, g.AllowedRoots, RealPaths.Real) ? ProfileSupplement.EventsFor(g.OriginRoot, g.ExeNames, budget, RealPaths.Resolve) : [],
             DirectoryExists = Directory.Exists,
@@ -741,6 +755,8 @@ public sealed class AutoEnv
     private sealed class LiveAutoTrace(LiveSession session, ILog? log) : IAutoTrace
     {
         public IoRequestSnapshot? IoRequests => session.IoRequests;
+
+        public PerReadDiskReadSnapshot? PerReadDiskReads => session.PerReadDiskReads;
 
         public void FreezeRawRecords() => session.FreezeRawRecords();
 

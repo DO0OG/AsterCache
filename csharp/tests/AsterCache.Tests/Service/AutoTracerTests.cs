@@ -6,6 +6,7 @@ using AsterCache.Core.Settings;
 using AsterCache.Core.Trace;
 using AsterCache.Service;
 using AsterCache.Tracer;
+using AsterCache.Windows;
 using Xunit;
 
 namespace AsterCache.Tests.Service;
@@ -2678,6 +2679,86 @@ public sealed class AutoTracerTests : IDisposable
         Assert.Equal(1, _rig.World.BuildIoSummaryCalls);
         Assert.False(File.Exists(IoSummaryStore.RunPath(TraceWriter.RunPath(Raw, 1))));
         Assert.Contains(_rig.Log.Lines, line => line.Contains("I/O summary not built (IOException)", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void DetailedLayoutIsReusedAndPerReadTimesUseThePlayRecorderStart()
+    {
+        EnableIoSummary();
+        Reads((0, 65536));
+        _trace.IoRequests = IoRequests();
+        DateTimeOffset observedAt = _rig.World.Now;
+        DateTimeOffset playStartedAt = observedAt.AddSeconds(-5);
+        _trace.PerReadDiskReads = new PerReadDiskReadSnapshot(observedAt, observedAt.AddSeconds(2),
+            [new PerReadDiskRead(1_000_000, 0, 1, 4096, 250, 0x02, ReadProcessAttribution.GameTree)], 0);
+        _rig.World.BuildIoSummaryWithLayout = (snapshot, _, _) => new IoLayoutScan.DetailedResult(
+            new IoBlockMapper(snapshot).Build(1, 0, 0, 0, 1, false),
+            new IoReadLayout([new IoSummaryFile(@"D:\Games\Foo\a.bin")], [new IoReadLayoutRange(1, 0, 0, 65536, 0)]));
+
+        _tracer.Start(_game, out _, playStartedAt: playStartedAt);
+        EndAfterExitGrace();
+
+        PerReadDiskReadLog log = PerReadDiskReadLogStore.Read(PerReadDiskReadLogStore.RunPath(TraceWriter.RunPath(Raw, 1)));
+        Assert.Equal(playStartedAt, log.PlayStartedAtUtc);
+        Assert.Equal([@"D:\Games\Foo\a.bin"], log.Files);
+        Assert.Equal((6_000_000L, 1u), (Assert.Single(log.Records).CompletionUs, log.Records[0].FileNumber));
+    }
+
+    [Fact]
+    public void AForbiddenJudgmentDoesNotWriteThePerReadLog()
+    {
+        EnableIoSummary();
+        Reads((0, 65536));
+        _trace.IoRequests = IoRequests();
+        _trace.PerReadDiskReads = new PerReadDiskReadSnapshot(_rig.World.Now, _rig.World.Now.AddSeconds(1),
+            [new PerReadDiskRead(0, 0, 1, 4096, 100, 0, ReadProcessAttribution.GameTree)], 0);
+        _tracer.Start(_game);
+        _rig.Settings = _rig.Settings with { Games = [_game with { AntiCheat = "vanguard" }] };
+
+        EndAfterExitGrace();
+
+        Assert.False(File.Exists(PerReadDiskReadLogStore.RunPath(TraceWriter.RunPath(Raw, 1))));
+        Assert.False(File.Exists(Raw));
+    }
+
+    [Fact]
+    public void APerReadLogWriteFailureDoesNotStopTheTraceOrIoSummarySave()
+    {
+        EnableIoSummary();
+        Reads((0, 65536));
+        _trace.IoRequests = IoRequests();
+        _trace.PerReadDiskReads = new PerReadDiskReadSnapshot(_rig.World.Now, _rig.World.Now.AddSeconds(1),
+            [new PerReadDiskRead(0, 0, 1, 4096, 100, 0, ReadProcessAttribution.GameTree)], 0);
+        _rig.World.WritePerReadDiskLog = (_, _, _, _, _, _) => throw new IOException("disk full");
+        _tracer.Start(_game);
+
+        EndAfterExitGrace();
+
+        Assert.True(File.Exists(Raw));
+        Assert.True(File.Exists(IoSummaryStore.RunPath(TraceWriter.RunPath(Raw, 1))));
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("per-read disk log not saved (IOException)", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void SavingANewRunKeepsOnlyTheEightNewestPerReadLogs()
+    {
+        EnableIoSummary();
+        _rig.Settings = _rig.Settings with { Auto = _rig.Settings.Auto with { TraceRuns = 11 } };
+        SeedRuns(10);
+        for (int run = 1; run <= 10; run++)
+        {
+            File.WriteAllBytes(PerReadDiskReadLogStore.RunPath(TraceWriter.RunPath(Raw, run)), [0]);
+        }
+
+        Reads((20 * MiB, 65536));
+        _trace.IoRequests = IoRequests();
+        _trace.PerReadDiskReads = new PerReadDiskReadSnapshot(_rig.World.Now, _rig.World.Now.AddSeconds(1),
+            [new PerReadDiskRead(0, 0, 1, 4096, 100, 0, ReadProcessAttribution.GameTree)], 0);
+        _tracer.Start(_game);
+        EndAfterExitGrace();
+
+        Assert.All(Enumerable.Range(1, 3), run => Assert.False(File.Exists(PerReadDiskReadLogStore.RunPath(TraceWriter.RunPath(Raw, run)))));
+        Assert.All(Enumerable.Range(4, 8), run => Assert.True(File.Exists(PerReadDiskReadLogStore.RunPath(TraceWriter.RunPath(Raw, run)))));
     }
 
     [Fact]

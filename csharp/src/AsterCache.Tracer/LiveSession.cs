@@ -71,6 +71,9 @@ public sealed class LiveSession : IDisposable
     /// 디스크 읽기 요청 표와 총계 (Stop 뒤에 읽음, 집계를 켜지 않았으면 null). 파일·블록으로의 변환은 끝난 뒤 IoLayoutScan 이 합니다.
     public IoRequestSnapshot? IoRequests { get; private set; }
 
+    /// 개별 디스크 읽기 완료 (Stop 뒤에 읽음, 집계를 켜지 않았으면 null).
+    public PerReadDiskReadSnapshot? PerReadDiskReads { get; private set; }
+
     /// 비관리자면 NotAdminException (세션을 만들기 전에 검사).
     public static LiveSession Start(IReadOnlyCollection<string> exeNames, string sessionName = DefaultSessionName, bool restartExisting = false,
         Func<bool>? isAdmin = null, DevicePaths? devices = null, int bufferMB = DefaultBufferMB, LiveListener? listener = null,
@@ -180,7 +183,9 @@ public sealed class LiveSession : IDisposable
         try
         {
             List<TraceRecord> records = FinishAfterPump(_pump, PumpWaitLimit, _collector.Finish, _log);
-            IoRequests = _collector.FinishIoRequests(DateTimeOffset.UtcNow, EventsLost, _stoppedAtUtc);
+            DateTimeOffset endedAtUtc = DateTimeOffset.UtcNow;
+            IoRequests = _collector.FinishIoRequests(endedAtUtc, EventsLost, _stoppedAtUtc);
+            PerReadDiskReads = _collector.FinishPerReadDiskReads(_stoppedAtUtc ?? endedAtUtc);
             return records;
         }
         catch (TraceIncompleteException)

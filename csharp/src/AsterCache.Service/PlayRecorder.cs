@@ -172,7 +172,7 @@ public sealed class PlayRecorder : IDisposable
     }
 
     /// 시작 이벤트 시각으로 세션을 만듭니다. 같은 게임의 후속 exe 는 현재 세션에 연결합니다.
-    internal bool ObserveStart(GameSettings game, ProcessStart start, PlayWarmSnapshot? warm)
+    internal bool ObserveStart(GameSettings game, ProcessStart start, PlayWarmSnapshot? warm, DateTimeOffset? startedAtUtc = null)
     {
         StopFramesIfBlocked(game);
         ProcessKey key = new(start.Pid, start.Timestamp);
@@ -189,7 +189,7 @@ public sealed class PlayRecorder : IDisposable
             {
                 long startedTick = start.Timestamp > 0 ? start.Timestamp : _timestamp();
                 long ram = SafeAvailableRam();
-                session = new Session(game, _now(), startedTick, ram, warm, _checkpoints, _sampleInterval.TotalSeconds, observedAfterGameStart: false, stageCheckpoints: _stageCheckpoints, periodSeconds: _periodSeconds);
+                session = new Session(game, startedAtUtc ?? _now(), startedTick, ram, warm, _checkpoints, _sampleInterval.TotalSeconds, observedAfterGameStart: false, stageCheckpoints: _stageCheckpoints, periodSeconds: _periodSeconds);
                 _active.Add(game.Name, session);
                 session.AddProcess(start.Pid, Math.Max(0, start.Timestamp));
                 session.NoteExeStart();
@@ -1803,7 +1803,7 @@ public sealed class PlayRecorder : IDisposable
         private static PlayDiskCounters Convert(DiskPerformanceSample sample) =>
             new(sample.DiskNumber, sample.ReadBytes, sample.ReadCount, sample.ReadTime100ns, sample.IdleTime100ns, sample.QueueDepth, sample.WriteBytes, sample.WriteCount, sample.WriteTime100ns);
 
-        public static IPlayDiskCounter? Open(string path) => DiskInfo.OpenPerformanceMonitor(path) is { } monitor ? new WindowsPlayDiskCounter(monitor) : null;
+        public static IPlayDiskCounter? Open(string path) => DiskInfo.OpenPerformanceMonitor(path, keepEnabled: true) is { } monitor ? new WindowsPlayDiskCounter(monitor) : null;
     }
 
     /// 전체 CPU 사용률 (GetSystemTimes) 과 그래픽 메모리 전용 사용량 (성능 카운터): 둘 다 프로세스를 열지 않습니다.

@@ -24,7 +24,7 @@ public static class SettingsStore
     public const int MaxGames = 32;
 
     private static readonly string[] TopKeys = ["games", "poll_ms", "watcher", "language", "auto", "max_zone_mib", "riot", "update", "memory", "play"];
-    private static readonly string[] MemoryKeys = ["background_yield", "standby_ladder", "background_io_priority", "background_cpu_priority", "keep_hold", "keep_hold_written_files", "keep_sparse", "background_yield_fast", "background_in_use_memory_priority"];
+    private static readonly string[] MemoryKeys = ["background_yield", "standby_ladder", "background_io_priority", "background_cpu_priority", "keep_hold", "keep_hold_written_files", "keep_sparse", "background_yield_fast", "background_in_use_memory_priority", "hold_floor_mib"];
     private static readonly string[] PlayKeys = ["frame_times", "series"];
     private static readonly string[] RiotKeys = ["champ_select_prewarm", "champ_select_budget_mib"];
     private static readonly string[] GameKeys =
@@ -154,7 +154,9 @@ public static class SettingsStore
         bool keepSparse = o.TryGetValue("keep_sparse", out object? sp) ? sp as bool? ?? throw new SettingsException("memory.keep_sparse: true or false expected") : d.KeepSparse;
         bool yieldFast = o.TryGetValue("background_yield_fast", out object? yf) ? yf as bool? ?? throw new SettingsException("memory.background_yield_fast: true or false expected") : d.BackgroundYieldFast;
         bool inUseMemory = o.TryGetValue("background_in_use_memory_priority", out object? um) ? um as bool? ?? throw new SettingsException("memory.background_in_use_memory_priority: true or false expected") : d.BackgroundInUseMemoryPriority;
-        return new MemorySettings(backgroundYield, ladder, ioPriority, cpuPriority, keepHold, keepHoldWritten, keepSparse, yieldFast, inUseMemory);
+        // 정수가 아니면 설정 오류, 정수인데 범위 밖이면 그대로 두고 쓰는 쪽 (MemorySettings.EffectiveHoldFloorMib) 이 기본값으로 대신해 경고를 남김.
+        int holdFloor = o.TryGetValue("hold_floor_mib", out object? hf) ? hf is long floor ? (int)Math.Clamp(floor, int.MinValue, int.MaxValue) : throw new SettingsException("memory.hold_floor_mib: integer expected") : d.HoldFloorMib;
+        return new MemorySettings(backgroundYield, ladder, ioPriority, cpuPriority, keepHold, keepHoldWritten, keepSparse, yieldFast, inUseMemory, holdFloor);
     }
 
     private static PlaySettings ParsePlay(object? v)

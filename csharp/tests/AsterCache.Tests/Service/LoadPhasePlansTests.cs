@@ -1,4 +1,5 @@
 using AsterCache.Core.Json;
+using AsterCache.Core.Plan;
 using AsterCache.Core.Prefetch;
 using AsterCache.Core.Settings;
 using AsterCache.Core.Trace;
@@ -42,7 +43,7 @@ public sealed class LoadPhasePlansTests : IDisposable
     }
 
     // 플레이: a.bin 의 앞 1 MiB 를 1 초에, b.bin 의 앞 1 MiB 를 5 초에, extra 로 준 파일을 9 초에 읽음. 실행 파일은 starts (관찰 시작 뒤 마이크로초, 기본은 관찰 시작) 에 뜸. 세션 식별자를 돌려줌.
-    private string WritePlay(int run, string[]? extra = null, long[]? starts = null)
+    private string WritePlay(int run, string[]? extra = null, long[]? starts = null, string[]? written = null)
     {
         string logical = Path.Combine(_plans, $"Foo.trace.run{run}.json");
         List<(string File, int Sec)> reads = [("a.bin", 1), ("b.bin", 5), .. (extra ?? []).Select(e => (e, 9))];
@@ -53,7 +54,8 @@ public sealed class LoadPhasePlansTests : IDisposable
         var totals = new IoClassTotals(0, 0, 0);
         var quality = new IoSummaryQuality(totals, 0, totals, default, default, default, default, 0, 0, 0);
         IoSummaryStore.WriteForRun(logical, new IoSummary(observed, observed.AddHours(1), [new IoSummaryWindow(0, 600_000_000)], quality,
-            [.. names.Select(n => new IoSummaryFile(Path.Combine(_root, n)))], [], session, null, 0, observed, [], starts ?? [0], null));
+            [.. names.Select(n => new IoSummaryFile(Path.Combine(_root, n)))], [], session, null, 0, observed, [], starts ?? [0],
+            written is null ? null : [.. written.Select(n => new IoSummaryWriteFile(Path.Combine(_root, n), 1, 4096, 0, 0, 0, 0, [], false))]));
         return session;
     }
 
@@ -198,6 +200,7 @@ public sealed class LoadPhasePlansTests : IDisposable
         foreach (string name in new[] { "a.bin", "b.bin" })
         {
             File.WriteAllBytes(Path.Combine(_root, name), new byte[32 << 20]); // 내보내기는 16 MiB 미만의 작은 파일을 뺌
+            File.SetLastWriteTimeUtc(Path.Combine(_root, name), Origin.UtcDateTime.AddDays(-1)); // 지시 파일 전용 블록은 파일이 바뀌기 전 플레이의 기록을 세지 않으므로 플레이보다 먼저 쓰인 파일로 만듦
         }
 
         File.WriteAllText(AutoTracer.RawTracePath(_game), "[]"); // 붙들기 규칙은 원시 기록이 있어야 만들어지고, 게임 파일보다 새로워야 함
@@ -254,5 +257,89 @@ public sealed class LoadPhasePlansTests : IDisposable
         Assert.Null(game["set"]);
         JObject allow = Assert.IsType<JObject>(game["allow"]);
         Assert.All(new[] { "idle_warm", "start_touch", "hold", "trace" }, key => Assert.Equal(false, allow[key]));
+    }
+
+    private static string Escape(string path) => path.Replace("\\", "\\\\", StringComparison.Ordinal);
+
+    [Fact]
+    public void AFileTheGameReplacesThroughATemporaryNameIsMarkedVolatileAndLeavesTheSet()
+    {
+        _ = WritePlay(1, written: ["a.bin.tmp"]); // 게임이 a.bin.tmp 에 쓴 뒤 a.bin 으로 바꿔 넣음 (쓰기 기록에는 임시 이름만 남음)
+        _ = WritePlay(2);
+
+        List<string> lines = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch);
+
+        string a = Path.Combine(_root, "a.bin");
+        IReadOnlyDictionary<string, string> marks = AutoTracer.ReadVolatile(AutoTracer.VolatilePath(_game));
+        Assert.Equal(VolatileFiles.TempReplacedReason, marks[a]);
+        Assert.Contains(lines, line => line.StartsWith("1 volatile file(s) marked from the plays", StringComparison.Ordinal));
+        Assert.Equal([Path.Combine(_root, "b.bin")], LoadPhasePlans.Load(_game)!.Keys.SelectMany(k => k.Blocks).Select(b => b.Path).Distinct()); // 표시한 뒤 만든 집합에는 없음
+    }
+
+    [Fact]
+    public void AFileChangedAloneBetweenTwoRebuildsIsMarkedVolatile()
+    {
+        _ = WritePlay(1);
+        _ = WritePlay(2);
+        _ = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch);
+
+        File.WriteAllBytes(Path.Combine(_root, "b.bin"), new byte[5 << 20]); // 한 파일만 (크기가 달라짐)
+        List<string> lines = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch);
+
+        Assert.Equal(VolatileFiles.ChangedAloneReason, AutoTracer.ReadVolatile(AutoTracer.VolatilePath(_game))[Path.Combine(_root, "b.bin")]);
+        Assert.Contains(lines, line => line.StartsWith("1 volatile file(s) marked from the plays", StringComparison.Ordinal));
+        Assert.Equal([Path.Combine(_root, "a.bin")], LoadPhasePlans.Load(_game)!.Keys.SelectMany(k => k.Blocks).Select(b => b.Path).Distinct());
+    }
+
+    [Fact]
+    public void FourFilesChangedTogetherBetweenTwoRebuildsAreAnUpdateAndAreNotMarked()
+    {
+        File.WriteAllBytes(Path.Combine(_root, "d.bin"), new byte[4 << 20]);
+        string[] extra = ["c.bin", "d.bin"];
+        _ = WritePlay(1, extra);
+        _ = WritePlay(2, extra);
+        _ = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch);
+
+        foreach (string name in new[] { "a.bin", "b.bin", "c.bin", "d.bin" })
+        {
+            File.WriteAllBytes(Path.Combine(_root, name), new byte[6 << 20]); // 몇 초 안에 넷이 함께 바뀜
+        }
+
+        _ = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch);
+
+        Assert.False(File.Exists(AutoTracer.VolatilePath(_game)));
+    }
+
+    private JObject ExportedDocument(AsterSettings settings) => ResidentPlanExporter.BuildDocument(settings, _dir.Combine("config.json"), _dir.Combine("play_samples.json"), 1, Origin);
+
+    [Fact]
+    public void TheExportedSetCarriesVersion3HoldFlagsGradesAndTheFloorFromTheMemorySettings()
+    {
+        LearnFromTwoPlaysOfBigFiles();
+
+        JObject document = ExportedDocument(new AsterSettings(50, [_game]) { Memory = new MemorySettings(HoldFloorMib: 8192) });
+
+        Assert.Equal(3L, document["version"]);
+        Assert.Equal(8192L, Assert.IsType<JObject>(document["limits"])["hold_floor_mib"]);
+        JObject set = Assert.IsType<JObject>(Assert.IsType<JObject>(Assert.IsType<List<object?>>(document["games"])[0])["set"]);
+        Assert.All(Assert.IsType<List<object?>>(set["files"]), row => Assert.Equal(true, Assert.IsType<JObject>(row)["hold"])); // 원시 기록이 있고 32 MiB 라 쥘 수 있음
+        Assert.All(Assert.IsType<List<object?>>(set["ranges"]), row => Assert.Equal(4, Assert.IsType<List<object?>>(row).Count));
+        Assert.Equal(4096L, Assert.IsType<JObject>(ExportedDocument(new AsterSettings(50, [_game]) { Memory = new MemorySettings(HoldFloorMib: 100) })["limits"])["hold_floor_mib"]); // 범위 밖은 기본값
+    }
+
+    [Fact]
+    public void WithoutAnyRawTraceTheLearnedFilesStayInTheSetAsLiftOnlyButAVolatileMarkStillLeavesThemOut()
+    {
+        LearnFromTwoPlaysOfBigFiles();
+        File.Delete(AutoTracer.RawTracePath(_game)); // 쥐기 판정을 만들 수 없음
+        string b = Path.Combine(_root, "b.bin");
+        File.WriteAllText(AutoTracer.VolatilePath(_game), $"{{\"{Escape(b)}\":\"changed between runs\"}}");
+
+        JObject set = Assert.IsType<JObject>(ExportedGame(_game)["set"]);
+
+        Assert.Equal("load_phases", set["source"]);
+        List<JObject> files = [.. Assert.IsType<List<object?>>(set["files"]).Select(row => Assert.IsType<JObject>(row))];
+        Assert.Equal([Path.Combine(_root, "a.bin")], files.Select(file => (string)file["path"]!));
+        Assert.Equal(false, files[0]["hold"]);
     }
 }

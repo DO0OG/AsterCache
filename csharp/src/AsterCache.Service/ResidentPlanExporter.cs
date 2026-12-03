@@ -106,6 +106,11 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                 return false;
             }
 
+            if (!current.Memory.HoldFloorInRange)
+            {
+                _log.Warn($"config memory.hold_floor_mib {current.Memory.HoldFloorMib} is outside {MemorySettings.MinHoldFloorMib}..{MemorySettings.MaxHoldFloorMib}, using {MemorySettings.DefaultHoldFloorMib}");
+            }
+
             long generation = ReadGeneration(_document) + 1;
             JObject next = BuildDocument(current, configPath, _samplesPath, generation, DateTimeOffset.UtcNow, _queries, before, () => AnyGameRunning(current.Games), _verdictOf);
             if (ConfigMark(configPath) != before)
@@ -186,15 +191,16 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                 : new[] { Capabilities.Decide(CapabilityFeature.BaselineRead, game.AntiCheat), Capabilities.Decide(CapabilityFeature.BaselineRead, detected) }
                     .FirstOrDefault(decision => decision.Outcome != CapabilityOutcome.Allow)?.Reason;
             LoadPhaseSetFile? setFile = noSetReason is null && traceAllowed && LoadPhasePlans.Load(game) is { Keys.Count: > 0 } phaseSet ? phaseSet : null;
-            List<TraceEvent>? rows = setFile is null ? null : LoadPhasePlans.Rows(game, gameStarted);
             (List<TraceEvent>? priorRows, long? priorBuiltAt, string? priorProblem) = noSetReason is not null ? (null, null, noSetReason)
                 : setFile is null ? LoadPriorRanges(game, queries, gameStarted)
                 : (null, null, null);
             var exclusions = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-            string[] rangePaths = (rows ?? []).Select(row => row.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var liftOnly = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string[] rangePaths = setFile is null ? [] : [.. setFile.Candidates().Select(candidate => candidate.Path).Distinct(StringComparer.OrdinalIgnoreCase)];
             if (rangePaths.Length > 0)
             {
                 HoldFileRules? rules = PrewarmEnv.HoldRules(game, false, static (_, _, _) => null);
+                IReadOnlyDictionary<string, string> marked = AutoTracer.ReadVolatile(AutoTracer.VolatilePath(game));
                 foreach (string path in rangePaths)
                 {
                     cachedPaths.Add(path);
@@ -205,7 +211,19 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
 
                     try
                     {
-                        exclusions[path] = rules?.Reason(path) ?? (rules is null ? "hold rules unavailable" : null);
+                        // 가변 파일은 어느 경우에도 뺍니다. 쥐기 판정을 만들 수 없는 (원시 추적이 없는) 게임의 파일과 쥐면 손해인 (캐시 없는 읽기가 느려지는) 파일은 빼지 않고 올리기 전용으로 둡니다.
+                        string? reason = rules?.Reason(path);
+                        if (VolatileFiles.Reason(path, marked) is { } volatileWhy)
+                        {
+                            reason = volatileWhy;
+                        }
+                        else if (rules is null || reason == Prewarmer.HoldNoCacheRead)
+                        {
+                            liftOnly.Add(path);
+                            reason = null;
+                        }
+
+                        exclusions[path] = reason;
                     }
                     catch (Exception e) when (e is IOException or UnauthorizedAccessException or Win32Exception)
                     {
@@ -251,18 +269,19 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                 detected,
                 GamePolicy.AllowsPrewarm(game),
                 setFile,
-                rows,
                 exclusions,
                 LoadPhaseRules.CapBlocks(SystemMemory.TotalBytes() / 1048576d) * LoadBoundaries.Block,
+                LoadPhaseRules.TotalCapBlocks(SystemMemory.TotalBytes() / 1048576d) * LoadBoundaries.Block,
                 priorRows,
                 priorBuiltAt,
-                priorProblem));
+                priorProblem,
+                liftOnly));
         }
 
         source.Retain(cachedPaths);
         long fileTime = now.UtcDateTime.ToFileTimeUtc();
         var input = new ResidentPlanInput(generation, typeof(Worker).Assembly.GetName().Version?.ToString() ?? "unknown", fileTime, fileTime,
-            stamp, games, ViewHold.MinFileBytes);
+            stamp, games, ViewHold.MinFileBytes, settings.Memory.EffectiveHoldFloorMib);
         try
         {
             return ResidentPlanBuilder.Build(input, queries.Info, queries.Head, queries.Layout, IsFileAllowed, gameStarted);
@@ -474,7 +493,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
         {
             return File.Exists(_path) && JsonRead.ReadFile(_path) is JObject document
                 && document.TryGetValue("format", out object? format) && format is "astercache-resident-plan"
-                && document.TryGetValue("version", out object? version) && version is 2L
+                && document.TryGetValue("version", out object? version) && version is 3L
                 ? document
                 : null;
         }

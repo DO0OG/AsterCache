@@ -1539,6 +1539,21 @@ public sealed class KeepHoldTests
         Assert.Throws<SettingsException>(() => ParseMemory("""{"keep_sparse":"no"}"""));
     }
 
+    [Fact]
+    public void TheHoldFloorDefaultsTo4096IsReadAndFallsBackToTheDefaultOutsideItsRange()
+    {
+        Assert.Equal(4096, ParseMemory("{}").EffectiveHoldFloorMib);
+        Assert.Equal(2048, ParseMemory("""{"hold_floor_mib":2048}""").EffectiveHoldFloorMib);
+        Assert.Equal(1024, ParseMemory("""{"hold_floor_mib":1024}""").EffectiveHoldFloorMib);
+        Assert.Equal(16384, ParseMemory("""{"hold_floor_mib":16384}""").EffectiveHoldFloorMib);
+        MemorySettings low = ParseMemory("""{"hold_floor_mib":1023}""");
+        Assert.False(low.HoldFloorInRange); // 범위 밖: 설정 오류가 아니라 기본값으로 대신하고 지시 파일을 만들 때 경고를 남김
+        Assert.Equal(4096, low.EffectiveHoldFloorMib);
+        Assert.Equal(4096, ParseMemory("""{"hold_floor_mib":99999999999}""").EffectiveHoldFloorMib);
+        Assert.Throws<SettingsException>(() => ParseMemory("""{"hold_floor_mib":"4096"}"""));
+        Assert.Throws<SettingsException>(() => ParseMemory("""{"hold_floor_mib":4096.5}"""));
+    }
+
     private static MemorySettings ParseMemory(string memory)
     {
         var root = new JsonObject

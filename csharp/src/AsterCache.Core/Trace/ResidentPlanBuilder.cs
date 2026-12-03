@@ -22,12 +22,13 @@ public sealed record ResidentPlanGameInput(
     string? DetectedAntiCheat,
     bool LegacyPrewarmEnabled,
     LoadPhaseSetFile? SetFile,
-    IReadOnlyList<TraceEvent>? Rows,
     IReadOnlyDictionary<string, string?> HoldExclusions,
     long CapBytes,
+    long TotalCapBytes,
     IReadOnlyList<TraceEvent>? PriorRows = null,
     long? PriorBuiltAtFileTime = null,
-    string? PriorProblem = null);
+    string? PriorProblem = null,
+    IReadOnlySet<string>? LiftOnlyPaths = null);
 
 public sealed record ResidentPlanInput(
     long Generation,
@@ -36,9 +37,12 @@ public sealed record ResidentPlanInput(
     long BuiltAtFileTime,
     ResidentPlanConfigStamp ConfigStamp,
     IReadOnlyList<ResidentPlanGameInput> Games,
-    long MinFileBytes);
+    long MinFileBytes,
+    int HoldFloorMib);
 
-/// <summary>resident_plan.json의 순수 계산. 파일 정보와 앞 2바이트, 물리 배치는 호출자가 제공한다.</summary>
+/// <summary>resident_plan.json의 순수 계산. 파일 정보와 앞 2바이트, 물리 배치는 호출자가 제공한다.
+/// HoldExclusions 는 경로 → 뺄 사유 (null 이면 뺄 사유 없음, 목록에 없으면 뺌), LiftOnlyPaths 는 빼지 않고 올리기 전용 (hold: false) 으로만 넣을 경로 (쥐기 판정을 만들 수 없거나 쥐면 손해인 파일)입니다.
+/// CapBytes 는 쥐는 몫 (hold: true 파일의 범위) 의 상한, TotalCapBytes 는 올리기 전용 몫까지 합친 전체 상한입니다.</summary>
 public static class ResidentPlanBuilder
 {
     /// 상주 서비스가 받는 범위 오프셋의 정렬 단위 (rust/resident/src/plan.rs RANGE_ALIGN).
@@ -46,6 +50,16 @@ public static class ResidentPlanBuilder
 
     /// 긴 목록을 처리하는 동안 등록 게임이 떴는지 확인하는 행 간격.
     private const int CancelCheckRows = 4096;
+
+    /// 등급이 다른 이웃 범위는 합치지 않으므로 범위 수가 늘 수 있어, 이를 넘으면 등급을 매기는 단위 (블록 수) 를 두 배씩 키웁니다 (한 파일 안의 같은 단위 묶음은 가장 높은 등급 하나로).
+    private const int MaxGradedRanges = 16384;
+
+    /// 등급 단위의 최대 (블록 수): 64 KiB × 16 = 1 MiB.
+    private const int MaxGradeUnitBlocks = 16;
+
+    private const int PlanVersion = 3;
+
+    private readonly record struct GradedOp(ReadOp Op, int Grade);
 
     public static JObject Build(
         ResidentPlanInput input,
@@ -63,12 +77,13 @@ public static class ResidentPlanBuilder
         return new JObject
         {
             { "format", "astercache-resident-plan" },
-            { "version", 2L },
+            { "version", (long)PlanVersion },
             { "generation", input.Generation },
             { "service_version", input.ServiceVersion },
             { "stamped_at_filetime", input.StampedAtFileTime },
             { "built_at_filetime", input.BuiltAtFileTime },
             { "config_stamp", new JObject { { "length", input.ConfigStamp.Length }, { "mtime_filetime", input.ConfigStamp.MTimeFileTime } } },
+            { "limits", new JObject { { "hold_floor_mib", (long)input.HoldFloorMib } } },
             { "games", input.Games.Select(game => (object?)BuildGame(input, game, fileInfo, headBytes, layout, fileAllowed, cancelled)).ToList() },
         };
     }
@@ -99,8 +114,7 @@ public static class ResidentPlanBuilder
         CapabilityDecision baseline = DecideBoth(CapabilityFeature.BaselineRead, game.RegisteredAntiCheat, game.DetectedAntiCheat);
         CapabilityDecision startTouch = DecideBoth(CapabilityFeature.ResidentStartTouch, game.RegisteredAntiCheat, game.DetectedAntiCheat);
         CapabilityDecision hold = DecideBoth(CapabilityFeature.ResidentHold, game.RegisteredAntiCheat, game.DetectedAntiCheat);
-        List<TraceEvent>? rows = trace.Outcome == CapabilityOutcome.Allow && game.Rows is { Count: > 0 } ? [.. game.Rows] : null;
-        (JObject? set, string? noSetReason) = BuildSet(plan, game, trace.Outcome == CapabilityOutcome.Allow, rows, fileInfo, headBytes, layout, fileAllowed, cancelled);
+        (JObject? set, string? noSetReason) = BuildSet(plan, game, trace.Outcome == CapabilityOutcome.Allow, fileInfo, headBytes, layout, fileAllowed, cancelled);
 
         bool idle = set is not null && baseline.Outcome == CapabilityOutcome.Allow && game.LegacyPrewarmEnabled;
         // 옛 예열 범위로 만든 집합은 쥐기용 제외 판정(캐시 없는 읽기, 순위 뒤 수정)을 거치지 않으므로 게임이 뜬 뒤에는 매핑하지 않습니다.
@@ -156,7 +170,6 @@ public static class ResidentPlanBuilder
         ResidentPlanInput plan,
         ResidentPlanGameInput game,
         bool traceAllowed,
-        IReadOnlyList<TraceEvent>? rows,
         Func<string, ResidentPlanFileInfo?> fileInfo,
         Func<string, byte[]?> headBytes,
         Func<string, FileLayoutInfo?> layout,
@@ -165,9 +178,7 @@ public static class ResidentPlanBuilder
     {
         if (traceAllowed && game.SetFile is { Keys.Count: > 0 } source)
         {
-            return rows is { Count: > 0 }
-                ? BuildLoadPhaseSet(plan, game, source, rows, fileInfo, headBytes, layout, fileAllowed)
-                : (null, "no set");
+            return BuildLoadPhaseSet(plan, game, source, fileInfo, headBytes, layout, fileAllowed, cancelled);
         }
 
         return game.PriorRows is { } priorRows
@@ -175,105 +186,113 @@ public static class ResidentPlanBuilder
             : (null, game.PriorProblem ?? "no set");
     }
 
+    /// 파일 하나의 판정: Info 는 지금 파일 정보, Hold 는 게임이 뜬 뒤 쥐어도 되는 파일인가 (거짓이면 올리기 전용).
+    private sealed record FileVerdict(ResidentPlanFileInfo Info, bool Hold);
+
     private static (JObject? Set, string? Reason) BuildLoadPhaseSet(
         ResidentPlanInput plan,
         ResidentPlanGameInput game,
         LoadPhaseSetFile source,
-        IReadOnlyList<TraceEvent> rows,
         Func<string, ResidentPlanFileInfo?> fileInfo,
         Func<string, byte[]?> headBytes,
         Func<string, FileLayoutInfo?> layout,
-        Func<ResidentPlanGameInput, string, bool>? fileAllowed)
+        Func<ResidentPlanGameInput, string, bool>? fileAllowed,
+        Func<bool>? cancelled)
     {
+        long totalCap = Math.Min(game.TotalCapBytes, LoadPhaseRules.TotalCapBytes);
+        long holdCap = Math.Min(Math.Min(game.CapBytes, LoadPhaseRules.SetCapBytes), totalCap);
+        if (totalCap <= 0)
+        {
+            return (null, "no eligible ranges");
+        }
+
+        // 1 단계: 가벼운 파일 정보만으로 파일을 가립니다. 뺄 것: 허용 뿌리·볼륨 밖, 집합을 만든 때와 달라진 파일, 가변 파일, 압축 파일, 안티치트 구성요소.
+        // 스파스·작은 파일·쥐면 손해인 파일·쥐기 판정이 없는 파일은 빼지 않고 올리기 전용 (hold: false) 으로 둡니다.
+        var verdicts = new Dictionary<string, FileVerdict?>(StringComparer.OrdinalIgnoreCase);
+        FileVerdict? Verdict(string path)
+        {
+            if (verdicts.TryGetValue(path, out FileVerdict? known))
+            {
+                return known;
+            }
+
+            FileVerdict? verdict = null;
+            if (IsAllowed(game, path, fileAllowed)
+                && source.Files.TryGetValue(path, out LoadRefillFileStat saved)
+                && game.HoldExclusions.TryGetValue(path, out string? excluded) && excluded is null
+                && !AntiCheat.IsProcessName(Path.GetFileName(path))
+                && fileInfo(path) is { FileReference: not 0 } info
+                && info.Length == saved.Size && info.MTimeTicks == saved.MTimeTicks
+                && !FileHoldRules.IsCompressed(info.Attributes)
+                && IsAllowed(game, path, fileAllowed))
+            {
+                bool liftOnly = FileHoldRules.IsSmall(info.Length, plan.MinFileBytes) || FileHoldRules.IsSparse(info.Attributes) || game.LiftOnlyPaths?.Contains(path) == true;
+                verdict = new FileVerdict(info, !liftOnly);
+            }
+
+            verdicts[path] = verdict;
+            return verdict;
+        }
+
+        var candidates = new List<(string Path, long Block, double Score, FileVerdict File)>();
+        int seen = 0;
+        foreach (LoadPhaseCandidate candidate in source.Candidates())
+        {
+            if (++seen % CancelCheckRows == 0 && cancelled?.Invoke() == true)
+            {
+                throw new OperationCanceledException();
+            }
+
+            if (Verdict(candidate.Path) is { } file && candidate.Block >= 0 && candidate.Block * LoadBoundaries.Block < file.Info.Length)
+            {
+                candidates.Add((candidate.Path, candidate.Block, candidate.Score, file));
+            }
+        }
+
+        // 2 단계: 점수 순 (같으면 구간·저장 순서) 으로 채웁니다. 쥐는 몫이 먼저 차면 남은 자리는 올리기 전용으로만 채웁니다.
+        // 앞 2 바이트와 물리 배치는 담을 블록이 있는 파일에서만 한 번씩 읽습니다 (실행 이미지와 배치를 모르는 파일은 뺌).
         var metadata = new Dictionary<string, ResidentPlanFileInfo>(StringComparer.OrdinalIgnoreCase);
         var layouts = new Dictionary<string, FileLayoutInfo>(StringComparer.OrdinalIgnoreCase);
-        var ranges = new List<ReadRange>();
-        foreach (IGrouping<string, TraceEvent> group in rows.GroupBy(row => row.Path, StringComparer.OrdinalIgnoreCase))
+        var vetted = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        bool Vetted(string path, FileVerdict file)
         {
-            string path = group.Key;
-            if (!IsAllowed(game, path, fileAllowed)
-                || !source.Files.TryGetValue(path, out LoadRefillFileStat saved)
-                || !game.HoldExclusions.TryGetValue(path, out string? excluded) || excluded is not null
-                || AntiCheat.IsProcessName(Path.GetFileName(path)))
+            if (vetted.TryGetValue(path, out bool known))
             {
-                continue;
+                return known;
             }
 
-            ResidentPlanFileInfo? info = fileInfo(path);
-            if (info is null || info.FileReference == 0 || FileHoldRules.IsSmall(info.Length, plan.MinFileBytes)
-                || info.Length != saved.Size || info.MTimeTicks != saved.MTimeTicks
-                || FileHoldRules.IsCompressed(info.Attributes) || FileHoldRules.IsSparse(info.Attributes))
+            bool ok = false;
+            if (IsAllowed(game, path, fileAllowed) && headBytes(path) is { Length: 2 } head && !FileHoldRules.IsExecutableImage(head)
+                && IsAllowed(game, path, fileAllowed) && layout(path) is { ClusterBytes: > 0, Extents.Count: > 0 } placement)
             {
-                continue;
+                metadata[path] = file.Info;
+                layouts[path] = placement;
+                ok = true;
             }
 
-            if (!IsAllowed(game, path, fileAllowed))
-            {
-                continue;
-            }
-
-            byte[]? head = headBytes(path);
-            if (head is not { Length: 2 } || FileHoldRules.IsExecutableImage(head))
-            {
-                continue;
-            }
-
-            if (!IsAllowed(game, path, fileAllowed))
-            {
-                continue;
-            }
-
-            FileLayoutInfo? placement = layout(path);
-            if (placement is null || placement.ClusterBytes <= 0 || placement.Extents.Count == 0)
-            {
-                continue;
-            }
-
-            metadata[path] = info;
-            layouts[path] = placement;
-            foreach (TraceEvent row in group)
-            {
-                if (row.Offset >= 0 && row.Length > 0 && row.Offset < info.Length && row.Offset % 4096 == 0)
-                {
-                    long length = Math.Min(row.Length, info.Length - row.Offset);
-                    if (length > 0)
-                    {
-                        ranges.Add(new ReadRange(path, row.Offset, length));
-                    }
-                }
-            }
+            vetted[path] = ok;
+            return ok;
         }
 
-        if (ranges.Count == 0 || game.CapBytes <= 0)
-        {
-            return (null, "no eligible ranges");
-        }
-
-        long capBytes = Math.Min(game.CapBytes, LoadPhaseRules.SetCapBytes);
-        if (capBytes <= 0)
-        {
-            return (null, "no eligible ranges");
-        }
-
-        // 물리 위치는 순서를 정하는 데만 쓰고, 내보내는 범위는 겹침을 합친 4,096 정렬 범위 그대로 둡니다.
-        List<ReadRange> unioned = UnionRanges(ranges);
-        (List<ReadOp> physical, _) = Scheduler.Schedule(unioned, "physical", gapBytes: 0, layoutFn: path => layouts.GetValueOrDefault(path), fullFileRatio: 2);
-        var selected = new List<ReadOp>();
+        var selected = new List<(string Path, long Block, long Length)>();
         long bytes = 0;
-        foreach (ReadOp op in InPhysicalOrder(unioned, physical))
+        long holdBytes = 0;
+        foreach ((string path, long block, _, FileVerdict file) in candidates.OrderByDescending(c => c.Score))
         {
-            long left = capBytes - bytes;
-            if (left <= 0)
+            if (bytes >= totalCap)
             {
                 break;
             }
 
-            long length = FitAligned(op.Length, left);
-            if (length > 0)
+            long length = Math.Min(LoadBoundaries.Block, file.Info.Length - (block * LoadBoundaries.Block));
+            if (bytes + length > totalCap || (file.Hold && holdBytes + length > holdCap) || !Vetted(path, file))
             {
-                selected.Add(op with { Length = length });
-                bytes += length;
+                continue;
             }
+
+            selected.Add((path, block, length));
+            bytes += length;
+            holdBytes += file.Hold ? length : 0;
         }
 
         if (selected.Count == 0)
@@ -281,7 +300,77 @@ public static class ResidentPlanBuilder
             return (null, "no eligible ranges");
         }
 
-        return (BuildSetDocument("load_phases", source.BuiltAtUtc.UtcDateTime.ToFileTimeUtc(), (long)source.Plays, capBytes, bytes, selected, metadata), null);
+        // 3 단계: 채운 순서의 바이트 8분위로 등급을 매기고 (앞이 7), 같은 파일·같은 등급의 이어진 블록만 범위로 합칩니다.
+        // 범위가 너무 많아지면 등급 단위를 키워 (한 파일의 같은 단위 묶음은 가장 높은 등급 하나) 범위 수를 제한합니다.
+        int[] grades = new int[selected.Count];
+        long before = 0;
+        for (int i = 0; i < selected.Count; i++)
+        {
+            grades[i] = GradeOf(before, bytes);
+            before += selected[i].Length;
+        }
+
+        List<(ReadRange Range, int Grade)> graded = [];
+        for (int unit = 1; unit <= MaxGradeUnitBlocks; unit *= 2)
+        {
+            graded = GradedRanges(selected, grades, unit);
+            if (graded.Count <= MaxGradedRanges)
+            {
+                break;
+            }
+        }
+
+        List<ReadRange> ranges = [.. graded.Select(g => g.Range)];
+        (List<ReadOp> physical, _) = Scheduler.Schedule(ranges, "physical", gapBytes: 0, layoutFn: path => layouts.GetValueOrDefault(path), fullFileRatio: 2);
+        HashSet<string> holdPaths = new(selected.Select(s => s.Path).Where(path => verdicts[path]!.Hold), StringComparer.OrdinalIgnoreCase);
+        return (BuildSetDocument("load_phases", source.BuiltAtUtc.UtcDateTime.ToFileTimeUtc(), (long)source.Plays, totalCap, bytes, InPhysicalOrder(ranges, physical, [.. graded.Select(g => g.Grade)]), metadata, holdPaths), null);
+    }
+
+    /// 앞에서 before 바이트를 채운 뒤 들어가는 블록의 등급: 전체 total 바이트를 8등분해 앞 8분의 1 이 7, 마지막 8분의 1 이 0 입니다.
+    private static int GradeOf(long before, long total) =>
+        LoadPhaseRules.GradeCount - 1 - (int)Math.Min(LoadPhaseRules.GradeCount - 1, before * LoadPhaseRules.GradeCount / total);
+
+    /// 블록을 파일별로 모아 같은 파일·같은 등급의 이어진 블록을 한 범위로 합칩니다. unit 이 1 보다 크면 같은 단위 (unit 블록) 묶음 안의 블록은 가장 높은 등급 하나를 함께 씁니다.
+    private static List<(ReadRange Range, int Grade)> GradedRanges(IReadOnlyList<(string Path, long Block, long Length)> selected, int[] grades, int unit)
+    {
+        var result = new List<(ReadRange Range, int Grade)>();
+        foreach (IGrouping<string, int> file in Enumerable.Range(0, selected.Count).GroupBy(i => selected[i].Path, StringComparer.OrdinalIgnoreCase))
+        {
+            int[] order = [.. file.OrderBy(i => selected[i].Block)];
+            Dictionary<long, int>? best = unit > 1
+                ? order.GroupBy(i => selected[i].Block / unit).ToDictionary(g => g.Key, g => g.Max(i => grades[i]))
+                : null;
+            long start = 0;
+            long length = 0;
+            long lastBlock = -2;
+            int grade = 0;
+            foreach (int i in order)
+            {
+                int blockGrade = best is null ? grades[i] : best[selected[i].Block / unit];
+                if (length > 0 && selected[i].Block == lastBlock + 1 && blockGrade == grade)
+                {
+                    length += selected[i].Length;
+                }
+                else
+                {
+                    if (length > 0)
+                    {
+                        result.Add((new ReadRange(file.Key, start, length), grade));
+                    }
+
+                    (start, length, grade) = (selected[i].Block * LoadBoundaries.Block, selected[i].Length, blockGrade);
+                }
+
+                lastBlock = selected[i].Block;
+            }
+
+            if (length > 0)
+            {
+                result.Add((new ReadRange(file.Key, start, length), grade));
+            }
+        }
+
+        return result;
     }
 
     private static (JObject? Set, string? Reason) BuildPriorRangeSet(
@@ -299,7 +388,8 @@ public static class ResidentPlanBuilder
             return (null, game.PriorProblem ?? "prior range timestamp unavailable");
         }
 
-        long capBytes = Math.Min(game.CapBytes, LoadPhaseRules.SetCapBytes);
+        // 모든 파일이 올리기 전용이라 쥐는 몫이 없고 전체 상한만 씁니다.
+        long capBytes = Math.Min(game.TotalCapBytes, LoadPhaseRules.TotalCapBytes);
         if (capBytes <= 0)
         {
             return (null, "no eligible ranges");
@@ -424,8 +514,41 @@ public static class ResidentPlanBuilder
             return (null, "no eligible ranges");
         }
 
-        (List<ReadOp> ordered, _) = Scheduler.Schedule(selected, "physical", gapBytes: 0, layoutFn: path => layouts.GetValueOrDefault(path), fullFileRatio: 2);
-        return (BuildSetDocument("prior_ranges", builtAt, 0L, capBytes, bytes, InPhysicalOrder(selected, ordered), metadata), null);
+        // 등급은 저장 순서의 바이트 8분위 (앞이 7): 8분위 경계에 걸친 범위는 4,096 정렬 자리에서 나눕니다.
+        (List<ReadRange> split, int[] grades) = GradeByStorageOrder(selected, bytes);
+        (List<ReadOp> ordered, _) = Scheduler.Schedule(split, "physical", gapBytes: 0, layoutFn: path => layouts.GetValueOrDefault(path), fullFileRatio: 2);
+        return (BuildSetDocument("prior_ranges", builtAt, 0L, capBytes, bytes, InPhysicalOrder(split, ordered, grades), metadata, new HashSet<string>()), null);
+    }
+
+    /// 저장 순서로 놓인 범위를 8분위 경계 (전체 바이트의 k/8, 범위 안에서는 4,096 의 배수로 내림) 에서 나누고 조각마다 등급을 돌려줍니다.
+    private static (List<ReadRange> Split, int[] Grades) GradeByStorageOrder(IReadOnlyList<ReadRange> selected, long total)
+    {
+        var split = new List<ReadRange>(selected.Count);
+        var grades = new List<int>(selected.Count);
+        long before = 0;
+        foreach (ReadRange range in selected)
+        {
+            long start = 0;
+            while (start < range.Length)
+            {
+                int grade = GradeOf(before + start, total);
+                long next = range.Length;
+                if (grade > 0)
+                {
+                    // 이 등급이 끝나는 바이트 위치 (등급 g 는 전체의 (7 - g + 1)/8 지점까지): 4,096 의 배수로 내림
+                    long edge = total * (LoadPhaseRules.GradeCount - grade) / LoadPhaseRules.GradeCount;
+                    next = Math.Min(range.Length, Math.Max((edge - before) / RangeAlign * RangeAlign, start + RangeAlign)); // 범위 안의 자름 자리도 4,096 의 배수
+                }
+
+                split.Add(new ReadRange(range.Path, range.Offset + start, next - start));
+                grades.Add(grade);
+                start = next;
+            }
+
+            before += range.Length;
+        }
+
+        return (split, [.. grades]);
     }
 
     /// [start, end) 가운데 covered(파일 하나의 시작 순으로 정렬된, 서로 겹치지도 닿지도 않는 구간 목록)에 아직 덮이지 않은 조각을 돌려주고 covered 에 합칩니다.
@@ -490,43 +613,9 @@ public static class ResidentPlanBuilder
     /// 상한 left 안에 길이 length 를 넣습니다: 잘라야 하면 4,096 의 배수로 내려 자릅니다.
     private static long FitAligned(long length, long left) => length <= left ? length : left / RangeAlign * RangeAlign;
 
-    /// 같은 파일의 겹치거나 닿는 범위를 하나로 합칩니다(파일은 처음 나온 순서).
-    private static List<ReadRange> UnionRanges(IEnumerable<ReadRange> ranges)
-    {
-        var result = new List<ReadRange>();
-        foreach (IGrouping<string, ReadRange> group in ranges.GroupBy(range => range.Path, StringComparer.OrdinalIgnoreCase))
-        {
-            long start = 0;
-            long end = -1;
-            foreach (ReadRange range in group.OrderBy(range => range.Offset))
-            {
-                if (end >= 0 && range.Offset <= end)
-                {
-                    end = Math.Max(end, range.Offset + range.Length);
-                    continue;
-                }
-
-                if (end >= 0)
-                {
-                    result.Add(new ReadRange(group.Key, start, end - start));
-                }
-
-                start = range.Offset;
-                end = range.Offset + range.Length;
-            }
-
-            if (end >= 0)
-            {
-                result.Add(new ReadRange(group.Key, start, end - start));
-            }
-        }
-
-        return result;
-    }
-
     /// 물리 순서(physical)는 범위를 정하지 않고 순서만 정합니다: 범위(서로 겹치지 않는 4,096 정렬 범위)마다 걸치는 물리 조각 가운데 가장 앞선 자리를 순위로 삼아 놓고,
-    /// 이어서 나오는 같은 파일의 이어진 범위는 합칩니다. 클러스터 조각 경계(2 KiB 클러스터면 4,096 의 배수가 아닐 수 있음)에서 자른 조각은 내보내지 않습니다.
-    private static List<ReadOp> InPhysicalOrder(IReadOnlyList<ReadRange> ranges, IReadOnlyList<ReadOp> physical)
+    /// 이어서 나오는 같은 파일·같은 등급의 이어진 범위는 합칩니다 (등급이 다른 이웃은 합치지 않음). 클러스터 조각 경계(2 KiB 클러스터면 4,096 의 배수가 아닐 수 있음)에서 자른 조각은 내보내지 않습니다.
+    private static List<GradedOp> InPhysicalOrder(IReadOnlyList<ReadRange> ranges, IReadOnlyList<ReadOp> physical, IReadOnlyList<int> grades)
     {
         var pieces = new Dictionary<string, List<(long Start, long End, int Index)>>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < physical.Count; i++)
@@ -544,7 +633,7 @@ public static class ResidentPlanBuilder
             list.Sort();
         }
 
-        var ranked = new List<(int Rank, int Order, ReadRange Range)>(ranges.Count);
+        var ranked = new List<(int Rank, int Order, ReadRange Range, int Grade)>(ranges.Count);
         for (int order = 0; order < ranges.Count; order++)
         {
             ReadRange range = ranges[order];
@@ -573,30 +662,30 @@ public static class ResidentPlanBuilder
                 }
             }
 
-            ranked.Add((rank, order, range));
+            ranked.Add((rank, order, range, grades[order]));
         }
 
         ranked.Sort((left, right) => left.Rank != right.Rank ? left.Rank.CompareTo(right.Rank) : left.Order.CompareTo(right.Order));
-        var result = new List<ReadOp>(ranked.Count);
-        foreach ((_, _, ReadRange range) in ranked)
+        var result = new List<GradedOp>(ranked.Count);
+        foreach ((_, _, ReadRange range, int grade) in ranked)
         {
-            if (result.Count > 0 && string.Equals(result[^1].Path, range.Path, StringComparison.OrdinalIgnoreCase) && result[^1].Offset + result[^1].Length == range.Offset)
+            if (result.Count > 0 && result[^1].Grade == grade && string.Equals(result[^1].Op.Path, range.Path, StringComparison.OrdinalIgnoreCase) && result[^1].Op.Offset + result[^1].Op.Length == range.Offset)
             {
-                result[^1] = result[^1] with { Length = result[^1].Length + range.Length };
+                result[^1] = result[^1] with { Op = result[^1].Op with { Length = result[^1].Op.Length + range.Length } };
             }
             else
             {
-                result.Add(new ReadOp(range.Path, range.Offset, range.Length));
+                result.Add(new GradedOp(new ReadOp(range.Path, range.Offset, range.Length), grade));
             }
         }
 
         return result;
     }
 
-    private static JObject BuildSetDocument(string source, long builtAt, long plays, long capBytes, long bytes, IReadOnlyList<ReadOp> ordered,
-        IReadOnlyDictionary<string, ResidentPlanFileInfo> metadata)
+    private static JObject BuildSetDocument(string source, long builtAt, long plays, long capBytes, long bytes, IReadOnlyList<GradedOp> ordered,
+        IReadOnlyDictionary<string, ResidentPlanFileInfo> metadata, IReadOnlySet<string> holdPaths)
     {
-        string[] files = [.. ordered.Select(op => op.Path).Distinct(StringComparer.OrdinalIgnoreCase)];
+        string[] files = [.. ordered.Select(op => op.Op.Path).Distinct(StringComparer.OrdinalIgnoreCase)];
         Dictionary<string, int> indexes = files.Select((path, index) => (path, index)).ToDictionary(x => x.path, x => x.index, StringComparer.OrdinalIgnoreCase);
         var fileRows = files.Select(path =>
         {
@@ -608,9 +697,10 @@ public static class ResidentPlanBuilder
                 { "file_ref", reference },
                 { "length", info.Length },
                 { "mtime_filetime", info.MTimeFileTime },
+                { "hold", holdPaths.Contains(path) },
             };
         }).ToList();
-        List<object?> rangeRows = ordered.Select(op => (object?)new List<object?> { (long)indexes[op.Path], op.Offset, op.Length }).ToList();
+        List<object?> rangeRows = ordered.Select(op => (object?)new List<object?> { (long)indexes[op.Op.Path], op.Op.Offset, op.Op.Length, (long)op.Grade }).ToList();
         return new JObject
         {
             { "source", source },

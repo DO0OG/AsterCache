@@ -56,8 +56,8 @@ public sealed class LoadPhaseRecord(int run, int order, string exe)
     }
 }
 
-/// 읽은 플레이 하나: 집계에 든 시각·세션 식별자와 그 플레이가 연 구간들. NoCachePaths 는 그 플레이에서 한 번이라도 캐시 없이 읽힌 파일입니다.
-public sealed record LoadPhasePlayRecord(int Run, string SessionId, DateTimeOffset ObservedAtUtc, List<LoadPhaseRecord> Phases, IReadOnlySet<string> NoCachePaths);
+/// 읽은 플레이 하나: 집계에 든 시각·세션 식별자와 그 플레이가 연 구간들. NoCachePaths 는 그 플레이에서 한 번이라도 캐시 없이 읽힌 파일, WrittenPaths 는 게임이 쓴 파일 (집계가 남긴 것, 옛 집계는 null) 입니다.
+public sealed record LoadPhasePlayRecord(int Run, string SessionId, DateTimeOffset ObservedAtUtc, List<LoadPhaseRecord> Phases, IReadOnlySet<string> NoCachePaths, IReadOnlySet<string>? WrittenPaths = null);
 
 /// 계획 폴더의 회차별 논리 트레이스와 집계, 초 단위 기록에서 플레이마다 로딩 구간 기록을 읽습니다 (파일 시스템 조회 없음, 게임 데이터 파일은 읽지 않음).
 /// 플레이는 집계에 든 시각과 세션 식별자로 순서를 정하고, 자기 트레이스의 지문과 맞는 집계가 없으면 순서를 정할 수 없어 뺍니다. 평가 명령과 서비스의 집합 계산이 같은 코드를 씁니다.
@@ -243,7 +243,8 @@ public static class LoadPhaseReader
         }
 
         HashSet<string> everNoCache = new((io.ReadModes ?? []).Where(m => m.NoCacheRequests > 0).Select(m => m.Path), StringComparer.OrdinalIgnoreCase);
-        return new LoadPhasePlayRecord(run, io.SessionId, io.ObservedAtUtc, result, everNoCache);
+        HashSet<string>? written = io.WriteFiles is { Count: > 0 } writes ? new(writes.Select(w => w.Path), StringComparer.OrdinalIgnoreCase) : null;
+        return new LoadPhasePlayRecord(run, io.SessionId, io.ObservedAtUtc, result, everNoCache, written);
     }
 
     /// 캐시 없는 읽기 바이트가 그 파일 읽기의 절반 이상인 파일 (캐시로 미리 올려도 게임이 쓰지 못함). 이 플레이 자신의 집계만 씁니다.

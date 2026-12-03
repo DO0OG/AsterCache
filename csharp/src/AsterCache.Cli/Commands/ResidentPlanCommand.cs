@@ -35,10 +35,54 @@ internal static class ResidentPlanCommand
                 { "source", set is not null && set.TryGetValue("source", out object? source) ? source : null },
                 { "files", set is not null && set.TryGetValue("files", out object? files) && files is List<object?> list ? (long)list.Count : 0L },
                 { "bytes", set is not null && set.TryGetValue("bytes", out object? bytes) && bytes is long size ? size : 0L },
+                { "hold", Split(set, hold: true) },
+                { "lift_only", Split(set, hold: false) },
+                { "grade_bytes", GradeBytes(set) },
+                { "ranges", set is not null && set.TryGetValue("ranges", out object? ranges) && ranges is List<object?> rangeList ? (long)rangeList.Count : 0L },
             });
         }
 
-        return AsterCli.Emit(stdout, new JObject { { "out", output }, { "games", (long)settings.Games.Count }, { "sets", sets } });
+        return AsterCli.Emit(stdout, new JObject
+        {
+            { "out", output },
+            { "games", (long)settings.Games.Count },
+            { "hold_floor_mib", (long)settings.Memory.EffectiveHoldFloorMib },
+            { "sets", sets },
+        });
+    }
+
+    /// 쥐는 몫 (hold: true 파일) 또는 올리기 전용 몫 (hold: false 파일) 의 파일 수와 범위 길이의 합.
+    private static JObject Split(JObject? set, bool hold)
+    {
+        long files = 0;
+        long bytes = 0;
+        if (set is not null && set.TryGetValue("files", out object? fileValue) && fileValue is List<object?> fileRows
+            && set.TryGetValue("ranges", out object? rangeValue) && rangeValue is List<object?> rangeRows)
+        {
+            bool[] wanted = [.. fileRows.Select(row => row is JObject file && file.TryGetValue("hold", out object? flag) && flag is bool on && on == hold)];
+            files = wanted.Count(w => w);
+            bytes = rangeRows.OfType<List<object?>>().Where(r => r is [long index, _, _, ..] && index >= 0 && index < wanted.Length && wanted[index]).Sum(r => r[2] as long? ?? 0);
+        }
+
+        return new JObject { { "files", files }, { "bytes", bytes } };
+    }
+
+    /// 등급 0~7 의 범위 길이 합 (인덱스가 등급).
+    private static List<object?> GradeBytes(JObject? set)
+    {
+        var sums = new long[8];
+        if (set is not null && set.TryGetValue("ranges", out object? rangeValue) && rangeValue is List<object?> rangeRows)
+        {
+            foreach (List<object?> row in rangeRows.OfType<List<object?>>())
+            {
+                if (row is [_, _, long length, long grade] && grade is >= 0 and < 8)
+                {
+                    sums[grade] += length;
+                }
+            }
+        }
+
+        return [.. sums.Select(sum => (object?)sum)];
     }
 
     private static IEnumerable<JObject> AssertGames(JObject document) =>

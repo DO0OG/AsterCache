@@ -50,8 +50,18 @@ public static class LoadPhaseRules
     public const double ReserveMib = 1024;
     public const double GameShareOfRam = 0.40;
 
+    /// 지시 파일 집합의 전체 상한 (쥐는 몫 + 올리기 전용 몫) 은 min(4,096 MiB, 물리 메모리의 12.5%). 쥐는 몫은 위의 SetCapBytes·SetRamShare 그대로입니다.
+    public const long TotalCapBytes = 4096L << 20;
+    public const double TotalRamShare = 0.125;
+
+    /// 지시 파일 범위의 등급 수 (0~7, 7 이 가장 값짐).
+    public const int GradeCount = 8;
+
     /// 집합 상한 (블록 수).
     public static long CapBlocks(double ramMib) => (long)Math.Min(SetCapBytes, ramMib * SetRamShare * 1024 * 1024) / LoadBoundaries.Block;
+
+    /// 올리기 전용 몫까지 합친 전체 상한 (블록 수).
+    public static long TotalCapBlocks(double ramMib) => (long)Math.Min(TotalCapBytes, ramMib * TotalRamShare * 1024 * 1024) / LoadBoundaries.Block;
 }
 
 /// 초 단위 기록 한 줄에서 구간 가르기와 메모리 예산이 쓰는 값만 뽑은 것.
@@ -60,16 +70,20 @@ public readonly record struct PlaySecond(double T, double GameReadBytes, double 
 /// 실행 파일 뒤 구간: StartS 는 기록 시간축에서 구간이 시작한 초, WindowS 는 그 시작부터 마지막 로딩이 끝난 초까지, GapS 는 시작부터 큰 읽기 시작까지 (없으면 null).
 public sealed record LoadPhaseSpan(double StartS, double WindowS, double? GapS);
 
-/// 집합 고르기 규칙. Weighted 가 거짓이면 가중 없이 나온 횟수만 봅니다.
-public sealed record LoadPhaseSetRule(bool Weighted, double MinScore, int MinAppearances)
+/// 집합 고르기 규칙. Weighted 가 거짓이면 가중 없이 나온 횟수만 봅니다. Plays 는 쓰는 최근 플레이 수입니다.
+public sealed record LoadPhaseSetRule(bool Weighted, double MinScore, int MinAppearances, int Plays = LoadPhaseRules.HistoryPlays)
 {
     public static readonly LoadPhaseSetRule Default = new(true, LoadPhaseRules.MinScore, LoadPhaseRules.MinAppearances);
 
     public static readonly LoadPhaseSetRule Plain2 = new(false, 0, LoadPhaseRules.MinAppearances);
+
+    /// 지시 파일의 집합을 고르는 규칙: 같은 점수·정렬에 최소 점수와 최소 등장 횟수의 문턱을 없애 한 번만 나온 블록도 상한까지 뒤쪽에 채우고, 읽을 수 있는 플레이 (ReadPlays) 를 모두 씁니다.
+    /// 높은 점수가 높은 등급을 받으므로 한 번만 나온 블록은 낮은 등급이라 메모리가 모자라면 먼저 풀립니다. 평가 명령과 기존 읽기 목록은 Default·Plain2 를 그대로 씁니다.
+    public static readonly LoadPhaseSetRule FillByFrequency = new(true, 0, 1, LoadPhaseRules.ReadPlays);
 }
 
-/// 집합의 블록 하나: Key 는 (파일 번호 &lt;&lt; 32 | 블록 번호), Score 는 가중 점수, TauS 는 구간 시작 뒤 처음 읽힌 시각의 중앙값 (초).
-public readonly record struct LoadPhaseSetBlock(long Key, double Score, double TauS);
+/// 집합의 블록 하나: Key 는 (파일 번호 &lt;&lt; 32 | 블록 번호), Score 는 가중 점수, TauS 는 구간 시작 뒤 처음 읽힌 시각의 중앙값 (초), Appearances 는 나온 플레이 수 (고를 때만 채움).
+public readonly record struct LoadPhaseSetBlock(long Key, double Score, double TauS, int Appearances = 0);
 
 /// 구간을 가르는 규칙 (열기·흡수·열쇠 붙이기): 플레이 기록에서 배울 때 (LoadPhaseReader) 와 실행 파일이 뜰 때 (서비스) 가 같은 함수를 씁니다.
 public static class LoadPhaseKeys
@@ -152,11 +166,11 @@ public static class LoadPhaseSet
         return new LoadPhaseSpan(startS, end - startS, gap);
     }
 
-    /// 앞선 플레이들의 필요 블록 (키 → 처음 읽힌 초) 가운데 최근 HistoryPlays 개로 집합을 고릅니다: 점수 S = 나온 플레이의 가중 합 ÷ 가중 총합,
+    /// 앞선 플레이들의 필요 블록 (키 → 처음 읽힌 초) 가운데 최근 rule.Plays (기본 HistoryPlays) 개로 집합을 고릅니다: 점수 S = 나온 플레이의 가중 합 ÷ 가중 총합,
     /// 점수와 나온 횟수가 규칙을 넘는 블록만 (S 내림, 처음 읽힌 초 오름, 키 순) 정렬해 capBlocks 개까지.
     public static List<LoadPhaseSetBlock> Select(IReadOnlyList<IReadOnlyDictionary<long, float>> historyOldestFirst, long capBlocks, LoadPhaseSetRule rule)
     {
-        int n = Math.Min(historyOldestFirst.Count, LoadPhaseRules.HistoryPlays);
+        int n = Math.Min(historyOldestFirst.Count, rule.Plays);
         if (n == 0 || capBlocks <= 0)
         {
             return [];
@@ -191,7 +205,7 @@ public static class LoadPhaseSet
             double score = weight / total;
             if (times.Count >= minCount && score >= rule.MinScore)
             {
-                chosen.Add(new LoadPhaseSetBlock(key, score, Median(times)));
+                chosen.Add(new LoadPhaseSetBlock(key, score, Median(times), times.Count));
             }
         }
 

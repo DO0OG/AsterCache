@@ -1429,7 +1429,7 @@ mod tests {
         assert!(!file.changed_since_read(), "다시 읽은 것이 캐시에 남아 다음 지시 파일 확인이 새로 찍힌 시각을 받음");
 
         // 세 가지 다른 값: 가용 메모리 바닥, 파일별 hold, 범위의 등급
-        for (from, to) in [("\"hold_floor_mib\": 4096", "\"hold_floor_mib\": 204800"), ("\"hold\": true}\n", "\"hold\": false}\n"), ("1048576, 7]", "1048576, 6]")] {
+        for (from, to) in [("\"hold_floor_mib\": 4096", "\"hold_floor_mib\": 204800"), ("\"hold\": true}", "\"hold\": false}"), ("1048576, 7]", "1048576, 6]")] {
             world.plan_dirty = false;
             world.last_stamp_ms = 0;
             std::fs::write(&path, plan_bytes_with(from, to)).unwrap();

@@ -180,7 +180,7 @@ mod tests {
         assert!(!f.changed_since_read(), "다시 읽은 것이 캐시에 남음");
         for (from, to) in [
             ("\"hold_floor_mib\": 4096", "\"hold_floor_mib\": 204800"),
-            ("\"hold\": true}\n", "\"hold\": false}\n"),
+            ("\"hold\": true}", "\"hold\": false}"),
             ("1048576, 7]", "1048576, 6]"),
             ("\"generation\": 7", "\"generation\": 7000"),
             ("\"idle_warm\": true, \"start_touch\"", "\"idle_warm\": false, \"start_touch\""),

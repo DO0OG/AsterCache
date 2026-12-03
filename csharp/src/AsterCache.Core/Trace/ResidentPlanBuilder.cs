@@ -274,10 +274,10 @@ public static class ResidentPlanBuilder
             return ok;
         }
 
-        var selected = new List<(string Path, long Block, long Length)>();
+        var selected = new List<(string Path, long Block, long Length, double Score)>();
         long bytes = 0;
         long holdBytes = 0;
-        foreach ((string path, long block, _, FileVerdict file) in candidates.OrderByDescending(c => c.Score))
+        foreach ((string path, long block, double score, FileVerdict file) in candidates.OrderByDescending(c => c.Score))
         {
             if (bytes >= totalCap)
             {
@@ -290,7 +290,7 @@ public static class ResidentPlanBuilder
                 continue;
             }
 
-            selected.Add((path, block, length));
+            selected.Add((path, block, length, score));
             bytes += length;
             holdBytes += file.Hold ? length : 0;
         }
@@ -310,7 +310,7 @@ public static class ResidentPlanBuilder
             before += selected[i].Length;
         }
 
-        List<(ReadRange Range, int Grade)> graded = [];
+        List<(ReadRange Range, int Grade, double Score)> graded = [];
         for (int unit = 1; unit <= MaxGradeUnitBlocks; unit *= 2)
         {
             graded = GradedRanges(selected, grades, unit);
@@ -320,9 +320,21 @@ public static class ResidentPlanBuilder
             }
         }
 
+        if (graded.Count > MaxGradedRanges)
+        {
+            HashSet<int> removed = [.. graded.Select((range, index) => (range.Grade, range.Score, Index: index))
+                .OrderBy(item => item.Score)
+                .ThenBy(item => item.Grade)
+                .ThenByDescending(item => item.Index)
+                .Take(graded.Count - MaxGradedRanges)
+                .Select(item => item.Index)];
+            graded = [.. graded.Where((_, index) => !removed.Contains(index))];
+            bytes = graded.Sum(range => range.Range.Length);
+        }
+
         List<ReadRange> ranges = [.. graded.Select(g => g.Range)];
         (List<ReadOp> physical, _) = Scheduler.Schedule(ranges, "physical", gapBytes: 0, layoutFn: path => layouts.GetValueOrDefault(path), fullFileRatio: 2);
-        HashSet<string> holdPaths = new(selected.Select(s => s.Path).Where(path => verdicts[path]!.Hold), StringComparer.OrdinalIgnoreCase);
+        HashSet<string> holdPaths = new(graded.Select(g => g.Range.Path).Where(path => verdicts[path]!.Hold), StringComparer.OrdinalIgnoreCase);
         return (BuildSetDocument("load_phases", source.BuiltAtUtc.UtcDateTime.ToFileTimeUtc(), (long)source.Plays, totalCap, bytes, InPhysicalOrder(ranges, physical, [.. graded.Select(g => g.Grade)]), metadata, holdPaths), null);
     }
 
@@ -331,9 +343,9 @@ public static class ResidentPlanBuilder
         LoadPhaseRules.GradeCount - 1 - (int)Math.Min(LoadPhaseRules.GradeCount - 1, before * LoadPhaseRules.GradeCount / total);
 
     /// 블록을 파일별로 모아 같은 파일·같은 등급의 이어진 블록을 한 범위로 합칩니다. unit 이 1 보다 크면 같은 단위 (unit 블록) 묶음 안의 블록은 가장 높은 등급 하나를 함께 씁니다.
-    private static List<(ReadRange Range, int Grade)> GradedRanges(IReadOnlyList<(string Path, long Block, long Length)> selected, int[] grades, int unit)
+    private static List<(ReadRange Range, int Grade, double Score)> GradedRanges(IReadOnlyList<(string Path, long Block, long Length, double Score)> selected, int[] grades, int unit)
     {
-        var result = new List<(ReadRange Range, int Grade)>();
+        var result = new List<(ReadRange Range, int Grade, double Score)>();
         foreach (IGrouping<string, int> file in Enumerable.Range(0, selected.Count).GroupBy(i => selected[i].Path, StringComparer.OrdinalIgnoreCase))
         {
             int[] order = [.. file.OrderBy(i => selected[i].Block)];
@@ -344,21 +356,23 @@ public static class ResidentPlanBuilder
             long length = 0;
             long lastBlock = -2;
             int grade = 0;
+            double score = double.PositiveInfinity;
             foreach (int i in order)
             {
                 int blockGrade = best is null ? grades[i] : best[selected[i].Block / unit];
                 if (length > 0 && selected[i].Block == lastBlock + 1 && blockGrade == grade)
                 {
                     length += selected[i].Length;
+                    score = Math.Min(score, selected[i].Score);
                 }
                 else
                 {
                     if (length > 0)
                     {
-                        result.Add((new ReadRange(file.Key, start, length), grade));
+                        result.Add((new ReadRange(file.Key, start, length), grade, score));
                     }
 
-                    (start, length, grade) = (selected[i].Block * LoadBoundaries.Block, selected[i].Length, blockGrade);
+                    (start, length, grade, score) = (selected[i].Block * LoadBoundaries.Block, selected[i].Length, blockGrade, selected[i].Score);
                 }
 
                 lastBlock = selected[i].Block;
@@ -366,7 +380,7 @@ public static class ResidentPlanBuilder
 
             if (length > 0)
             {
-                result.Add((new ReadRange(file.Key, start, length), grade));
+                result.Add((new ReadRange(file.Key, start, length), grade, score));
             }
         }
 
@@ -466,10 +480,11 @@ public static class ResidentPlanBuilder
         // 저장 순서대로 상한까지만 채웁니다: 상한을 넘긴 뒤의 행은 보지 않습니다.
         var selected = new List<ReadRange>();
         long bytes = 0;
+        bool cannotFitNextRange = false;
         int seen = 0;
         foreach (TraceEvent row in rows)
         {
-            if (bytes >= capBytes)
+            if (bytes >= capBytes || cannotFitNextRange)
             {
                 break;
             }
@@ -500,7 +515,7 @@ public static class ResidentPlanBuilder
                 long length = FitAligned(stop - start, left);
                 if (length <= 0)
                 {
-                    bytes = capBytes;
+                    cannotFitNextRange = true;
                     break;
                 }
 
@@ -516,8 +531,24 @@ public static class ResidentPlanBuilder
 
         // 등급은 저장 순서의 바이트 8분위 (앞이 7): 8분위 경계에 걸친 범위는 4,096 정렬 자리에서 나눕니다.
         (List<ReadRange> split, int[] grades) = GradeByStorageOrder(selected, bytes);
-        (List<ReadOp> ordered, _) = Scheduler.Schedule(split, "physical", gapBytes: 0, layoutFn: path => layouts.GetValueOrDefault(path), fullFileRatio: 2);
-        return (BuildSetDocument("prior_ranges", builtAt, 0L, capBytes, bytes, InPhysicalOrder(split, ordered, grades), metadata, new HashSet<string>()), null);
+        List<GradedOp> final;
+        while (true)
+        {
+            (List<ReadOp> ordered, _) = Scheduler.Schedule(split, "physical", gapBytes: 0, layoutFn: path => layouts.GetValueOrDefault(path), fullFileRatio: 2);
+            final = InPhysicalOrder(split, ordered, grades);
+            if (final.Count <= MaxGradedRanges || split.Count <= 1)
+            {
+                break;
+            }
+
+            // 이웃을 합친 뒤에도 범위가 상한을 넘으면 저장 순서의 꼬리 (등급이 가장 낮은 쪽) 를 넘친 비율만큼 덜어 내고 다시 합칩니다.
+            int keep = Math.Clamp((int)((long)split.Count * MaxGradedRanges / final.Count), 1, split.Count - 1);
+            split = split.GetRange(0, keep);
+            grades = grades[..keep];
+            bytes = split.Sum(range => range.Length);
+        }
+
+        return (BuildSetDocument("prior_ranges", builtAt, 0L, capBytes, bytes, final, metadata, new HashSet<string>()), null);
     }
 
     /// 저장 순서로 놓인 범위를 8분위 경계 (전체 바이트의 k/8, 범위 안에서는 4,096 의 배수로 내림) 에서 나누고 조각마다 등급을 돌려줍니다.
@@ -665,7 +696,10 @@ public static class ResidentPlanBuilder
             ranked.Add((rank, order, range, grades[order]));
         }
 
-        ranked.Sort((left, right) => left.Rank != right.Rank ? left.Rank.CompareTo(right.Rank) : left.Order.CompareTo(right.Order));
+        // 같은 물리 조각에 걸친 범위는 같은 파일의 이어진 자리이므로 파일 오프셋 순으로 놓습니다 (저장 순서가 거꾸로여도 이어진 범위가 합쳐지게).
+        ranked.Sort((left, right) => left.Rank != right.Rank ? left.Rank.CompareTo(right.Rank)
+            : string.Equals(left.Range.Path, right.Range.Path, StringComparison.OrdinalIgnoreCase) && left.Range.Offset != right.Range.Offset ? left.Range.Offset.CompareTo(right.Range.Offset)
+            : left.Order.CompareTo(right.Order));
         var result = new List<GradedOp>(ranked.Count);
         foreach ((_, _, ReadRange range, int grade) in ranked)
         {

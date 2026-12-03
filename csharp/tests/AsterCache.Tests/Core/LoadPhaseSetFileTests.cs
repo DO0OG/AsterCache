@@ -144,6 +144,34 @@ public sealed class LoadPhaseSetFileTests : IDisposable
     }
 
     [Fact]
+    public void BuilderUsesTheHighestScoresAcrossKeysBeforeApplyingEitherCap()
+    {
+        var table = new LoadPhasePaths();
+        LoadPhaseRecord Phase(int run, int order, long? block)
+        {
+            var phase = new LoadPhaseRecord(run, order, "cod.exe") { WindowS = 50 };
+            if (block is { } value)
+            {
+                phase.Need[LoadPhaseSet.KeyOf(table.Id("D:\\g\\a.bin"), value)] = 1;
+            }
+
+            return phase;
+        }
+
+        LoadPhasePlayRecord Play(int run) => new(run, run.ToString(), DateTimeOffset.UnixEpoch.AddHours(run),
+            [Phase(run, 1, run == 1 ? 0L : (long?)null), Phase(run, 2, 1)], new HashSet<string>());
+        LoadPhaseSetRule includeOneAppearance = new(true, 0, 1, 2);
+        LoadPhaseSetFile built = LoadPhaseSetBuilder.Build([Play(1), Play(2)], table, _ => Stat(100 * Block), _ => false, 1, includeOneAppearance,
+            DateTimeOffset.UnixEpoch, LoadPhaseSetRule.FillByFrequency, 1);
+
+        Assert.Equal(["1:cod.exe", "2:cod.exe"], built.Keys.Select(key => key.Key));
+        Assert.Empty(built.Keys[0].Blocks);
+        Assert.Equal([("D:\\g\\a.bin", 1L, 1d)], built.Keys[1].Blocks.Select(block => (block.Path, block.Block, block.Score)));
+        Assert.Empty(built.Keys[0].ResidentBlocks!);
+        Assert.Equal([("D:\\g\\a.bin", 1L, 1d)], built.Keys[1].ResidentBlocks!.Select(block => (block.Path, block.Block, block.Score)));
+    }
+
+    [Fact]
     public void ResidentBlocksRoundTripAndReplaceTheReadListBlocksAsCandidatesWhileTheReadListRowsIgnoreThem()
     {
         LoadPhaseSetFile file = File2(
@@ -157,7 +185,7 @@ public sealed class LoadPhaseSetFileTests : IDisposable
         Assert.Equal([B("D:\\g\\a.bin", 3, 1.5, 0.8), B("D:\\g\\b.bin", 7, 2, 0.6)], read.Keys[0].ResidentBlocks);
         Assert.Equal(3, read.Keys[1].ResidentBlocks!.Count);
         Assert.Equal(
-            [("D:\\g\\a.bin", 3L, 0.8), ("D:\\g\\b.bin", 7L, 0.6), ("D:\\g\\a.bin", 4L, 0.5)], // 앞선 구간이 담은 블록 (a 의 3, b 의 7) 은 뒤 구간에서 다시 담지 않음
+            [("D:\\g\\a.bin", 3L, 0.9), ("D:\\g\\b.bin", 7L, 0.7), ("D:\\g\\a.bin", 4L, 0.5)], // 중복 블록은 뒤 구간의 더 높은 점수를 사용
             read.Candidates().Select(c => (c.Path, c.Block, c.Score)));
         Assert.Equal([("D:\\g\\a.bin", 3 * Block), ("D:\\g\\a.bin", 4 * Block)], read.Rows(_ => Stat()).Select(r => (r.Path, r.Offset)).Order()); // 지시 파일 전용 블록은 읽기 목록에 들지 않음
     }

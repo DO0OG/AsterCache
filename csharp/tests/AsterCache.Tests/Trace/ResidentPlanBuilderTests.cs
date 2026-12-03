@@ -140,6 +140,24 @@ public sealed class ResidentPlanBuilderTests
     }
 
     [Fact]
+    public void ScatteredLoadPhaseRangesAreTrimmedToTheFinalRangeLimitByScore()
+    {
+        const string path = @"D:\game\scattered.pak";
+        const int candidates = 16_385;
+        long fileLength = (2L * candidates + 1) * BlockBytes;
+        LoadPhaseSetFile source = SetOf([.. Enumerable.Range(0, candidates).Select(i => (path, 2L * i, (double)(candidates - i)))], size: fileLength);
+        ResidentPlanGameInput game = Game(source, new Dictionary<string, string?> { [path] = null }, candidates * BlockBytes);
+
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), _ => Info(fileLength), _ => [0, 0], _ => Layout(1)));
+
+        List<object?> ranges = Assert.IsType<List<object?>>(set["ranges"]);
+        Assert.Equal(16_384, ranges.Count);
+        Assert.Equal(16_384L * BlockBytes, set["bytes"]);
+        Assert.Equal(2L * (candidates - 2) * BlockBytes, Assert.IsType<long>(Assert.IsType<List<object?>>(ranges[^1])[1])); // 가장 낮은 점수 후보 하나를 덜어 냄
+        AssertTheResidentServiceAccepts(set);
+    }
+
+    [Fact]
     public void TheCapKeepsTheHighestScoreBlocksNotTheEarliestPhysicalOnesAndTraceBlockSetsEveryPermissionFalse()
     {
         const string later = @"D:\game\a.pak";
@@ -378,7 +396,9 @@ public sealed class ResidentPlanBuilderTests
     {
         const string path = @"D:\game\big.pak";
         const int fullRows = 40_960; // 64 KiB 행 40,960개가 상한(2,560 MiB)과 같음
+        const int maxRanges = 16_384; // 서로 떨어진 범위는 범위 수 상한까지만 남음
         var exclusions = new Dictionary<string, string?> { [path] = null };
+        var expectedBytes = new Dictionary<string, long> { ["gaps, twice the cap"] = maxRanges * BlockBytes, ["reversed and adjacent"] = fullRows * BlockBytes };
         var inputs = new Dictionary<string, List<TraceEvent>>
         {
             ["gaps, twice the cap"] = [.. Enumerable.Range(0, 2 * fullRows).Select(i => new TraceEvent(path, i * 2 * BlockBytes, BlockBytes))],
@@ -393,9 +413,51 @@ public sealed class ResidentPlanBuilderTests
             JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), _ => new ResidentPlanFileInfo(42, 16L << 30, 123, 456, 0), _ => [0, 0], _ => Layout(1)));
 
             Assert.True(clock.Elapsed < TimeSpan.FromSeconds(1), $"{label}: {clock.Elapsed.TotalMilliseconds:F0} ms");
-            Assert.Equal(fullRows * BlockBytes, set["bytes"]);
+            Assert.Equal(expectedBytes[label], set["bytes"]);
             AssertTheResidentServiceAccepts(set);
         }
+    }
+
+    [Fact]
+    public void ScatteredPriorRangesAreTrimmedToTheFinalRangeLimitAndBytesMatchTheKeptRanges()
+    {
+        const string path = @"D:\game\scattered-prior.pak";
+        const int candidates = 16_385;
+        long fileLength = 2L * candidates * 4096;
+        ResidentPlanGameInput game = Game(null, new Dictionary<string, string?> { [path] = null }, candidates * 4096L) with
+        {
+            PriorRows = [.. Enumerable.Range(0, candidates).Select(i => new TraceEvent(path, 2L * i * 4096, 4096))],
+            PriorBuiltAtFileTime = 1234,
+        };
+
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game, minFileBytes: 0), _ => Info(fileLength), _ => [0, 0], _ => Layout(1)));
+
+        List<object?> ranges = Assert.IsType<List<object?>>(set["ranges"]);
+        Assert.Equal(16_384, ranges.Count);
+        Assert.Equal(16_384L * 4096, set["bytes"]);
+        Assert.DoesNotContain(ranges, row => Assert.IsType<long>(Assert.IsType<List<object?>>(row)[1]) == 2L * (candidates - 1) * 4096);
+        AssertTheResidentServiceAccepts(set);
+    }
+
+    [Fact]
+    public void PriorRangesDoNotCountARejectedRangeTowardTheByteTotal()
+    {
+        const string partial = @"D:\game\partial.pak";
+        const string next = @"D:\game\next.pak";
+        ResidentPlanGameInput game = Game(null, new Dictionary<string, string?> { [partial] = null, [next] = null }, 4098) with
+        {
+            PriorRows = [new(partial, 0, 4097), new(next, 0, 4096)],
+            PriorBuiltAtFileTime = 1234,
+        };
+
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game, minFileBytes: 0), path => new ResidentPlanFileInfo(42, path == partial ? 4097 : 8192, 123, 456, 0), _ => [0, 0], _ => Layout(1)));
+
+        Assert.Equal(4098L, set["cap_bytes"]);
+        Assert.Equal(4097L, set["bytes"]);
+        Assert.Equal(
+            [new object?[] { 0L, 0L, 4096L, 7L }, new object?[] { 0L, 4096L, 1L, 0L }],
+            Assert.IsType<List<object?>>(set["ranges"]).Select(row => Assert.IsType<List<object?>>(row).ToArray()));
+        AssertTheResidentServiceAccepts(set);
     }
 
     [Fact]
@@ -469,6 +531,7 @@ public sealed class ResidentPlanBuilderTests
             total += length;
         }
 
+        Assert.InRange(Assert.IsType<List<object?>>(set["ranges"]).Count, 1, 16_384);
         Assert.Equal(total, Assert.IsType<long>(set["bytes"]));
         Assert.True(total <= Assert.IsType<long>(set["cap_bytes"]));
         foreach (List<(long Start, long End)> list in spans.Values)

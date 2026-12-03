@@ -85,6 +85,9 @@ public sealed record LoadPhaseSetRule(bool Weighted, double MinScore, int MinApp
 /// 집합의 블록 하나: Key 는 (파일 번호 &lt;&lt; 32 | 블록 번호), Score 는 가중 점수, TauS 는 구간 시작 뒤 처음 읽힌 시각의 중앙값 (초), Appearances 는 나온 플레이 수 (고를 때만 채움).
 public readonly record struct LoadPhaseSetBlock(long Key, double Score, double TauS, int Appearances = 0);
 
+/// 여러 구간의 집합을 합칠 때 블록을 소유한 구간과 그 구간에서의 점수를 함께 보존합니다.
+internal readonly record struct LoadPhaseSetKeyBlock(int KeyIndex, LoadPhaseSetBlock Block);
+
 /// 구간을 가르는 규칙 (열기·흡수·열쇠 붙이기): 플레이 기록에서 배울 때 (LoadPhaseReader) 와 실행 파일이 뜰 때 (서비스) 가 같은 함수를 씁니다.
 public static class LoadPhaseKeys
 {
@@ -101,6 +104,30 @@ public static class LoadPhaseKeys
 public static class LoadPhaseSet
 {
     public static long KeyOf(int fileId, long block) => ((long)fileId << 32) | (uint)block;
+
+    /// 여러 구간의 후보를 점수순으로 합칩니다. 같은 블록은 가장 높은 점수의 구간에 한 번만 남깁니다.
+    internal static List<LoadPhaseSetKeyBlock> SelectAcrossKeys(
+        IReadOnlyList<IReadOnlyList<IReadOnlyDictionary<long, float>>> historiesByKey,
+        LoadPhaseSetRule rule)
+    {
+        var bestByBlock = new Dictionary<long, LoadPhaseSetKeyBlock>();
+        for (int keyIndex = 0; keyIndex < historiesByKey.Count; keyIndex++)
+        {
+            foreach (LoadPhaseSetBlock block in Select(historiesByKey[keyIndex], long.MaxValue, rule))
+            {
+                if (!bestByBlock.TryGetValue(block.Key, out LoadPhaseSetKeyBlock previous) || block.Score > previous.Block.Score)
+                {
+                    bestByBlock[block.Key] = new LoadPhaseSetKeyBlock(keyIndex, block);
+                }
+            }
+        }
+
+        return [.. bestByBlock.Values
+            .OrderByDescending(candidate => candidate.Block.Score)
+            .ThenBy(candidate => candidate.KeyIndex)
+            .ThenBy(candidate => candidate.Block.TauS)
+            .ThenBy(candidate => candidate.Block.Key)];
+    }
 
     /// 초 단위 기록에서 구간을 가릅니다. startS 는 구간을 연 실행 파일이 뜬 시각 (기록 시간축) 이고 구간의 0초입니다.
     /// 구간 끝은 시작 뒤 PhaseSeconds 안에 시작된 로딩 (실행 파일보다 먼저 시작해 이어지는 로딩 포함) 이 모두 끝나는 초로, 로딩 판정의 끝에 정숙 판정의 꼬리가 붙어 있으며 구간을 닫는 데만 씁니다.

@@ -305,7 +305,7 @@ public sealed partial class AutoRelocator
     {
         try
         {
-            if (AutoTracer.PlanTracePath(g, _env.FileExists) is not { } tracePath || tracePath != AutoTracer.RawTracePath(g))
+            if (AutoTracer.PlanTracePath(g, _env) is not { } tracePath || tracePath != AutoTracer.RawTracePath(g))
             {
                 return true;
             }
@@ -348,7 +348,7 @@ public sealed partial class AutoRelocator
     {
         try
         {
-            if (AutoTracer.PlanTracePath(g, _env.FileExists) is { } tracePath)
+            if (AutoTracer.PlanTracePath(g, _env) is { } tracePath)
             {
                 IReadOnlyList<TraceEvent> trace = DropVolatile(g, _env.LoadTrace(tracePath, g.OriginRoot)).Kept;
                 bool prefetch = tracePath == AutoTracer.BootTracePath(g) && _env.TraceSource(tracePath) == PlanSourcePrefetch;

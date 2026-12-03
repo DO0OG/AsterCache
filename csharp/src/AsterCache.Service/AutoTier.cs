@@ -163,7 +163,7 @@ public sealed class AutoTier
             return;
         }
 
-        string? tracePath = AutoTracer.PlanTracePath(next, _env.FileExists);
+        string? tracePath = AutoTracer.PlanTracePath(next, _env);
         _tried[next.Name] = _env.Now();
         _idle.Reset(); // 다음 게임도 다시 유휴를 기다림
         if (tracePath is null)

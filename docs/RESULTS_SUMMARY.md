@@ -503,6 +503,10 @@ No tally script is kept in the repository. Reading the line formats above with r
 - The idea of block-level access-order relocation was first presented by BORG (FAST'09). The sources and the Windows API constraints are in `docs/prior_art_and_windows_api.md`.
 - The SMR effect has not been isolated yet. Bulk move writes can cause write stalls, so measure with small chunks and a write cap.
 
+## Anti-cheat policy update (2026-12-03; not a measurement)
+
+The automatic disk-trace gate and the resident plan's start-touch/hold (hold: keeping read-only mappings of game files open) gate now allow Easy Anti-Cheat and BattlEye. The automatic trace read cap uses the system-wide process-I/O snapshot; the resident service maps game files from its own process. Manual trace, frame-time recording, pinning, `memory.keep_hold`, and SSD assist storage remain on their existing gates. Vanguard, kernel, unknown, mixed prohibited evidence, and incomplete detection remain blocked. No live Easy Anti-Cheat or BattlEye game was tested for this change, and anti-cheat vendor reactions are unknown. This section records a policy implementation, not a measured result.
+
 ## References
 
 - Microsoft, File Caching: https://learn.microsoft.com/en-us/windows/win32/fileio/file-caching

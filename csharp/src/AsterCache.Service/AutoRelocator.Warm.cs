@@ -122,7 +122,7 @@ public sealed partial class AutoRelocator
     // 원시 트레이스가 아직 예열된 적 없거나 마지막 예열보다 새로우면 한 번 예열합니다 (같은 트레이스로는 한 번만 시도: 메모리가 모자라 건너뛰어도 30 초마다 다시 부르지 않음).
     private void WarmNewTrace(GameSettings g, List<(GameSettings Game, string Why)> warms)
     {
-        if (_prewarm is null || !HeavyWorkAllowed(g) || !GamePolicy.AllowsPrewarm(g) || AutoTracer.PlanTracePath(g, _env.FileExists) is not { } tracePath || _env.FileWriteTime(tracePath) is not { } traced
+        if (_prewarm is null || !HeavyWorkAllowed(g) || !GamePolicy.AllowsPrewarm(g) || AutoTracer.PlanTracePath(g, _env) is not { } tracePath || _env.FileWriteTime(tracePath) is not { } traced
             || _traceWarmTried.TryGetValue(g.Name, out DateTimeOffset tried) && tried >= traced
             || _prewarm.LastWarmed(g.Name) is { } last && last >= traced
             || ReplanKept(_status, g.Name) // 업데이트 재계획이 끝나기 전의 트레이스는 새 계획이 아님: 시도로 치지 않고 끝난 뒤 새 계획 파일로 예열

@@ -308,7 +308,7 @@ public sealed partial class AutoRelocator
             // 표식에서 "?" 로 남김
         }
 
-        if (AutoTracer.PlanTracePath(g, _env.FileExists) is { } path && _env.FileWriteTime(path) is { } written)
+        if (AutoTracer.PlanTracePath(g, _env) is { } path && _env.FileWriteTime(path) is { } written)
         {
             trace = written.UtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }

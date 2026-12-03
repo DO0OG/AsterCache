@@ -19,6 +19,7 @@ public sealed class LoadPhaseDispatchTests
     private double _sec;
     private bool _enabled = true;
     private bool _traceBlocked;
+    private bool _autoTraceOnly;
     private bool _usageAvailable = true;
     private bool _forbidOpen = true; // 프로세스를 여는 읽기 카운터 (ReadCounters 계열) 가 불리면 시험 실패
     private int _usageCalls;
@@ -54,6 +55,7 @@ public sealed class LoadPhaseDispatchTests
             AvailableMib = () => _available,
             LoadPhasePrewarmEnabled = () => _enabled,
             TraceBlocked = _ => _traceBlocked,
+            AutoTraceOnly = _ => _autoTraceOnly,
             ResidentProbe = (_, _, canIssue) => canIssue() ? _probe : null,
             PhysicalRamMib = () => 32768,
         })
@@ -117,6 +119,33 @@ public sealed class LoadPhaseDispatchTests
         Assert.Equal(["all"], _streamer.Phases);
         Assert.Equal(0, _streamer.PlanCalls);
         Assert.Equal(0, _usageCalls);
+    }
+
+    [Fact]
+    public void AGameAllowedOnlyTheAutomaticDiskTraceStartsNeitherTheStartNorTheStageStreamAndNeverQueriesItsProcesses()
+    {
+        _autoTraceOnly = true;
+        _enabled = false; // 구간별 집합 경로가 아닌 시작·단계 스트림 경로를 확인
+        _processes = [(5, "cod.exe"), (6, "sp26-cod.exe")];
+        _counters.Add((6, "sp26-cod.exe", 0));
+
+        Assert.False(Dispatcher().Handle(Start(5, "cod.exe")));
+        Assert.False(Dispatcher().Handle(Start(6, "sp26-cod.exe"))); // 같은 게임의 뒤 실행 파일 (_forbidOpen: 카운터 조회가 불리면 예외)
+
+        Assert.Empty(_streamer.Phases);
+        Assert.Equal(0, _streamer.PlanCalls);
+        Assert.Contains(_log.Lines, l => l.Contains("start stream skipped (anti-cheat: only the automatic disk trace is allowed", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AGameWithoutThatRestrictionKeepsTheStartStreamAsBefore()
+    {
+        _enabled = false;
+        _forbidOpen = false;
+
+        Assert.True(Dispatcher().Handle(Start(5, "cod.exe")));
+
+        Assert.Equal(["all"], _streamer.Phases);
     }
 
     [Fact]

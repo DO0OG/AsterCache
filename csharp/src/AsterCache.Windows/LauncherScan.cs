@@ -264,24 +264,50 @@ public static partial class LauncherScan
     public static List<string> ListNames(string dir, int maxDepth) => ListNames(dir, maxDepth, out _);
 
     /// ListNames 와 같되, 접근 못 해 건너뛴 폴더가 있으면 complete 가 false (그 안에 무엇이 있는지 모름).
-    public static List<string> ListNames(string dir, int maxDepth, out bool complete)
+    public static List<string> ListNames(string dir, int maxDepth, out bool complete) => ListNames(dir, maxDepth, out complete, strictDirectories: false);
+
+    /// strictDirectories 가 참이면 항목이 폴더인지 속성으로 읽고, 읽지 못하면 (Directory.Exists 는 실패를 거짓으로 돌려줌) 그 항목 안을 모르는 것으로 보아 complete 를 false 로 합니다.
+    public static List<string> ListNames(string dir, int maxDepth, out bool complete, bool strictDirectories)
     {
         var names = new List<string>();
         complete = true;
-        Collect(dir, maxDepth, names, ref complete);
+        Collect(dir, maxDepth, names, ref complete, strictDirectories);
         return names;
     }
 
-    private static void Collect(string dir, int maxDepth, List<string> names, ref bool complete)
+    private static void Collect(string dir, int maxDepth, List<string> names, ref bool complete, bool strictDirectories)
     {
         try
         {
             foreach (string entry in Directory.EnumerateFileSystemEntries(dir, "*", new EnumerationOptions { IgnoreInaccessible = false, AttributesToSkip = FileAttributes.None }))
             {
                 names.Add(Path.GetFileName(entry));
-                if (maxDepth > 1 && Directory.Exists(entry))
+                if (maxDepth <= 1)
                 {
-                    Collect(entry, maxDepth - 1, names, ref complete);
+                    continue;
+                }
+
+                bool isDirectory;
+                if (strictDirectories)
+                {
+                    try
+                    {
+                        isDirectory = (File.GetAttributes(entry) & FileAttributes.Directory) != 0;
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    {
+                        complete = false;
+                        continue;
+                    }
+                }
+                else
+                {
+                    isDirectory = Directory.Exists(entry);
+                }
+
+                if (isDirectory)
+                {
+                    Collect(entry, maxDepth - 1, names, ref complete, strictDirectories);
                 }
             }
         }
@@ -301,6 +327,37 @@ public static partial class LauncherScan
         string? found = AntiCheat.Detect(names);
         return complete || AntiCheat.ForbidsTrace(found) ? found : AntiCheatUnknown; // 불완전하면 트레이스를 금지하는 판정만 유지: 리코셰·없음은 안 보인 폴더에 더 센 안티치트가 있을 수 있어 모름
     }
+
+    /// 자동 트레이스·상주 허용 판정용: 모든 흔적을 살피고 금지 종류가 하나라도 있으면 그 종류를 우선합니다.
+    public static string? DetectAutoTraceAntiCheat(string dir, Func<string, int, (List<string> Names, bool Complete)>? lister = null)
+    {
+        (IReadOnlyList<string> kinds, bool complete) = DetectAutoTraceKinds(dir, lister);
+        string? blocked = kinds.FirstOrDefault(IsScopedReadBlocked);
+        if (blocked is not null)
+        {
+            return blocked;
+        }
+
+        if (!complete)
+        {
+            return AntiCheatUnknown;
+        }
+
+        return kinds.FirstOrDefault();
+    }
+
+    /// 폴더에서 찾은 모든 종류와 열거가 끝까지 갔는지. 하위 폴더 속성을 읽지 못한 것도 불완전로 셉니다.
+    public static (IReadOnlyList<string> Kinds, bool Complete) DetectAutoTraceKinds(string dir, Func<string, int, (List<string> Names, bool Complete)>? lister = null)
+    {
+        (List<string> names, bool complete) = lister is null ? (ListNames(dir, AntiCheatDepth, out bool c, strictDirectories: true), c) : lister(dir, AntiCheatDepth);
+        return (AntiCheat.DetectKinds(names), complete);
+    }
+
+    /// 자동 기록·상주 시작 만지기·쥐기 중 하나라도 허용하지 않는 종류인가.
+    public static bool IsScopedReadBlocked(string kind) =>
+        Capabilities.Decide(CapabilityFeature.AutoTrace, kind).Outcome != CapabilityOutcome.Allow
+        || Capabilities.Decide(CapabilityFeature.ResidentStartTouch, kind).Outcome != CapabilityOutcome.Allow
+        || Capabilities.Decide(CapabilityFeature.ResidentHold, kind).Outcome != CapabilityOutcome.Allow;
 
     // 드라이브 문자 절대 경로만, 끝 역슬래시 없음 (루트 X:\ 는 그대로). UNC·상대 경로·잘못된 경로는 null.
     private static string? Normalize(string path)

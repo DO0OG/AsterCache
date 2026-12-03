@@ -272,7 +272,7 @@ public sealed partial class AutoRelocatorTests
     public void AStoppedVerificationErrorIsEvaluatedAgainEveryHourEvenWithoutANewTraceAndFinishesOnceTheCauseIsGone()
     {
         PartialState();
-        _w.AntiCheats[Root] = "eac"; // 트레이스를 다시 만들 수 없는 게임: 새 트레이스가 오지 않음
+        _w.AntiCheats[Root] = "kernel"; // 트레이스를 다시 만들 수 없는 게임: 새 트레이스가 오지 않음
         Func<GameSettings, PlanFile, IReadOnlyList<PlanFile>, IReadOnlyList<IReadOnlyList<AsterCache.Core.Trace.TraceEvent>>?, PlanFile> inner = _w.ReplanResidual!;
         int residuals = 0;
         bool cleared = false;
@@ -308,7 +308,7 @@ public sealed partial class AutoRelocatorTests
     [Fact]
     public void ARelocationIOExceptionOnATraceForbiddenGameIsRetriedAnHourLaterAndFinishesOnceTheLockIsGone()
     {
-        _w.AntiCheats[Root] = "eac"; // 트레이스를 다시 만들 수 없는 게임: 새 트레이스가 오지 않음
+        _w.AntiCheats[Root] = "kernel"; // 트레이스를 다시 만들 수 없는 게임: 새 트레이스가 오지 않음
         Func<GameSettings, PlanFile, ApplyOptions, CancellationToken, ApplyReport> real = _w.Apply;
         bool locked = true;
         int executes = 0;
@@ -346,7 +346,7 @@ public sealed partial class AutoRelocatorTests
     [Fact]
     public void ADataCheckFailureOnATraceForbiddenGameIsNotReopenedByTheHourlyRecheck()
     {
-        _w.AntiCheats[Root] = "eac";
+        _w.AntiCheats[Root] = "kernel";
         Func<GameSettings, PlanFile, ApplyOptions, CancellationToken, ApplyReport> real = _w.Apply;
         int executes = 0;
         _w.Apply = (g, plan, options, ct) =>

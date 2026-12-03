@@ -91,6 +91,88 @@ public sealed class TraceBlockCache(Func<string, string?> detect)
     }
 }
 
+/// 자동 디스크 추적과 상주 서비스 허용용 판정 결과: 허용하지 않는 종류 (없으면 null) 와, 등록값이나 탐지값에 Easy Anti-Cheat·BattlEye 의 증거가 있는지.
+/// 두 번째 값은 다른 금지 증거가 함께 있어도 참으로 남습니다: 이 두 종류의 자료를 옛 경로가 쓰지 않게 하는 기준입니다.
+public readonly record struct AutoTraceVerdict(string? Blocked, bool EacOrBattlEye)
+{
+    /// 종류 하나로 만든 판정 (시험·단순 탐지용).
+    public static AutoTraceVerdict FromKind(string? kind) =>
+        new(kind is not null && LauncherScan.IsScopedReadBlocked(kind) ? kind : null, kind is "eac" or "battleye");
+}
+
+/// 자동 디스크 추적과 상주 서비스 허용용 판정 (등록값과 폴더·Riot 탐지값을 모두 봄). 게임 이름별로 캐시하고, 루트·등록값·실행 파일 이름이 바뀌거나 Refresh 를 부르면 다시 탐지합니다.
+public sealed class ScopedReadBlockCache(Func<GameSettings, AutoTraceVerdict> detect)
+{
+    private readonly ConcurrentDictionary<string, (string Root, string? Registered, string Exes, AutoTraceVerdict Verdict)> _known = new(StringComparer.OrdinalIgnoreCase);
+
+    /// 허용하지 않는 종류 (없으면 null). 등록값이 이미 금지이면 탐지 없이 그 값.
+    public string? Of(GameSettings game)
+    {
+        if (IsBlocked(game.AntiCheat))
+        {
+            return game.AntiCheat;
+        }
+
+        return VerdictFor(game).Blocked;
+    }
+
+    /// 등록값이나 탐지값에 Easy Anti-Cheat·BattlEye 의 증거가 있는가 (다른 금지 증거가 함께 있어도 참).
+    public bool HasEacOrBattlEye(GameSettings game) => game.AntiCheat is "eac" or "battleye" || VerdictFor(game).EacOrBattlEye;
+
+    /// 캐시를 버리고 다시 탐지합니다. 이전 판정이 있었고 허용 여부나 증거가 바뀌었으면 true.
+    public bool Refresh(GameSettings game)
+    {
+        bool had = _known.TryGetValue(game.Name, out var before);
+        AutoTraceVerdict now = Detect(game, out bool cacheable);
+        if (cacheable)
+        {
+            _known[game.Name] = (game.OriginRoot, game.AntiCheat, ExesKey(game), now);
+        }
+        else
+        {
+            _ = _known.TryRemove(game.Name, out _);
+        }
+
+        return had && (before.Verdict != now || !cacheable);
+    }
+
+    /// 캐시된 (없으면 새로 탐지한) 판정 전체.
+    public AutoTraceVerdict VerdictFor(GameSettings game)
+    {
+        if (_known.TryGetValue(game.Name, out var known) && known.Root == game.OriginRoot && known.Registered == game.AntiCheat && known.Exes == ExesKey(game))
+        {
+            return known.Verdict;
+        }
+
+        AutoTraceVerdict verdict = Detect(game, out bool cacheable);
+        if (cacheable)
+        {
+            _known[game.Name] = (game.OriginRoot, game.AntiCheat, ExesKey(game), verdict);
+        }
+
+        return verdict;
+    }
+
+    private AutoTraceVerdict Detect(GameSettings game, out bool cacheable)
+    {
+        try
+        {
+            AutoTraceVerdict verdict = detect(game);
+            cacheable = verdict.Blocked != AutoEnv.AntiCheatUnknown; // 모름은 캐시하지 않음
+            return verdict;
+        }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+        {
+            cacheable = false;
+            return new AutoTraceVerdict(AutoEnv.AntiCheatUnknown, false);
+        }
+    }
+
+    private static string ExesKey(GameSettings game) => string.Join('|', game.ExeNames);
+
+    private static bool IsBlocked(string? kind) => kind is not null && LauncherScan.IsScopedReadBlocked(kind);
+}
+
 /// 자동 모드가 바깥 세계에 닿는 곳 전부 (프로세스·디스크·CPU·전원, 런처 목록, 트레이스 세션, 계획·재배치). 시험은 가짜로 바꿉니다.
 public sealed class AutoEnv
 {
@@ -168,6 +250,9 @@ public sealed class AutoEnv
     /// 폴더 이름들로 짐작한 안티치트 ("eac" 등), 모르면 null.
     public required Func<string, string?> AntiCheatOf { get; init; }
 
+    /// 자동 추적·상주 판정용. 폴더의 모든 흔적 가운데 가장 제한적인 종류를 돌려줍니다.
+    public Func<GameSettings, AutoTraceVerdict> AutoTraceVerdictOf { get; init; } = g => DetectAutoTraceVerdict(g);
+
     /// 이 게임 폴더 아래에서 도는 프로세스의 PID (게임 exe 가 자식 프로세스를 띄우는 경우를 포함, 이 서비스는 제외). 시험 기본값은 없음.
 
     /// 이 게임이 돌고 있다고 판정한 프로세스를 "이름(pid) 경로" 로 최대 3개 ("; " 로 이음), 없으면 null (건너뜀 사유 로그용). 시험 기본값은 없음.
@@ -235,9 +320,13 @@ public sealed class AutoEnv
     public string? SeriesDirectory { get; init; }
 
     /// 이름이 맞는 실행 중인 프로세스의 (PID, 읽은 누적 바이트).
-    public required Func<IReadOnlyCollection<string>, IReadOnlyList<(int Pid, long ReadBytes)>> GameProcesses { get; init; }
+    /// 자동 추적 상한에 쓸 프로세스별 읽기 누계. 조회 실패는 null이며 프로세스 핸들을 열지 않습니다.
+    public required Func<IReadOnlyCollection<string>, IReadOnlyList<(int Pid, long ReadBytes)>?> GameProcesses { get; init; }
 
     public required Func<IReadOnlyCollection<string>, bool> AnyRunning { get; init; }
+
+    /// 실행 중인 프로세스 이름 전체와 목록이 끝까지 열거됐는지 (한 번의 스냅샷). 없으면 AnyRunning 으로 대신합니다. 동시 실행 검사가 씁니다.
+    public Func<(IReadOnlySet<string> Names, bool Complete)?>? ProcessNamesChecked { get; init; }
 
     /// (게임 exe 이름들, 선행 읽기 알림 또는 null) → ETW 세션. 알림이 있으면 읽기·열기를 실시간으로 알리고 세션 버퍼를 짧은 간격으로 내려 보냅니다.
     public required Func<IReadOnlyCollection<string>, LiveListener?, IReadOnlyCollection<string>?, DiskRequestRing?, IAutoTrace> StartTrace { get; init; }
@@ -384,9 +473,37 @@ public sealed class AutoEnv
     }
 
     private TraceBlockCache? _traceBlocks;
+    private ScopedReadBlockCache? _scopedReadBlocks;
 
     /// 게임의 유효 트레이스 금지 안티치트 (없으면 null): 등록값이 금지값이면 그것, 아니면 폴더 이름으로 탐지한 결과 (AntiCheatOf, 루트·등록값 키로 캐시, 모름은 캐시하지 않고 "unknown" 으로 돌려줌).
     public string? TraceBlocker(GameSettings g) => LazyInitializer.EnsureInitialized(ref _traceBlocks, () => new TraceBlockCache(AntiCheatOf)).Of(g);
+
+    /// 자동 디스크 추적과 상주 서비스의 시작 만지기·쥐기를 막는 안티치트 종류.
+    public string? AutoTraceBlocker(GameSettings g) => ScopedBlocks.Of(g);
+
+    /// 등록값이나 탐지값에 Easy Anti-Cheat·BattlEye 의 증거가 있는 게임인가: 이 게임의 자동 추적 자료를 옛 경로 (배치 계획·단계·시작 스트림 등) 가 입력으로 쓰지 않습니다. 더 엄한 증거가 함께 있어도 참입니다.
+    public bool IsAutoTraceScopedKind(GameSettings g) => ScopedBlocks.HasEacOrBattlEye(g);
+
+    /// 판정 캐시를 버리고 다시 탐지합니다. 결과가 바뀌었으면 AutoTraceVerdictChanged 를 부릅니다 (지시 파일을 곧바로 다시 만들게).
+    public void RefreshAutoTraceVerdict(GameSettings g)
+    {
+        if (ScopedBlocks.Refresh(g))
+        {
+            AutoTraceVerdictChanged?.Invoke();
+        }
+    }
+
+    /// 새로 탐지해 캐시에 넣고 돌려줍니다 (지시 파일을 처음부터 만들 때: 서비스의 판정 캐시도 같은 때에 새로 맞춤). 바뀌었으면 알리지 않음 (호출한 쪽이 이미 새로 만드는 중).
+    public AutoTraceVerdict DetectAutoTraceVerdictFresh(GameSettings g)
+    {
+        _ = ScopedBlocks.Refresh(g);
+        return ScopedBlocks.VerdictFor(g);
+    }
+
+    /// 자동 추적 판정이 바뀌었을 때 부릅니다 (서비스가 지시 파일 다시 만들기를 잇습니다).
+    public Action? AutoTraceVerdictChanged { get; set; }
+
+    private ScopedReadBlockCache ScopedBlocks => LazyInitializer.EnsureInitialized(ref _scopedReadBlocks, () => new ScopedReadBlockCache(AutoTraceVerdictOf))!;
 
     /// 자동 모드가 이 설치 루트에 할 수 있는 일 (HDD 로 확인된 시스템 볼륨 밖은 전부, 회전 디스크인 시스템 볼륨은 발견·예열만).
     public DriveCapabilities Capabilities(string originRoot) => DriveCapabilities.Of(originRoot, SystemDrive, IsHdd);
@@ -412,6 +529,7 @@ public sealed class AutoEnv
             ImagePath = ProcessSnapshot.ImagePath,
             ReadBytes = ProcessSnapshot.ReadBytes,
             AntiCheatOf = dir => DetectAntiCheat(dir, log: log),
+            AutoTraceVerdictOf = g => DetectAutoTraceVerdict(g, log: log),
             DescribeBlockers = DispatchEnv.DescribeBlockers,
             PhysicalRamBytes = SystemMemory.TotalBytes,
             WindowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows),
@@ -455,8 +573,9 @@ public sealed class AutoEnv
                 }
             },
             ChangeTime = AsterCache.Windows.FileTimes.ChangeTimeOf,
-            GameProcesses = exes => ProcessSnapshot.ReadCounters(exes),
+            GameProcesses = ProcessSnapshot.ReadCountersWithoutOpeningProcesses,
             AnyRunning = exes => ProcessSnapshot.IsRunning(exes),
+            ProcessNamesChecked = () => ProcessSnapshot.NamesChecked(),
             StartTrace = (exes, listener, roots, ring) => new LiveAutoTrace(LiveSession.Start(
                 exes, TraceSessionName, restartExisting: true, listener: listener,
                 flushInterval: listener is null ? null : EtwProcessWatcher.FlushInterval, log: log, ioSummaryRoots: roots, requestRing: ring), log),
@@ -560,6 +679,63 @@ public sealed class AutoEnv
         {
             return AntiCheatUnknown;
         }
+    }
+
+    /// 자동 추적·상주 허용용 안티치트 판정. 허용 종류와 금지 종류가 함께 있으면 금지 종류를, 불완전한 탐지는 unknown 을 돌려줍니다.
+    public static string? DetectAutoTraceAntiCheat(string dir, Func<string, int, (List<string> Names, bool Complete)>? lister = null, ILog? log = null)
+    {
+        try
+        {
+            string? found = LauncherScan.DetectAutoTraceAntiCheat(dir, lister);
+            if (found == AntiCheatUnknown)
+            {
+                log?.Info($"anti-cheat check incomplete (inaccessible folders under {dir}), treated as unknown");
+            }
+
+            return found;
+        }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+        {
+            log?.Warn($"anti-cheat check failed ({e.GetType().Name}), treated as unknown");
+            return AntiCheatUnknown;
+        }
+    }
+
+    /// 게임 하나의 자동 추적·상주 판정: 폴더의 모든 흔적 (하위 폴더 속성을 못 읽거나 열거가 끝까지 못 가면 모름) 과, 등록값과 무관하게 적용하는 Riot 식별 규칙 (Riot 게임이고 Vanguard 가 있으면 vanguard).
+    public static AutoTraceVerdict DetectAutoTraceVerdict(GameSettings g, Func<bool>? vanguardInstalled = null, Func<string, int, (List<string> Names, bool Complete)>? lister = null, ILog? log = null)
+    {
+        string? blocked;
+        bool eacOrBattlEye;
+        try
+        {
+            (IReadOnlyList<string> kinds, bool complete) = LauncherScan.DetectAutoTraceKinds(g.OriginRoot, lister);
+            blocked = kinds.FirstOrDefault(LauncherScan.IsScopedReadBlocked) ?? (complete ? null : AntiCheatUnknown);
+            eacOrBattlEye = kinds.Any(k => k is "eac" or "battleye");
+            if (!complete)
+            {
+                log?.Info($"anti-cheat check incomplete (inaccessible folders under {g.OriginRoot}), treated as unknown");
+            }
+        }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+        {
+            log?.Warn($"anti-cheat check failed ({e.GetType().Name}), treated as unknown");
+            return new AutoTraceVerdict(AntiCheatUnknown, false);
+        }
+
+        try
+        {
+            if (AntiCheat.RiotVanguard(g.OriginRoot, g.ExeNames, (vanguardInstalled ?? LauncherScan.IsVanguardInstalled)()) is { } riot)
+            {
+                blocked = riot;
+            }
+        }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+        {
+            log?.Warn($"Vanguard check failed ({e.GetType().Name}), treated as unknown");
+            blocked ??= AntiCheatUnknown;
+        }
+
+        return new AutoTraceVerdict(blocked, eacOrBattlEye);
     }
 
     private sealed class LiveAutoTrace(LiveSession session, ILog? log) : IAutoTrace

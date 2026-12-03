@@ -5,6 +5,9 @@ public enum CapabilityFeature
     BaselineRead,
     NewPrefetch,
     Trace,
+    AutoTrace,
+    ResidentStartTouch,
+    ResidentHold,
     Pin,
     Hold,
     Relocate,
@@ -29,6 +32,9 @@ public static class Capabilities
         CapabilityFeature.BaselineRead => Allow("existing read-only path"),
         CapabilityFeature.NewPrefetch => NewPrefetch(antiCheatKind),
         CapabilityFeature.Trace => Trace(antiCheatKind),
+        CapabilityFeature.AutoTrace => ScopedReadPermission(antiCheatKind, "automatic disk trace"),
+        CapabilityFeature.ResidentStartTouch => ScopedReadPermission(antiCheatKind, "resident start touch"),
+        CapabilityFeature.ResidentHold => ScopedReadPermission(antiCheatKind, "resident hold"),
         CapabilityFeature.Pin => Pin(antiCheatKind),
         CapabilityFeature.Hold => Hold(antiCheatKind),
         CapabilityFeature.Relocate => Relocate(antiCheatKind),
@@ -57,6 +63,10 @@ public static class Capabilities
     private static CapabilityDecision Trace(string? kind) => ForbidsTrace(kind)
         ? Block("current trace policy forbids this anti-cheat kind")
         : Allow("current trace policy allows this anti-cheat kind");
+
+    private static CapabilityDecision ScopedReadPermission(string? kind, string feature) => kind is null or "eac" or "battleye" or "ricochet"
+        ? Allow($"{feature} is allowed for this anti-cheat kind")
+        : Block($"{feature} is forbidden for this anti-cheat kind");
 
     private static CapabilityDecision Pin(string? kind) => ForbidsPin(kind)
         ? Block("current pin policy forbids this anti-cheat kind")

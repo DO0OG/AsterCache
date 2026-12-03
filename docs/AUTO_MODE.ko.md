@@ -84,8 +84,9 @@
 
 - **언제.** 트레이스가 없는 등록 게임이 처음 시작될 때(감지한 실행은 이미 로딩이 시작된 뒤라 다음 실행부터 기록). 몇 번의 플레이에 걸쳐 되풀이합니다.
 - **무엇을.** 실시간 ETW 세션으로 게임의 읽기를 기록해 `plans\<이름>.trace.json` 에 저장합니다. 수동 **트레이스 수집** 버튼과 같은 파일입니다.
-- **하지 않는 것.** 안티치트가 금지한 게임은 기록하지 않고([ANTICHEAT.ko.md](ANTICHEAT.ko.md)), 게임 프로세스는 열지 않습니다. ETW 로만 관찰합니다.
+- **하지 않는 것.** 자동 디스크 기록을 위해 게임 프로세스를 열지 않습니다. 프로세스별 읽기 누계는 시스템 전체 `NtQuerySystemInformation(SystemProcessInformation)` 표본에서 얻고, 표본 조회에 실패하면 상한을 적용하며 PID 를 열지 않습니다. Vanguard, kernel, unknown 판정과 불완전한 탐지는 새 자동 기록 경로를 막습니다.
 - **설정.** `auto.trace`, `auto.io_summary_enabled`, `trace_cap_seconds`, `trace_cap_mib`, `trace_runs`, `trace_merge_min_mib`, `trace_late_*`.
+- Easy Anti-Cheat·BattlEye 에서는 자동 디스크 기록 외에 상주 지시 파일의 `allow.start_touch`·`allow.hold` 도 허용합니다. 기존 `auto.learn.enabled` 선행 읽기는 별도 공통 게이트를 유지해 새 기록으로 자동 활성화되지 않습니다. 등록 게임 중 Vanguard·kernel·unknown 판정이 실행 중이면 시스템 전체 ETW 세션을 열지 않으며, 수집 중 시작해도 세션을 닫고 회차를 버립니다. `auto.trace=false` 는 자동 기록을 끄고, 게임별 `mode=relocate_only` 는 추적을 유지하면서 상주 예열 동작을 끕니다.
 - **로그.** `<게임>: auto trace started (run 2/3)`, `<게임>: auto trace ended (<사유>), N read events saved`
 
 <details>
@@ -111,7 +112,7 @@
 - 원시 읽기 상한은 열린 창 안의 읽기만 셉니다. 디스크 요약에는 전체 세션의 디스크 읽기를 담고, 이벤트 유실·요청 표 상한·블록 표 상한을 품질 값으로 남깁니다.
 - 세션을 열어 두면 창 밖에서도 플레이 내내 Windows 가 파일 이벤트를 서비스에 전달합니다. 이 CPU 비용은 측정하지 않았습니다. 창이 닫힐 때마다 서비스 로그에 `<게임>: trace window ended, N reads, P target processes, L events lost so far` 가 남으며, 추가 창이 아무것도 저장하지 않았다면 `N` 을 보십시오. 세션이 멈출 때는 `trace session stopped: L events lost, M reads dropped (name unresolved), K file names, R records` 로 합계가 남고, `M` 은 전체 읽기에 비해 작아야 합니다.
 - 트레이스 세션이 살아 있는 동안 같은 게임의 등록 실행 파일이 새로 시작해도(맵 로드로 게임 프로그램이 다시 뜨는 경우) 추가 창이 열립니다. 그래서 예약 창 사이에 떨어진 로드의 읽기 순서도 기록됩니다. 서비스가 이미 감지하는 이 시작에서, 아직 남은 다음 추가 창 하나를 제 시각을 기다리지 않고 그 순간에 엽니다. 창이 이미 열려 있거나 남은 창이 없으면 아무것도 하지 않으므로, 창 개수·창 길이·메모리와 이벤트 상한·안티치트 게이트·게임 실행 중 게이트는 그대로입니다. 이렇게 연 창이 끝나면 다음 예약 창은 평소처럼 간격 뒤에 열리므로 두 종류가 겹치지 않습니다. 로그는 `<게임>: late window k/N started at a target start (<exe>)` 입니다. 실제 게임에서는 아직 확인하지 못했습니다.
-- 안티치트가 트레이스를 금지한 게임은 세션을 열지 않으므로 위 내용이 적용되지 않습니다([ANTICHEAT.ko.md](ANTICHEAT.ko.md)).
+- 자동 기록 게이트가 막는 게임(Vanguard, kernel, unknown 판정과 불완전한 탐지)은 세션을 열지 않으므로 위 내용이 적용되지 않습니다([ANTICHEAT.ko.md](ANTICHEAT.ko.md)).
 
 **여러 번의 플레이**
 
@@ -130,7 +131,7 @@
 
 **첫 실행 학습(실험 기능, 기본 꺼짐)**
 
-- 트레이스를 기록하는 동안 서비스는 선행 읽기를 할 수 있습니다. 기본으로 꺼져 있습니다(`auto.learn.enabled` 가 `false`, 첫 실행 선행 읽기 실험 E7~E7f 측정에서 이득 없음, [RESULTS_SUMMARY.ko.md](RESULTS_SUMMARY.ko.md#e7-첫-실행-선행-읽기) 참고).
+- 트레이스를 기록하는 동안 서비스는 선행 읽기를 할 수 있습니다. 기본으로 꺼져 있습니다(`auto.learn.enabled` 가 `false`, 첫 실행 선행 읽기 실험 E7~E7f 측정에서 이득 없음, [RESULTS_SUMMARY.ko.md](RESULTS_SUMMARY.ko.md#e7-첫-실행-선행-읽기) 참고). Easy Anti-Cheat·BattlEye 에서는 기존 공통 게이트가 이 옛 선행 읽기를 계속 막습니다.
 - 켜면 게임이 파일을 순차로 읽는 경우에만 읽습니다. 직전 읽기 끝과 간격 4 MiB 이하로 앞으로 이어지는 읽기가 6회 연속이고 그 파일을 8 MiB 이상 읽었으면 순차로 판정합니다.
 - 그런 파일은 게임 읽기의 틈을 기다리지 않고 현재 위치부터 16 MiB 단위로 `auto.learn.window_mib` 까지 앞서 읽습니다(`auto.learn.mode` `"stream"`, 기본). `"gap"` 이면 게임 읽기가 100 ms 동안 조용할 때만 1 MiB 씩 읽습니다.
 - 읽기는 서비스 자기 프로세스에서 하며 읽기 스레드는 1개, 선행 읽기 I/O 는 낮은 우선순위, 방금 읽힌 파일부터입니다. 게임이 배타적으로 연 파일은 건너뜁니다.
@@ -315,8 +316,8 @@
 
 - **언제.** 게임이 시작될 때부터 종료까지(짧은 유예 시간 포함).
 - **무엇을.** 그 디스크의 재배치·재적용·계층 쓰기를 막고, 예열은 양보하며, 게임과 무관한 배경 프로그램이 메모리를 양보하게 하고([배경 메모리 양보](#배경-메모리-양보)), 디스크가 어떻게 움직였는지와 프레임 간격을 기록하고(`play record:`, `play_series` 폴더), 실행 중인 게임의 예열 캐시를 다시 만지거나 붙들어(읽기 전용 매핑을 열어 두어) 메모리에 둡니다([SOLAR](SOLAR.ko.md)). 게임이 뒤에 띄우는 프로그램의 블록도 읽고(단계 스트림), 게임이 실행 직후 계속 꺼지면 그 실행에서 부가 작업을 건너뜁니다.
-- **하지 않는 것.** 게임 프로세스의 메모리를 읽거나 바꾸지 않고, 조회 전용 핸들보다 큰 권한으로 열지 않습니다(시작 스트림과 단계 스트림은 그 핸들로 I/O 카운터를 읽습니다). 플레이 기록은 시스템 전체의 카운터·조회(디스크·CPU·메모리·그래픽 메모리)와 ETW 세션 하나의 프레임 이벤트만 쓰고 게임 프로세스를 열지 않으며, 그 자체로 게임을 빠르게 하지는 않습니다.
-- **설정.** `auto.start_stream_enabled`(`false` 면 시작 스트림을 하지 않음), `auto.stage_stream_enabled`, `auto.start_stream_cap_seconds`, `auto.restream_cooldown_min`, `auto.quick_exit_seconds`, `auto.keep_awake`, `memory.background_yield`, `memory.background_io_priority`, `memory.background_cpu_priority`, `memory.background_yield_fast`, `memory.background_in_use_memory_priority`, `memory.standby_ladder`, `memory.keep_hold`, `memory.keep_hold_written_files`, `play.frame_times`, `play.series`.
+- **하지 않는 것.** 게임 프로세스의 메모리를 읽거나 바꾸지 않습니다. 옛 시작·단계 스트림은 기존 조회 전용 핸들로 I/O 카운터를 읽지만(Easy Anti-Cheat·BattlEye 게임에서는 두 스트림이 시작되지 않음), 새 자동 디스크 기록과 상주 시작 만지기·쥐기(읽기 전용 매핑을 유지하는 것)는 게임 프로세스를 열지 않습니다. 플레이 기록은 시스템 전체 카운터·조회(디스크·CPU·메모리·그래픽 메모리)와 ETW 세션 하나의 프레임 이벤트를 쓰며, 그 자체로 게임을 빠르게 하지는 않습니다.
+- **설정.** `auto.start_stream_enabled`(`false` 면 옛 C# 시작 스트림을 하지 않음), `auto.stage_stream_enabled`, `auto.start_stream_cap_seconds`, `auto.restream_cooldown_min`, `auto.quick_exit_seconds`, `auto.keep_awake`, `memory.background_yield`, `memory.background_io_priority`, `memory.background_cpu_priority`, `memory.background_yield_fast`, `memory.background_in_use_memory_priority`, `memory.standby_ladder`, `memory.keep_hold`, `memory.keep_hold_written_files`, `play.frame_times`, `play.series`. 게임별 `mode=relocate_only`, `mode=off` 또는 `paused=true` 는 상주 시작 만지기와 쥐기를 끕니다.
 - **로그.** `<게임>: start stream skipped (<사유>)`, `<게임>: stage stream ...`, `<게임>: exited quickly (Ns)`, `<게임>: backing off for this run (...)`, `play record: ...`, `background yield ...`
 
 <details>

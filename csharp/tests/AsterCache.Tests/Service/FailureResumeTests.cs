@@ -18,7 +18,7 @@ public sealed partial class AutoRelocatorTests
     [Fact]
     public void StepsFailedOnATraceForbiddenGameIsReopenedAnHourLaterAndTheRestIsMoved()
     {
-        _w.AntiCheats[Root] = "eac";
+        _w.AntiCheats[Root] = "kernel";
         Func<GameSettings, PlanFile, ApplyOptions, CancellationToken, ApplyReport> real = _w.Apply;
         bool failing = true;
         int executes = 0;
@@ -55,7 +55,7 @@ public sealed partial class AutoRelocatorTests
     [Fact]
     public void APlanFailureOnATraceForbiddenGameIsReopenedAnHourLater()
     {
-        _w.AntiCheats[Root] = "eac";
+        _w.AntiCheats[Root] = "kernel";
         Func<IReadOnlyList<IReadOnlyList<TraceEvent>>, string, long, PlanFile> real = _w.MakePlan;
         bool failing = true;
         _w.MakePlan = (sessions, origin, zoneMib) => failing ? throw new IOException("locked") : real(sessions, origin, zoneMib);
@@ -74,7 +74,7 @@ public sealed partial class AutoRelocatorTests
     [Fact]
     public void NoHotDataOnATraceForbiddenGameIsReopenedAnHourLater()
     {
-        _w.AntiCheats[Root] = "eac";
+        _w.AntiCheats[Root] = "kernel";
         Func<IReadOnlyList<IReadOnlyList<TraceEvent>>, string, long, PlanFile> real = _w.MakePlan;
         bool empty = true;
         _w.MakePlan = (sessions, origin, zoneMib) =>

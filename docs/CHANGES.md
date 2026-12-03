@@ -4,6 +4,10 @@
 
 > Main changes by version. For details, see each version's GitHub release and the commit history.
 
+## Pending change (2026-12-03; not released)
+
+- **Easy Anti-Cheat and BattlEye: automatic disk trace and resident start-touch/hold (hold: keeping read-only mappings of game files open).** Automatic disk trace and resident start-touch/hold are allowed for these two kinds through dedicated gates. The trace read cap uses the system-wide process I/O snapshot, and resident file mappings stay in the service process. Manual trace, frame recording, pinning, `memory.keep_hold`, and SSD assist storage keep their existing gates; For these two kinds the start stream and the stage stream (which query the game's processes through a handle) no longer start, since the new trace would feed them. Vanguard, kernel, unknown, and incomplete detection remain blocked. Anti-cheat vendor reactions and live-game behavior have not been verified.
+
 ## After 1.0.6 (not released yet)
 
 The changes merged into `main` after the 1.0.6 release. They are in no release yet. The terms prewarm, zone, relocation, and holding are explained in the 1.0.6 section below. This list changes the default zone layout, adds limits on repeated work (placing the same pieces again, background disk reads), re-reads a cooled front part while a supplement prewarm waits, changes how a game's prewarmed cache is held and in which order it is kept, lets a refresh use a larger time share when a cache is about to be pushed out, and adds two switches to the yield of background programs. None of these was measured in real play, so their effect on loading time and stutter is unknown. They were checked with unit tests, code review, and, for the relocation pause, a test with a simulated volume and clock.

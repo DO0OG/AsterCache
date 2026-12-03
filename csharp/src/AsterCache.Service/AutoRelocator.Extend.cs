@@ -34,7 +34,7 @@ public sealed partial class AutoRelocator
     {
         foreach (GameSettings g in s.Games)
         {
-            if (!HeavyWorkAllowed(g) || !GamePolicy.AllowsRelocate(g)) // 확장 재계획은 다시 재배치로 이어지므로 재배치를 막은 게임은 시작하지 않음
+            if (!HeavyWorkAllowed(g) || !GamePolicy.AllowsRelocate(g) || _env.IsAutoTraceScopedKind(g)) // 확장 재계획은 다시 재배치로 이어지므로 재배치를 막은 게임은 시작하지 않음. Easy Anti-Cheat·BattlEye 게임의 자동 추적 병합본은 쓰지 않음
             {
                 continue;
             }
@@ -245,7 +245,7 @@ public sealed partial class AutoRelocator
         foreach (GameSettings g in s.Games)
         {
             if (!HeavyWorkAllowed(g) || !GamePolicy.AllowsRelocate(g) || _status.Get(g.Name)?.RelocatedAt is null || !_env.FileExists(g.Plan) || IsExtending(g) || AnyGameRunning(g)
-                || AutoTracer.PlanTracePath(g, _env.FileExists) is null || !VolatileCheckDue(g))
+                || AutoTracer.PlanTracePath(g, _env) is null || !VolatileCheckDue(g))
             {
                 continue;
             }
@@ -301,7 +301,7 @@ public sealed partial class AutoRelocator
 
             try
             {
-                if (_env.TraceBlocker(g) is not { } cheat || cheat == AutoEnv.AntiCheatUnknown || AutoTracer.PlanTracePath(g, _env.FileExists) is not { } tracePath)
+                if (_env.TraceBlocker(g) is not { } cheat || cheat == AutoEnv.AntiCheatUnknown || AutoTracer.PlanTracePath(g, _env) is not { } tracePath)
                 {
                     continue; // 탐지 실패는 확정이 아님: 이 실행에서는 건드리지 않음
                 }

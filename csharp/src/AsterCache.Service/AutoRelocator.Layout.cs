@@ -171,7 +171,7 @@ public sealed partial class AutoRelocator
         entry.Detail?.StartsWith(StalePlanDetail, StringComparison.Ordinal) == true || _planFailedAt.ContainsKey(g.Name) ? "the plan was restored after a failed replan"
         : IsExtending(g) ? "the zone is being extended"
         : _env.FileExists(g.Plan + PlanSwitch.RecordSuffix) ? "a plan switch is unfinished"
-        : AutoTracer.PlanTracePath(g, _env.FileExists) is null ? "the game has no trace" // 트레이스가 없으면 자동 재배치가 이 게임을 집지 못해 이행이 끝나지 않음
+        : AutoTracer.PlanTracePath(g, _env) is null ? "the game has no trace" // 트레이스가 없으면 자동 재배치가 이 게임을 집지 못해 이행이 끝나지 않음
         : null;
 
     // 이행을 미루는 사유를 게임당 서비스 실행에 한 번만 로그로 남김 (이미 통째 계획인 게임은 대상이 아니므로 남기지 않음). 항상 true: 호출한 쪽은 이 게임을 건너뜀.

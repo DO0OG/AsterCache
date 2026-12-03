@@ -239,9 +239,36 @@ public sealed class AutoMode
         }
     }
 
+    /// 런처가 뜰 때 (Worker 의 시작 감지에서 부름): 런처가 게임을 업데이트하며 안티치트를 더했을 수 있으므로 등록 게임의 안티치트 탐지를 다시 합니다.
+    public void NoteLauncherStart() => RefreshAutoTraceVerdicts(_settings.Games);
+
+    /// 이 게임의 등록값이나 탐지값에 Easy Anti-Cheat·BattlEye 의 증거가 있는가 (옛 시작·단계 스트림이 자동 추적 자료를 입력으로 받지 않게 막는 기준).
+    public bool IsAutoTraceScopedKind(GameSettings g) => _env.IsAutoTraceScopedKind(g);
+
+    // 탐지는 폴더 이름 열거라 시작·종료·감시 스레드를 막지 않게 따로 돌립니다. 결과가 바뀌면 AutoEnv 가 지시 파일 다시 만들기를 이음.
+    private void RefreshAutoTraceVerdicts(IEnumerable<GameSettings> games)
+    {
+        GameSettings[] list = [.. games];
+        _ = Task.Run(() =>
+        {
+            foreach (GameSettings game in list)
+            {
+                try
+                {
+                    _env.RefreshAutoTraceVerdict(game);
+                }
+                catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+                {
+                    _log.Warn($"{game.Name}: anti-cheat re-detection failed ({e.GetType().Name})");
+                }
+            }
+        }, CancellationToken.None);
+    }
+
     /// 게임 종료 때 (Worker 의 종료 감지에서 부름): 그 게임의 로딩 경계 감시를 멈춥니다.
     public void NoteGameExit(GameSettings g, DateTimeOffset? exitedAt = null)
     {
+        RefreshAutoTraceVerdicts([g]); // 게임이 끝난 뒤 안티치트 탐지를 다시 함 (같은 경로에 새로 설치됐을 수 있음)
         _tracer.RecordWrittenSizesAtPlayEnd(g); // 트레이스를 뜨지 않은 플레이도 크기 이력을 남김 (플레이 기록은 이 호출 앞에서 이미 저장됨)
         if (_boundaryWatch.TryGetValue(g.Name, out BoundaryWatch? watch)
             && (exitedAt is null || exitedAt.Value >= watch.StartedAt)

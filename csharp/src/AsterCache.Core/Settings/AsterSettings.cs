@@ -313,9 +313,19 @@ public sealed record RiotSettings(bool ChampSelectPrewarm = false, int ChampSele
 /// keep_sparse 는 게임이 실행되는 동안 예열에 든 스파스 속성 파일의 블록을 버퍼드 읽기로만 주기마다 다시 읽어 메모리에 남김 (기본 꺼짐, 스파스 파일은 매핑하면 캐시가 버려져 붙들지 못함, standby_ladder 가 꺼져 있으면 하지 않음).
 /// background_yield_fast 는 게임이 실행되는 동안 새로 뜬 프로세스를 약 3 초 안에 알아채 기존 배경 양보를 적용함 (기본 켜짐, 프로세스 번호 목록만 비교하고 작업 집합은 비우지 않음, background_yield 가 꺼져 있으면 하지 않음).
 /// background_in_use_memory_priority 는 쓰고 있는 배경 프로세스의 메모리 우선순위를 보통보다 낮음 (4) 으로 낮춤 (기본 켜짐, 작업 집합은 비우지 않음, background_yield 가 꺼져 있으면 하지 않음).
-public sealed record MemorySettings(bool BackgroundYield = false, bool StandbyLadder = true, bool BackgroundIoPriority = true, bool BackgroundCpuPriority = false, bool KeepHold = false, bool KeepHoldWrittenFiles = true, bool KeepSparse = false, bool BackgroundYieldFast = true, bool BackgroundInUseMemoryPriority = true)
+/// hold_floor_mib 는 쥔 뷰를 놓기 시작하는 가용 메모리 바닥 (MiB, 1024~16384, 기본 4096): 상주 서비스가 지시 파일의 limits.hold_floor_mib 로 받아 이 값 아래로 가용 메모리가 내려가면 쥔 것을 등급이 낮은 것부터 놓음. 범위 밖이면 기본값을 쓰고 지시 파일을 만들 때 경고를 남김.
+public sealed record MemorySettings(bool BackgroundYield = false, bool StandbyLadder = true, bool BackgroundIoPriority = true, bool BackgroundCpuPriority = false, bool KeepHold = false, bool KeepHoldWrittenFiles = true, bool KeepSparse = false, bool BackgroundYieldFast = true, bool BackgroundInUseMemoryPriority = true, int HoldFloorMib = MemorySettings.DefaultHoldFloorMib)
 {
+    public const int DefaultHoldFloorMib = 4096;
+    public const int MinHoldFloorMib = 1024;
+    public const int MaxHoldFloorMib = 16384;
+
     public static MemorySettings Default { get; } = new();
+
+    /// 설정값이 범위 안일 때만 그 값, 아니면 기본값.
+    public int EffectiveHoldFloorMib => HoldFloorInRange ? HoldFloorMib : DefaultHoldFloorMib;
+
+    public bool HoldFloorInRange => HoldFloorMib is >= MinHoldFloorMib and <= MaxHoldFloorMib;
 }
 
 /// 플레이 기록 설정 (config 의 play 객체): frame_times 는 게임 프로세스의 프레임 간격 (끊김) 을 ETW Present 이벤트로 재서 플레이 기록에 남김 (기본 켜짐, 자동 트레이스를 막는 안티치트 게임에서는 켜져 있어도 동작하지 않음).

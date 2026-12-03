@@ -58,6 +58,21 @@ public sealed class LoadPhaseSetTests
     }
 
     [Fact]
+    public void TheFrequencyRuleFillsSingleSightingsAfterTheRepeatedBlocksAndReadsAllEightPlays()
+    {
+        var history = new List<IReadOnlyDictionary<long, float>> { Play((1, 1), (2, 1)), Play((1, 2), (3, 1)), Play((1, 3)) };
+
+        List<LoadPhaseSetBlock> set = LoadPhaseSet.Select(history, 100, LoadPhaseSetRule.FillByFrequency);
+
+        Assert.Equal([1L, 3L, 2L], set.Select(b => b.Key)); // 여러 번 나온 것이 먼저, 한 번만 나온 것은 최근 플레이의 것이 먼저
+        Assert.Equal([3, 1, 1], set.Select(b => b.Appearances));
+        var eight = Enumerable.Range(0, 8).Select(i => i == 0 ? Play((1, 1), (9, 1)) : Play((1, 1))).ToList();
+        Assert.Contains(9L, LoadPhaseSet.Select(eight, 100, LoadPhaseSetRule.FillByFrequency).Select(b => b.Key)); // 가장 오래된 여덟째 플레이도 씀
+        Assert.Equal(2, LoadPhaseSet.Select(history, 2, LoadPhaseSetRule.FillByFrequency).Count); // 상한
+        Assert.DoesNotContain(9L, LoadPhaseSet.Select(eight, 100, LoadPhaseSetRule.Default).Select(b => b.Key)); // 지금 규칙은 그대로 (최근 다섯 플레이, 두 번 이상)
+    }
+
+    [Fact]
     public void SelectKeepsBlocksSeenTwiceAndDropsSingleSightings()
     {
         var history = new List<IReadOnlyDictionary<long, float>> { Play((1, 1), (2, 1)), Play((1, 2), (3, 1)), Play((1, 3)) };

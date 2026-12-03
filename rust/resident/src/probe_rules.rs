@@ -56,7 +56,7 @@ mod tests {
     use crate::plan::{Range, SetFile, SetSource};
 
     fn file(in_roots: bool) -> SetFile {
-        SetFile { path: "x".into(), file_ref: 1, length: 1 << 40, mtime_filetime: 0, in_roots }
+        SetFile { path: "x".into(), file_ref: 1, length: 1 << 40, mtime_filetime: 0, in_roots, hold: true }
     }
 
     fn set(ranges: Vec<Range>, files: Vec<SetFile>) -> SetData {
@@ -66,7 +66,7 @@ mod tests {
 
     #[test]
     fn r3_samples_are_spread_over_the_whole_set() {
-        let s = set(vec![Range { file: 0, offset: 0, length: 640 * 4096 }], vec![file(true)]);
+        let s = set(vec![Range { file: 0, offset: 0, length: 640 * 4096, grade: 0 }], vec![file(true)]);
         let picks = pick_samples(&s, 64);
         assert_eq!(picks.len(), 64);
         assert_eq!(picks[0].offset, 5 * 4096); // 첫 칸(10 블록)의 한가운데
@@ -77,7 +77,7 @@ mod tests {
 
     #[test]
     fn r3_samples_stay_inside_their_range_and_across_files() {
-        let s = set(vec![Range { file: 0, offset: 8192, length: 100 }, Range { file: 1, offset: 4096, length: 8192 }], vec![file(true), file(true)]);
+        let s = set(vec![Range { file: 0, offset: 8192, length: 100, grade: 0 }, Range { file: 1, offset: 4096, length: 8192, grade: 0 }], vec![file(true), file(true)]);
         for p in pick_samples(&s, 64) {
             let (start, end) = if p.file == 0 { (8192, 8292) } else { (4096, 12_288) };
             assert!(p.offset >= start && p.offset + p.length <= end, "{p:?}");
@@ -86,9 +86,9 @@ mod tests {
 
     #[test]
     fn r3_files_outside_the_allowed_roots_are_not_probed() {
-        let s = set(vec![Range { file: 0, offset: 0, length: 4096 }, Range { file: 1, offset: 0, length: 4096 }], vec![file(false), file(true)]);
+        let s = set(vec![Range { file: 0, offset: 0, length: 4096, grade: 0 }, Range { file: 1, offset: 0, length: 4096, grade: 0 }], vec![file(false), file(true)]);
         assert!(pick_samples(&s, 8).iter().all(|p| p.file == 1));
-        let none = set(vec![Range { file: 0, offset: 0, length: 4096 }], vec![file(false)]);
+        let none = set(vec![Range { file: 0, offset: 0, length: 4096, grade: 0 }], vec![file(false)]);
         assert!(pick_samples(&none, 8).is_empty());
     }
 

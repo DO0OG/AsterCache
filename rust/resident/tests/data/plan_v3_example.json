@@ -1,11 +1,12 @@
 {
   "format": "astercache-resident-plan",
-  "version": 2,
+  "version": 3,
   "generation": 7,
   "service_version": "1.0.7-dev.19",
   "stamped_at_filetime": 134090208000000000,
   "built_at_filetime": 134090190000000000,
   "config_stamp": {"length": 12034, "mtime_filetime": 134089000000000000},
+  "limits": {"hold_floor_mib": 4096},
   "games": [
     {
       "name": "Call of Duty",
@@ -26,9 +27,9 @@
         "cap_bytes": 2684354560,
         "bytes": 1114112,
         "files": [
-          {"path": "D:\\SteamLibrary\\steamapps\\common\\Call of Duty\\sp26\\data.pak", "file_ref": "0x000500000001a2b3", "length": 3221225472, "mtime_filetime": 134080000000000000}
+          {"path": "D:\\SteamLibrary\\steamapps\\common\\Call of Duty\\sp26\\data.pak", "file_ref": "0x000500000001a2b3", "length": 3221225472, "mtime_filetime": 134080000000000000, "hold": true}
         ],
-        "ranges": [[0, 0, 1048576], [0, 4194304, 65536]]
+        "ranges": [[0, 0, 1048576, 7], [0, 4194304, 65536, 3]]
       }
     },
     {

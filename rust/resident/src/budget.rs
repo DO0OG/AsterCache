@@ -1,14 +1,19 @@
 //! 하루 읽기 예산과 빠른 종료 횟수 (R-2, R-7, 5.1, 5.6). 서비스가 다시 시작해도 이어지도록 `state.json` 에 담는 값입니다.
 
-use crate::constants::{DAILY_READ_MULTIPLE, FAST_EXIT_LIMIT};
+use crate::constants::{DAILY_DISK_READ_BYTES, FAST_EXIT_LIMIT};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// 하루 읽기 예산은 물리 디스크마다 센다 (옛 `state.json` 의 게임별 `read_bytes_today` 는 읽을 때 버림: 이 구조체에 그 키가 없어 serde 가 무시).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GameLedger {
-    /// 오늘 올리기와 빠짐 확인에서 직접 센 캐시 미스 읽기 바이트.
+pub struct DiskLedger {
+    /// 오늘 올리기와 빠짐 확인과 만지기에서 센 캐시 미스 읽기 바이트.
     #[serde(default)]
     pub read_bytes_today: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameLedger {
     /// 이어진 빠른 종료 횟수. 정상 플레이가 끝나면 0.
     #[serde(default)]
     pub fast_exit_streak: u32,
@@ -26,29 +31,44 @@ pub struct Ledger {
     pub day: u64,
     #[serde(default)]
     pub games: BTreeMap<String, GameLedger>,
+    /// 디스크 이름(`Game::disk_key`)별 오늘 읽은 양.
+    #[serde(default)]
+    pub disks: BTreeMap<String, DiskLedger>,
 }
 
 impl Ledger {
-    pub const VERSION: u32 = 1;
+    pub const VERSION: u32 = 2;
 
     /// 날이 바뀌었으면 읽기 합계를 비웁니다 (빠른 종료 횟수는 그대로).
     pub fn roll_day(&mut self, day: u64) {
         if self.day != day {
             self.day = day;
             self.version = Self::VERSION;
-            self.games.values_mut().for_each(|g| g.read_bytes_today = 0);
+            self.disks.values_mut().for_each(|d| d.read_bytes_today = 0);
         }
     }
 
-    /// 오늘 더 읽어도 되는 양: 집합 크기의 4배에서 이미 읽은 양을 뺀 값.
-    pub fn read_room(&self, game: &str, set_bytes: u64) -> u64 {
-        let used = self.games.get(game).map_or(0, |g| g.read_bytes_today);
-        set_bytes.saturating_mul(DAILY_READ_MULTIPLE).saturating_sub(used)
+    /// 오늘 그 디스크에서 더 읽어도 되는 양: 디스크마다 12 GiB 에서 이미 읽은 양을 뺀 값.
+    pub fn read_room(&self, disk: &str) -> u64 {
+        let used = self.disks.get(disk).map_or(0, |d| d.read_bytes_today);
+        DAILY_DISK_READ_BYTES.saturating_sub(used)
     }
 
-    pub fn add_read(&mut self, game: &str, bytes: u64) {
-        let g = self.games.entry(game.to_string()).or_default();
-        g.read_bytes_today = g.read_bytes_today.saturating_add(bytes);
+    pub fn add_read(&mut self, disk: &str, bytes: u64) {
+        let d = self.disks.entry(disk.to_string()).or_default();
+        d.read_bytes_today = d.read_bytes_today.saturating_add(bytes);
+    }
+
+    /// 게임이 걸친 물리 디스크 모두에서 더 읽어도 되는 양: 그중 가장 적은 몫입니다 (하나라도 예산이 없으면 0). 디스크를 모르는 게임(빈 목록)은 0.
+    pub fn read_room_of(&self, disks: &[String]) -> u64 {
+        disks.iter().map(|d| self.read_room(d)).min().unwrap_or(0)
+    }
+
+    /// 읽은 양을 걸친 물리 디스크 모두에 더합니다.
+    pub fn add_read_to(&mut self, disks: &[String], bytes: u64) {
+        for d in disks {
+            self.add_read(d, bytes);
+        }
     }
 
     /// 플레이가 끝났을 때: 빠른 종료 연속 수와 누적 쥐지 않은 팔 횟수를 기록합니다.
@@ -76,37 +96,67 @@ mod tests {
     use crate::constants::MIB;
 
     #[test]
-    fn r2_daily_room_is_four_times_the_set_minus_what_was_read() {
+    fn r2_daily_room_is_12_gib_per_disk_minus_what_was_read_there() {
         let mut l = Ledger::default();
-        assert_eq!(l.read_room("g", 100 * MIB), 400 * MIB);
-        l.add_read("g", 150 * MIB);
-        l.add_read("g", 150 * MIB);
-        assert_eq!(l.read_room("g", 100 * MIB), 100 * MIB);
-        l.add_read("g", 500 * MIB);
-        assert_eq!(l.read_room("g", 100 * MIB), 0);
-        assert_eq!(l.read_room("other", 100 * MIB), 400 * MIB); // 게임마다 따로 셈
+        assert_eq!(l.read_room("disk 1"), DAILY_DISK_READ_BYTES);
+        l.add_read("disk 1", 5 * 1024 * MIB);
+        l.add_read("disk 1", 5 * 1024 * MIB);
+        assert_eq!(l.read_room("disk 1"), 2 * 1024 * MIB);
+        l.add_read("disk 1", 5 * 1024 * MIB);
+        assert_eq!(l.read_room("disk 1"), 0);
+        assert_eq!(l.read_room("disk 2"), DAILY_DISK_READ_BYTES); // 디스크마다 따로 셈
+    }
+
+    #[test]
+    fn r9_a_game_on_several_disks_charges_each_and_stops_when_any_of_them_has_no_room_left() {
+        let (both, one) = (["disk 0".to_string(), "disk 1".to_string()], ["disk 1".to_string()]);
+        let mut l = Ledger::default();
+        l.add_read_to(&both, 5 * 1024 * MIB);
+        assert_eq!((l.read_room("disk 0"), l.read_room("disk 1")), (7 * 1024 * MIB, 7 * 1024 * MIB));
+        // 같은 물리 디스크는 어떤 게임에서 불러도 한 몫: `disk 1` 만 쓰는 게임이 12 GiB 를 더 얻지 않음
+        l.add_read_to(&one, 6 * 1024 * MIB);
+        assert_eq!((l.read_room_of(&one), l.read_room_of(&both), l.read_room("disk 0")), (MIB * 1024, MIB * 1024, 7 * 1024 * MIB));
+        l.add_read_to(&one, 6 * 1024 * MIB);
+        assert_eq!((l.read_room_of(&both), l.read_room("disk 0")), (0, 7 * 1024 * MIB), "한쪽 디스크의 예산이 없으면 걸친 게임은 읽지 않음");
+        assert_eq!(l.read_room_of(&[]), 0, "디스크를 모르는 게임에는 예산이 없음");
+    }
+
+    #[test]
+    fn r2_two_games_on_one_disk_share_the_room_and_do_not_cut_each_others_share_by_set_size() {
+        let mut l = Ledger::default();
+        l.add_read("disk 1", 3 * 1024 * MIB); // 한 게임이 읽은 양
+        assert_eq!(l.read_room("disk 1"), 9 * 1024 * MIB); // 다른 게임도 같은 몫에서 씀
     }
 
     #[test]
     fn r2_the_budget_survives_a_restart_through_the_state_file_form() {
         let mut l = Ledger::default();
         l.roll_day(7);
-        l.add_read("g", 300 * MIB);
+        l.add_read("disk 1", 300 * MIB);
         let again: Ledger = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
         assert_eq!(again, l);
-        assert_eq!(again.read_room("g", 100 * MIB), 100 * MIB);
+        assert_eq!(again.read_room("disk 1"), DAILY_DISK_READ_BYTES - 300 * MIB);
+    }
+
+    #[test]
+    fn r2_an_old_state_file_with_per_game_reads_loses_those_values_and_keeps_the_play_counts() {
+        let old = r#"{"version":1,"day":9,"games":{"g":{"read_bytes_today":5000000000,"fast_exit_streak":1,"no_hold_plays":3}}}"#;
+        let l: Ledger = serde_json::from_str(old).unwrap();
+        assert_eq!(l.read_room("disk 1"), DAILY_DISK_READ_BYTES);
+        assert_eq!((l.games["g"].fast_exit_streak, l.no_hold_plays("g")), (1, 3));
+        assert!(!serde_json::to_string(&l).unwrap().contains("5000000000"));
     }
 
     #[test]
     fn r2_a_new_day_clears_the_reads_but_not_the_fast_exit_streak() {
         let mut l = Ledger::default();
         l.roll_day(7);
-        l.add_read("g", 300 * MIB);
+        l.add_read("disk 1", 300 * MIB);
         l.note_play_end("g", true, false);
         l.roll_day(7);
-        assert_eq!(l.games["g"].read_bytes_today, 300 * MIB);
+        assert_eq!(l.disks["disk 1"].read_bytes_today, 300 * MIB);
         l.roll_day(8);
-        assert_eq!(l.games["g"].read_bytes_today, 0);
+        assert_eq!(l.disks["disk 1"].read_bytes_today, 0);
         assert_eq!(l.games["g"].fast_exit_streak, 1);
     }
 
@@ -124,8 +174,8 @@ mod tests {
 
     #[test]
     fn a_state_file_with_missing_or_unknown_keys_still_loads() {
-        let l: Ledger = serde_json::from_str(r#"{"day": 3, "games": {"g": {"read_bytes_today": 5}}, "extra": 1}"#).unwrap();
-        assert_eq!((l.day, l.games["g"].read_bytes_today, l.games["g"].fast_exit_streak, l.games["g"].no_hold_plays), (3, 5, 0, 0));
+        let l: Ledger = serde_json::from_str(r#"{"day": 3, "disks": {"d": {"read_bytes_today": 5}}, "games": {"g": {}}, "extra": 1}"#).unwrap();
+        assert_eq!((l.day, l.disks["d"].read_bytes_today, l.games["g"].fast_exit_streak, l.games["g"].no_hold_plays), (3, 5, 0, 0));
     }
 
     #[test]

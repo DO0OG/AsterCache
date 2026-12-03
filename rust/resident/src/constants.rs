@@ -5,11 +5,22 @@ pub const MIB: u64 = 1 << 20;
 
 /// 지시 파일 형식 이름과 이 서비스가 아는 판 번호 (형식 문서 4절).
 pub const PLAN_FORMAT: &str = "astercache-resident-plan";
-pub const PLAN_VERSION: u64 = 2;
+pub const PLAN_VERSION: u64 = 3;
 /// 지시 파일은 64 MiB 를 넘으면 읽지 않고 형식 오류로 봅니다 (형식 문서 2절).
 pub const PLAN_MAX_BYTES: u64 = 64 * MIB;
-/// 집합의 상한 (설계 2.2, 형식 문서 8절 검증 실패).
-pub const SET_CAP_BYTES: u64 = 2560 * MIB;
+/// 게임이 뜬 순간의 만지기 도중 바뀐 지시 파일을 다시 읽을 때의 크기 상한: 넘으면 읽지 않고 지금처럼 멈춥니다 (시작을 늦추지 않으려는 것, 실제 지시 파일은 수십 KiB).
+pub const PLAN_START_REREAD_MAX_BYTES: u64 = 4 * MIB;
+/// 집합 전체의 상한: 쥐는 몫에 올리기 전용 몫을 더해 메모리의 12.5% 안 (W277 R3 2.1, 형식 문서 8절 검증 실패).
+pub const SET_CAP_BYTES: u64 = 4096 * MIB;
+/// 그 가운데 쥘 수 있는 파일(`hold: true`)의 범위 합 상한 (메모리의 8%, 지금까지의 집합 상한 그대로).
+pub const HOLD_SET_CAP_BYTES: u64 = 2560 * MIB;
+/// 범위의 등급은 0~7 (7 이 가장 값짐).
+pub const MAX_GRADE: u8 = 7;
+/// 지시 파일 머리 `limits.hold_floor_mib` 가 가질 수 있는 값 (MiB).
+pub const HOLD_FLOOR_MIN_MIB: u64 = 1024;
+pub const HOLD_FLOOR_MAX_MIB: u64 = 16384;
+/// 한 게임의 집합이 가질 수 있는 범위 수의 상한 (형식 문서 8절 검증 실패): 넘으면 그 게임의 집합을 버립니다.
+pub const SET_MAX_RANGES: usize = 16_384;
 /// 범위 오프셋의 배수 (형식 문서 7절).
 pub const RANGE_ALIGN: u64 = 4096;
 
@@ -27,18 +38,30 @@ pub const STALE_RECHECK_MS: u64 = 10 * 60_000;
 pub const STALE_EXIT_CHECKS: u32 = 3;
 
 // ---- 메모리 (5.6) ----
-/// 가용 메모리가 이 아래로 내려가면 쥐지 않고 올리지 않습니다.
-pub const AVAIL_FLOOR_MIB: u64 = 4096;
-/// 쥐기 전과 묶음마다 `가용 >= 바닥 + 묶음 + 이 여유` 를 확인합니다.
+// 바닥(가용 메모리가 이 아래로 내려가면 쥐지 않고 올리지 않음)은 지시 파일 머리의 `limits.hold_floor_mib` 입니다 (1,024~16,384 MiB).
+/// 처음 쥘 때와 올리기 묶음마다 `가용 >= 바닥 + 묶음 + 이 여유` 를 확인합니다.
 pub const AVAIL_MARGIN_MIB: u64 = 1024;
 /// 쥐는 동안 가용 메모리를 보는 간격과 놓기까지 허용하는 지연.
 pub const HOLD_WATCH_MS: u64 = 1000;
+/// 단계 해제: 가용 메모리가 바닥 아래로 가면 등급이 낮은 뷰부터 이만큼씩 풀고, 푼 뒤마다 가용 메모리를 다시 재서 바닥 + 이 값 이상이면 멈춥니다.
+/// 가용 메모리는 대기 목록 변동만으로 수백 MiB 흔들리므로 바닥 바로 위에서 풀기와 멈춤을 되풀이하지 않게 둔 판단값입니다 (실측으로 고른 값이 아님).
+pub const RELEASE_HYSTERESIS_MIB: u64 = 256;
+/// 단계 해제의 한 묶음 크기.
+pub const RELEASE_BATCH_BYTES: u64 = 64 * MIB;
+/// 한 걸음(1초)에 풀 묶음 수의 상한: 매핑 해제가 초 단위 점검 걸음을 막지 않게 한 걸음에 풀 양을 512 MiB 로 제한합니다. 모자라면 다음 걸음에 이어서 풉니다.
+pub const RELEASE_MAX_BATCHES_PER_STEP: u32 = 8;
+/// 한 걸음(1초)에 풀 뷰 수의 상한 (긴급 전부 놓기에는 적용하지 않음): 작은 뷰가 많아도 `UnmapViewOfFile` 호출이 한 걸음을 오래 막지 않게 하고, 모자라면 다음 걸음에 이어서 풉니다. 판단값입니다.
+pub const RELEASE_MAX_VIEWS_PER_STEP: usize = 1024;
+/// 커밋 여유(커밋 한도 − 커밋 사용)가 이 값 아래면 쥔 것을 전부 놓습니다. 읽기 전용 파일 뷰는 커밋을 쓰지 않으므로, 이 값이 모자란 것은
+/// 다른 프로그램이 메모리를 할당하지 못할 수 있는 시스템 압박 신호입니다. 1 GiB 는 판단값입니다.
+pub const COMMIT_HEADROOM_MIN_MIB: u64 = 1024;
 
 // ---- R-2 올리기, R-3 빠짐 확인 ----
-/// 하루 다시 올리기 읽기 상한은 집합 크기의 이 배수 (5.6).
+/// 하루 읽기 상한은 물리 디스크 하나마다 12 GiB (W277 R3 2.1): 이 디스크 모델의 연간 사용량 등급 55 TB 의 약 8% (12 GiB × 365 일 = 4.4 TB),
+/// 한 번의 플레이가 장치에서 읽는 4~6 GiB 의 두세 배입니다. 게임마다 따로 두지 않아 게임을 번갈아 해도 서로의 몫을 깎지 않습니다.
+pub const DAILY_DISK_READ_BYTES: u64 = 12 * 1024 * MIB;
 // 판별로 센 캐시 미스 바이트는 실제 디스크 읽기와 같았습니다: 하드디스크 D: 의 디스크 성능 누계 ÷ 센 바이트가 8회 모두 1.0005 이하
 // (식은 512 MiB 파일 전체 읽기 5회, 4 MiB 씩 8 MiB 간격으로 읽기 3회). 그래서 예산에 따로 곱하는 값 없이 센 바이트를 그대로 셉니다.
-pub const DAILY_READ_MULTIPLE: u64 = 4;
 /// 비켜 주는 읽기와 빠짐 확인의 단위.
 pub const GUARDED_READ_BYTES: u64 = 64 * KIB;
 /// `ReadFile` 호출부터 `OVERLAPPED.Internal` 을 읽은 직후까지 이 시간 이상 걸렸으면, 펜딩이 아니어도 디스크 읽기로 셉니다 (읽는 스레드가 밀린 사이에 끝난 읽기를 적중으로 세지 않음).
@@ -49,6 +72,10 @@ pub const READ_DELAY_WINDOW: usize = 64;
 pub const READ_DELAY_LIMIT: usize = 2;
 /// 올리기·만지기의 묶음 크기 (5.1).
 pub const BUNDLE_BYTES: u64 = MIB;
+/// 같은 파일·같은 등급에서 바로 이어지는 묶음을 한 뷰로 묶는 상한: 뷰 수를 줄이되, 단계 해제가 64 MiB 묶음에 맞게 잘게 풀리도록 작게 둡니다.
+pub const VIEW_RUN_BYTES: u64 = 16 * MIB;
+/// 쥘 수 있는 뷰 수의 상한: 넘으면 등급이 낮은 쪽(나중에 만지는 쪽)부터 쥐지 않습니다.
+pub const MAX_HELD_VIEWS: usize = 8192;
 /// 한 번의 디스크 읽기가 읽는 양의 상한 (StandbyTouch.FaultReadBytes): 폴트 수로 읽은 양을 어림할 때 씀.
 pub const FAULT_READ_BYTES: u64 = 64 * KIB;
 /// 게임이 없을 때 빠짐을 확인하는 주기 (R-3).
@@ -145,9 +172,12 @@ mod tests {
             assert!(PROCESS_SAMPLE_MS + 500 <= 2000);
             assert!(PROCESS_SAMPLE_MS >= 1000);
             assert!(PLAN_CHECK_MS >= 60_000);
-            // 올리기는 가용 메모리가 바닥(4 GiB) 아래로 내려가지 않게 하고 집합은 2560 MiB 를 넘지 않음
-            assert!(AVAIL_FLOOR_MIB >= 4096);
-            assert!(SET_CAP_BYTES <= 2560 * MIB);
+            // 쥐는 몫은 2560 MiB, 올리기 전용 몫까지 4096 MiB 를 넘지 않고, 바닥의 범위는 1~16 GiB
+            assert!(HOLD_SET_CAP_BYTES <= 2560 * MIB && SET_CAP_BYTES <= 4096 * MIB);
+            assert!(HOLD_FLOOR_MIN_MIB >= 1024 && HOLD_FLOOR_MAX_MIB <= 16384);
+            // 단계 해제는 한 걸음에 512 MiB 까지, 하루 읽기는 디스크마다 12 GiB
+            assert!(RELEASE_BATCH_BYTES * RELEASE_MAX_BATCHES_PER_STEP as u64 <= 512 * MIB);
+            assert!(DAILY_DISK_READ_BYTES == 12 * 1024 * MIB);
         }
     }
 }

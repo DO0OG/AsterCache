@@ -49,6 +49,66 @@ public static class VolatileFiles
     /// (2026-11-21 Call of Duty 의 xpak_cache 데이터 파일 8 개 중 6 개). 업데이트로 바뀐 파일도 같은 표시라, 붙들기는 이 판정 말고도 크기 기록·업데이트 판정·변경 확인을 따로 요구합니다.
     public static bool IsGameWritten(string path, IReadOnlyDictionary<string, string> marked) => marked.ContainsKey(path) && NameReason(path) != BrowserCacheRule;
 
+    /// 게임이 임시 파일에 쓴 뒤 원래 이름으로 바꿔 넣은 파일의 표시 사유 (예: 셰이더 캐시 .psolib 를 .psolib.tmp 로 쓰고 교체). 플레이 중 쓰기 기록에는 임시 이름만 남아 읽은 파일에 귀속되지 않던 것을 잡습니다.
+    public const string TempReplacedReason = "replaced through a temporary file";
+
+    /// 런처의 업데이트가 아닌데 플레이 사이에 크기나 수정 시각이 바뀐 파일의 표시 사유.
+    public const string ChangedAloneReason = "changed between plays outside a bulk update";
+
+    /// 임시 이름으로 볼 접미사의 최대 길이 (.tmp .new .part ~ 같은 짧은 꼬리).
+    public const int MaxTempSuffixChars = 8;
+
+    /// 업데이트로 보는 기준: 이 시간 안에 이 수 이상의 파일이 함께 바뀌었으면 한꺼번에 바뀐 것 (업데이트 반영).
+    public const int BulkChangedFiles = 4;
+    public static readonly TimeSpan BulkChangedWindow = TimeSpan.FromSeconds(60);
+
+    /// 쓰기가 잡힌 경로 가운데 알려진 파일 (known) 의 전체 경로에 짧은 접미사가 붙은 꼴이면 그 알려진 파일의 경로 (known 에 저장된 표기) 를 돌려줍니다. 이름·확장자·폴더에는 기대지 않습니다.
+    public static IEnumerable<string> TempReplaced(IEnumerable<string> written, HashSet<string> known)
+    {
+        foreach (string path in written)
+        {
+            for (int suffix = 1; suffix <= MaxTempSuffixChars && suffix < path.Length; suffix++)
+            {
+                if (path.AsSpan(path.Length - suffix).IndexOfAny('\\', '/') >= 0)
+                {
+                    break; // 폴더 경계를 넘어 자르지 않음
+                }
+
+                if (known.TryGetValue(path[..^suffix], out string? actual))
+                {
+                    yield return actual;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// 크기나 수정 시각이 바뀐 파일 (경로, 새 수정 시각 틱) 가운데 업데이트로 한꺼번에 바뀐 것을 뺀 경로: BulkChangedWindow 안에 BulkChangedFiles 개 이상이 모여 있으면 그 파일들은 업데이트로 봅니다.
+    public static IEnumerable<string> ChangedAlone(IReadOnlyCollection<(string Path, long MTimeTicks)> changed)
+    {
+        (string Path, long MTimeTicks)[] sorted = [.. changed.OrderBy(c => c.MTimeTicks)];
+        var bulk = new bool[sorted.Length];
+        int end = 0;
+        for (int start = 0; start < sorted.Length; start++)
+        {
+            end = Math.Max(end, start);
+            while (end < sorted.Length && sorted[end].MTimeTicks - sorted[start].MTimeTicks <= BulkChangedWindow.Ticks)
+            {
+                end++;
+            }
+
+            if (end - start >= BulkChangedFiles)
+            {
+                for (int i = start; i < end; i++)
+                {
+                    bulk[i] = true;
+                }
+            }
+        }
+
+        return sorted.Where((_, i) => !bulk[i]).Select(c => c.Path);
+    }
+
     /// 이름 규칙 또는 트레이스 가변 표시 (경로 → 사유) 에 걸리면 사유, 아니면 null: 계획 입력에서 빼는 판정과 업데이트 판정이 같은 기준을 쓰게 하는 하나의 함수.
     public static string? Reason(string path, IReadOnlyDictionary<string, string> marked) => NameReason(path) ?? (marked.TryGetValue(path, out string? why) ? why : null);
 }

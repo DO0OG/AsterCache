@@ -2482,12 +2482,13 @@ public sealed class AutoTracer
         }
     }
 
-    // 이 플레이에서 가변 파일로 볼 것: 쓰기로 열린 파일, 그리고 (두 번째 이후) 이전 플레이를 저장한 뒤 수정된 파일. 읽을 수 없는 파일은 건너뜀.
+    // 이 플레이에서 가변 파일로 볼 것: 쓰기로 열린 파일, 임시 이름으로 써서 바꿔 넣은 파일, 그리고 (두 번째 이후) 이전 플레이를 저장한 뒤 수정된 파일. 읽을 수 없는 파일은 건너뜀.
     private Dictionary<string, string> VolatileOfRun(Run run, IReadOnlyList<TraceRecord> records, List<TraceEvent> canonical)
     {
         GameSettings g = run.Game;
         var marks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         HashSet<string> written = TraceBuilder.WrittenPaths(records, g.ExeNames, g.OriginRoot);
+        var replaced = new HashSet<string>(VolatileFiles.TempReplaced(written, new HashSet<string>(canonical.Select(e => e.Path), StringComparer.OrdinalIgnoreCase)), StringComparer.OrdinalIgnoreCase); // 임시 이름으로 써서 바꿔 넣은 파일 (읽은 파일의 이름에 짧은 접미사가 붙은 쓰기)
         string raw = RawTracePath(g);
         DateTimeOffset? since = run.Number > 1 ? _env.FileWriteTime(TraceWriter.RunPath(raw, run.Number - 1)) ?? _env.FileWriteTime(raw) : null;
         foreach (string path in canonical.Select(e => e.Path).Distinct(StringComparer.Ordinal))
@@ -2495,6 +2496,10 @@ public sealed class AutoTracer
             if (written.Contains(path))
             {
                 marks[path] = "opened for write";
+            }
+            else if (replaced.Contains(path))
+            {
+                marks[path] = VolatileFiles.TempReplacedReason;
             }
             else if (since is { } at && ModifiedAfter(path, at))
             {
@@ -2525,30 +2530,36 @@ public sealed class AutoTracer
             return;
         }
 
-        string path = VolatilePath(g);
         try
         {
-            var all = new Dictionary<string, string>(ReadVolatile(path), StringComparer.OrdinalIgnoreCase);
-            foreach ((string file, string why) in marks)
-            {
-                all[file] = why;
-            }
-
-            var o = new JObject();
-            foreach ((string file, string why) in all.OrderBy(k => k.Key, StringComparer.Ordinal))
-            {
-                o.Add(file, why);
-            }
-
-            string temp = path + ".tmp";
-            File.WriteAllBytes(temp, PyJson.Utf8.GetBytes(PyJson.Dumps(o, indent: 1)));
-            File.Move(temp, path, true);
-            _log.Info($"{g.Name}: {marks.Count} volatile file(s) marked from the trace ({all.Count} in total)");
+            _log.Info($"{g.Name}: {marks.Count} volatile file(s) marked from the trace ({MergeVolatile(g, marks)} in total)");
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             _log.Warn($"{g.Name}: volatile file marks not saved ({e.GetType().Name})");
         }
+    }
+
+    /// 표시를 표시 파일에 합쳐 쓰고 (임시 파일을 거쳐 한 번에 바꿔 씀) 합친 뒤의 표시 수를 돌려줍니다.
+    internal static int MergeVolatile(GameSettings g, IReadOnlyDictionary<string, string> marks)
+    {
+        string path = VolatilePath(g);
+        var all = new Dictionary<string, string>(ReadVolatile(path), StringComparer.OrdinalIgnoreCase);
+        foreach ((string file, string why) in marks)
+        {
+            all[file] = why;
+        }
+
+        var o = new JObject();
+        foreach ((string file, string why) in all.OrderBy(k => k.Key, StringComparer.Ordinal))
+        {
+            o.Add(file, why);
+        }
+
+        string temp = path + ".tmp";
+        File.WriteAllBytes(temp, PyJson.Utf8.GetBytes(PyJson.Dumps(o, indent: 1)));
+        File.Move(temp, path, true);
+        return all.Count;
     }
 
     // 작업을 BelowNormal 스레드에서 돌리고 끝날 때까지 기다립니다. 예외는 호출한 쪽으로 다시 던집니다.

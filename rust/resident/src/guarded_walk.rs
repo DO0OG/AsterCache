@@ -427,7 +427,7 @@ mod tests {
     }
 
     fn file() -> SetFile {
-        SetFile { path: "x".into(), file_ref: 1, length: 4 * MIB, mtime_filetime: 0, in_roots: true }
+        SetFile { path: "x".into(), file_ref: 1, length: 4 * MIB, mtime_filetime: 0, in_roots: true, hold: true }
     }
 
     fn set(ranges: Vec<Range>, files: Vec<SetFile>) -> SetData {
@@ -445,7 +445,7 @@ mod tests {
 
     #[test]
     fn lift_counts_only_cache_misses_and_reads_in_64k_units() {
-        let set = set(vec![Range { file: 0, offset: 0, length: 2 * GUARDED_READ_BYTES }], vec![file()]);
+        let set = set(vec![Range { file: 0, offset: 0, length: 2 * GUARDED_READ_BYTES, grade: 0 }], vec![file()]);
         let mut backend = Fake { hits: vec![false, true], ..Fake::default() };
         let report = lift(&mut backend, &set, GUARDED_READ_BYTES, &mut Never);
         assert_eq!(report.stop, StopReason::Completed);
@@ -454,8 +454,17 @@ mod tests {
     }
 
     #[test]
+    fn r5_files_that_may_not_be_held_are_still_lifted_in_the_plan_order_whatever_their_grade() {
+        let sparse = SetFile { hold: false, ..file() };
+        let set = set(vec![Range { file: 0, offset: 0, length: 4096, grade: 0 }, Range { file: 1, offset: 0, length: 4096, grade: 7 }], vec![sparse, file()]);
+        let mut backend = Fake::default();
+        let report = lift(&mut backend, &set, u64::MAX, &mut Never);
+        assert_eq!((report.stop, backend.opens.clone()), (StopReason::Completed, vec![0, 1]));
+    }
+
+    #[test]
     fn a_skipped_file_is_retried_once_after_the_first_pass() {
-        let set = set(vec![Range { file: 0, offset: 0, length: 4096 }, Range { file: 1, offset: 0, length: 4096 }], vec![file(), file()]);
+        let set = set(vec![Range { file: 0, offset: 0, length: 4096, grade: 0 }, Range { file: 1, offset: 0, length: 4096, grade: 0 }], vec![file(), file()]);
         let mut backend = Fake { fail_first: HashMap::from([(0, SkipReason::OplockNotGranted(300))]), ..Fake::default() };
         let report = lift(&mut backend, &set, u64::MAX, &mut Never);
         assert_eq!(report.stop, StopReason::Completed);
@@ -468,10 +477,10 @@ mod tests {
     fn ranges_are_read_in_the_order_of_the_plan_and_only_adjacent_ranges_of_a_file_share_one_open() {
         // A 의 앞 구간 → B → A 의 먼 구간: 순서를 바꾸지 않고, 떨어져 나온 A 는 다시 엽니다.
         let ranges = vec![
-            Range { file: 0, offset: 0, length: 4096 },
-            Range { file: 0, offset: 8192, length: 4096 },
-            Range { file: 1, offset: 0, length: 4096 },
-            Range { file: 0, offset: 1 << 20, length: 4096 },
+            Range { file: 0, offset: 0, length: 4096, grade: 0 },
+            Range { file: 0, offset: 8192, length: 4096, grade: 0 },
+            Range { file: 1, offset: 0, length: 4096, grade: 0 },
+            Range { file: 0, offset: 1 << 20, length: 4096, grade: 0 },
         ];
         let set = set(ranges, vec![file(), file()]);
         let mut backend = Fake::default();
@@ -483,7 +492,7 @@ mod tests {
 
     #[test]
     fn a_budget_stop_leaves_the_files_after_it_unread_in_plan_order() {
-        let ranges = vec![Range { file: 1, offset: 0, length: 2 * GUARDED_READ_BYTES }, Range { file: 0, offset: 0, length: 2 * GUARDED_READ_BYTES }];
+        let ranges = vec![Range { file: 1, offset: 0, length: 2 * GUARDED_READ_BYTES, grade: 0 }, Range { file: 0, offset: 0, length: 2 * GUARDED_READ_BYTES, grade: 0 }];
         let set = set(ranges, vec![file(), file()]);
         let mut backend = Fake::default();
         let report = lift(&mut backend, &set, 2 * GUARDED_READ_BYTES, &mut Never);
@@ -494,7 +503,7 @@ mod tests {
 
     #[test]
     fn the_stop_is_checked_before_each_open_and_right_after_a_failed_open() {
-        let ranges = vec![Range { file: 0, offset: 0, length: 4096 }, Range { file: 1, offset: 0, length: 4096 }, Range { file: 2, offset: 0, length: 4096 }];
+        let ranges = vec![Range { file: 0, offset: 0, length: 4096, grade: 0 }, Range { file: 1, offset: 0, length: 4096, grade: 0 }, Range { file: 2, offset: 0, length: 4096, grade: 0 }];
         let set = set(ranges, vec![file(), file(), file()]);
         // 첫 호출(첫 파일 열기 직전)에서 멈추면 하나도 열지 않음
         let mut backend = Fake::default();
@@ -532,7 +541,7 @@ mod tests {
 
     #[test]
     fn a_stop_does_not_retry_a_file_or_start_another_read() {
-        let set = set(vec![Range { file: 0, offset: 0, length: 2 * GUARDED_READ_BYTES }], vec![file()]);
+        let set = set(vec![Range { file: 0, offset: 0, length: 2 * GUARDED_READ_BYTES, grade: 0 }], vec![file()]);
         let mut backend = Fake { stop_after: Some(StopReason::GameStarted), ..Fake::default() };
         let report = lift(&mut backend, &set, u64::MAX, &mut Never);
         assert_eq!(report.stop, StopReason::GameStarted);
@@ -542,7 +551,7 @@ mod tests {
 
     #[test]
     fn the_read_budget_stops_before_another_cold_chunk() {
-        let set = set(vec![Range { file: 0, offset: 0, length: 2 * GUARDED_READ_BYTES }], vec![file()]);
+        let set = set(vec![Range { file: 0, offset: 0, length: 2 * GUARDED_READ_BYTES, grade: 0 }], vec![file()]);
         let mut backend = Fake::default();
         let report = lift(&mut backend, &set, GUARDED_READ_BYTES, &mut Never);
         assert_eq!(report.stop, StopReason::BudgetExhausted);

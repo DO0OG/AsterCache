@@ -43,12 +43,16 @@ pub struct Signals {
     pub files_changed: bool,
     pub plan_changed: bool,
     pub deadline: bool,
-    /// 가용 < 4,096 MiB + 다음 묶음 + 1,024 MiB (조회 실패 포함).
+    /// 가용 < 바닥 + 다음 묶음 + 1,024 MiB.
     pub memory_low: bool,
+    /// 가용 메모리를 조회하지 못함 (시스템 부족 알림 조회 실패 포함).
+    pub memory_unknown: bool,
+    /// 시스템의 메모리 부족 알림이 켜졌거나 커밋 여유가 모자람 (쥐는 동안의 긴급 판정과 같은 `memory_decision`): 게임이 뜬 순간의 만지기만 봄.
+    pub memory_emergency: bool,
 }
 
 /// 묶음(표본)을 시작하기 전마다 부릅니다. 파일이 바뀔 수 있다는 신호는 다른 모든 것보다 앞서 (열린 뷰를 바로 풀 수 있게),
-/// 그다음 "게임의 유무를 모름" 을 유휴 걸음이 시작되지 않을 까닭으로, 마지막이 메모리입니다.
+/// 그다음 "게임의 유무를 모름" 을 유휴 걸음이 시작되지 않을 까닭으로, 시스템 메모리 압박, 게임 쪽 까닭, 마지막이 메모리 여유입니다.
 pub fn stop_reason(kind: Kind, s: &Signals) -> Option<StopReason> {
     if s.service_stopping {
         return Some(StopReason::ServiceStopping);
@@ -68,6 +72,11 @@ pub fn stop_reason(kind: Kind, s: &Signals) -> Option<StopReason> {
 
     if s.sample == SampleState::Unavailable {
         return Some(StopReason::ProcessSampleUnavailable);
+    }
+
+    // 시스템 압박은 게임 쪽 까닭보다 앞: 어느 것이든 만든 뷰를 쥐지 않고 바로 풀게 함
+    if s.memory_emergency {
+        return Some(StopReason::MemoryEmergency);
     }
 
     let by_game = match kind {
@@ -91,7 +100,7 @@ pub fn stop_reason(kind: Kind, s: &Signals) -> Option<StopReason> {
         }
     };
 
-    by_game.or_else(|| s.memory_low.then_some(StopReason::LowMemory))
+    by_game.or_else(|| if s.memory_unknown { Some(StopReason::MemoryUnknown) } else { s.memory_low.then_some(StopReason::LowMemory) })
 }
 
 /// 유휴 걸음(올리기·빠짐 확인)을 시작해도 되는 상황인가.
@@ -136,12 +145,18 @@ pub struct StartGate {
     pub update_pending: bool,
     /// 시작을 알아챈 표본의 게임 읽기 증가량이 이미 큰 읽기(5초에 80 MiB 초과)임.
     pub big_read_already: bool,
+    /// 게임이 뜬 것을 본 뒤 첫 파일을 열기 전에 다시 본 지시 파일이 읽은 것과 다름 (허락이 꺼졌거나 내용이 바뀜): 그 플레이는 만지지 않음.
+    pub plan_changed: bool,
+    /// 게임의 물리 디스크 번호를 앎: 모르면 하루 읽기 예산을 물리 디스크에 매길 수 없어 디스크 읽기를 할 수 있는 만지기를 하지 않음.
+    pub disk_known: bool,
 }
 
 /// 만지지 않을 까닭 (없으면 만짐). 기록의 `no_action_reason` 에 그대로 씁니다.
 pub fn start_blocker(g: &StartGate) -> Option<&'static str> {
     if !g.plan_active {
         Some("plan_idle")
+    } else if g.plan_changed {
+        Some("plan_file_changed_at_start")
     } else if !g.game_in_plan {
         Some("game_not_in_plan")
     } else if g.ambiguous {
@@ -152,6 +167,8 @@ pub fn start_blocker(g: &StartGate) -> Option<&'static str> {
         Some("overlap")
     } else if !g.start_touch_allowed || !g.has_set {
         Some("start_touch_not_allowed_or_no_set")
+    } else if !g.disk_known {
+        Some("game_disk_unknown")
     } else if g.unwatched {
         Some("file_change_watch_unavailable")
     } else if g.paused || g.update_pending {
@@ -182,13 +199,15 @@ mod tests {
             paused: false,
             update_pending: false,
             big_read_already: false,
+            plan_changed: false,
+            disk_known: true,
         }
     }
 
     #[test]
     fn r5_the_start_touch_is_blocked_with_a_recorded_reason_by_each_condition() {
         assert_eq!(start_blocker(&open_gate()), None);
-        let cases: [(&str, Mutate<StartGate>); 10] = [
+        let cases: [(&str, Mutate<StartGate>); 12] = [
             ("plan_idle", |g| g.plan_active = false),
             ("game_not_in_plan", |g| g.game_in_plan = false),
             ("ambiguous_process", |g| g.ambiguous = true),
@@ -199,6 +218,8 @@ mod tests {
             ("file_change_watch_unavailable", |g| g.unwatched = true),
             ("update_or_file_change_pause", |g| g.update_pending = true),
             ("game_read_rate_already_high", |g| g.big_read_already = true),
+            ("plan_file_changed_at_start", |g| g.plan_changed = true),
+            ("game_disk_unknown", |g| g.disk_known = false),
         ];
         for (reason, mutate) in cases {
             let mut g = open_gate();
@@ -263,6 +284,7 @@ mod tests {
         assert_eq!(stop_reason(Kind::Idle, &Signals { sample: SampleState::Unavailable, ..calm() }), Some(StopReason::ProcessSampleUnavailable));
         assert_eq!(stop_reason(Kind::Idle, &Signals { game_active: true, ..calm() }), Some(StopReason::GameStarted));
         assert_eq!(stop_reason(Kind::Idle, &Signals { memory_low: true, ..calm() }), Some(StopReason::LowMemory));
+        assert_eq!(stop_reason(Kind::Idle, &Signals { memory_unknown: true, memory_low: true, ..calm() }), Some(StopReason::MemoryUnknown));
         // 표본을 뜰 때가 아니면 가장 최근의 완전한 표본이 기준: 새 신호가 없으면 계속
         assert_eq!(stop_reason(Kind::Idle, &Signals::default()), None);
     }
@@ -288,6 +310,7 @@ mod tests {
             (Signals { big_read: true, ..calm() }, StopReason::GameReadRate),
             (Signals { deadline: true, ..calm() }, StopReason::Deadline),
             (Signals { memory_low: true, ..calm() }, StopReason::LowMemory),
+            (Signals { memory_unknown: true, ..calm() }, StopReason::MemoryUnknown),
             (Signals { sample: SampleState::Unavailable, ..calm() }, StopReason::ProcessSampleUnavailable),
         ] {
             assert_eq!(stop_reason(Kind::Start, &signals), Some(expected));
@@ -311,9 +334,35 @@ mod tests {
             assert_eq!(stop_reason(kind, &Signals { service_stopping: true, files_changed: true, ..busy }), Some(StopReason::ServiceStopping));
         }
 
-        // 이 까닭들은 만진 뷰를 쥐지 않고 바로 풀게 함
-        for reason in [StopReason::FilesChanged, StopReason::PlanChanged, StopReason::ServiceStopping] {
+        // 이 까닭들은 만진 뷰를 쥐지 않고 바로 풀게 함. 집합 파일 변경은 일단 쥐고 호출한 쪽이 바뀐 파일의 뷰만 풂.
+        for reason in [StopReason::PlanChanged, StopReason::ServiceStopping] {
             assert!(!reason.keeps_views());
         }
+        assert!(StopReason::FilesChanged.keeps_views());
+    }
+
+    #[test]
+    fn r6_a_system_memory_emergency_stops_the_start_walk_before_any_game_reason_and_releases_the_views() {
+        assert_eq!(stop_reason(Kind::Start, &Signals { memory_emergency: true, ..calm() }), Some(StopReason::MemoryEmergency));
+        let busy = Signals { memory_emergency: true, big_read: true, overlap: true, deadline: true, memory_low: true, memory_unknown: true, ..calm() };
+        assert_eq!(stop_reason(Kind::Start, &busy), Some(StopReason::MemoryEmergency));
+        // 변경 신호와 서비스 멈춤은 여전히 앞
+        assert_eq!(stop_reason(Kind::Start, &Signals { files_changed: true, ..busy }), Some(StopReason::FilesChanged));
+        assert!(!StopReason::MemoryEmergency.keeps_views());
+        // 조회 실패는 긴급과 따로 가려짐 (지금처럼 전부 놓음)
+        assert_eq!(stop_reason(Kind::Start, &Signals { memory_unknown: true, ..calm() }), Some(StopReason::MemoryUnknown));
+        assert!(!StopReason::MemoryUnknown.keeps_views());
+    }
+
+    #[test]
+    fn r5_a_changed_plan_or_an_unknown_disk_blocks_before_the_other_start_reasons_that_follow_them() {
+        let mut g = open_gate();
+        g.plan_changed = true;
+        g.start_touch_allowed = false;
+        assert_eq!(start_blocker(&g), Some("plan_file_changed_at_start"));
+        let mut g = open_gate();
+        g.disk_known = false;
+        g.unwatched = true;
+        assert_eq!(start_blocker(&g), Some("game_disk_unknown"));
     }
 }

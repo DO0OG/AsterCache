@@ -142,4 +142,107 @@ public sealed class LoadPhaseSetFileTests : IDisposable
             return p;
         }
     }
+
+    [Fact]
+    public void BuilderUsesTheHighestScoresAcrossKeysBeforeApplyingEitherCap()
+    {
+        var table = new LoadPhasePaths();
+        LoadPhaseRecord Phase(int run, int order, long? block)
+        {
+            var phase = new LoadPhaseRecord(run, order, "cod.exe") { WindowS = 50 };
+            if (block is { } value)
+            {
+                phase.Need[LoadPhaseSet.KeyOf(table.Id("D:\\g\\a.bin"), value)] = 1;
+            }
+
+            return phase;
+        }
+
+        LoadPhasePlayRecord Play(int run) => new(run, run.ToString(), DateTimeOffset.UnixEpoch.AddHours(run),
+            [Phase(run, 1, run == 1 ? 0L : (long?)null), Phase(run, 2, 1)], new HashSet<string>());
+        LoadPhaseSetRule includeOneAppearance = new(true, 0, 1, 2);
+        LoadPhaseSetFile built = LoadPhaseSetBuilder.Build([Play(1), Play(2)], table, _ => Stat(100 * Block), _ => false, 1, includeOneAppearance,
+            DateTimeOffset.UnixEpoch, LoadPhaseSetRule.FillByFrequency, 1);
+
+        Assert.Equal(["1:cod.exe", "2:cod.exe"], built.Keys.Select(key => key.Key));
+        Assert.Empty(built.Keys[0].Blocks);
+        Assert.Equal([("D:\\g\\a.bin", 1L, 1d)], built.Keys[1].Blocks.Select(block => (block.Path, block.Block, block.Score)));
+        Assert.Empty(built.Keys[0].ResidentBlocks!);
+        Assert.Equal([("D:\\g\\a.bin", 1L, 1d)], built.Keys[1].ResidentBlocks!.Select(block => (block.Path, block.Block, block.Score)));
+    }
+
+    [Fact]
+    public void ResidentBlocksRoundTripAndReplaceTheReadListBlocksAsCandidatesWhileTheReadListRowsIgnoreThem()
+    {
+        LoadPhaseSetFile file = File2(
+            new LoadPhaseKeySet("1:cod.exe", [B("D:\\g\\a.bin", 3, 1.5, 0.8)], [], 3, null, null, [B("D:\\g\\a.bin", 3, 1.5, 0.8), B("D:\\g\\b.bin", 7, 2, 0.6)]),
+            new LoadPhaseKeySet("2:cod.exe", [B("D:\\g\\a.bin", 3, 4, 0.9), B("D:\\g\\a.bin", 4, 5, 0.5)], [], 3, null, null, [B("D:\\g\\a.bin", 3, 4, 0.9), B("D:\\g\\a.bin", 4, 5, 0.5), B("D:\\g\\B.bin", 7, 6, 0.7)]));
+        string path = _dir.Combine("resident.json");
+
+        LoadPhaseSetStore.Write(path, file);
+        LoadPhaseSetFile read = LoadPhaseSetStore.Read(path)!;
+
+        Assert.Equal([B("D:\\g\\a.bin", 3, 1.5, 0.8), B("D:\\g\\b.bin", 7, 2, 0.6)], read.Keys[0].ResidentBlocks);
+        Assert.Equal(3, read.Keys[1].ResidentBlocks!.Count);
+        Assert.Equal(
+            [("D:\\g\\a.bin", 3L, 0.9), ("D:\\g\\b.bin", 7L, 0.7), ("D:\\g\\a.bin", 4L, 0.5)], // 중복 블록은 뒤 구간의 더 높은 점수를 사용
+            read.Candidates().Select(c => (c.Path, c.Block, c.Score)));
+        Assert.Equal([("D:\\g\\a.bin", 3 * Block), ("D:\\g\\a.bin", 4 * Block)], read.Rows(_ => Stat()).Select(r => (r.Path, r.Offset)).Order()); // 지시 파일 전용 블록은 읽기 목록에 들지 않음
+    }
+
+    [Fact]
+    public void AFileWithoutResidentBlocksIsWrittenWithoutTheKeyUsesTheReadListAsCandidatesAndAMalformedListIsRejected()
+    {
+        string plain = _dir.Combine("plain.json");
+        LoadPhaseSetFile old = File2(new LoadPhaseKeySet("1:cod.exe", [B("D:\\g\\a.bin", 0, 1)], [], 2));
+        LoadPhaseSetStore.Write(plain, old);
+
+        Assert.DoesNotContain("resident_blocks", File.ReadAllText(plain), StringComparison.Ordinal);
+        Assert.Equal([("D:\\g\\a.bin", 0L)], old.Candidates().Select(c => (c.Path, c.Block))); // 지시 파일 전용 블록이 없는 옛 파일
+        string bad = _dir.Combine("bad-resident.json");
+        File.WriteAllText(bad, File.ReadAllText(plain).Replace("\"blocks\"", "\"resident_blocks\": [[9, 9, 9, 9]], \"blocks\"", StringComparison.Ordinal));
+        Assert.Null(LoadPhaseSetStore.Read(bad)); // 파일 번호가 범위 밖
+    }
+
+    [Fact]
+    public void TheFrequencyRuleKeepsOneTimeBlocksAndSparseFilesInTheResidentListWhileTheReadListKeepsTheOldRule()
+    {
+        var table = new LoadPhasePaths();
+        LoadPhasePlayRecord[] plays =
+        [
+            Play(1, table, 5, [], ("a.bin", 0, 1), ("a.bin", 1, 2), ("sparse.bin", 0, 1)),
+            Play(2, table, 7, [], ("a.bin", 0, 1), ("a.bin", 1, 2), ("sparse.bin", 0, 1), ("once.bin", 0, 3)),
+        ];
+        LoadRefillFileStat? Stat(string p) => new LoadRefillFileStat(100 * Block, 1);
+
+        LoadPhaseSetFile built = LoadPhaseSetBuilder.Build(plays, table, Stat, p => p.EndsWith("sparse.bin", StringComparison.Ordinal), 8, LoadPhaseSetRule.Default, DateTimeOffset.UnixEpoch,
+            LoadPhaseSetRule.FillByFrequency, 8);
+
+        LoadPhaseKeySet key = Assert.Single(built.Keys);
+        Assert.All(key.Blocks, b => Assert.EndsWith("a.bin", b.Path, StringComparison.Ordinal)); // 읽기 목록: 한 번만 나온 블록과 스파스 파일은 지금처럼 뺌
+        Assert.Equal(2, key.Blocks.Count);
+        List<(string Path, long Block, double Score, double TauS)> resident = [.. key.ResidentBlocks!];
+        Assert.Equal(4, resident.Count);
+        Assert.Equal("once.bin", Path.GetFileName(resident[^1].Path)); // 한 번만 나온 블록은 점수가 낮아 맨 뒤
+        Assert.True(resident[^1].Score < resident[0].Score);
+        Assert.Contains(resident, b => b.Path.EndsWith("sparse.bin", StringComparison.Ordinal));
+        Assert.Equal(3, built.Files.Count);
+
+        Assert.Equal(3, LoadPhaseSetBuilder.Build(plays, table, Stat, _ => false, 8, LoadPhaseSetRule.Default, DateTimeOffset.UnixEpoch, LoadPhaseSetRule.FillByFrequency, 3).Keys[0].ResidentBlocks!.Count); // 자기 상한
+        Assert.Null(LoadPhaseSetBuilder.Build(plays, table, Stat, _ => false, 8, LoadPhaseSetRule.Default, DateTimeOffset.UnixEpoch).Keys[0].ResidentBlocks); // 새 규칙을 주지 않으면 지금 그대로
+    }
+
+    [Fact]
+    public void AnAppearanceInAPlayThatEndedBeforeTheFileWasLastWrittenDoesNotCount()
+    {
+        var table = new LoadPhasePaths();
+        LoadPhasePlayRecord[] plays = [Play(1, table, 5, [], ("a.bin", 0, 1)), Play(2, table, 7, [], ("a.bin", 0, 1))]; // 플레이 1 은 +1시간, 2 는 +2시간에 관찰 시작
+        long between = DateTimeOffset.UnixEpoch.AddHours(1.5).UtcTicks;
+
+        LoadPhaseKeySet key = Assert.Single(LoadPhaseSetBuilder.Build(plays, table, _ => new LoadRefillFileStat(100 * Block, between), _ => false, 8, LoadPhaseSetRule.Default, DateTimeOffset.UnixEpoch,
+            LoadPhaseSetRule.FillByFrequency, 8).Keys);
+
+        Assert.Equal(1d, Assert.Single(key.Blocks).Score); // 읽기 목록은 지금 규칙 그대로
+        Assert.Equal(1 / 1.8, Assert.Single(key.ResidentBlocks!).Score, 6); // 파일이 바뀌기 전 플레이 1 의 기록은 세지 않아 가중 1 ÷ (0.8 + 1)
+    }
 }

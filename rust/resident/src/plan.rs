@@ -1,8 +1,8 @@
 //! 지시 파일 읽기와 검증 (형식 문서 2·4~8절). 운영체제를 부르지 않는 순수 코드입니다.
 
-use crate::constants::{PLAN_FORMAT, PLAN_MAX_BYTES, PLAN_VERSION, RANGE_ALIGN, SET_CAP_BYTES};
+use crate::constants::{HOLD_FLOOR_MAX_MIB, HOLD_FLOOR_MIN_MIB, HOLD_SET_CAP_BYTES, MAX_GRADE, PLAN_FORMAT, PLAN_MAX_BYTES, PLAN_VERSION, RANGE_ALIGN, SET_CAP_BYTES, SET_MAX_RANGES};
 use serde::{Deserialize, Deserializer};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 /// 지시 파일을 받아들이지 못한 까닭. 어느 쪽이든 모든 게임의 모든 기능을 하지 않습니다.
 #[derive(Debug, PartialEq, Eq)]
@@ -40,6 +40,8 @@ pub struct SetFile {
     pub mtime_filetime: u64,
     /// 경로가 절대 경로이고 `.`·`..` 구성 요소가 없으며 `allowed_roots` 아래인가. 아니면 건너뜁니다 (열린 뒤의 최종 경로 대조는 `os::mapping`).
     pub in_roots: bool,
+    /// 쥐어도 되는 파일인가. 거짓(스파스 파일·작은 파일·손해 판정 파일·`prior_ranges`)은 게임이 없을 때 올리기와 빠짐 확인만 하고, 어떤 경로로도 매핑하지 않습니다.
+    pub hold: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +49,8 @@ pub struct Range {
     pub file: usize,
     pub offset: u64,
     pub length: u64,
+    /// 0~7, 7 이 가장 값짐. 처음 쥘 때는 높은 쪽부터, 단계 해제는 낮은 쪽부터 합니다.
+    pub grade: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -106,6 +110,8 @@ pub struct Plan {
     pub stamped_at_filetime: u64,
     pub built_at_filetime: u64,
     pub config_stamp: ConfigStamp,
+    /// 쥐기의 가용 메모리 바닥 (MiB, 머리의 `limits.hold_floor_mib`).
+    pub hold_floor_mib: u64,
     pub games: Vec<Game>,
 }
 
@@ -115,7 +121,39 @@ impl Plan {
     }
 }
 
+impl SetData {
+    /// `excluded` 파일을 건너뛰게 한 복사본: 그 파일들의 `in_roots` 를 거짓으로 둡니다 (만지기·올리기·빠짐 확인이 모두 `in_roots` 거짓인 파일을 건너뜀).
+    pub fn without_files(&self, excluded: &HashSet<usize>) -> SetData {
+        let mut copy = self.clone();
+        for &i in excluded {
+            if let Some(f) = copy.files.get_mut(i) {
+                f.in_roots = false;
+            }
+        }
+
+        copy
+    }
+
+    /// 정규화한 경로 목록에 드는 파일의 번호.
+    pub fn file_indices(&self, normalized_paths: &HashSet<String>) -> HashSet<usize> {
+        if normalized_paths.is_empty() {
+            return HashSet::new(); // 쉬는 파일이 없으면 집합의 모든 경로를 정규화하지 않음
+        }
+
+        self.files.iter().enumerate().filter(|(_, f)| normalized_paths.contains(&normalize_path(&f.path))).map(|(i, _)| i).collect()
+    }
+}
+
 impl Game {
+    /// 하루 읽기 예산을 세는 물리 디스크마다의 이름 (`disk 번호`, 번호 순서·중복 없음). 게임이 디스크 여러 개에 걸치면 그 모두에 읽은 양을 더하고, 하나라도 예산이 없으면 읽지 않습니다.
+    /// 디스크 번호를 모르면 빈 목록입니다: 볼륨 이름으로 따로 예산을 열면 같은 물리 디스크가 두 몫을 받으므로, 식별하지 못한 게임에는 예산을 주지 않습니다.
+    pub fn disk_keys(&self) -> Vec<String> {
+        let mut numbers = self.disk_numbers.clone();
+        numbers.sort_unstable();
+        numbers.dedup();
+        numbers.iter().map(|n| format!("disk {n}")).collect()
+    }
+
     /// 이 게임의 집합과 허락이 모두 있어 올리기를 할 수 있는가 (`idle_warm` 만 봄).
     pub fn warm_set(&self) -> Option<&SetData> {
         self.set.as_ref().filter(|_| self.allow.idle_warm)
@@ -151,7 +189,13 @@ struct RawPlan {
     stamped_at_filetime: u64,
     built_at_filetime: u64,
     config_stamp: ConfigStamp,
+    limits: RawLimits,
     games: Vec<RawGame>,
+}
+
+#[derive(Deserialize)]
+struct RawLimits {
+    hold_floor_mib: u64,
 }
 
 #[derive(Deserialize)]
@@ -180,7 +224,8 @@ struct RawSet {
     cap_bytes: u64,
     bytes: u64,
     files: Vec<RawFile>,
-    ranges: Vec<[u64; 3]>,
+    /// [파일 번호, 오프셋, 길이, 등급]
+    ranges: Vec<[u64; 4]>,
 }
 
 #[derive(Deserialize)]
@@ -189,6 +234,7 @@ struct RawFile {
     file_ref: String,
     length: u64,
     mtime_filetime: u64,
+    hold: bool,
 }
 
 // serde 는 Option 키가 없으면 None 으로 받으므로, 형식 문서의 "필수(null 허용)" 를 지키려고 사용자 정의 읽기를 씀.
@@ -215,6 +261,10 @@ pub fn parse(bytes: &[u8]) -> Result<Plan, PlanError> {
         return Err(PlanError::Malformed("generation must be >= 1".into()));
     }
 
+    if !(HOLD_FLOOR_MIN_MIB..=HOLD_FLOOR_MAX_MIB).contains(&raw.limits.hold_floor_mib) {
+        return Err(PlanError::Malformed(format!("limits.hold_floor_mib {} is outside {HOLD_FLOOR_MIN_MIB}..={HOLD_FLOOR_MAX_MIB}", raw.limits.hold_floor_mib)));
+    }
+
     for g in &raw.games {
         if let Some(key) = REQUIRED_REASONS.iter().find(|k| !g.allow_reasons.get(**k).is_some_and(|v| v.is_string())) {
             return Err(PlanError::Malformed(format!("game {}: allow_reasons.{key} is missing or not a string", g.name)));
@@ -228,6 +278,7 @@ pub fn parse(bytes: &[u8]) -> Result<Plan, PlanError> {
         stamped_at_filetime: raw.stamped_at_filetime,
         built_at_filetime: raw.built_at_filetime,
         config_stamp: raw.config_stamp,
+        hold_floor_mib: raw.limits.hold_floor_mib,
         games,
     })
 }
@@ -268,16 +319,26 @@ fn convert_set(raw: RawSet, roots: &[String]) -> Result<SetData, String> {
         return Err(format!("bytes {} is over cap_bytes {}", raw.bytes, raw.cap_bytes));
     }
 
+    if raw.ranges.len() > SET_MAX_RANGES {
+        return Err(format!("{} ranges is over the {SET_MAX_RANGES} range limit", raw.ranges.len()));
+    }
+
     let mut files = Vec::with_capacity(raw.files.len());
     for f in raw.files {
         let file_ref = parse_file_ref(&f.file_ref).ok_or_else(|| format!("bad file_ref {}", f.file_ref))?;
         let in_roots = is_clean_absolute(&f.path) && roots.iter().any(|r| is_under(&f.path, r));
-        files.push(SetFile { path: f.path, file_ref, length: f.length, mtime_filetime: f.mtime_filetime, in_roots });
+        files.push(SetFile { path: f.path, file_ref, length: f.length, mtime_filetime: f.mtime_filetime, in_roots, hold: f.hold });
+    }
+
+    // 올리기 전용 집합(`prior_ranges`)은 쥘 수 있는 파일을 담을 수 없음: 쥐지 않으려는 근거가 없는 집합은 버림
+    if raw.source == SetSource::PriorRanges && files.iter().any(|f| f.hold) {
+        return Err("prior_ranges set has a file with hold true".into());
     }
 
     let mut ranges = Vec::with_capacity(raw.ranges.len());
     let mut total: u64 = 0;
-    for [file, offset, length] in raw.ranges {
+    let mut hold_total: u64 = 0;
+    for [file, offset, length, grade] in raw.ranges {
         let Some(f) = files.get(file as usize) else {
             return Err(format!("range file index {file} is out of the file list"));
         };
@@ -285,8 +346,20 @@ fn convert_set(raw: RawSet, roots: &[String]) -> Result<SetData, String> {
             return Err(format!("range [{file}, {offset}, {length}] is outside the file (length {})", f.length));
         }
 
+        if grade > u64::from(MAX_GRADE) {
+            return Err(format!("range [{file}, {offset}, {length}, {grade}] has a grade over {MAX_GRADE}"));
+        }
+
         total = total.checked_add(length).ok_or("range total overflows")?;
-        ranges.push(Range { file: file as usize, offset, length });
+        if f.hold {
+            hold_total += length; // 파일 길이 안의 범위라 총합이 넘칠 수 없음 (위에서 `total` 이 넘치면 먼저 거부)
+        }
+
+        ranges.push(Range { file: file as usize, offset, length, grade: grade as u8 });
+    }
+
+    if hold_total > HOLD_SET_CAP_BYTES {
+        return Err(format!("ranges of holdable files total {hold_total}, over {HOLD_SET_CAP_BYTES}"));
     }
 
     if total != raw.bytes {
@@ -341,7 +414,7 @@ fn fingerprint(built_at: u64, bytes: u64, roots: &[String], files: &[SetFile], r
 
     for f in files {
         feed(f.path.as_bytes());
-        feed(&[u8::from(f.in_roots)]);
+        feed(&[u8::from(f.in_roots), u8::from(f.hold)]);
         feed(&f.file_ref.to_le_bytes());
         feed(&f.length.to_le_bytes());
         feed(&f.mtime_filetime.to_le_bytes());
@@ -351,6 +424,7 @@ fn fingerprint(built_at: u64, bytes: u64, roots: &[String], files: &[SetFile], r
         feed(&(r.file as u64).to_le_bytes());
         feed(&r.offset.to_le_bytes());
         feed(&r.length.to_le_bytes());
+        feed(&[r.grade]);
     }
 
     h
@@ -389,7 +463,7 @@ mod tests {
     use super::*;
     use serde_json::{json, Value};
 
-    const EXAMPLE: &str = include_str!("../tests/data/plan_v2_example.json");
+    const EXAMPLE: &str = include_str!("../tests/data/plan_v3_example.json");
 
     fn example() -> Value {
         serde_json::from_str(EXAMPLE).unwrap()
@@ -410,7 +484,9 @@ mod tests {
         assert_eq!(set.bytes, 1_114_112);
         assert_eq!(set.source, SetSource::LoadPhases);
         assert_eq!(set.files[0].file_ref, 0x0005_0000_0001_a2b3);
-        assert!(set.files[0].in_roots);
+        assert!(set.files[0].in_roots && set.files[0].hold);
+        assert_eq!((set.ranges[0].grade, set.ranges[1].grade), (7, 3));
+        assert_eq!(plan.hold_floor_mib, 4096);
         assert!(plan.games[1].set.is_none() && plan.games[1].set_problem.is_none());
     }
 
@@ -429,7 +505,7 @@ mod tests {
     #[test]
     fn r1_rejects_malformed_and_missing_required_keys() {
         assert!(matches!(parse(b"not json"), Err(PlanError::Malformed(_))));
-        for key in ["generation", "service_version", "stamped_at_filetime", "built_at_filetime", "config_stamp", "games"] {
+        for key in ["generation", "service_version", "stamped_at_filetime", "built_at_filetime", "config_stamp", "limits", "games"] {
             let mut v = example();
             v.as_object_mut().unwrap().remove(key);
             assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))), "missing {key}");
@@ -452,8 +528,9 @@ mod tests {
 
     #[test]
     fn r2_requires_a_known_set_source_and_keeps_it_as_metadata() {
-        let original = parse_value(&example()).unwrap();
         let mut v = example();
+        v["games"][0]["set"]["files"][0]["hold"] = json!(false); // `prior_ranges` 는 쥘 수 있는 파일을 담지 않음
+        let original = parse_value(&v).unwrap();
         v["games"][0]["set"]["source"] = json!("prior_ranges");
         let changed_source = parse_value(&v).unwrap();
         assert_eq!(changed_source.games[0].set.as_ref().unwrap().source, SetSource::PriorRanges);
@@ -466,6 +543,80 @@ mod tests {
         let mut v = example();
         v["games"][0]["set"]["source"] = json!("future_source");
         assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))));
+    }
+
+    #[test]
+    fn r1_the_service_takes_version_3_only() {
+        for version in [1, 2, 4] {
+            let mut v = example();
+            v["version"] = json!(version);
+            assert!(matches!(parse_value(&v), Err(PlanError::Unsupported(_))), "version {version}");
+        }
+    }
+
+    #[test]
+    fn r1_the_hold_floor_is_required_and_must_be_1024_to_16384_mib() {
+        for floor in [json!(1024), json!(2048), json!(16384)] {
+            let mut v = example();
+            v["limits"]["hold_floor_mib"] = floor.clone();
+            assert_eq!(parse_value(&v).unwrap().hold_floor_mib, floor.as_u64().unwrap());
+        }
+
+        for bad in [json!(0), json!(1023), json!(16385), json!(-1), json!("4096"), json!(4096.5)] {
+            let mut v = example();
+            v["limits"]["hold_floor_mib"] = bad.clone();
+            assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))), "{bad}");
+        }
+
+        let mut v = example();
+        v["limits"].as_object_mut().unwrap().remove("hold_floor_mib");
+        assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))));
+        let mut v = example();
+        v.as_object_mut().unwrap().remove("limits");
+        assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))));
+    }
+
+    #[test]
+    fn r1_every_file_needs_a_boolean_hold_and_every_range_a_grade_of_0_to_7() {
+        let mut v = example();
+        v["games"][0]["set"]["files"][0].as_object_mut().unwrap().remove("hold");
+        assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))));
+        let mut v = example();
+        v["games"][0]["set"]["files"][0]["hold"] = json!("true");
+        assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))));
+        // 등급이 없는 판 2 꼴의 범위는 형식 오류
+        let mut v = example();
+        v["games"][0]["set"]["ranges"] = json!([[0, 0, 1_048_576], [0, 4_194_304, 65_536]]);
+        assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))));
+        // 등급이 정수가 아니거나 음수
+        for bad in [json!("7"), json!(-1), json!(1.5)] {
+            let mut v = example();
+            v["games"][0]["set"]["ranges"][0][3] = bad;
+            assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))));
+        }
+
+        // 0~7 은 받고 8 부터는 그 집합을 버림
+        for grade in 0..=7 {
+            assert!(set_problem_of(|s| s["ranges"][0][3] = json!(grade)).is_none(), "grade {grade}");
+        }
+        assert!(set_problem_of(|s| s["ranges"][0][3] = json!(8)).is_some());
+        assert!(set_problem_of(|s| s["ranges"][0][3] = json!(255)).is_some());
+    }
+
+    #[test]
+    fn r1_the_holdable_share_is_capped_at_2560_mib_and_the_whole_set_at_4096_mib() {
+        let big: u64 = (2560 << 20) + 65_536;
+        let set_with = |hold: bool, cap: u64| {
+            set_problem_of(|s| {
+                s["cap_bytes"] = json!(cap);
+                s["bytes"] = json!(big);
+                s["files"][0]["hold"] = json!(hold);
+                s["ranges"] = json!([[0, 0, big, 7]]);
+            })
+        };
+        assert!(set_with(true, SET_CAP_BYTES).is_some(), "쥘 수 있는 파일의 범위 합이 2560 MiB 를 넘음");
+        assert!(set_with(false, SET_CAP_BYTES).is_none(), "올리기 전용 몫은 4096 MiB 까지");
+        assert!(set_problem_of(|s| s["cap_bytes"] = json!(SET_CAP_BYTES + 1)).is_some());
     }
 
     #[test]
@@ -502,11 +653,11 @@ mod tests {
 
     #[test]
     fn r1_drops_a_set_with_out_of_range_or_unaligned_or_overlapping_ranges() {
-        assert!(set_problem_of(|s| s["ranges"] = json!([[0, 0, 1_048_576], [0, 4_194_304, 65_536], [1, 0, 1]])).is_some());
-        assert!(set_problem_of(|s| s["ranges"] = json!([[0, 100, 1_114_112]])).is_some());
-        assert!(set_problem_of(|s| s["ranges"] = json!([[0, 3_221_225_472_u64, 1_114_112]])).is_some());
-        assert!(set_problem_of(|s| s["ranges"] = json!([[0, 0, 1_048_576], [0, 524_288, 65_536]])).is_some());
-        assert!(set_problem_of(|s| s["ranges"] = json!([[0, 0, 0]])).is_some());
+        assert!(set_problem_of(|s| s["ranges"] = json!([[0, 0, 1_048_576, 7], [0, 4_194_304, 65_536, 3], [1, 0, 1, 0]])).is_some());
+        assert!(set_problem_of(|s| s["ranges"] = json!([[0, 100, 1_114_112, 7]])).is_some());
+        assert!(set_problem_of(|s| s["ranges"] = json!([[0, 3_221_225_472_u64, 1_114_112, 7]])).is_some());
+        assert!(set_problem_of(|s| s["ranges"] = json!([[0, 0, 1_048_576, 7], [0, 524_288, 65_536, 3]])).is_some());
+        assert!(set_problem_of(|s| s["ranges"] = json!([[0, 0, 0, 7]])).is_some());
         assert!(set_problem_of(|s| s["files"][0]["file_ref"] = json!("5")).is_some());
     }
 
@@ -582,10 +733,71 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_changes_with_a_files_hold_and_a_ranges_grade() {
+        let base = parse(EXAMPLE.as_bytes()).unwrap().games[0].set.as_ref().unwrap().fingerprint;
+        let mut v = example();
+        v["games"][0]["set"]["files"][0]["hold"] = json!(false);
+        assert_ne!(parse_value(&v).unwrap().games[0].set.as_ref().unwrap().fingerprint, base);
+        let mut v = example();
+        v["games"][0]["set"]["ranges"][1][3] = json!(4);
+        assert_ne!(parse_value(&v).unwrap().games[0].set.as_ref().unwrap().fingerprint, base);
+    }
+
+    #[test]
+    fn r6_the_read_budget_is_counted_on_each_physical_disk_and_a_game_without_disk_numbers_gets_none() {
+        let mut game = parse(EXAMPLE.as_bytes()).unwrap().games.remove(0);
+        game.disk_numbers = vec![2, 1, 2];
+        assert_eq!(game.disk_keys(), ["disk 1", "disk 2"]);
+        game.disk_numbers = vec![1];
+        assert_eq!(game.disk_keys(), ["disk 1"]);
+        game.disk_numbers.clear();
+        game.volume = "D:".into();
+        assert!(game.disk_keys().is_empty(), "디스크 번호를 모르면 볼륨 이름으로 예산을 열지 않음");
+    }
+
+    #[test]
+    fn r1_a_set_over_16384_ranges_is_dropped_and_exactly_16384_is_kept() {
+        let ranges_of = |n: u64| {
+            move |s: &mut Value| {
+                s["files"][0]["length"] = json!(n * 8192);
+                s["bytes"] = json!(n * 4096);
+                s["ranges"] = Value::Array((0..n).map(|i| json!([0, i * 8192, 4096, 0])).collect());
+            }
+        };
+        assert!(set_problem_of(ranges_of(SET_MAX_RANGES as u64)).is_none());
+        assert!(set_problem_of(ranges_of(SET_MAX_RANGES as u64 + 1)).unwrap().contains("range limit"));
+    }
+
+    #[test]
+    fn r1_a_prior_ranges_set_with_a_holdable_file_is_dropped() {
+        let source = |source: &'static str, hold: bool| {
+            set_problem_of(move |s| {
+                s["source"] = json!(source);
+                s["files"][0]["hold"] = json!(hold);
+            })
+        };
+        assert!(source("prior_ranges", true).unwrap().contains("hold true"));
+        assert!(source("prior_ranges", false).is_none());
+        assert!(source("load_phases", true).is_none());
+    }
+
+    #[test]
+    fn r9_a_copy_without_some_files_marks_them_outside_the_roots_and_keeps_the_rest() {
+        let set = parse(EXAMPLE.as_bytes()).unwrap().games.remove(0).set.unwrap();
+        let path = normalize_path(&set.files[0].path);
+        let excluded = set.file_indices(&HashSet::from([path]));
+        assert_eq!(excluded, HashSet::from([0]));
+        let copy = set.without_files(&excluded);
+        assert!(!copy.files[0].in_roots && set.files[0].in_roots);
+        assert_eq!(copy.ranges, set.ranges);
+        assert!(set.file_indices(&HashSet::from([r"d:\other".to_string()])).is_empty());
+    }
+
+    #[test]
     fn fingerprint_changes_with_content() {
         let a = parse(EXAMPLE.as_bytes()).unwrap();
         let mut v = example();
-        v["games"][0]["set"]["ranges"][1] = json!([0, 8_388_608, 65_536]);
+        v["games"][0]["set"]["ranges"][1] = json!([0, 8_388_608, 65_536, 3]);
         let b = parse_value(&v).unwrap();
         assert_ne!(a.games[0].set.as_ref().unwrap().fingerprint, b.games[0].set.as_ref().unwrap().fingerprint);
     }

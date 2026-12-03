@@ -1,10 +1,13 @@
 //! 집합 파일의 변경 알림 (R-9): 게임 폴더를 `ReadDirectoryChangesW` 로 지켜보고, 집합에 든 파일의 크기·수정 시각·이름 바꿈·삭제만 알립니다.
+//! 알림에는 바뀐 집합 파일의 경로를 실어, 엔진이 그 파일만 쉬게 합니다. 집합 파일 이름에 접미사가 붙은 꼴(`<집합 파일>.tmp` 처럼 집합 파일 경로로 시작하는 이름)이
+//! 바뀌면 그 집합 파일이 바뀐 것으로 봅니다. 알림 버퍼가 넘쳐 어느 파일인지 알 수 없을 때는 경로를 비워 보내, 엔진이 게임 전체를 쉬게 합니다.
 //! 감시를 세우지 못하거나 도중에 끊기면 변경을 알 수 없으므로 `Notice::WatchFailed` 로 알려, 호출한 쪽이 그 게임의 올리기·만지기·쥐기를 하지 않게 합니다.
-//! shortcut: 폴더 이름 바꿈은 알리지 않습니다 (그 아래 파일은 다음에 열 때 파일 신원 대조가 걸러 냄). 필요해지면 DIR_NAME 알림과 접두사 대조를 더할 것.
+//! 폴더가 만들어지거나 지워지거나 이름이 바뀌어 집합 파일이 든 폴더(집합 파일의 윗 경로)의 이름이 알림에 나오면, 어느 파일이 바뀌었는지 정할 수 없는 변경으로 보아 경로를 비워 보냅니다 (엔진이 게임 전체를 쉬고 뷰를 모두 풂).
+//! 감시 뿌리 폴더 자체의 이름 바꿈은 뿌리에 건 감시에서 보고되지 않아 다루지 않습니다.
 
 use super::wide;
 use crate::plan::normalize_path;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::mem::zeroed;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::mpsc::Sender;
@@ -12,8 +15,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE};
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
@@ -21,8 +24,8 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 /// 감시 스레드가 알리는 것.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Notice {
-    /// 집합 파일이 바뀜 (그 게임의 이름).
-    Changed(String),
+    /// 집합 파일이 바뀜: 게임 이름과 바뀐 집합 파일의 정규화한 경로 (비어 있으면 어느 파일인지 모름).
+    Changed { game: String, files: Vec<String> },
     /// 감시 요청을 제출하지 못하거나 대기가 실패해 더는 변경을 알 수 없음.
     WatchFailed(String),
 }
@@ -30,7 +33,7 @@ pub enum Notice {
 impl Notice {
     pub fn game(&self) -> &str {
         match self {
-            Notice::Changed(g) | Notice::WatchFailed(g) => g,
+            Notice::Changed { game: g, .. } | Notice::WatchFailed(g) => g,
         }
     }
 }
@@ -92,6 +95,7 @@ fn manual_reset_event() -> Option<OwnedHandle> {
 
 fn watch(game: String, root: String, files: Arc<HashSet<String>>, tx: Sender<Notice>, dir: OwnedHandle, io_event: OwnedHandle, stop_event: Arc<OwnedHandle>) {
     let (dir, io, stop) = (dir.as_raw_handle() as HANDLE, io_event.as_raw_handle() as HANDLE, stop_event.as_raw_handle() as HANDLE);
+    let index = SetIndex::new(&files);
     let mut buffer = vec![0u32; 16 * 1024]; // 64 KiB, DWORD 정렬
     let waits = [io, stop];
     loop {
@@ -106,7 +110,7 @@ fn watch(game: String, root: String, files: Arc<HashSet<String>>, tx: Sender<Not
                 buffer.as_mut_ptr().cast(),
                 (buffer.len() * 4) as u32,
                 1,
-                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE,
                 std::ptr::null_mut(),
                 &mut overlapped,
                 None,
@@ -136,31 +140,102 @@ fn watch(game: String, root: String, files: Arc<HashSet<String>>, tx: Sender<Not
 
         // SAFETY: 완료된 요청의 결과를 읽음.
         let ok = unsafe { GetOverlappedResult(dir, &overlapped, &mut bytes, 0) } != 0;
-        if !ok || bytes == 0 || notified(&buffer, bytes as usize, &root, &files) {
-            // 0 바이트는 알림 버퍼가 넘친 것: 어느 파일이 바뀌었는지 모르므로 바뀐 것으로 봄
-            if tx.send(Notice::Changed(game.clone())).is_err() {
+        // 0 바이트는 알림 버퍼가 넘친 것: 어느 파일이 바뀌었는지 모르므로 경로 없이 알림 (게임 전체가 쉼)
+        let changed = if !ok || bytes == 0 {
+            Some(Vec::new())
+        } else {
+            let (files, dir_changed) = changed_files(&buffer, bytes as usize, &root, &index);
+            // 집합 파일이 든 폴더가 바뀌면 어느 파일인지 정할 수 없으므로 경로를 비워 게임 전체로 알림
+            if dir_changed {
+                Some(Vec::new())
+            } else {
+                (!files.is_empty()).then_some(files)
+            }
+        };
+        if let Some(files) = changed {
+            if tx.send(Notice::Changed { game: game.clone(), files }).is_err() {
                 return;
             }
         }
     }
 }
 
-/// FILE_NOTIFY_INFORMATION 목록에 집합 파일이 있는가.
-fn notified(buffer: &[u32], bytes: usize, root: &str, files: &HashSet<String>) -> bool {
+/// 집합 파일을 이름으로 빨리 찾는 색인: 정확히 같은 경로와, 같은 폴더 안에서 접미사가 붙은 이름을 가려내기 위한 폴더별 목록.
+struct SetIndex {
+    exact: HashSet<String>,
+    by_dir: HashMap<String, Vec<String>>,
+    /// 집합 파일이 들어 있는 폴더 경로 (윗 경로 모두): 이 폴더의 생김·없어짐·이름 바뀜은 그 아래 파일을 가리킴.
+    ancestors: HashSet<String>,
+}
+
+impl SetIndex {
+    fn new(files: &HashSet<String>) -> SetIndex {
+        let mut by_dir: HashMap<String, Vec<String>> = HashMap::new();
+        for f in files {
+            if let Some((dir, _)) = f.rsplit_once('\\') {
+                by_dir.entry(dir.to_string()).or_default().push(f.clone());
+            }
+        }
+
+        let mut ancestors = HashSet::new();
+        for f in files {
+            let mut dir = f.as_str();
+            while let Some((parent, _)) = dir.rsplit_once('\\') {
+                if !ancestors.insert(parent.to_string()) {
+                    break; // 이 윗 경로는 이미 넣음 (그 위도 모두)
+                }
+
+                dir = parent;
+            }
+        }
+
+        SetIndex { exact: files.clone(), by_dir, ancestors }
+    }
+
+    /// 바뀐 경로(정규화)가 가리키는 집합 파일: 같은 경로이거나, 같은 폴더에서 집합 파일 경로로 시작하는 더 긴 이름 (`data.pak.tmp` → `data.pak`).
+    fn owners<'a>(&'a self, changed: &str) -> Vec<&'a str> {
+        let mut owners: Vec<&str> = Vec::new();
+        if let Some(f) = self.exact.get(changed) {
+            owners.push(f);
+        }
+
+        if let Some(candidates) = changed.rsplit_once('\\').and_then(|(dir, _)| self.by_dir.get(dir)) {
+            owners.extend(candidates.iter().filter(|f| changed.len() > f.len() && changed.starts_with(f.as_str())).map(String::as_str));
+        }
+
+        owners
+    }
+}
+
+/// FILE_NOTIFY_INFORMATION 의 동작 값: 만들어짐·지워짐·이전 이름·새 이름 (수정 `3` 은 폴더 안의 변화로도 나와 폴더 변경으로 세지 않음).
+const ACTION_ADDED: u32 = 1;
+const ACTION_REMOVED: u32 = 2;
+const ACTION_RENAMED_OLD: u32 = 4;
+const ACTION_RENAMED_NEW: u32 = 5;
+
+/// FILE_NOTIFY_INFORMATION 목록에서 바뀐 집합 파일 (정규화한 경로, 중복 없이 처음 나온 순서)과,
+/// 집합 파일이 든 폴더가 만들어지거나 지워지거나 이름이 바뀌었는지 (어느 파일인지 정할 수 없는 변경).
+fn changed_files(buffer: &[u32], bytes: usize, root: &str, index: &SetIndex) -> (Vec<String>, bool) {
     let raw: &[u8] = {
         // SAFETY: u32 배열을 바이트로 다시 봄 (길이는 `bytes` 로 자름).
         let all = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), buffer.len() * 4) };
         &all[..bytes.min(all.len())]
     };
+    let mut found: Vec<String> = Vec::new();
+    let mut dir_changed = false;
     let mut at = 0usize;
     while at + 12 <= raw.len() {
         let next = u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]) as usize;
+        let action = u32::from_le_bytes([raw[at + 4], raw[at + 5], raw[at + 6], raw[at + 7]]);
         let name_bytes = u32::from_le_bytes([raw[at + 8], raw[at + 9], raw[at + 10], raw[at + 11]]) as usize;
         if at + 12 + name_bytes <= raw.len() {
             let units: Vec<u16> = raw[at + 12..at + 12 + name_bytes].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             let full = normalize_path(&format!("{root}\\{}", String::from_utf16_lossy(&units)));
-            if files.contains(&full) {
-                return true;
+            dir_changed |= matches!(action, ACTION_ADDED | ACTION_REMOVED | ACTION_RENAMED_OLD | ACTION_RENAMED_NEW) && index.ancestors.contains(&full);
+            for owner in index.owners(&full) {
+                if !found.iter().any(|f| f == owner) {
+                    found.push(owner.to_string());
+                }
             }
         }
 
@@ -171,7 +246,7 @@ fn notified(buffer: &[u32], bytes: usize, root: &str, files: &HashSet<String>) -
         at += next;
     }
 
-    false
+    (found, dir_changed)
 }
 
 #[cfg(test)]
@@ -180,13 +255,17 @@ mod tests {
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
-    /// FILE_NOTIFY_INFORMATION 한 줄 (다음 항목 오프셋, 동작, 이름 길이, UTF-16 이름).
+    /// FILE_NOTIFY_INFORMATION 한 줄 (다음 항목 오프셋, 동작(수정), 이름 길이, UTF-16 이름).
     fn entry(name: &str, last: bool) -> Vec<u8> {
+        entry_with(3, name, last)
+    }
+
+    fn entry_with(action: u32, name: &str, last: bool) -> Vec<u8> {
         let units: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let size = (12 + units.len()).next_multiple_of(4);
         let mut out = vec![0u8; size];
         out[..4].copy_from_slice(&(if last { 0u32 } else { size as u32 }).to_le_bytes());
-        out[4..8].copy_from_slice(&3u32.to_le_bytes());
+        out[4..8].copy_from_slice(&action.to_le_bytes());
         out[8..12].copy_from_slice(&(units.len() as u32).to_le_bytes());
         out[12..12 + units.len()].copy_from_slice(&units);
         out
@@ -198,16 +277,59 @@ mod tests {
         padded.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
     }
 
+    fn index_of(paths: &[&str]) -> SetIndex {
+        SetIndex::new(&paths.iter().map(|p| normalize_path(p)).collect())
+    }
+
     #[test]
-    fn r9_only_a_set_file_in_the_notification_list_counts_as_a_change() {
-        let files: HashSet<String> = [normalize_path(r"D:\Games\X\data\Pak1.bin")].into();
+    fn r9_only_a_set_file_in_the_notification_list_counts_as_a_change_and_its_path_is_reported() {
+        let index = index_of(&[r"D:\Games\X\data\Pak1.bin", r"D:\Games\X\data\Pak2.bin"]);
         let root = normalize_path(r"D:\Games\X");
         let mut list = entry(r"logs\a.txt", false);
         list.extend(entry(r"data\pak1.BIN", true));
-        let buffer = words(&list);
-        assert!(notified(&buffer, list.len(), &root, &files));
+        assert_eq!(changed_files(&words(&list), list.len(), &root, &index), (vec![r"d:\games\x\data\pak1.bin".to_string()], false));
         let other = entry(r"logs\a.txt", true);
-        assert!(!notified(&words(&other), other.len(), &root, &files));
+        assert_eq!(changed_files(&words(&other), other.len(), &root, &index), (vec![], false));
+    }
+
+    #[test]
+    fn r9_a_name_that_starts_with_a_set_file_path_in_the_same_folder_counts_as_that_set_file_changing() {
+        let index = index_of(&[r"D:\Games\X\data\Pak1.bin", r"D:\Games\X\data\Pak2.bin", r"D:\Games\X\Pak1.bin"]);
+        let root = normalize_path(r"D:\Games\X");
+        let mut list = entry(r"data\Pak1.bin.tmp", false);
+        list.extend(entry(r"data\pak1.bin", false)); // 같은 파일이 두 번 나와도 한 번만
+        list.extend(entry(r"data\Pak2.bin.old", false));
+        list.extend(entry(r"data\Pak3.bin.tmp", false)); // 집합에 없는 파일의 임시 파일
+        list.extend(entry(r"other\Pak1.bin.tmp", true)); // 다른 폴더의 같은 이름은 아님
+        assert_eq!(changed_files(&words(&list), list.len(), &root, &index).0, [r"d:\games\x\data\pak1.bin", r"d:\games\x\data\pak2.bin"]);
+        // 접미사가 아니라 앞이 달라진 이름은 아님
+        let before = entry(r"data\old.Pak1.bin", true);
+        assert!(changed_files(&words(&before), before.len(), &root, &index).0.is_empty());
+    }
+
+    #[test]
+    fn r9_a_folder_that_holds_set_files_being_added_removed_or_renamed_is_an_unresolvable_change_but_a_plain_modification_or_other_folder_is_not() {
+        let index = index_of(&[r"D:\Games\X\data\sub\Pak1.bin"]);
+        let root = normalize_path(r"D:\Games\X");
+        for (action, name, expected) in [
+            (4, r"data", true),     // 폴더 이름 바뀜 (이전 이름)
+            (5, r"DATA\sub", true), // 새 이름으로 나타남
+            (2, r"data\sub", true), // 지워짐
+            (1, r"data", true),     // 만들어짐
+            (3, r"data", false),    // 수정은 폴더 안의 파일을 쓸 때도 나옴
+            (4, r"logs", false),    // 집합 파일이 없는 폴더
+            (4, r"data\other", false),
+            (4, r"data\sub\Pak1.bin.tmp", false), // 파일 이름 바뀜은 파일 단위로 처리됨
+        ] {
+            let list = entry_with(action, name, true);
+            assert_eq!(changed_files(&words(&list), list.len(), &root, &index).1, expected, "{action} {name}");
+        }
+
+        // 파일이 같은 알림 목록에 함께 나와도 폴더 변경이 가려지지 않음
+        let mut list = entry(r"data\sub\pak1.bin", false);
+        list.extend(entry_with(4, "data", true));
+        let (files, dir_changed) = changed_files(&words(&list), list.len(), &root, &index);
+        assert_eq!((files.len(), dir_changed), (1, true));
     }
 
     #[test]
@@ -226,15 +348,37 @@ mod tests {
         std::fs::write(&set_file, b"1").unwrap();
         std::fs::write(&other, b"1").unwrap();
         let (tx, rx) = channel();
-        let files: Arc<HashSet<String>> = Arc::new([normalize_path(&set_file.to_string_lossy())].into());
+        let set_path = normalize_path(&set_file.to_string_lossy());
+        let files: Arc<HashSet<String>> = Arc::new([set_path.clone()].into());
         let watcher = DirWatcher::spawn("g".into(), &dir.to_string_lossy(), files, tx).expect("watch");
         std::fs::write(&other, b"22").unwrap();
         assert!(rx.recv_timeout(Duration::from_millis(700)).is_err(), "unrelated file must not notify");
         std::fs::write(&set_file, b"333").unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Notice::Changed("g".into()));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Notice::Changed { game: "g".into(), files: vec![set_path.clone()] });
+        // 임시 파일에 쓰고 바꿔 끼우는 갱신도 그 집합 파일이 바뀐 것으로 알림
+        while rx.recv_timeout(Duration::from_millis(700)).is_ok() {}
+        let tmp = dir.join("set.bin.tmp");
+        std::fs::write(&tmp, b"4444").unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Notice::Changed { game: "g".into(), files: vec![set_path] });
         let started = std::time::Instant::now();
         drop(watcher); // 멈춤 사건으로 스레드가 끝나고 핸들이 닫힘
         assert!(started.elapsed() < Duration::from_secs(5));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r9_renaming_a_folder_above_a_set_file_notifies_the_whole_game_with_no_paths() {
+        let dir = std::env::temp_dir().join(format!("astercache_resident_dirrename_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let set_file = dir.join("data").join("pak.bin");
+        std::fs::write(&set_file, b"1").unwrap();
+        let (tx, rx) = channel();
+        let files: Arc<HashSet<String>> = Arc::new([normalize_path(&set_file.to_string_lossy())].into());
+        let watcher = DirWatcher::spawn("g".into(), &dir.to_string_lossy(), files, tx).expect("watch");
+        std::fs::rename(dir.join("data"), dir.join("data2")).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Notice::Changed { game: "g".into(), files: vec![] });
+        drop(watcher);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

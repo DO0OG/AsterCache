@@ -157,14 +157,14 @@ fn main() {
     let mut ranges = Vec::new();
     for (i, path) in paths.iter().enumerate() {
         let (file_ref, length, mtime_filetime) = file_identity(&std::fs::File::open(path).unwrap()).unwrap();
-        files.push(SetFile { path: path.clone(), file_ref, length, mtime_filetime, in_roots: true });
+        files.push(SetFile { path: path.clone(), file_ref, length, mtime_filetime, in_roots: true, hold: true });
         match value("--stride") {
             // `<길이 MiB>:<간격 MiB>`: 실제 집합처럼 띄엄띄엄 떨어진 범위만 읽습니다.
             Some(spec) => {
                 let (len, step) = spec.split_once(':').map(|(a, b)| (a.parse::<u64>().unwrap() * MIB, b.parse::<u64>().unwrap() * MIB)).unwrap();
-                ranges.extend((0..).map(|k| k * step).take_while(|o| o + len <= length).map(|offset| Range { file: i, offset, length: len }));
+                ranges.extend((0..).map(|k| k * step).take_while(|o| o + len <= length).map(|offset| Range { file: i, offset, length: len, grade: 0 }));
             }
-            None => ranges.push(Range { file: i, offset: 0, length }),
+            None => ranges.push(Range { file: i, offset: 0, length, grade: 0 }),
         }
     }
     let bytes = ranges.iter().map(|r| r.length).sum();

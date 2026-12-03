@@ -18,13 +18,22 @@ type Stamp = (u64, u64);
 pub enum PlanRead {
     Missing,
     Invalid(String),
+    /// 이 서비스가 받지 않는 형식 이름이나 판 (예: 판 2): 받을 수 있는 판이 올 때까지 기다림.
+    Unsupported(String),
     Ok(Arc<Plan>),
+}
+
+/// 읽지 못한 까닭의 종류 (캐시에 같이 둠).
+#[derive(Clone)]
+enum Failure {
+    Invalid(String),
+    Unsupported(String),
 }
 
 /// 길이·수정 시각이 같으면 다시 읽지 않는 지시 파일 읽기 (형식 문서 8절).
 pub struct PlanFile {
     path: PathBuf,
-    cached: Option<(Stamp, Result<Arc<Plan>, String>)>,
+    cached: Option<(Stamp, Result<Arc<Plan>, Failure>)>,
 }
 
 impl PlanFile {
@@ -33,21 +42,28 @@ impl PlanFile {
     }
 
     pub fn read(&mut self) -> PlanRead {
+        // 형식 상한(64 MiB)까지 읽으므로 `None` 은 나오지 않습니다 (상한을 넘는 파일은 형식 오류로 돌려줌).
+        self.read_within(PLAN_MAX_BYTES).unwrap_or(PlanRead::Missing)
+    }
+
+    /// `read` 와 같되, 파일이 `max_bytes` 를 넘으면 읽지도 캐시하지도 않고 None 을 돌려줍니다 (`max_bytes` 가 형식 상한보다 작을 때만 나옴).
+    /// 게임이 뜬 순간의 만지기가 시작을 늦추지 않으려고 작은 상한으로 다시 읽을 때 씁니다. 이미 읽어 둔 같은 길이·시각이면 캐시를 그대로 돌려줍니다.
+    fn read_within(&mut self, max_bytes: u64) -> Option<PlanRead> {
         let Ok(meta) = std::fs::metadata(&self.path) else {
             self.cached = None;
-            return PlanRead::Missing;
+            return Some(PlanRead::Missing);
         };
 
         let stamp = (meta.len(), meta.modified().map_or(0, filetime_from_system_time));
         if let Some((seen, result)) = &self.cached {
             if *seen == stamp {
-                return to_read(result);
+                return Some(to_read(result));
             }
         }
 
-        let result = self.load();
+        let result = self.load(max_bytes)?;
         self.cached = Some((stamp, result.clone()));
-        to_read(&result)
+        Some(to_read(&result))
     }
 
     /// 마지막으로 읽은 뒤 길이·수정 시각이 바뀌었는가 (가벼운 메타데이터 조회만). 걸음 도중 지시 파일의 변경을 알아채는 데 씀.
@@ -56,28 +72,40 @@ impl PlanFile {
         now != self.cached.as_ref().map(|(stamp, _)| *stamp)
     }
 
-    /// 길이·수정 시각이 바뀐 파일을 다시 읽어, `plan` 과 세대·설정 표시·게임마다의 집합(있는지와 지문, 버려진 까닭)이 같은 새로 찍기인지 봅니다 (옛 서비스가 10분마다 시각만 새로 찍음).
-    /// 다시 읽은 것은 캐시에 남으므로 다음 `read` 가 새로 찍힌 시각을 그대로 받습니다. 하나라도 다르거나 읽지 못하면 false.
-    pub fn is_restamp_of(&mut self, plan: &Plan) -> bool {
-        matches!(self.read(), PlanRead::Ok(p) if p.generation == plan.generation && p.config_stamp == plan.config_stamp && same_sets(&p, plan))
+    /// 길이·수정 시각이 바뀐 파일을 `max_bytes` 까지만 다시 읽어, `plan` 과 세대·설정 표시·가용 메모리 바닥·게임마다의 모든 항목(실행 파일 이름, 업데이트 프로세스 목록, 허락, 집합)이 같은
+    /// 새로 찍기인지 봅니다 (옛 서비스가 10분마다 시각만 새로 찍음). 다시 읽은 것은 캐시에 남으므로 다음 `read` 가 새로 찍힌 시각을 그대로 받습니다.
+    /// 하나라도 다르거나, 읽지 못하거나, 파일이 `max_bytes` 를 넘으면 false (넘은 파일은 읽지도 캐시하지도 않음).
+    pub fn is_restamp_of(&mut self, plan: &Plan, max_bytes: u64) -> bool {
+        matches!(self.read_within(max_bytes), Some(PlanRead::Ok(p)) if same_plan(&p, plan))
     }
 
-    /// 열린 핸들에서 크기를 보고 읽기 자체도 64 MiB + 1 바이트까지만 합니다 (경로의 크기를 본 뒤 파일이 바뀌어도 상한을 넘겨 읽지 않음).
-    fn load(&self) -> Result<Arc<Plan>, String> {
-        let file = OpenOptions::new().read(true).share_mode(SHARE_ALL).open(&self.path).map_err(|e| format!("open failed: {e}"))?;
-        let length = file.metadata().map_err(|e| format!("read failed: {e}"))?.len();
-        let bytes = read_capped(file, length, PLAN_MAX_BYTES).map_err(|e| e.to_string())?;
-        parse(&bytes).map(Arc::new).map_err(|e| match e {
-            PlanError::TooLarge => "plan file is over 64 MiB".to_string(),
-            PlanError::Malformed(m) => format!("malformed: {m}"),
-            PlanError::Unsupported(m) => format!("unsupported: {m}"),
-        })
+    /// 열린 핸들에서 크기를 보고 읽기 자체도 `max_bytes + 1` 바이트까지만 합니다 (경로의 크기를 본 뒤 파일이 바뀌어도 상한을 넘겨 읽지 않음).
+    /// 형식 상한보다 작은 `max_bytes` 를 넘는 파일은 None (형식 오류로 보지 않음).
+    fn load(&self, max_bytes: u64) -> Option<Result<Arc<Plan>, Failure>> {
+        let file = match OpenOptions::new().read(true).share_mode(SHARE_ALL).open(&self.path) {
+            Ok(f) => f,
+            Err(e) => return Some(Err(Failure::Invalid(format!("open failed: {e}")))),
+        };
+        let length = match file.metadata() {
+            Ok(m) => m.len(),
+            Err(e) => return Some(Err(Failure::Invalid(format!("read failed: {e}")))),
+        };
+        let bytes = match read_capped(file, length, max_bytes) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData && max_bytes < PLAN_MAX_BYTES => return None,
+            Err(e) => return Some(Err(Failure::Invalid(e.to_string()))),
+        };
+        Some(parse(&bytes).map(Arc::new).map_err(|e| match e {
+            PlanError::TooLarge => Failure::Invalid("plan file is over 64 MiB".to_string()),
+            PlanError::Malformed(m) => Failure::Invalid(format!("malformed: {m}")),
+            PlanError::Unsupported(m) => Failure::Unsupported(format!("unsupported: {m}")),
+        }))
     }
 }
 
 /// `reader` 에서 `max` 바이트까지만 읽습니다. `length` 가 이미 `max` 를 넘거나 읽다 보니 `max` 를 넘으면 형식 오류 (넘친 1 바이트까지만 읽고 멈춤).
 fn read_capped(reader: impl Read, length: u64, max: u64) -> Result<Vec<u8>, std::io::Error> {
-    let too_large = || std::io::Error::other("plan file is over 64 MiB");
+    let too_large = || std::io::Error::new(std::io::ErrorKind::InvalidData, "plan file is over 64 MiB");
     if length > max {
         return Err(too_large());
     }
@@ -91,15 +119,16 @@ fn read_capped(reader: impl Read, length: u64, max: u64) -> Result<Vec<u8>, std:
     Ok(bytes)
 }
 
-fn same_sets(a: &Plan, b: &Plan) -> bool {
-    let key = |g: &crate::plan::Game| (g.name.clone(), g.set.as_ref().map(|s| s.fingerprint), g.set_problem.clone());
-    a.games.len() == b.games.len() && a.games.iter().zip(&b.games).all(|(x, y)| key(x) == key(y))
+/// 새로 찍기만 한 것인가: 찍은 시각 말고는 다 같음 (세대·설정 표시·바닥, 게임마다 실행 파일·업데이트 프로세스·허락·집합(지문에 파일별 `hold`·등급·허용 폴더가 듦)·바닥 포함 모든 항목).
+fn same_plan(a: &Plan, b: &Plan) -> bool {
+    a.generation == b.generation && a.config_stamp == b.config_stamp && a.hold_floor_mib == b.hold_floor_mib && a.games == b.games
 }
 
-fn to_read(result: &Result<Arc<Plan>, String>) -> PlanRead {
+fn to_read(result: &Result<Arc<Plan>, Failure>) -> PlanRead {
     match result {
         Ok(p) => PlanRead::Ok(Arc::clone(p)),
-        Err(why) => PlanRead::Invalid(why.clone()),
+        Err(Failure::Invalid(why)) => PlanRead::Invalid(why.clone()),
+        Err(Failure::Unsupported(why)) => PlanRead::Unsupported(why.clone()),
     }
 }
 
@@ -127,8 +156,97 @@ mod tests {
         assert!(matches!(f.read(), PlanRead::Missing));
         std::fs::write(dir.join("resident_plan.json"), b"nope").unwrap();
         assert!(matches!(f.read(), PlanRead::Invalid(_)));
-        std::fs::write(dir.join("resident_plan.json"), include_bytes!("../tests/data/plan_v2_example.json")).unwrap();
+        std::fs::write(dir.join("resident_plan.json"), include_bytes!("../tests/data/plan_v3_example.json")).unwrap();
         assert!(matches!(f.read(), PlanRead::Ok(p) if p.generation == 7));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 예제 지시 파일의 한 값만 바꾼 내용 (바꾼 값의 길이가 달라 수정 시각이 같은 눈금이어도 변경으로 보임).
+    fn example_with(from: &str, to: &str) -> Vec<u8> {
+        String::from_utf8(include_bytes!("../tests/data/plan_v3_example.json").to_vec()).unwrap().replacen(from, to, 1).into_bytes()
+    }
+
+    #[test]
+    fn r7_a_restamp_is_recognized_but_a_changed_floor_allow_hold_grade_or_generation_is_not() {
+        let dir = temp_dir("restamp");
+        let path = dir.join("resident_plan.json");
+        std::fs::write(&path, include_bytes!("../tests/data/plan_v3_example.json")).unwrap();
+        let mut f = PlanFile::new(&dir);
+        let PlanRead::Ok(plan) = f.read() else { panic!("plan should read") };
+        let cap = crate::constants::PLAN_START_REREAD_MAX_BYTES;
+        // 시각만 새로 찍힘 (값은 같고 길이만 다름). 아래 바꿈들은 앞의 것과 길이가 겹치지 않게 둠: 수정 시각이 같은 눈금이어도 변경으로 보이게
+        std::fs::write(&path, example_with("134090208000000000", "1340902080000000000")).unwrap();
+        assert!(f.is_restamp_of(&plan, cap));
+        assert!(!f.changed_since_read(), "다시 읽은 것이 캐시에 남음");
+        for (from, to) in [
+            ("\"hold_floor_mib\": 4096", "\"hold_floor_mib\": 204800"),
+            ("\"hold\": true}", "\"hold\": false}"),
+            ("1048576, 7]", "1048576, 6]"),
+            ("\"generation\": 7", "\"generation\": 7000"),
+            ("\"idle_warm\": true, \"start_touch\"", "\"idle_warm\": false, \"start_touch\""),
+        ] {
+            let bytes = example_with(from, to);
+            assert_ne!(bytes, include_bytes!("../tests/data/plan_v3_example.json"), "{from}");
+            std::fs::write(&path, bytes).unwrap();
+            assert!(!f.is_restamp_of(&plan, cap), "{from}");
+        }
+
+        std::fs::write(&path, b"nope").unwrap();
+        assert!(!f.is_restamp_of(&plan, cap));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r7_a_changed_executable_or_update_process_list_in_the_same_generation_is_not_a_restamp() {
+        let dir = temp_dir("restamp_fields");
+        let path = dir.join("resident_plan.json");
+        std::fs::write(&path, include_bytes!("../tests/data/plan_v3_example.json")).unwrap();
+        let mut f = PlanFile::new(&dir);
+        let PlanRead::Ok(plan) = f.read() else { panic!("plan should read") };
+        let cap = crate::constants::PLAN_START_REREAD_MAX_BYTES;
+        for (from, to) in [
+            ("\"exe_names\": [\"cod.exe\", \"sp26-cod.exe\"]", "\"exe_names\": [\"cod.exe\", \"sp26-cod.exe\", \"x.exe\"]"),
+            ("\"update_process_names\": [\"steam.exe\", \"Battle.net.exe\"]", "\"update_process_names\": [\"steam.exe\"]"),
+            ("\"launcher_names\": [\"steam.exe\"]", "\"launcher_names\": [\"steam.exe\", \"a.exe\"]"),
+            ("\"disk_numbers\": [1]", "\"disk_numbers\": [1, 2]"),
+        ] {
+            let bytes = example_with(from, to);
+            assert_ne!(bytes, include_bytes!("../tests/data/plan_v3_example.json"), "{from}");
+            std::fs::write(&path, bytes).unwrap();
+            assert!(!f.is_restamp_of(&plan, cap), "{from}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r10_a_plan_of_an_unaccepted_version_is_told_apart_from_a_broken_file() {
+        let dir = temp_dir("unsupported");
+        let path = dir.join("resident_plan.json");
+        let mut f = PlanFile::new(&dir);
+        std::fs::write(&path, example_with("\"version\": 3", "\"version\": 2")).unwrap();
+        assert!(matches!(f.read(), PlanRead::Unsupported(why) if why.contains("version=2")));
+        std::fs::write(&path, br#"{"format":"other","version":3}"#).unwrap();
+        assert!(matches!(f.read(), PlanRead::Unsupported(_)));
+        std::fs::write(&path, b"nope").unwrap();
+        assert!(matches!(f.read(), PlanRead::Invalid(_)));
+        std::fs::write(&path, include_bytes!("../tests/data/plan_v3_example.json")).unwrap();
+        assert!(matches!(f.read(), PlanRead::Ok(_)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r7_a_file_over_the_reread_cap_is_neither_read_nor_cached_so_the_normal_read_still_works() {
+        let dir = temp_dir("rereadcap");
+        let path = dir.join("resident_plan.json");
+        std::fs::write(&path, include_bytes!("../tests/data/plan_v3_example.json")).unwrap();
+        let mut f = PlanFile::new(&dir);
+        let PlanRead::Ok(plan) = f.read() else { panic!("plan should read") };
+        let mut padded = example_with("134090208000000000", "1340902080000000000");
+        padded.resize(padded.len() + 5 * 1024 * 1024, b' '); // 같은 내용이지만 4 MiB 를 넘음
+        std::fs::write(&path, padded).unwrap();
+        assert!(!f.is_restamp_of(&plan, crate::constants::PLAN_START_REREAD_MAX_BYTES));
+        assert!(f.changed_since_read(), "상한을 넘어 읽지 않았으므로 캐시는 그대로");
+        assert!(matches!(f.read(), PlanRead::Ok(p) if p.stamped_at_filetime == 1_340_902_080_000_000_000), "형식 상한 안이므로 보통 읽기는 받음");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -138,11 +256,11 @@ mod tests {
         let path = dir.join("resident_plan.json");
         let mut f = PlanFile::new(&dir);
         assert!(!f.changed_since_read()); // 파일이 없고 읽은 적도 없음
-        std::fs::write(&path, include_bytes!("../tests/data/plan_v2_example.json")).unwrap();
+        std::fs::write(&path, include_bytes!("../tests/data/plan_v3_example.json")).unwrap();
         assert!(f.changed_since_read());
         assert!(matches!(f.read(), PlanRead::Ok(_)));
         assert!(!f.changed_since_read());
-        let mut longer = include_bytes!("../tests/data/plan_v2_example.json").to_vec();
+        let mut longer = include_bytes!("../tests/data/plan_v3_example.json").to_vec();
         longer.push(b'\n');
         std::fs::write(&path, longer).unwrap();
         assert!(f.changed_since_read());
@@ -152,7 +270,7 @@ mod tests {
     #[test]
     fn an_unchanged_file_is_not_parsed_again() {
         let dir = temp_dir("cache");
-        std::fs::write(dir.join("resident_plan.json"), include_bytes!("../tests/data/plan_v2_example.json")).unwrap();
+        std::fs::write(dir.join("resident_plan.json"), include_bytes!("../tests/data/plan_v3_example.json")).unwrap();
         let mut f = PlanFile::new(&dir);
         let (PlanRead::Ok(a), PlanRead::Ok(b)) = (f.read(), f.read()) else { panic!("plan should read") };
         assert!(Arc::ptr_eq(&a, &b));

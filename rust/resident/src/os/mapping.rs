@@ -1,12 +1,16 @@
 //! 파일 열기·신원 대조·최종 경로 대조·매핑·만지기·뷰 풀기 (`TouchBackend` 의 Windows 쪽) 와 자기 뷰의 `QueryWorkingSetEx`.
 //! 열 때는 모든 공유 모드로 열어 게임이나 런처의 파일 접근을 막지 않고, 섹션을 만든 직후 파일 핸들을 닫습니다 (뷰만 남음).
-//! 뷰는 묶음 하나(1 MiB 이하 + 시작 정렬분)만 덮게 만들어, 쥐는 범위가 실제로 만진 묶음을 넘지 않게 합니다.
+//! 뷰는 같은 파일에서 바로 이어지는 묶음들(16 MiB 이하 + 시작 정렬분)을 덮게 만들고, 쥐는 범위는 그 앞의 실제로 만진 묶음입니다.
+//! 스파스 파일에는 섹션을 만들지 않습니다 (섹션을 만들면 그 파일의 캐시가 버려짐): 섹션을 만들기 직전에 열린 핸들의 속성을 조회해 스파스이거나 조회에 실패하면 건너뜁니다.
 
 use super::processes::Sampler;
 use super::CURRENT_PROCESS;
 use crate::constants::BUNDLE_BYTES;
 use crate::plan::{is_under, SetData};
+use crate::staged_release::Releasable;
 use crate::touch_walk::{HeldView, SkipReason, TouchBackend, VIEW_GRANULARITY};
+use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::mem::{size_of, zeroed};
 use std::os::windows::fs::OpenOptionsExt;
@@ -14,7 +18,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{
-    FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, GetFileSizeEx, GetFinalPathNameByHandleW, FILE_BASIC_INFO, FILE_ID_INFO, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
+    FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, GetFileSizeEx, GetFinalPathNameByHandleW, FILE_ATTRIBUTE_SPARSE_FILE, FILE_BASIC_INFO, FILE_ID_INFO, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY};
@@ -66,6 +70,24 @@ pub fn file_identity(file: &File) -> Option<(u64, u64, u64)> {
     };
     let reference = u64::from_le_bytes(id.FileId.Identifier[..8].try_into().ok()?);
     ok.then_some((reference, file.metadata().ok()?.len(), basic.LastWriteTime as u64))
+}
+
+/// 열린 파일의 속성 비트. 조회 실패는 None.
+fn file_attributes(file: &File) -> Option<u32> {
+    // SAFETY: 구조체는 0 으로 채워도 유효한 숫자 구조체이고 핸들은 살아 있는 File 의 것.
+    let mut basic: FILE_BASIC_INFO = unsafe { zeroed() };
+    // SAFETY: 출력 버퍼는 FileBasicInfo 구조체 크기 그대로.
+    let ok = unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileBasicInfo, std::ptr::from_mut(&mut basic).cast(), size_of::<FILE_BASIC_INFO>() as u32) } != 0;
+    ok.then_some(basic.FileAttributes)
+}
+
+/// 섹션을 만들어도 되는 속성인가: 스파스면 안 되고, 속성을 모르면(조회 실패) 안 됩니다.
+fn mapping_allowed(attributes: Option<u32>) -> Result<(), SkipReason> {
+    match attributes {
+        None => Err(SkipReason::AttributesUnknown),
+        Some(a) if a & FILE_ATTRIBUTE_SPARSE_FILE != 0 => Err(SkipReason::Sparse),
+        Some(_) => Ok(()),
+    }
 }
 
 /// 열린 핸들이 가리키는 파일의 (파일 ID 앞 8 바이트, 길이, 수정 시각). 조회 실패는 None.
@@ -159,6 +181,11 @@ impl TouchBackend for Mapper<'_> {
 
     fn open_section(&mut self, file_index: usize) -> Result<SectionHandle, SkipReason> {
         let expect = &self.set.files[file_index];
+        // 호출한 쪽이 `plan_windows` 를 거치지 않아도 쥘 수 없는 파일(`hold: false`)에는 섹션을 만들지 않음 (만들면 그 파일의 캐시가 버려짐).
+        if !expect.hold {
+            return Err(SkipReason::HoldNotAllowed);
+        }
+
         let file = open_shared(&expect.path)?;
         match file_identity(&file) {
             Some((reference, length, mtime)) if reference == expect.file_ref && length == expect.length && mtime == expect.mtime_filetime => {}
@@ -172,6 +199,9 @@ impl TouchBackend for Mapper<'_> {
             Some(_) => return Err(SkipReason::OutsideRoots),
             None => return Err(SkipReason::Open(-1)),
         }
+
+        // 섹션을 만들기 직전에 속성을 봅니다: 지시 파일의 `hold` 가 참이어도 파일이 그 뒤 스파스로 바뀌었을 수 있음.
+        mapping_allowed(file_attributes(&file))?;
 
         // SAFETY: 핸들은 살아 있는 File 의 것이고 이름 없는 읽기 전용 섹션을 만듦.
         let section = unsafe { CreateFileMappingW(file.as_raw_handle(), std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null()) };
@@ -230,12 +260,37 @@ pub struct HeldViews {
 }
 
 impl HeldViews {
+    /// 등급이 높은 뷰가 앞, 낮은 뷰가 뒤에 오게 (같은 등급은 들어온 순서 그대로) 둡니다: 단계 해제는 뒤에서부터 풉니다.
     pub fn extend(&mut self, held: Vec<HeldView<MappedView>>) {
         self.views.extend(held);
+        self.views.sort_by_key(|v| Reverse(v.grade));
+    }
+
+    /// 지정한 파일(집합의 파일 번호)의 뷰만 풀고, 푼 매핑 바이트를 돌려줍니다.
+    pub fn release_files(&mut self, files: &HashSet<usize>) -> u64 {
+        let mut released = 0u64;
+        self.views.retain(|v| {
+            let drop_it = files.contains(&v.file);
+            if drop_it {
+                released += v.view.byte_len() as u64;
+            }
+
+            !drop_it
+        });
+        released
     }
 
     pub fn is_empty(&self) -> bool {
         self.views.is_empty()
+    }
+
+    pub fn view_count(&self) -> usize {
+        self.views.len()
+    }
+
+    /// 쥔 뷰의 등급 범위 (낮은 쪽, 높은 쪽). 쥔 것이 없으면 None. 뷰는 등급이 높은 것부터 놓여 있음.
+    pub fn grade_span(&self) -> Option<(u8, u8)> {
+        Some((self.views.last()?.grade, self.views.first()?.grade))
     }
 
     /// 쥔 뷰가 실제로 매핑한 바이트 합 (작업 집합에 실제로 있는 양은 `working_set_bytes`).
@@ -297,6 +352,27 @@ impl HeldViews {
     }
 }
 
+impl Releasable for HeldViews {
+    fn release_lowest(&mut self, bytes: u64, max_views: usize) -> u64 {
+        let (mut released, mut count) = (0u64, 0usize);
+        while released < bytes && count < max_views {
+            let Some(v) = self.views.pop() else { break };
+            released += v.view.byte_len() as u64;
+            count += 1;
+        }
+
+        released
+    }
+
+    fn view_count(&self) -> usize {
+        HeldViews::view_count(self)
+    }
+
+    fn is_empty(&self) -> bool {
+        HeldViews::is_empty(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,8 +408,8 @@ mod tests {
             plays: 0,
             cap_bytes: length,
             bytes: length,
-            files: vec![SetFile { path: p, file_ref, length, mtime_filetime, in_roots: true }],
-            ranges: vec![Range { file: 0, offset: 0, length }],
+            files: vec![SetFile { path: p, file_ref, length, mtime_filetime, in_roots: true, hold: true }],
+            ranges: vec![Range { file: 0, offset: 0, length, grade: 0 }],
             fingerprint: 0,
         }
     }
@@ -363,13 +439,13 @@ mod tests {
         write_file(&path, 3);
         let set = set_for(&path);
         let mut mapper = Mapper::new(&set, vec![normalize_path(&dir.to_string_lossy())]);
-        let opts = WalkOptions { keep_views: true, read_budget_bytes: u64::MAX };
+        let opts = WalkOptions::unlimited(true, u64::MAX);
         let report = walk(&mut mapper, &plan_windows(&set), opts, &mut Never);
         assert_eq!((report.stop, report.touched_bytes, report.bundles), (StopReason::Completed, 3 * MIB, 3));
         let mut held = HeldViews::default();
         held.extend(report.held);
         assert_eq!(held.touched_bytes(), 3 * MIB);
-        assert_eq!(held.mapped_bytes(), 3 * MIB); // 묶음마다 뷰 하나, 1 MiB 단위가 64 KiB 정렬이라 덧붙은 영역이 없음
+        assert_eq!(held.mapped_bytes(), 3 * MIB); // 이어진 세 묶음이 뷰 하나, 1 MiB 단위가 64 KiB 정렬이라 덧붙은 영역이 없음
         assert!(held.working_set_bytes().is_some());
         drop(held);
         std::fs::remove_dir_all(dir).unwrap();
@@ -382,7 +458,7 @@ mod tests {
         write_file(&path, 2);
         let set = set_for(&path);
         let mut mapper = Mapper::new(&set, vec![normalize_path(&dir.to_string_lossy())]);
-        let opts = WalkOptions { keep_views: true, read_budget_bytes: u64::MAX };
+        let opts = WalkOptions::unlimited(true, u64::MAX);
         let mut held = HeldViews::default();
         held.extend(walk(&mut mapper, &plan_windows(&set), opts, &mut Never).held);
         let writer = OpenOptions::new().write(true).share_mode(SHARE_ALL).open(&path).unwrap();
@@ -443,5 +519,86 @@ mod tests {
         assert!(!final_path_allowed("\\\\?\\D:\\Games\\X2\\a.pak", &roots));
         assert!(!final_path_allowed("\\\\?\\C:\\Windows\\a.pak", &roots));
         assert!(!final_path_allowed("\\\\?\\D:\\Games\\X\\a.pak", &[]));
+    }
+
+    /// 파일에 스파스 속성을 켭니다 (`FSCTL_SET_SPARSE`, 관리자 권한이 필요 없음).
+    fn make_sparse(path: &std::path::Path) {
+        use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        let file = OpenOptions::new().read(true).write(true).share_mode(SHARE_ALL).open(path).unwrap();
+        let mut returned = 0u32;
+        // SAFETY: 열린 파일 핸들과 유효한 출력 값. 입력 버퍼 없이 부르면 스파스 표시를 켬.
+        let ok = unsafe { DeviceIoControl(file.as_raw_handle(), FSCTL_SET_SPARSE, std::ptr::null(), 0, std::ptr::null_mut(), 0, &mut returned, std::ptr::null_mut()) };
+        assert!(ok != 0, "FSCTL_SET_SPARSE failed");
+    }
+
+    #[test]
+    fn r5_open_section_itself_refuses_a_file_that_may_not_be_held_even_without_plan_windows() {
+        let dir = temp_dir("holdflag");
+        write_file(&dir.join("a.bin"), 1);
+        let mut set = set_for(&dir.join("a.bin"));
+        let roots = vec![normalize_path(&dir.to_string_lossy())];
+        assert!(Mapper::new(&set, roots.clone()).open_section(0).is_ok());
+        set.files[0].hold = false;
+        assert_eq!(Mapper::new(&set, roots).open_section(0).err(), Some(SkipReason::HoldNotAllowed));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r5_only_a_known_non_sparse_attribute_set_allows_a_section() {
+        assert_eq!(mapping_allowed(Some(0x20)), Ok(())); // ARCHIVE
+        assert_eq!(mapping_allowed(Some(0x20 | FILE_ATTRIBUTE_SPARSE_FILE)), Err(SkipReason::Sparse));
+        assert_eq!(mapping_allowed(None), Err(SkipReason::AttributesUnknown));
+    }
+
+    #[test]
+    fn r5_a_sparse_file_gets_no_section_in_either_arm_and_a_regular_file_beside_it_still_does() {
+        let dir = temp_dir("sparse");
+        write_file(&dir.join("sparse.bin"), 2);
+        write_file(&dir.join("plain.bin"), 2);
+        make_sparse(&dir.join("sparse.bin"));
+        let mut set = set_for(&dir.join("sparse.bin"));
+        let plain = set_for(&dir.join("plain.bin"));
+        set.files.push(plain.files[0].clone());
+        set.ranges.push(Range { file: 1, offset: 0, length: 2 * MIB, grade: 0 });
+        let roots = vec![normalize_path(&dir.to_string_lossy())];
+        assert_eq!(Mapper::new(&set, roots.clone()).open_section(0).err(), Some(SkipReason::Sparse));
+        for keep_views in [true, false] {
+            let mut mapper = Mapper::new(&set, roots.clone());
+            let report = walk(&mut mapper, &plan_windows(&set), WalkOptions::unlimited(keep_views, u64::MAX), &mut Never);
+            assert_eq!(report.skipped.get(&0).copied(), Some(SkipReason::Sparse), "keep_views {keep_views}");
+            assert_eq!(report.touched_bytes, 2 * MIB); // 일반 파일은 그대로 만짐
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r6_staged_release_drops_the_lowest_grade_views_first_and_a_changed_file_drops_only_its_views() {
+        let dir = temp_dir("staged");
+        for name in ["a.bin", "b.bin", "c.bin"] {
+            write_file(&dir.join(name), 2);
+        }
+        let mut set = set_for(&dir.join("a.bin"));
+        for (i, name) in ["b.bin", "c.bin"].iter().enumerate() {
+            set.files.push(set_for(&dir.join(name)).files[0].clone());
+            set.ranges.push(Range { file: i + 1, offset: 0, length: 2 * MIB, grade: 0 });
+        }
+        set.ranges[0].grade = 7;
+        set.ranges[1].grade = 3;
+        set.ranges[2].grade = 5;
+        let roots = vec![normalize_path(&dir.to_string_lossy())];
+        let mut mapper = Mapper::new(&set, roots);
+        let mut held = HeldViews::default();
+        held.extend(walk(&mut mapper, &plan_windows(&set), WalkOptions::unlimited(true, u64::MAX), &mut Never).held);
+        assert_eq!(held.mapped_bytes(), 6 * MIB);
+        assert_eq!(held.grade_span(), Some((3, 7)));
+        assert_eq!(held.release_lowest(MIB, usize::MAX), 2 * MIB); // 등급 3 (파일 b) 한 뷰가 먼저 풀림
+        assert_eq!(held.grade_span(), Some((5, 7)));
+        assert_eq!(held.mapped_bytes(), 4 * MIB);
+        assert_eq!(held.release_files(&HashSet::from([0])), 2 * MIB); // 파일 a (등급 7) 만 풀림
+        assert_eq!(held.mapped_bytes(), 2 * MIB);
+        assert_eq!(Releasable::release_lowest(&mut held, u64::MAX, usize::MAX), 2 * MIB);
+        assert!(held.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

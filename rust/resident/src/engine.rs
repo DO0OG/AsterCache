@@ -4,22 +4,23 @@
 use crate::budget::Ledger;
 use crate::constants::*;
 use crate::guarded_walk::{lift as guarded_lift, probe as guarded_probe, GuardedReport};
-use crate::hold_rules::{choose_arm, may_grab, release_reason, Arm, ReleaseInput, ReleaseReason};
+use crate::hold_rules::{choose_arm, grab_cap_bytes, may_grab, memory_decision, release_reason, Arm, MemoryDecision, MemoryReading, ReleaseInput, ReleaseReason};
 use crate::load_monitor::LoadMonitor;
 use crate::os::clock::filetime_now;
 use crate::os::disk::DiskMonitor;
 use crate::os::guarded_read::GuardedReader;
 use crate::os::io_priority::LowIoPriority;
 use crate::os::mapping::{HeldViews, Mapper};
-use crate::os::memory::{available_mib, pagefile_written_bytes};
+use crate::os::memory::{available_mib, memory_status, pagefile_written_bytes, LowMemoryNotice, MemoryStatus};
 use crate::os::processes::Sampler;
 use crate::os::random::random_byte;
 use crate::os::watch::{DirWatcher, Notice};
-use crate::plan::{normalize_path, Game, Plan};
+use crate::plan::{normalize_path, Game, Plan, SetData};
 use crate::plan_io::{config_stamp, PlanFile, PlanRead};
 use crate::plan_watch::{Input, PlanWatch, Verdict};
 use crate::probe_rules::{missing_ratio, needs_rewarm, pick_samples};
 use crate::records::{OpLine, PlayRecord};
+use crate::staged_release::{step_release, StepEnd, StepReport};
 use crate::stop::StopSignal;
 use crate::store::Store;
 use crate::timefmt::{day_number, utc_string};
@@ -27,6 +28,7 @@ use crate::touch_walk::{plan_windows, walk, StopCheck, StopReason, WalkOptions, 
 use crate::tracker::{Event, Tracker};
 use crate::walk_stops::{idle_may_start, start_blocker, stop_reason, IdleGate, Kind, SampleState, Signals, StartGate};
 use crate::warm_rules::{choose_launcher_target, choose_target, disk_state, observe_due, warm_allowance, DiskReadDelayWindow, DiskState, ForeignLoadWindow};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -55,6 +57,8 @@ pub struct Engine<'a> {
     watchers: Vec<DirWatcher>,
     changes_tx: Sender<Notice>,
     pause_until_ms: HashMap<String, u64>,
+    /// 게임별로 바뀐 집합 파일(정규화한 경로)만 쉬는 시각: 올리기·빠짐 확인·만지기에서 그 파일만 뺍니다 (이슈 #456).
+    pause_files_until_ms: HashMap<String, HashMap<String, u64>>,
     warm_wanted: bool,
     warm_retry_at_ms: u64,
     /// 런처로 고른 게임: 그 올리기 요청 한 번에만 쓰고, 요청이 끝나거나 새 세대가 오면 비웁니다.
@@ -79,6 +83,34 @@ struct PlayState {
     next_ws_ms: u64,
     update_started: bool,
     files_changed: bool,
+    /// 시스템의 메모리 부족 알림 (쥐는 동안에만 만듦).
+    low_memory: Option<LowMemoryNotice>,
+    /// 단계 해제가 이어지는 중: 바닥 + 히스테리시스 위로 돌아올 때까지 이어서 풂.
+    stepping: bool,
+    /// 이 플레이에서 단계로 푼 묶음 수와 그 매핑 바이트.
+    staged_batches: u32,
+    staged_released_bytes: u64,
+}
+
+/// 변경 알림이 가리키는 범위: 바뀐 집합 파일만, 아니면 (경로를 알 수 없음·감시 실패) 게임 전체.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChangeScope {
+    Game,
+    Files(HashSet<String>),
+}
+
+impl ChangeScope {
+    /// 같은 게임의 알림을 합칩니다: 게임 전체가 파일 몇 개를 덮습니다.
+    fn merge(&mut self, other: ChangeScope) {
+        match other {
+            ChangeScope::Game => *self = ChangeScope::Game,
+            ChangeScope::Files(more) => {
+                if let ChangeScope::Files(mine) = self {
+                    mine.extend(more);
+                }
+            }
+        }
+    }
 }
 
 /// 걸음과 한 걸음 루프가 함께 보는 바깥 세계의 상태: 프로세스 표본·추적기·사건 대기열·변경 알림.
@@ -88,8 +120,8 @@ struct World {
     tracker: Tracker,
     pending: VecDeque<Event>,
     notices: Receiver<Notice>,
-    /// 집합 파일 변경 알림이 온 게임 (한 걸음 루프가 처리하기 전까지 둠).
-    changed: HashSet<String>,
+    /// 집합 파일 변경 알림이 온 게임과 그 범위 (한 걸음 루프가 처리하기 전까지 둠).
+    changed: HashMap<String, ChangeScope>,
     /// 변경 감시를 세우지 못했거나 도중에 끊긴 게임: 변경을 알 수 없으므로 그 게임은 올리기·만지기·쥐기를 하지 않습니다.
     unwatched: HashSet<String>,
     last_poll_ms: u64,
@@ -110,7 +142,7 @@ impl World {
             tracker: Tracker::default(),
             pending: VecDeque::new(),
             notices,
-            changed: HashSet::new(),
+            changed: HashMap::new(),
             unwatched: HashSet::new(),
             last_poll_ms: 0,
             last_stamp_ms: 0,
@@ -157,26 +189,42 @@ impl World {
         }
     }
 
-    /// 감시 스레드의 알림을 모읍니다. 감시 실패도 "바뀔 수 있음" 으로 다룹니다.
+    /// 감시 스레드의 알림을 모읍니다. 감시 실패도 "바뀔 수 있음" 으로 다룹니다 (게임 전체).
     fn drain_notices(&mut self) {
         while let Ok(notice) = self.notices.try_recv() {
             if let Notice::WatchFailed(game) = &notice {
                 self.unwatched.insert(game.clone());
             }
 
-            self.changed.insert(notice.game().to_string());
+            let game = notice.game().to_string();
+            let scope = match notice {
+                Notice::Changed { files, .. } if !files.is_empty() => ChangeScope::Files(files.into_iter().collect()),
+                _ => ChangeScope::Game,
+            };
+            match self.changed.get_mut(&game) {
+                Some(seen) => seen.merge(scope),
+                None => {
+                    self.changed.insert(game, scope);
+                }
+            }
         }
     }
 
     /// 지시 파일의 길이·수정 시각이 바뀌었는지 1초에 한 번 이하로 봅니다 (가벼운 메타데이터 조회).
-    /// 게임이 없을 때의 걸음(`reread`)에서는 바뀌었으면 한 번 다시 읽어, 세대·설정 표시·집합이 `plan` 과 같은 새로 찍기는 멈추지 않는 변경으로 보지 않습니다 (새로 찍힌 시각은 다음 지시 파일 확인이 캐시에서 받음).
-    /// 게임이 뜬 순간의 만지기에서는 게임이 뜬 뒤 파일 내용을 읽지 않으므로 (설계 5.1) 바뀐 것만으로 멈춥니다.
-    fn watch_plan_stamp(&mut self, file: &mut PlanFile, plan: &Plan, reread: bool) {
+    /// 바뀌었으면 한 번 `reread_max_bytes` 까지만 다시 읽어, 세대·설정 표시·바닥·집합(파일별 `hold`·등급 포함)·허락이 `plan` 과 같은 새로 찍기는 멈추지 않는 변경으로 보지 않습니다
+    /// (새로 찍힌 시각은 다음 지시 파일 확인이 캐시에서 받음). 다르거나 읽지 못하거나 상한을 넘으면 멈춥니다.
+    /// 게임이 뜬 순간의 만지기는 시작을 늦추지 않으려고 작은 상한(4 MiB)을, 게임이 없을 때의 걸음은 형식 상한을 씁니다.
+    fn watch_plan_stamp(&mut self, file: &mut PlanFile, plan: &Plan, reread_max_bytes: u64) {
         let now_ms = self.now_ms();
         if now_ms.saturating_sub(self.last_stamp_ms) >= PLAN_STAMP_CHECK_MS {
             self.last_stamp_ms = now_ms;
-            self.plan_dirty |= file.changed_since_read() && !(reread && file.is_restamp_of(plan));
+            self.recheck_plan_stamp(file, plan, reread_max_bytes);
         }
+    }
+
+    /// `watch_plan_stamp` 의 1초 간격을 기다리지 않고 지금 한 번 봅니다 (게임이 뜬 것을 본 뒤 첫 파일을 열기 전).
+    fn recheck_plan_stamp(&mut self, file: &mut PlanFile, plan: &Plan, reread_max_bytes: u64) {
+        self.plan_dirty |= file.changed_since_read() && !file.is_restamp_of(plan, reread_max_bytes);
     }
 }
 
@@ -205,6 +253,7 @@ impl<'a> Engine<'a> {
             watchers: Vec::new(),
             changes_tx,
             pause_until_ms: HashMap::new(),
+            pause_files_until_ms: HashMap::new(),
             warm_wanted: true, // 서비스 시작은 올리기의 계기 (R-2)
             warm_retry_at_ms: 0,
             launcher_game: None,
@@ -267,7 +316,8 @@ impl<'a> Engine<'a> {
         self.ledger.roll_day(day_number(now_ft));
         if let Some(plan) = self.plan.clone() {
             let sample = self.world.poll(&plan, 0);
-            self.process_changes(now_ms);
+            self.process_changes(&plan, now_ms);
+            self.prune_file_pauses(&plan, now_ms);
             if let Some((delta, elapsed)) = sample {
                 if let Some(p) = self.play.as_mut() {
                     p.load.record(now_ms, delta, elapsed);
@@ -292,12 +342,13 @@ impl<'a> Engine<'a> {
         let input = match &read {
             PlanRead::Missing => Input::Missing,
             PlanRead::Invalid(_) => Input::Invalid,
+            PlanRead::Unsupported(_) => Input::Unsupported,
             PlanRead::Ok(p) => Input::Plan { generation: p.generation, stamped_at_filetime: p.stamped_at_filetime, config_stamp: p.config_stamp },
         };
         let verdict = self.plan_watch.observe(now_ms, now_ft, input, config_stamp(&self.data_dir));
         let label = match (&verdict, &read) {
             (Verdict::Active { generation }, _) => format!("active (generation {generation})"),
-            (Verdict::Idle(reason), PlanRead::Invalid(why)) => format!("idle ({reason:?}: {why})"),
+            (Verdict::Idle(reason), PlanRead::Invalid(why) | PlanRead::Unsupported(why)) => format!("idle ({reason:?}: {why})"),
             (Verdict::Idle(reason), _) => format!("idle ({reason:?})"),
             (Verdict::Exit, _) => "exit".to_string(),
         };
@@ -404,29 +455,81 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// 집합 파일이 바뀜: 그 게임의 열린 뷰를 바로 풀고 올리기·빠짐 확인을 30분 쉼 (R-9).
-    fn on_files_may_change(&mut self, game: &str, now_ms: u64, why: &str) {
-        self.pause_until_ms.insert(game.to_string(), now_ms + UPDATE_PAUSE_MS);
+    /// 집합 파일이 바뀜 (R-9, 이슈 #456): 바뀐 파일의 열린 뷰만 바로 풀고 그 파일만 올리기·빠짐 확인·만지기에서 30분 뺍니다.
+    /// 경로를 알 수 없는 알림과 감시 실패(`ChangeScope::Game`)는 그 게임의 뷰를 모두 풀고 게임 전체를 30분 쉽니다.
+    fn on_files_may_change(&mut self, plan: &Plan, game: &str, now_ms: u64, scope: &ChangeScope, why: &str) {
+        let until = now_ms + UPDATE_PAUSE_MS;
+        let set = plan.game_index(game).and_then(|i| plan.games[i].set.as_ref());
         let mut released = false;
-        if let Some(p) = self.play.as_mut().filter(|p| p.game == game) {
-            p.files_changed = true;
-            if !p.held.is_empty() {
-                finish_hold(p, ReleaseReason::FilesChanged);
-                released = true;
-            }
-        }
+        let what = match scope {
+            ChangeScope::Game => {
+                self.pause_until_ms.insert(game.to_string(), until);
+                if let Some(p) = self.play.as_mut().filter(|p| p.game == game) {
+                    p.files_changed = true;
+                    if !p.held.is_empty() {
+                        finish_hold(p, ReleaseReason::FilesChanged);
+                        released = true;
+                    }
+                }
 
-        self.log(&format!("{game}: {why}; lifting and probing paused for 30 min{}", if released { ", held views released" } else { "" }));
+                "the changed files are unknown, whole game".to_string()
+            }
+            ChangeScope::Files(paths) => {
+                let pauses = self.pause_files_until_ms.entry(game.to_string()).or_default();
+                for path in paths {
+                    pauses.insert(path.clone(), until);
+                }
+
+                if let (Some(p), Some(set)) = (self.play.as_mut().filter(|p| p.game == game), set) {
+                    if !p.held.is_empty() && p.held.release_files(&set.file_indices(paths)) > 0 {
+                        released = true;
+                        if p.held.is_empty() {
+                            close_hold_record(p, ReleaseReason::FilesChanged, 0);
+                        }
+                    }
+                }
+
+                format!("{} set file(s)", paths.len())
+            }
+        };
+
+        self.log(&format!("{game}: {why}; {what} changed, lifting, probing and touching paused for 30 min{}", if released { ", held views released" } else { "" }));
     }
 
     /// 감시 스레드의 알림을 처리합니다 (한 걸음에 한 번, 사건 처리보다 먼저: 같은 걸음에 시작한 플레이가 이 쉼을 보게).
-    fn process_changes(&mut self, now_ms: u64) {
+    fn process_changes(&mut self, plan: &Plan, now_ms: u64) {
         self.world.drain_notices();
-        let games: Vec<String> = self.world.changed.drain().collect();
-        for game in games {
-            let why = if self.world.unwatched.contains(&game) { "set file watch failed" } else { "a set file changed" };
-            self.on_files_may_change(&game, now_ms, why);
+        let changes: Vec<(String, ChangeScope)> = self.world.changed.drain().collect();
+        for (game, scope) in changes {
+            // 감시가 끊긴 게임은 어느 파일이 바뀌는지 알 수 없으므로 게임 전체로 봄
+            let (scope, why) = if self.world.unwatched.contains(&game) { (ChangeScope::Game, "set file watch failed") } else { (scope, "a set file changed") };
+            self.on_files_may_change(plan, &game, now_ms, &scope, why);
         }
+    }
+
+    /// 지금 쉬는 중인 집합 파일의 번호 (게임 전체가 쉬는 것과 따로: 그 파일만 올리기·빠짐 확인·만지기에서 뺌).
+    fn paused_files(&self, game: &str, set: &SetData, now_ms: u64) -> HashSet<usize> {
+        let Some(pauses) = self.pause_files_until_ms.get(game) else { return HashSet::new() };
+        let paths: HashSet<String> = pauses.iter().filter(|(_, &until)| now_ms < until).map(|(path, _)| path.clone()).collect();
+        set.file_indices(&paths)
+    }
+
+    /// 쉬는 파일을 뺀 집합 (뺄 파일이 없으면 그대로 빌려 줌).
+    fn live_set<'s>(&self, game: &str, set: &'s SetData, now_ms: u64) -> Cow<'s, SetData> {
+        let paused = self.paused_files(game, set, now_ms);
+        if paused.is_empty() {
+            Cow::Borrowed(set)
+        } else {
+            Cow::Owned(set.without_files(&paused))
+        }
+    }
+
+    /// 파일별 쉼 목록에서 만료된 항목과 지시 파일에서 없어진 게임을 지웁니다 (세대마다 다른 파일이 들어와도 경로가 메모리에 쌓이지 않게).
+    fn prune_file_pauses(&mut self, plan: &Plan, now_ms: u64) {
+        self.pause_files_until_ms.retain(|game, pauses| {
+            pauses.retain(|_, &mut until| now_ms < until);
+            plan.game_index(game).is_some() && !pauses.is_empty()
+        });
     }
 
     // ---- 게임이 뜬 순간 (R-5, R-6, R-7) ----
@@ -447,9 +550,15 @@ impl<'a> Engine<'a> {
             next_ws_ms: 0,
             update_started: false,
             files_changed: false,
+            low_memory: None,
+            stepping: false,
+            staged_batches: 0,
+            staged_released_bytes: 0,
         };
 
         let game = plan.game_index(game_name).map(|i| &plan.games[i]);
+        // 게임이 뜬 것을 본 뒤 첫 파일을 열기 전에 지시 파일의 지금 상태를 한 번 봅니다: 허락이 꺼졌거나 내용이 바뀌었으면 이 플레이는 만지지 않음.
+        self.world.recheck_plan_stamp(&mut self.plan_file, plan, PLAN_START_REREAD_MAX_BYTES);
         let gate = StartGate {
             plan_active: self.plan_active,
             game_in_plan: game.is_some(),
@@ -461,8 +570,10 @@ impl<'a> Engine<'a> {
             unwatched: self.world.unwatched.contains(game_name),
             paused: self.paused(game_name, now_ms),
             // 같은 표본에 업데이트 프로세스가 함께 들어왔거나 변경 알림이 아직 처리되지 않았으면 만지지 않음
-            update_pending: self.world.pending.iter().any(|e| matches!(e, Event::UpdateProcessStarted { game } if game == game_name)) || self.world.changed.contains(game_name),
+            update_pending: self.world.pending.iter().any(|e| matches!(e, Event::UpdateProcessStarted { game } if game == game_name)) || self.world.changed.contains_key(game_name),
             big_read_already: play.load.big_read_started(),
+            plan_changed: self.world.plan_dirty,
+            disk_known: game.is_some_and(|g| !g.disk_numbers.is_empty()),
         };
 
         match (game, start_blocker(&gate)) {
@@ -477,12 +588,16 @@ impl<'a> Engine<'a> {
         }
 
         self.play = Some(play);
+        // 만지는 도중 온 변경 알림을 바로 처리해, 바뀐 파일의 뷰는 쥔 채로 두지 않고 풂
+        if !self.world.changed.is_empty() {
+            self.process_changes(plan, self.now_ms());
+        }
     }
 
     fn start_touch(&mut self, plan: &Plan, game: &Game, play: &mut PlayState) {
-        let Some(set) = game.set.as_ref() else { return };
-        play.record.set_mib = set.bytes >> 20;
-        play.set_fingerprint = Some(set.fingerprint);
+        let Some(full_set) = game.set.as_ref() else { return };
+        play.record.set_mib = full_set.bytes >> 20;
+        play.set_fingerprint = Some(full_set.fingerprint);
         let no_hold_plays = self.ledger.no_hold_plays(&game.name);
         let random = if game.allow.hold && no_hold_plays < NO_HOLD_PLAY_LIMIT { random_byte() } else { None };
         let arm = choose_arm(game.allow.hold, no_hold_plays, random);
@@ -499,21 +614,39 @@ impl<'a> Engine<'a> {
             return;
         };
 
-        let mut mapper = Mapper::new(set, game.normalized_roots());
-        let opts = WalkOptions { keep_views: arm == Some(Arm::Hold), read_budget_bytes: self.ledger.read_room(&game.name, set.bytes) };
+        // 시스템의 메모리 부족 알림은 첫 섹션을 만들기 전에 등록해, 묶음마다 쥐는 동안과 같은 긴급 판정을 합니다. 만들지 못하면 재는 가용 메모리·커밋 여유만으로 지킴.
+        let notice = LowMemoryNotice::create();
+        if notice.is_none() {
+            self.log("system low-memory notification could not be created; the measured available memory still guards the touch");
+        }
+
+        // 쉬는 파일은 빼고, 쥘 수 없는 파일(`hold: false`)은 `plan_windows` 가 뺍니다: 어느 팔에서도 그 파일들에는 섹션을 만들지 않음.
+        let set = self.live_set(&game.name, full_set, self.now_ms());
+        let disks = game.disk_keys();
+        let mut mapper = Mapper::new(&set, game.normalized_roots());
+        // 처음 쥘 때의 한도: 가용 메모리 − 바닥 − 여유 (두 팔 모두 같은 한도로 비교함). 등급이 높은 쪽부터 이만큼만 만지고 쥡니다.
+        let opts = WalkOptions {
+            keep_views: arm == Some(Arm::Hold),
+            read_budget_bytes: self.ledger.read_room_of(&disks),
+            touch_cap_bytes: grab_cap_bytes(available_mib(), plan.hold_floor_mib),
+            max_views: MAX_HELD_VIEWS,
+        };
         let started = Instant::now();
-        let mut check = self.walk_check(Kind::Start, plan, &game.name);
+        let mut check = self.walk_check(Kind::Start, plan, &game.name, &disks);
         check.load = Some(&mut play.load);
         check.play_started_ms = play.started_ms;
-        let report = walk(&mut mapper, &plan_windows(set), opts, &mut check);
+        check.notice = notice.as_ref();
+        let report = walk(&mut mapper, &plan_windows(&set), opts, &mut check);
         // 게임이 뜬 순간의 만지기는 전처럼 하드 폴트 수로 어림한 읽기량을 예산에 답니다 (유휴 읽기의 직접 센 값과 섞지 않음).
         check.spend.settle(report.est_read_bytes);
         let save_failed = check.spend.save_failed;
         self.finish_touch(game, report, set.source.label(), started.elapsed().as_secs_f64(), save_failed, play);
+        if !play.held.is_empty() {
+            play.low_memory = notice; // 쥐는 동안에도 같은 알림을 씀
+        }
     }
 
     fn finish_touch(&mut self, game: &Game, report: WalkReport<crate::os::mapping::MappedView>, source: &str, seconds: f64, save_failed: bool, play: &mut PlayState) {
-        let set_bytes = game.set.as_ref().map_or(0, |s| s.bytes);
         let r = &mut play.record;
         r.touch_bytes = report.touched_bytes;
         r.touch_hard_faults = report.hard_faults;
@@ -531,6 +664,7 @@ impl<'a> Engine<'a> {
             if report.stop.keeps_views() {
                 play.held.extend(held);
                 r.mapped_bytes = play.held.mapped_bytes();
+                r.held_peak_mib = r.mapped_bytes >> 20;
                 r.working_set_bytes_after_touch = play.held.working_set_bytes();
                 r.working_set_bytes_last_sampled_while_holding = r.working_set_bytes_after_touch;
                 play.hold_started = Some(Instant::now());
@@ -538,14 +672,14 @@ impl<'a> Engine<'a> {
                 play.pagefile_at_hold_start = pagefile_written_bytes();
                 play.next_ws_ms = self.started.elapsed().as_millis() as u64 + WORKING_SET_SAMPLE_MS;
             } else {
-                // 기한·메모리 바닥·변경·모호성 등으로 끝난 걸음은 쥐지 않고 바로 풂 (만진 뷰가 뒤늦게까지 남지 않게)
+                // 기한·메모리 조회 실패·변경·모호성 등으로 끝난 걸음은 쥐지 않고 바로 풂 (만진 뷰가 뒤늦게까지 남지 않게)
                 r.release_reason = Some(format!("touch_stopped_{}", report.stop.label()));
                 drop(held);
             }
         }
 
         self.log(&format!(
-            "start touch {} source={source}: touched {} MiB, {} hard faults, read {} KiB (hard faults x 64 KiB estimate), {:.1} s, stopped: {}, held {} MiB, arm {}, daily read budget left {} MiB",
+            "start touch {} source={source}: touched {} MiB, {} hard faults, read {} KiB (hard faults x 64 KiB estimate), {:.1} s, stopped: {}, held {} MiB in {} views, arm {}, daily read budget left on {} {} MiB",
             game.name,
             report.touched_bytes >> 20,
             report.hard_faults,
@@ -553,8 +687,10 @@ impl<'a> Engine<'a> {
             seconds,
             report.stop.label(),
             play.held.mapped_bytes() >> 20,
+            play.held.view_count(),
             play.record.arm.as_deref().unwrap_or("none"),
-            self.ledger.read_room(&game.name, set_bytes) >> 20
+            game.disk_keys().join(" + "),
+            self.ledger.read_room_of(&game.disk_keys()) >> 20
         ));
         if save_failed {
             self.log("state file write failed");
@@ -581,20 +717,23 @@ impl<'a> Engine<'a> {
 
     // ---- 쥐는 동안 (R-6) ----
 
+    /// 쥐는 동안 1초마다: 메모리 → 그 밖의 놓을 때 순으로 봅니다. 가용 메모리 조회 실패·시스템 부족 알림·커밋 여유 부족은 전부 놓고,
+    /// 가용 메모리가 바닥 아래면 등급이 낮은 뷰부터 묶음으로 풀며 묶음마다 다시 재서 바닥 위(히스테리시스 포함)로 돌아오면 멈춥니다. 한 번 푼 것은 다시 쥐지 않습니다.
     fn maintain_hold(&mut self, now_ms: u64, plan: &Plan) {
         let plan_idle = !self.plan_active;
+        let floor = plan.hold_floor_mib;
         let Some(play) = self.play.as_mut().filter(|p| !p.held.is_empty()) else { return };
         let game = plan.game_index(&play.game).map(|i| &plan.games[i]);
-        let avail = available_mib();
-        play.available_min_mib = match (play.available_min_mib, avail) {
+        let reading = measure_memory(play.low_memory.as_ref());
+        play.available_min_mib = match (play.available_min_mib, reading.available_mib) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
 
+        let decision = memory_decision(&reading, floor, play.stepping);
         let input = ReleaseInput {
             now_ms,
             play_started_ms: play.started_ms,
-            available_mib: avail,
             first_long_load_ended: play.load.first_long_load_ended(),
             game_exited: false,
             plan_idle,
@@ -604,14 +743,44 @@ impl<'a> Engine<'a> {
             files_changed: play.files_changed || self.world.unwatched.contains(&play.game),
             ambiguous: self.world.tracker.play().is_some_and(|p| p.game == play.game && p.ambiguous),
         };
-        if let Some(reason) = release_reason(&input) {
-            let name = play.game.clone();
+        let name = play.game.clone();
+        let whole = match decision {
+            MemoryDecision::All(reason) => Some(reason),
+            _ => release_reason(&input),
+        };
+        if let Some(reason) = whole {
             finish_hold(play, reason);
             self.log(&format!("{name}: released held views ({})", reason.label()));
+        } else if decision == MemoryDecision::Step {
+            let notice = play.low_memory.as_ref();
+            let report = step_release(&mut play.held, reading, &mut || measure_memory(notice), floor, RELEASE_BATCH_BYTES, RELEASE_MAX_BATCHES_PER_STEP, RELEASE_MAX_VIEWS_PER_STEP);
+            play.staged_batches += report.batches;
+            play.staged_released_bytes += report.released_bytes;
+            play.stepping = report.end == StepEnd::Limited;
+            let (left_mib, end) = (play.held.mapped_bytes() >> 20, report.end);
+            let grades_left = play.held.grade_span().map_or("none".to_string(), |(low, high)| format!("{low}..{high}"));
+            close_step_record(play, &report);
+
+            self.log(&format!(
+                "{name}: available memory {} MiB is below the {floor} MiB floor; released {} batch(es), {} MiB of the lowest grades{}, {left_mib} MiB still held (grades {grades_left}) ({})",
+                reading.available_mib.map_or("unknown".to_string(), |a| a.to_string()),
+                report.batches,
+                report.released_bytes >> 20,
+                if report.released_all_bytes > 0 { format!(" and then all the rest, {} MiB", report.released_all_bytes >> 20) } else { String::new() },
+                match end {
+                    StepEnd::Recovered => "back above the floor".to_string(),
+                    StepEnd::Limited => "step limit, continuing next second".to_string(),
+                    StepEnd::Exhausted => "nothing left to release".to_string(),
+                    StepEnd::All(reason) => reason.label().to_string(),
+                }
+            ));
         } else if now_ms >= play.next_ws_ms {
+            play.stepping = false;
             // 풀 때는 재지 않으므로 쥐는 동안 가끔 재어 둠 (오래 걸릴 수 있는 조회가 풀기를 늦추지 않게)
             play.next_ws_ms = now_ms + WORKING_SET_SAMPLE_MS;
             play.record.working_set_bytes_last_sampled_while_holding = play.held.working_set_bytes();
+        } else {
+            play.stepping = false;
         }
     }
 
@@ -637,7 +806,7 @@ impl<'a> Engine<'a> {
             stopping: self.stop.is_stopped(),
             watched: !self.world.unwatched.contains(&game.name),
             paused: self.paused(&game.name, now_ms),
-            update_pending: self.world.changed.contains(&game.name),
+            update_pending: self.world.changed.contains_key(&game.name),
         })
     }
 
@@ -664,7 +833,7 @@ impl<'a> Engine<'a> {
     }
 
     /// 걸음의 멈춤 확인과 읽기 예산 저장을 묶은 점검기. 호출한 쪽이 `load`·`disk` 등을 채웁니다.
-    fn walk_check<'s>(&'s mut self, kind: Kind, plan: &'s Plan, game: &'s str) -> WalkCheck<'s> {
+    fn walk_check<'s>(&'s mut self, kind: Kind, plan: &'s Plan, game: &'s str, disks: &'s [String]) -> WalkCheck<'s> {
         WalkCheck {
             kind,
             world: &mut self.world,
@@ -672,9 +841,10 @@ impl<'a> Engine<'a> {
             plan_file: &mut self.plan_file,
             game,
             stop: self.stop,
-            spend: Spend { ledger: &mut self.ledger, store: &self.store, game, accounted: 0, saved: 0, save_failed: false },
+            spend: Spend { ledger: &mut self.ledger, store: &self.store, disks, accounted: 0, saved: 0, save_failed: false },
             load: None,
             play_started_ms: 0,
+            notice: None,
             disk: None,
             last_observed_ms: 0,
             read_delay: DiskReadDelayWindow::default(),
@@ -692,25 +862,27 @@ impl<'a> Engine<'a> {
             return;
         }
 
-        let room = self.ledger.read_room(&game.name, set.bytes);
-        if room == 0 {
-            self.finish_warm_request();
-            self.log(&format!("{}: lifting skipped, today's read budget is used up", game.name));
-            return;
-        }
-
-        let allowance = warm_allowance(set.bytes, available_mib(), room);
-        if allowance == 0 {
-            self.warm_retry_at_ms = now_ms + NO_MEMORY_RETRY_MS;
-            self.log_once(&format!("{}: lifting waits, available memory leaves no room above {AVAIL_FLOOR_MIB} MiB", game.name));
-            return;
-        }
-
+        // 디스크 번호를 모르는 게임은 하루 읽기 예산을 매길 수 없으므로 예산 확인보다 먼저 거름
         let Some(monitor) = DiskMonitor::open(&game.disk_numbers) else {
             self.finish_warm_request();
             self.log(&format!("{}: lifting skipped, the game disk is unknown or cannot be sampled", game.name));
             return;
         };
+
+        let disks = game.disk_keys();
+        let room = self.ledger.read_room_of(&disks);
+        if room == 0 {
+            self.finish_warm_request();
+            self.log(&format!("{}: lifting skipped, today's read budget of {} is used up", game.name, disks.join(" + ")));
+            return;
+        }
+
+        let allowance = warm_allowance(set.bytes, available_mib(), plan.hold_floor_mib, room);
+        if allowance == 0 {
+            self.warm_retry_at_ms = now_ms + NO_MEMORY_RETRY_MS;
+            self.log_once(&format!("{}: lifting waits, available memory leaves no room above {} MiB", game.name, plan.hold_floor_mib));
+            return;
+        }
 
         // 겹친 읽기의 I/O 우선순위는 파일 핸들의 힌트(낮음)로 낮춥니다. 스레드 우선순위를 VERY_LOW 로 낮추면 캐시 경유 ReadFile 이 동기로 끝나
         // 호출 직후 `OVERLAPPED.Internal` 이 펜딩이 아니게 되어 식은 읽기가 모두 캐시 적중으로 세어집니다(W262 실측: 512 MiB 를 읽고도 센 바이트 0).
@@ -728,22 +900,25 @@ impl<'a> Engine<'a> {
             return;
         }
 
+        // 변경이 알려진 파일은 30분 뺍니다 (그 파일만).
+        let live = self.live_set(&game.name, set, now_ms);
+        let set = &*live;
         let mut reader = GuardedReader::new(set, game.normalized_roots());
         let observed_at = self.world.now_ms();
         let started = Instant::now();
-        let mut check = self.walk_check(Kind::Idle, plan, &game.name);
+        let mut check = self.walk_check(Kind::Idle, plan, &game.name, &disks);
         check.disk = Some(&monitor);
         check.last_observed_ms = observed_at;
         let report = guarded_lift(&mut reader, set, allowance, &mut check);
         check.spend.settle(report.read_bytes);
         let save_failed = check.spend.save_failed;
-        self.after_idle_walk(&format!("lift source={}", set.source.label()), &game.name, set.bytes, &report, started.elapsed().as_secs_f64(), save_failed);
+        self.after_idle_walk(&format!("lift source={}", set.source.label()), &game.name, &disks, &report, started.elapsed().as_secs_f64(), save_failed);
         // 재시도 시각은 읽기를 시작한 때가 아니라 멈춘 때부터 셉니다 (긴 순회가 끝난 뒤 이미 만료돼 있지 않게).
         let stopped_at_ms = self.world.now_ms();
         match report.stop {
             StopReason::Completed | StopReason::BudgetExhausted => self.finish_warm_request(),
             StopReason::DiskBusy => self.warm_retry_at_ms = stopped_at_ms + BUSY_RETRY_MS,
-            StopReason::LowMemory => self.warm_retry_at_ms = stopped_at_ms + NO_MEMORY_RETRY_MS,
+            StopReason::LowMemory | StopReason::MemoryUnknown => self.warm_retry_at_ms = stopped_at_ms + NO_MEMORY_RETRY_MS,
             _ => {} // 게임이 뜨거나 멈춤·변경: 쉬는 게 끝나거나 게임이 끝난 뒤 이어서
         }
     }
@@ -758,16 +933,18 @@ impl<'a> Engine<'a> {
     fn probe_game(&mut self, plan: &Arc<Plan>, target: usize) {
         let game = &plan.games[target];
         let Some(set) = game.warm_set() else { return };
-        let room = self.ledger.read_room(&game.name, set.bytes);
-        if room < PROBE_MISS_COST_BYTES {
-            self.log_once(&format!("{}: probe skipped, today's read budget is used up", game.name));
-            return;
-        }
-
         let Some(monitor) = DiskMonitor::open(&game.disk_numbers) else {
             self.log_once(&format!("{}: probe skipped, the game disk is unknown or cannot be sampled", game.name));
             return;
         };
+
+        let disks = game.disk_keys();
+        let room = self.ledger.read_room_of(&disks);
+        if room < PROBE_MISS_COST_BYTES {
+            self.log_once(&format!("{}: probe skipped, today's read budget of {} is used up", game.name, disks.join(" + ")));
+            return;
+        }
+
         if observe_disk(&monitor, self.stop) != DiskState::Idle {
             self.log_once(&format!("{}: probe waits, the game disk is busy or unknown", game.name));
             return;
@@ -777,11 +954,13 @@ impl<'a> Engine<'a> {
             return;
         }
 
+        let live = self.live_set(&game.name, set, self.world.now_ms());
+        let set = &*live;
         let samples = pick_samples(set, PROBE_SAMPLES);
         let started = Instant::now();
         let mut reader = GuardedReader::new(set, game.normalized_roots());
         let observed_at = self.world.now_ms();
-        let mut check = self.walk_check(Kind::Idle, plan, &game.name);
+        let mut check = self.walk_check(Kind::Idle, plan, &game.name, &disks);
         check.disk = Some(&monitor);
         check.last_observed_ms = observed_at;
         let result = guarded_probe(&mut reader, &samples, room, &mut check);
@@ -812,7 +991,7 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn after_idle_walk(&mut self, operation: &str, game: &str, set_bytes: u64, report: &GuardedReport, seconds: f64, save_failed: bool) {
+    fn after_idle_walk(&mut self, operation: &str, game: &str, disks: &[String], report: &GuardedReport, seconds: f64, save_failed: bool) {
         let line = OpLine {
             op: operation,
             game,
@@ -821,7 +1000,7 @@ impl<'a> Engine<'a> {
             cache_misses: report.cache_misses,
             seconds,
             stopped_because: report.stop.label(),
-            budget_left_bytes: self.ledger.read_room(game, set_bytes),
+            budget_left_bytes: self.ledger.read_room_of(disks),
         };
         self.log(&format!("{} (processed {} MiB, {} files skipped, {} retries)", line.format(), report.processed_bytes >> 20, report.skipped.len(), report.retries));
         for (file, why) in &report.skipped {
@@ -855,12 +1034,48 @@ fn finish_hold(play: &mut PlayState, reason: ReleaseReason) {
         return;
     }
 
+    let held_at_end_mib = play.held.mapped_bytes() >> 20;
     play.held.release_all();
+    close_hold_record(play, reason, held_at_end_mib);
+}
+
+/// 쥔 뷰가 모두 풀린 뒤의 기록: 쥔 시간, 전부 놓은 까닭, 마지막까지 쥔 양, 단계 해제 횟수와 푼 양, 쥐는 동안의 가용 메모리 최소.
+fn close_hold_record(play: &mut PlayState, reason: ReleaseReason, held_at_end_mib: u64) {
     let r = &mut play.record;
     r.held_seconds = play.hold_started.map_or(0.0, |t| t.elapsed().as_secs_f64());
     r.release_reason = Some(reason.label().to_string());
+    r.held_at_end_mib = held_at_end_mib;
+    r.staged_release_batches = play.staged_batches;
+    r.staged_released_mib = play.staged_released_bytes >> 20;
     r.available_min_mib_while_holding = play.available_min_mib;
     r.pagefile_written_bytes_while_holding = play.pagefile_at_hold_start.zip(pagefile_written_bytes()).map(|(a, b)| b.saturating_sub(a));
+    play.stepping = false;
+}
+
+/// 단계 해제가 끝난 뒤의 기록: 쥔 뷰가 남지 않았으면 (다 풀었거나, 마지막 뷰를 푼 직후 메모리가 회복돼 `Recovered` 로 끝나도) 쥐기 기록을 한 번 닫습니다.
+/// 다음 걸음에는 쥔 뷰가 없어 유지 함수가 건너뛰므로 여기서 닫지 않으면 놓은 까닭·시간·누계가 기록에 빠집니다.
+fn close_step_record(play: &mut PlayState, report: &StepReport) {
+    match report.end {
+        StepEnd::Exhausted => close_hold_record(play, ReleaseReason::LowMemory, 0),
+        StepEnd::All(reason) => close_hold_record(play, reason, report.released_all_bytes >> 20),
+        StepEnd::Recovered if play.held.is_empty() => close_hold_record(play, ReleaseReason::LowMemory, 0),
+        StepEnd::Recovered | StepEnd::Limited => {}
+    }
+}
+
+/// 가용 메모리·커밋 여유와 시스템의 메모리 부족 알림을 한꺼번에 잽니다 (조회 실패는 `None`).
+fn measure_memory(notice: Option<&LowMemoryNotice>) -> MemoryReading {
+    memory_reading(memory_status(), notice.map(LowMemoryNotice::is_low))
+}
+
+/// 잰 값을 판정 입력으로 바꿉니다. 알림 조회가 실패하면 정상(`Some(false)`)으로 보지 않고 가용 메모리를 모름으로 둬, `memory_decision` 이 전부 놓게 합니다.
+fn memory_reading(status: Option<MemoryStatus>, signal: Option<Option<bool>>) -> MemoryReading {
+    let lookup_failed = signal == Some(None);
+    MemoryReading {
+        available_mib: status.map(|s| s.available_mib).filter(|_| !lookup_failed),
+        commit_headroom_mib: status.map(|s| s.commit_headroom_mib),
+        low_memory_signal: signal == Some(Some(true)),
+    }
 }
 
 /// 읽기를 멈춘 구간(앞 200 ms 는 진행 중 읽기가 빠져나가게 비움, 뒤 800 ms 를 잼)의 디스크 상태.
@@ -882,11 +1097,12 @@ fn observe_disk(monitor: &DiskMonitor, stop: &StopSignal) -> DiskState {
 
 // ---- 걸음 도중 멈춤 확인과 예산 저장 ----
 
-/// 걸음이 일으킨 읽기를 하루 예산에 더하고 도중에도(64 MiB 마다) 저장합니다. 끝나면 `settle` 로 남은 몫을 더하고 한 번 더 저장합니다.
+/// 걸음이 일으킨 읽기를 게임이 걸친 물리 디스크 모두의 하루 예산에 더하고 도중에도(64 MiB 마다) 저장합니다. 끝나면 `settle` 로 남은 몫을 더하고 한 번 더 저장합니다.
 struct Spend<'a> {
     ledger: &'a mut Ledger,
     store: &'a Store,
-    game: &'a str,
+    /// 읽기를 센 물리 디스크들의 이름 (`Game::disk_keys`).
+    disks: &'a [String],
     /// 지금까지 실제 캐시 미스 읽기량과 마지막으로 저장한 때의 값.
     accounted: u64,
     saved: u64,
@@ -896,7 +1112,7 @@ struct Spend<'a> {
 impl Spend<'_> {
     fn account(&mut self, read_bytes: u64) {
         let add = read_bytes.saturating_sub(self.accounted);
-        self.ledger.add_read(self.game, add);
+        self.ledger.add_read_to(self.disks, add);
         self.accounted += add;
     }
 
@@ -931,6 +1147,8 @@ struct WalkCheck<'a> {
     /// 게임이 뜬 순간의 만지기만: 게임 읽기 기록과 플레이 시작 때.
     load: Option<&'a mut LoadMonitor>,
     play_started_ms: u64,
+    /// 게임이 뜬 순간의 만지기만: 시스템의 메모리 부족 알림 (묶음마다 쥐는 동안과 같은 긴급 판정).
+    notice: Option<&'a LowMemoryNotice>,
     /// 올리기·빠짐 확인만: 실제 진행량이 1 MiB 늘 때마다 읽기를 멈추고 디스크 부하를 잼.
     disk: Option<&'a DiskMonitor>,
     last_observed_ms: u64,
@@ -951,7 +1169,12 @@ impl WalkCheck<'_> {
         }
 
         self.world.drain_notices();
-        self.world.watch_plan_stamp(self.plan_file, self.plan, self.kind == Kind::Idle);
+        let reread_cap = if self.kind == Kind::Idle { PLAN_MAX_BYTES } else { PLAN_START_REREAD_MAX_BYTES };
+        self.world.watch_plan_stamp(self.plan_file, self.plan, reread_cap);
+        let reading = measure_memory(self.notice);
+        let available = reading.available_mib;
+        let emergency =
+            self.kind == Kind::Start && matches!(memory_decision(&reading, self.plan.hold_floor_mib, false), MemoryDecision::All(ReleaseReason::SystemLowMemory | ReleaseReason::CommitLow));
         let (w, game) = (&*self.world, self.game);
         let mine = w.tracker.play().filter(|p| p.game == game);
         let ended_queued = w.pending.iter().any(|e| matches!(e, Event::PlayEnded { game: g, .. } if g == game));
@@ -964,12 +1187,14 @@ impl WalkCheck<'_> {
             ambiguous: mine.is_some_and(|p| p.ambiguous),
             overlap: w.tracker.overlapping(),
             big_read: self.load.as_ref().is_some_and(|l| l.big_read_started()),
-            files_changed: w.changed.contains(game) || w.unwatched.contains(game),
+            files_changed: w.changed.contains_key(game) || w.unwatched.contains(game),
             // 게임이 없을 때의 걸음은 업데이트 프로세스로 멈추지 않음 (런처 목록은 모든 게임에 같고, 그 사건은 플레이 중인 게임에만 나옴)
             update_process: self.kind == Kind::Start && w.pending.iter().any(|e| matches!(e, Event::UpdateProcessStarted { game: g } if g == game)),
             plan_changed: w.plan_dirty,
             deadline: self.kind == Kind::Start && w.now_ms().saturating_sub(self.play_started_ms) >= HOLD_DEADLINE_MS,
-            memory_low: include_memory && !may_grab(available_mib(), next_bundle_bytes),
+            memory_low: include_memory && available.is_some() && !may_grab(available, next_bundle_bytes, self.plan.hold_floor_mib),
+            memory_unknown: include_memory && available.is_none(),
+            memory_emergency: include_memory && emergency,
         };
         stop_reason(self.kind, &signals)
     }
@@ -1045,17 +1270,18 @@ mod tests {
         let dir = temp_dir("spend");
         let store = Store::open(&dir).unwrap();
         let mut ledger = Ledger::default();
-        let mut spend = Spend { ledger: &mut ledger, store: &store, game: "g", accounted: 0, saved: 0, save_failed: false };
+        let disks = ["g".to_string()];
+        let mut spend = Spend { ledger: &mut ledger, store: &store, disks: &disks, accounted: 0, saved: 0, save_failed: false };
         spend.progress(10 * MIB);
-        assert!(!store.load_ledger().games.contains_key("g"), "64 MiB 에 못 미치면 아직 저장하지 않음");
+        assert!(!store.load_ledger().disks.contains_key("g"), "64 MiB 에 못 미치면 아직 저장하지 않음");
         spend.progress(70 * MIB);
-        assert_eq!(store.load_ledger().games["g"].read_bytes_today, 70 * MIB);
+        assert_eq!(store.load_ledger().disks["g"].read_bytes_today, 70 * MIB);
         spend.progress(80 * MIB);
-        assert_eq!(store.load_ledger().games["g"].read_bytes_today, 70 * MIB);
+        assert_eq!(store.load_ledger().disks["g"].read_bytes_today, 70 * MIB);
         spend.settle(90 * MIB);
-        assert_eq!(store.load_ledger().games["g"].read_bytes_today, 90 * MIB);
+        assert_eq!(store.load_ledger().disks["g"].read_bytes_today, 90 * MIB);
         assert!(!spend.save_failed);
-        assert_eq!(ledger.games["g"].read_bytes_today, 90 * MIB); // 걸음 안 누계가 줄거나 두 번 더해지지 않음
+        assert_eq!(ledger.disks["g"].read_bytes_today, 90 * MIB); // 걸음 안 누계가 줄거나 두 번 더해지지 않음
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1073,7 +1299,7 @@ mod tests {
         assert!(world.start_load.is_none());
     }
 
-    const EXAMPLE: &[u8] = include_bytes!("../tests/data/plan_v2_example.json");
+    const EXAMPLE: &[u8] = include_bytes!("../tests/data/plan_v3_example.json");
 
     fn example_plan() -> Arc<Plan> {
         Arc::new(crate::plan::parse(EXAMPLE).unwrap())
@@ -1107,12 +1333,12 @@ mod tests {
             plays: 0,
             cap_bytes: length,
             bytes: length,
-            files: vec![crate::plan::SetFile { path: p.clone(), file_ref, length, mtime_filetime, in_roots: true }],
-            ranges: vec![crate::plan::Range { file: 0, offset: 0, length }],
+            files: vec![crate::plan::SetFile { path: p.clone(), file_ref, length, mtime_filetime, in_roots: true, hold: true }],
+            ranges: vec![crate::plan::Range { file: 0, offset: 0, length, grade: 0 }],
             fingerprint: 0,
         };
         let mut mapper = Mapper::new(&set, vec![normalize_path(&std::fs::canonicalize(dir).unwrap().to_string_lossy())]);
-        let report = walk(&mut mapper, &plan_windows(&set), WalkOptions { keep_views: true, read_budget_bytes: u64::MAX }, &mut Never);
+        let report = walk(&mut mapper, &plan_windows(&set), WalkOptions::unlimited(true, u64::MAX), &mut Never);
         let mut held = HeldViews::default();
         held.extend(report.held);
         assert!(!held.is_empty());
@@ -1129,6 +1355,10 @@ mod tests {
             next_ws_ms: 0,
             update_started: false,
             files_changed: false,
+            low_memory: None,
+            stepping: false,
+            staged_batches: 0,
+            staged_released_bytes: 0,
         }
     }
 
@@ -1145,44 +1375,44 @@ mod tests {
 
         // 옛 서비스가 시각만 새로 찍음: 멈추지 않고, 새로 찍힌 시각은 다음 지시 파일 읽기가 캐시에서 받음
         std::fs::write(&path, plan_bytes_with("134090208000000000", "1340902080000000000")).unwrap();
-        world.watch_plan_stamp(&mut file, &plan, true);
+        world.watch_plan_stamp(&mut file, &plan, PLAN_MAX_BYTES);
         assert!(!world.plan_dirty);
         assert!(matches!(file.read(), PlanRead::Ok(p) if p.generation == 7 && p.stamped_at_filetime == 1_340_902_080_000_000_000));
         world.last_stamp_ms = 0;
-        world.watch_plan_stamp(&mut file, &plan, true);
+        world.watch_plan_stamp(&mut file, &plan, PLAN_MAX_BYTES);
         assert!(!world.plan_dirty);
 
         // 세대가 바뀜 (아래 쓰기들은 바로 앞에 읽은 파일과 길이가 다르게 둠: 수정 시각이 같은 눈금에 찍혀도 변경으로 보이게)
         world.last_stamp_ms = 0;
         std::fs::write(&path, plan_bytes_with("\"generation\": 7", "\"generation\": 800")).unwrap();
-        world.watch_plan_stamp(&mut file, &plan, true);
+        world.watch_plan_stamp(&mut file, &plan, PLAN_MAX_BYTES);
         assert!(world.plan_dirty);
 
         // 세대는 같지만 집합이 달라짐 (지문이 바뀜)
         world.plan_dirty = false;
         world.last_stamp_ms = 0;
         std::fs::write(&path, plan_bytes_with("134090150000000000", "1340901500000000000")).unwrap();
-        world.watch_plan_stamp(&mut file, &plan, true);
+        world.watch_plan_stamp(&mut file, &plan, PLAN_MAX_BYTES);
         assert!(world.plan_dirty);
 
         // 설정 표시가 바뀜
         world.plan_dirty = false;
         world.last_stamp_ms = 0;
         std::fs::write(&path, plan_bytes_with("\"length\": 12034", "\"length\": 1203456")).unwrap();
-        world.watch_plan_stamp(&mut file, &plan, true);
+        world.watch_plan_stamp(&mut file, &plan, PLAN_MAX_BYTES);
         assert!(world.plan_dirty);
 
         // 읽을 수 없음
         world.plan_dirty = false;
         world.last_stamp_ms = 0;
         std::fs::write(&path, b"nope").unwrap();
-        world.watch_plan_stamp(&mut file, &plan, true);
+        world.watch_plan_stamp(&mut file, &plan, PLAN_MAX_BYTES);
         assert!(world.plan_dirty);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn r1_a_start_touch_stops_on_any_change_of_the_plan_file_and_does_not_read_it_again() {
+    fn r7_a_start_touch_rereads_a_changed_plan_file_once_within_4_mib_and_stops_only_when_it_differs_or_is_too_big() {
         let dir = temp_dir("restamp_start");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("resident_plan.json");
@@ -1191,10 +1421,30 @@ mod tests {
         let PlanRead::Ok(plan) = file.read() else { panic!("plan should read") };
         let (_tx, rx) = channel();
         let mut world = World::new(Instant::now().checked_sub(Duration::from_secs(5)).unwrap(), rx);
+
+        // 새로 찍기만 한 것: 세대·설정 표시·바닥·집합(파일별 hold·등급)·허락이 같으면 멈추지 않음
         std::fs::write(&path, plan_bytes_with("134090208000000000", "1340902080000000000")).unwrap();
-        world.watch_plan_stamp(&mut file, &plan, false);
-        assert!(world.plan_dirty);
-        assert!(file.changed_since_read(), "게임이 뜬 뒤에는 파일을 다시 읽지 않음");
+        world.watch_plan_stamp(&mut file, &plan, PLAN_START_REREAD_MAX_BYTES);
+        assert!(!world.plan_dirty);
+        assert!(!file.changed_since_read(), "다시 읽은 것이 캐시에 남아 다음 지시 파일 확인이 새로 찍힌 시각을 받음");
+
+        // 세 가지 다른 값: 가용 메모리 바닥, 파일별 hold, 범위의 등급
+        for (from, to) in [("\"hold_floor_mib\": 4096", "\"hold_floor_mib\": 204800"), ("\"hold\": true}", "\"hold\": false}"), ("1048576, 7]", "1048576, 6]")] {
+            world.plan_dirty = false;
+            world.last_stamp_ms = 0;
+            std::fs::write(&path, plan_bytes_with(from, to)).unwrap();
+            world.watch_plan_stamp(&mut file, &plan, PLAN_START_REREAD_MAX_BYTES);
+            assert!(world.plan_dirty, "{from}");
+        }
+
+        // 읽기 상한(4 MiB)을 넘으면 읽지 않고 멈춤: 읽지 않았으므로 파일은 아직 읽지 않은 것으로 남음
+        world.plan_dirty = false;
+        world.last_stamp_ms = 0;
+        let mut padded = plan_bytes_with("134090208000000000", "13409020800000000000");
+        padded.resize(padded.len() + 5 * MIB as usize, b' ');
+        std::fs::write(&path, padded).unwrap();
+        world.watch_plan_stamp(&mut file, &plan, PLAN_START_REREAD_MAX_BYTES);
+        assert!(world.plan_dirty && file.changed_since_read());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1289,16 +1539,95 @@ mod tests {
     }
 
     #[test]
-    fn r9_a_set_file_change_still_pauses_the_game_for_30_minutes_and_releases_its_held_views() {
+    fn r9_a_change_with_unknown_files_still_pauses_the_whole_game_for_30_minutes_and_releases_its_held_views() {
         let dir = temp_dir("files_changed");
         let stop = StopSignal::new();
         let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
         engine.play = Some(play_holding_views(&dir, "Call of Duty"));
-        engine.on_files_may_change("Call of Duty", 1000, "a set file changed");
+        engine.on_files_may_change(&example_plan(), "Call of Duty", 1000, &ChangeScope::Game, "a set file changed");
         assert!(engine.paused("Call of Duty", 1000 + UPDATE_PAUSE_MS - 1) && !engine.paused("Call of Duty", 1000 + UPDATE_PAUSE_MS));
         let play = engine.play.as_ref().unwrap();
         assert!(play.held.is_empty() && play.files_changed);
         assert_eq!(play.record.release_reason.as_deref(), Some("files_changed"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 쥔 뷰가 없는 플레이 (그 게임 이름으로).
+    fn bare_play(game: &str) -> PlayState {
+        PlayState {
+            game: game.into(),
+            started_ms: 0,
+            load: LoadMonitor::default(),
+            record: PlayRecord { game: game.into(), ..PlayRecord::default() },
+            held: HeldViews::default(),
+            hold_started: None,
+            set_fingerprint: None,
+            available_min_mib: None,
+            pagefile_at_hold_start: None,
+            next_ws_ms: 0,
+            update_started: false,
+            files_changed: false,
+            low_memory: None,
+            stepping: false,
+            staged_batches: 0,
+            staged_released_bytes: 0,
+        }
+    }
+
+    /// 실제 파일 둘(a: 등급 7, b: 등급 2)을 매핑해 쥔 플레이와, 그 파일들을 집합으로 가진 지시.
+    fn play_holding_two_files(dir: &std::path::Path, game: &str) -> (PlayState, Plan, std::path::PathBuf) {
+        let (a, b) = (dir.join("a.bin"), dir.join("b.bin"));
+        for path in [&a, &b] {
+            std::fs::write(path, vec![7u8; MIB as usize]).unwrap();
+        }
+
+        let identity = |path: &std::path::Path| {
+            let p = std::fs::canonicalize(path).unwrap().to_string_lossy().into_owned();
+            let (file_ref, length, mtime_filetime) = crate::os::mapping::file_identity(&crate::os::mapping::open_shared(&p).unwrap()).unwrap();
+            crate::plan::SetFile { path: p, file_ref, length, mtime_filetime, in_roots: true, hold: true }
+        };
+        let files = vec![identity(&a), identity(&b)];
+        let ranges = vec![crate::plan::Range { file: 0, offset: 0, length: MIB, grade: 7 }, crate::plan::Range { file: 1, offset: 0, length: MIB, grade: 2 }];
+        let set = crate::plan::SetData { source: crate::plan::SetSource::LoadPhases, built_at_filetime: 0, plays: 0, cap_bytes: 2 * MIB, bytes: 2 * MIB, files, ranges, fingerprint: 0 };
+        let mut mapper = Mapper::new(&set, vec![normalize_path(&std::fs::canonicalize(dir).unwrap().to_string_lossy())]);
+        let report = walk(&mut mapper, &plan_windows(&set), WalkOptions::unlimited(true, u64::MAX), &mut Never);
+        let mut play = bare_play(game);
+        play.held.extend(report.held);
+        assert_eq!(play.held.mapped_bytes(), 2 * MIB);
+        let a_path = normalize_path(&set.files[0].path);
+        let mut plan = (*example_plan()).clone();
+        plan.games[0].set = Some(set);
+        (play, plan, std::path::PathBuf::from(a_path))
+    }
+
+    #[test]
+    fn r8_a_change_to_one_set_file_releases_only_its_views_and_pauses_only_that_file() {
+        let dir = temp_dir("one_file_changed");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let (play, plan, a_path) = play_holding_two_files(&dir, "Call of Duty");
+        engine.play = Some(play);
+        let scope = ChangeScope::Files(HashSet::from([a_path.to_string_lossy().into_owned()]));
+        engine.on_files_may_change(&plan, "Call of Duty", 1000, &scope, "a set file changed");
+        let play = engine.play.as_ref().unwrap();
+        assert_eq!(play.held.mapped_bytes(), MIB, "바뀐 파일 a 의 뷰만 풀리고 b 의 뷰는 남음");
+        assert!(!play.files_changed && play.record.release_reason.is_none());
+        assert!(!engine.paused("Call of Duty", 1000), "게임 전체는 쉬지 않음");
+        let set = plan.games[0].set.as_ref().unwrap();
+        assert_eq!(engine.paused_files("Call of Duty", set, 1000), HashSet::from([0]));
+        assert!(engine.paused_files("Call of Duty", set, 1000 + UPDATE_PAUSE_MS).is_empty(), "30분 뒤에는 풀림");
+        let live = engine.live_set("Call of Duty", set, 1000);
+        assert!(!live.files[0].in_roots && live.files[1].in_roots);
+        assert_eq!(plan_windows(&live).iter().map(|w| w.file).collect::<Vec<_>>(), [1], "만지기에서 그 파일만 빠짐");
+        assert!(matches!(engine.live_set("Call of Duty", set, 1000 + UPDATE_PAUSE_MS), Cow::Borrowed(_)));
+        assert!(log_text(&engine).contains("1 set file(s) changed") && log_text(&engine).contains("held views released"));
+
+        // 남은 파일 b 도 바뀌면 쥔 것이 모두 풀리고 기록이 마무리됨
+        let b_scope = ChangeScope::Files(HashSet::from([normalize_path(&set.files[1].path)]));
+        engine.on_files_may_change(&plan, "Call of Duty", 2000, &b_scope, "a set file changed");
+        let play = engine.play.as_ref().unwrap();
+        assert!(play.held.is_empty());
+        assert_eq!((play.record.release_reason.as_deref(), play.record.held_at_end_mib), (Some("files_changed"), 0));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1319,13 +1648,115 @@ mod tests {
     }
 
     #[test]
+    fn r8_notices_with_paths_are_merged_per_game_and_a_notice_without_paths_or_a_failed_watch_covers_the_whole_game() {
+        let (tx, rx) = channel();
+        let mut world = World::new(Instant::now(), rx);
+        let changed = |game: &str, files: &[&str]| Notice::Changed { game: game.into(), files: files.iter().map(|f| f.to_string()).collect() };
+        tx.send(changed("a", &["x"])).unwrap();
+        tx.send(changed("a", &["y", "x"])).unwrap();
+        tx.send(changed("b", &["x"])).unwrap();
+        tx.send(changed("b", &[])).unwrap(); // 경로를 모르는 알림 (버퍼 넘침)
+        tx.send(changed("c", &[])).unwrap();
+        tx.send(changed("c", &["x"])).unwrap(); // 게임 전체가 파일 몇 개를 덮음
+        tx.send(Notice::WatchFailed("d".into())).unwrap();
+        world.drain_notices();
+        assert_eq!(world.changed["a"], ChangeScope::Files(HashSet::from(["x".to_string(), "y".to_string()])));
+        assert_eq!((&world.changed["b"], &world.changed["c"], &world.changed["d"]), (&ChangeScope::Game, &ChangeScope::Game, &ChangeScope::Game));
+        assert!(world.unwatched.contains("d") && !world.unwatched.contains("a"));
+    }
+
+    #[test]
     fn r9_a_failed_watch_marks_the_game_unwatched_and_both_kinds_of_notice_mark_it_changed() {
         let (tx, rx) = channel();
         let mut world = World::new(Instant::now(), rx);
-        tx.send(Notice::Changed("a".into())).unwrap();
+        tx.send(Notice::Changed { game: "a".into(), files: vec!["x".into()] }).unwrap();
         tx.send(Notice::WatchFailed("b".into())).unwrap();
         world.drain_notices();
-        assert!(world.changed.contains("a") && world.changed.contains("b"));
+        assert!(world.changed.contains_key("a") && world.changed.contains_key("b"));
         assert!(world.unwatched.contains("b") && !world.unwatched.contains("a"));
+    }
+
+    #[test]
+    fn r10_the_hold_record_is_closed_once_when_the_last_view_is_released_and_memory_recovers_in_the_same_step() {
+        let dir = temp_dir("last_view");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut play = play_holding_views(&dir, "Call of Duty");
+        let report = StepReport { batches: 1, released_bytes: MIB, released_all_bytes: 0, end: StepEnd::Recovered };
+        // 아직 쥔 뷰가 남아 있으면 닫지 않음
+        close_step_record(&mut play, &report);
+        assert!(play.record.release_reason.is_none());
+        play.held.release_all();
+        close_step_record(&mut play, &report);
+        assert_eq!((play.record.release_reason.as_deref(), play.record.held_at_end_mib), (Some("low_available_memory"), 0));
+        assert_eq!(play.record.staged_release_batches, play.staged_batches);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r1_a_failed_notification_query_is_not_normal_and_makes_the_available_memory_unknown() {
+        let status = Some(MemoryStatus { available_mib: 20_000, commit_headroom_mib: 8000 });
+        let ok = memory_reading(status, Some(Some(false)));
+        assert_eq!((ok.available_mib, ok.commit_headroom_mib, ok.low_memory_signal), (Some(20_000), Some(8000), false));
+        assert_eq!(memory_decision(&ok, 4096, false), MemoryDecision::Keep);
+        let low = memory_reading(status, Some(Some(true)));
+        assert_eq!(memory_decision(&low, 4096, false), MemoryDecision::All(ReleaseReason::SystemLowMemory));
+        let failed = memory_reading(status, Some(None));
+        assert_eq!(memory_decision(&failed, 4096, false), MemoryDecision::All(ReleaseReason::MemoryUnknown));
+        // 알림이 없으면 (만들지 못함) 잰 값만으로 판정함
+        assert_eq!(memory_decision(&memory_reading(status, None), 4096, false), MemoryDecision::Keep);
+        assert_eq!(memory_decision(&memory_reading(None, None), 4096, false), MemoryDecision::All(ReleaseReason::MemoryUnknown));
+        // 커밋 여유가 모자라면 가용 메모리가 넉넉해도 전부 놓음
+        let thin = memory_reading(Some(MemoryStatus { available_mib: 20_000, commit_headroom_mib: COMMIT_HEADROOM_MIN_MIB - 1 }), Some(Some(false)));
+        assert_eq!(memory_decision(&thin, 4096, false), MemoryDecision::All(ReleaseReason::CommitLow));
+    }
+
+    #[test]
+    fn r9_expired_file_pauses_and_games_gone_from_the_plan_are_dropped_from_the_pause_list() {
+        let dir = temp_dir("prune");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = example_plan();
+        engine.pause_files_until_ms.insert("Call of Duty".into(), HashMap::from([("a".to_string(), 1000), ("b".to_string(), 5000)]));
+        engine.pause_files_until_ms.insert("VALORANT".into(), HashMap::from([("c".to_string(), 1000)]));
+        engine.pause_files_until_ms.insert("Gone Game".into(), HashMap::from([("d".to_string(), 9000)]));
+        engine.prune_file_pauses(&plan, 1000);
+        assert_eq!(engine.pause_files_until_ms.len(), 1, "만료된 항목만 든 게임과 지시 파일에 없는 게임은 사라짐");
+        assert_eq!(engine.pause_files_until_ms["Call of Duty"], HashMap::from([("b".to_string(), 5000)]));
+        engine.prune_file_pauses(&plan, 5000);
+        assert!(engine.pause_files_until_ms.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r7_a_plan_file_that_changed_or_lost_its_start_touch_permission_after_it_was_read_blocks_this_play_before_any_file_is_opened() {
+        let dir = temp_dir("start_recheck");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("resident_plan.json");
+        std::fs::write(&path, EXAMPLE).unwrap();
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let PlanRead::Ok(plan) = engine.plan_file.read() else { panic!("plan should read") };
+        engine.plan_active = true;
+        // 읽은 뒤 허락이 꺼진 계획이 게시됨 (1초 확인 주기를 기다리지 않고 시작 직전에 봄)
+        std::fs::write(&path, plan_bytes_with("\"idle_warm\": true, \"start_touch\": true", "\"idle_warm\": true, \"start_touch\": false")).unwrap();
+        engine.on_play_started(&plan, "Call of Duty", 0, 0, false);
+        let play = engine.play.as_ref().unwrap();
+        assert_eq!(play.record.no_action_reason.as_deref(), Some("plan_file_changed_at_start"));
+        assert!(play.held.is_empty() && play.record.touch_stop_reason.is_none());
+        assert!(engine.world.plan_dirty, "다음 걸음이 바로 다시 읽음");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r9_a_game_without_disk_numbers_is_not_touched_because_its_read_budget_cannot_be_charged() {
+        let dir = temp_dir("start_nodisk");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let mut plan = (*example_plan()).clone();
+        plan.games[0].disk_numbers.clear();
+        engine.plan_active = true;
+        engine.on_play_started(&Arc::new(plan), "Call of Duty", 0, 0, false);
+        assert_eq!(engine.play.as_ref().unwrap().record.no_action_reason.as_deref(), Some("game_disk_unknown"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

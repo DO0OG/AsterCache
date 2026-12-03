@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using AsterCache.Core.Plan;
 using AsterCache.Core.Prefetch;
 using AsterCache.Core.Settings;
 using AsterCache.Core.Trace;
@@ -113,6 +114,64 @@ internal static class LoadPhasePlans
 
     public static void Forget(GameSettings g) => Loaded.TryRemove(g.Name, out _);
 
+    /// 가변 파일을 표시 파일에 더합니다 (새로 표시한 것이 없으면 null, 있으면 로그 한 줄).
+    /// (가) 플레이 기록에서 게임이 쓴 경로가 읽은 파일의 전체 경로에 짧은 접미사가 붙은 꼴이면 (임시 파일에 써서 바꿔 넣음) 그 읽은 파일.
+    /// (나) 지난 집합을 만든 뒤 크기나 수정 시각이 바뀐 집합 파일 가운데, 짧은 시간에 여러 파일이 함께 바뀐 업데이트 반영이 아닌 것.
+    /// 업데이트인지는 같은 때에 몇 개가 바뀌었는지로만 봅니다 (VolatileFiles.BulkChangedFiles 개 이상이 BulkChangedWindow 안): 적은 수만 바뀐 작은 패치는 게임이 쓴 것으로 잘못 볼 수 있습니다.
+    private static string? MarkVolatile(GameSettings g, IReadOnlyList<LoadPhasePlayRecord> plays, LoadPhasePaths table)
+    {
+        IReadOnlyDictionary<string, string> existing = AutoTracer.ReadVolatile(AutoTracer.VolatilePath(g));
+        var marks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string path in VolatileFiles.TempReplaced(plays.SelectMany(p => (IEnumerable<string>?)p.WrittenPaths ?? []), new HashSet<string>(table.Paths, StringComparer.OrdinalIgnoreCase)))
+        {
+            marks[path] = VolatileFiles.TempReplacedReason;
+        }
+
+        if (LoadPhaseSetStore.Read(PathOf(g)) is { } previous)
+        {
+            var changed = new List<(string Path, long MTimeTicks)>();
+            foreach ((string path, LoadRefillFileStat saved) in previous.Files)
+            {
+                try
+                {
+                    var info = new FileInfo(path);
+                    if (info.Exists && (info.Length != saved.Size || info.LastWriteTimeUtc.Ticks != saved.MTimeTicks))
+                    {
+                        changed.Add((path, info.LastWriteTimeUtc.Ticks));
+                    }
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+                {
+                    // 읽을 수 없는 파일은 바뀐 것으로 세지 않음
+                }
+            }
+
+            foreach (string path in VolatileFiles.ChangedAlone(changed))
+            {
+                _ = marks.TryAdd(path, VolatileFiles.ChangedAloneReason);
+            }
+        }
+
+        foreach (string path in marks.Keys.Where(existing.ContainsKey).ToArray())
+        {
+            _ = marks.Remove(path); // 이미 표시한 파일
+        }
+
+        if (marks.Count == 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            return $"{marks.Count} volatile file(s) marked from the plays ({AutoTracer.MergeVolatile(g, marks)} in total): {string.Join(", ", marks.Take(8).Select(m => $"{Path.GetFileName(m.Key)} ({m.Value})"))}";
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return $"volatile file marks not saved ({e.GetType().Name})";
+        }
+    }
+
     /// 플레이 기록으로 집합 파일을 다시 만들어 저장하고 (구간을 가진 열쇠가 없으면 낡은 파일을 지움) 로그 줄들을 돌려줍니다.
     /// sessionId 가 있으면 그 세션 (방금 끝난 플레이) 의 구간마다 처음 읽을 때 메모리에 있던 비율 (prewarm-eval 과 같은 계산, 같은 입력 필터) 한 줄도 냅니다.
     /// cancelled 가 참이 되면 (다른 등록 게임이 시작됨) 읽기를 멈추고 OperationCanceledException 으로 물러납니다: 아무것도 쓰지 않음.
@@ -122,6 +181,7 @@ internal static class LoadPhasePlans
         var table = new LoadPhasePaths();
         var skipped = new List<(string Id, string Reason)>();
         List<LoadPhasePlayRecord> plays = LoadPhaseReader.Read(Path.GetDirectoryName(raw) ?? string.Empty, seriesDirectory, g.Name, LoadPhaseRules.ReadPlays, table, skipped, cancelled);
+        string? volatileLine = MarkVolatile(g, plays, table); // 집합을 만들기 전에 표시해야 표시한 파일이 이번 집합에서 빠짐
         HashSet<string> unbuffered = UnbufferedFiles.Excluded(g);
         var sparse = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         bool IsSparse(string path)
@@ -135,7 +195,10 @@ internal static class LoadPhasePlans
         }
 
         Func<string, LoadRefillFileStat?> stat = LoadRefillPlans.StatOf(g);
-        LoadPhaseSetFile file = LoadPhaseSetBuilder.Build(plays, table, stat, p => unbuffered.Contains(p) || IsSparse(p), LoadPhaseRules.CapBlocks(SystemMemory.TotalBytes() / 1048576d), LoadPhaseSetRule.Default, now);
+        // 읽기 목록의 블록 (Blocks) 은 지금 규칙 (Default, 스파스 파일 뺌) 그대로이고, 지시 파일 전용 블록 (ResidentBlocks) 은 빈도 순 규칙 (FillByFrequency, 한 번만 나온 블록·스파스 파일 포함) 으로 따로 고릅니다.
+        double ramMib = SystemMemory.TotalBytes() / 1048576d;
+        LoadPhaseSetFile file = LoadPhaseSetBuilder.Build(plays, table, stat, p => unbuffered.Contains(p) || IsSparse(p), LoadPhaseRules.CapBlocks(ramMib), LoadPhaseSetRule.Default, now,
+            LoadPhaseSetRule.FillByFrequency, LoadPhaseRules.TotalCapBlocks(ramMib), unbuffered.Contains);
         var lines = new List<string>();
         string path = PathOf(g);
         if (file.Keys.Count == 0)
@@ -149,7 +212,12 @@ internal static class LoadPhasePlans
             LoadPhaseSetStore.Write(path, file);
             Forget(g);
             lines.Add($"load phase sets built from {plays.Count} plays ({skipped.Count} left out): " + string.Join(", ", file.Keys.Select(k =>
-                string.Create(CultureInfo.InvariantCulture, $"{k.Key} {k.Blocks.Count} blocks/{k.Blocks.Count * 64 / 1024} MiB from {k.Phases} phases, {k.Gaps.Count} gap observations"))));
+                string.Create(CultureInfo.InvariantCulture, $"{k.Key} {k.Blocks.Count} blocks/{k.Blocks.Count * 64 / 1024} MiB from {k.Phases} phases, {k.Gaps.Count} gap observations{(k.ResidentBlocks is { } resident ? $", {resident.Count} resident blocks/{resident.Count * 64 / 1024} MiB" : string.Empty)}"))));
+        }
+
+        if (volatileLine is not null)
+        {
+            lines.Add(volatileLine);
         }
 
         if (sessionId is null)

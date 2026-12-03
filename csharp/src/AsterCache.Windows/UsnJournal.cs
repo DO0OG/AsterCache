@@ -29,14 +29,28 @@ public static unsafe class UsnJournal
     /// 파일의 64 비트 파일 참조 번호 (NTFS: 레코드 번호와 순번). 속성만 읽는 열기라 게임의 공유 모드와 부딪치지 않습니다. 열지 못하면 null (그 파일은 판정 불가).
     public static ulong? FileReference(string path)
     {
-        using SafeFileHandle handle = NativeMethods.CreateFileW(path, FileReadAttributes, ShareAll, 0, OpenExisting, BackupSemantics, 0);
-        if (handle.IsInvalid)
+        using SafeFileHandle? handle = OpenAttributesOnly(path);
+        return handle is null ? null : Identity(handle)?.FileReference;
+    }
+
+    /// 속성만 읽는 핸들로 엽니다 (게임의 공유 모드와 부딪치지 않음). 열지 못하면 null.
+    public static SafeFileHandle? OpenAttributesOnly(string path)
+    {
+        SafeFileHandle handle = NativeMethods.CreateFileW(path, FileReadAttributes, ShareAll, 0, OpenExisting, BackupSemantics, 0);
+        if (!handle.IsInvalid)
         {
-            return null;
+            return handle;
         }
 
+        handle.Dispose();
+        return null;
+    }
+
+    /// 열린 핸들이 가리키는 파일의 볼륨 일련번호와 파일 참조 번호: 경로를 검사한 파일과 읽는 파일이 같은지 같은 핸들에서 대조하는 데 씁니다. 읽지 못하면 null.
+    public static FileIdentity? Identity(SafeFileHandle handle)
+    {
         byte* info = stackalloc byte[24]; // FILE_ID_INFO: 볼륨 일련번호 8 + FILE_ID_128 16 (NTFS 는 앞 8 바이트가 참조 번호)
-        return NativeMethods.GetFileInformationByHandleEx(handle, FileIdInfoClass, info, 24) ? *(ulong*)(info + 8) : null;
+        return NativeMethods.GetFileInformationByHandleEx(handle, FileIdInfoClass, info, 24) ? new FileIdentity(*(ulong*)info, *(ulong*)(info + 8)) : null;
     }
 
     /// volume (예: "D:") 의 변경 저널을 읽어 frns 에 든 파일의 기록과 저널의 가장 오래된 기록 시각을 돌려줍니다. 저널이 없거나 볼륨을 열 수 없거나 상한을 넘기거나 읽기에 실패하면 null.
@@ -142,3 +156,6 @@ public static unsafe class UsnJournal
         return true;
     }
 }
+
+/// 열린 파일의 볼륨 일련번호와 파일 참조 번호.
+public readonly record struct FileIdentity(ulong VolumeSerial, ulong FileReference);

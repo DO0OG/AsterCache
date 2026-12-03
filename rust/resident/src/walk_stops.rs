@@ -1,4 +1,4 @@
-//! 걸음(올리기·빠짐 확인·새로 고침·시작 만지기) 도중과 시작 전의 멈춤 판단 (R-2·R-5·R-9·R-10). 운영체제를 부르지 않는 순수 코드입니다.
+//! 걸음(올리기·빠짐 확인·시작 만지기) 도중과 시작 전의 멈춤 판단 (R-2·R-5·R-9·R-10). 운영체제를 부르지 않는 순수 코드입니다.
 //! 서비스가 상태(프로세스 표본·알림·가용 메모리)를 모아 `Signals` 로 넘기면 어떤 까닭으로 멈출지 돌려줍니다.
 
 use crate::touch_walk::StopReason;
@@ -94,7 +94,7 @@ pub fn stop_reason(kind: Kind, s: &Signals) -> Option<StopReason> {
     by_game.or_else(|| s.memory_low.then_some(StopReason::LowMemory))
 }
 
-/// 유휴 걸음(올리기·빠짐 확인·새로 고침)을 시작해도 되는 상황인가.
+/// 유휴 걸음(올리기·빠짐 확인)을 시작해도 되는 상황인가.
 #[derive(Debug, Clone, Copy)]
 pub struct IdleGate {
     /// 이번 확인에서 완전한 프로세스 표본을 받았는가 (실패하거나 불완전하면 "게임이 없음" 이 아니라 "모름").

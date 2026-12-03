@@ -12,9 +12,9 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::Instant;
-use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{
-    FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, FILE_BASIC_INFO, FILE_ID_INFO, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
+    FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, GetFileSizeEx, GetFinalPathNameByHandleW, FILE_BASIC_INFO, FILE_ID_INFO, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY};
@@ -68,7 +68,38 @@ pub fn file_identity(file: &File) -> Option<(u64, u64, u64)> {
     ok.then_some((reference, file.metadata().ok()?.len(), basic.LastWriteTime as u64))
 }
 
+/// 열린 핸들이 가리키는 파일의 (파일 ID 앞 8 바이트, 길이, 수정 시각). 조회 실패는 None.
+pub(crate) fn file_identity_handle(handle: HANDLE) -> Option<(u64, u64, u64)> {
+    // SAFETY: 구조체는 0 으로 채운 유효한 출력 값이고 핸들은 열린 파일 핸들입니다.
+    let (mut id, mut basic): (FILE_ID_INFO, FILE_BASIC_INFO) = unsafe { (zeroed(), zeroed()) };
+    // SAFETY: 각 출력 버퍼는 API 가 요구하는 구조체 크기입니다.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(handle, FileIdInfo, std::ptr::from_mut(&mut id).cast(), size_of::<FILE_ID_INFO>() as u32) != 0
+            && GetFileInformationByHandleEx(handle, FileBasicInfo, std::ptr::from_mut(&mut basic).cast(), size_of::<FILE_BASIC_INFO>() as u32) != 0
+    };
+    let reference = u64::from_le_bytes(id.FileId.Identifier[..8].try_into().ok()?);
+    let mut length = 0i64;
+    // SAFETY: length 는 GetFileSizeEx 가 채울 유효한 출력 값입니다.
+    let size_ok = unsafe { GetFileSizeEx(handle, &mut length) != 0 };
+    (ok && size_ok && length >= 0).then_some((reference, length as u64, basic.LastWriteTime as u64))
+}
+
 /// 열린 핸들이 실제로 가리키는 파일의 최종 경로 (정션·심볼릭 링크를 따라간 뒤). 조회 실패는 None.
+pub(crate) fn final_path_handle(handle: HANDLE) -> Option<String> {
+    let mut buf = vec![0u16; 1024];
+    loop {
+        // SAFETY: 핸들은 열린 파일 핸들이고 버퍼 길이를 UTF-16 단위로 전달합니다.
+        let n = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) } as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < buf.len() {
+            return Some(String::from_utf16_lossy(&buf[..n]));
+        }
+        buf.resize(n + 1, 0);
+    }
+}
+
 pub fn final_path(file: &File) -> Option<String> {
     let mut buf = vec![0u16; 1024];
     loop {
@@ -270,7 +301,7 @@ impl HeldViews {
 mod tests {
     use super::*;
     use crate::constants::MIB;
-    use crate::plan::{normalize_path, Range, SetFile};
+    use crate::plan::{normalize_path, Range, SetFile, SetSource};
     use crate::touch_walk::{plan_windows, walk, StopCheck, StopReason, WalkOptions};
     use std::io::Write;
     use std::path::PathBuf;
@@ -296,6 +327,7 @@ mod tests {
         let file = open_shared(&p).unwrap();
         let (file_ref, length, mtime_filetime) = file_identity(&file).unwrap();
         SetData {
+            source: SetSource::LoadPhases,
             built_at_filetime: 0,
             plays: 0,
             cap_bytes: length,
@@ -331,7 +363,7 @@ mod tests {
         write_file(&path, 3);
         let set = set_for(&path);
         let mut mapper = Mapper::new(&set, vec![normalize_path(&dir.to_string_lossy())]);
-        let opts = WalkOptions { keep_views: true, read_budget_bytes: u64::MAX, stop_on_miss: false };
+        let opts = WalkOptions { keep_views: true, read_budget_bytes: u64::MAX };
         let report = walk(&mut mapper, &plan_windows(&set), opts, &mut Never);
         assert_eq!((report.stop, report.touched_bytes, report.bundles), (StopReason::Completed, 3 * MIB, 3));
         let mut held = HeldViews::default();
@@ -350,7 +382,7 @@ mod tests {
         write_file(&path, 2);
         let set = set_for(&path);
         let mut mapper = Mapper::new(&set, vec![normalize_path(&dir.to_string_lossy())]);
-        let opts = WalkOptions { keep_views: true, read_budget_bytes: u64::MAX, stop_on_miss: false };
+        let opts = WalkOptions { keep_views: true, read_budget_bytes: u64::MAX };
         let mut held = HeldViews::default();
         held.extend(walk(&mut mapper, &plan_windows(&set), opts, &mut Never).held);
         let writer = OpenOptions::new().write(true).share_mode(SHARE_ALL).open(&path).unwrap();

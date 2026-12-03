@@ -6,12 +6,15 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameLedger {
-    /// 오늘 올리기·빠짐 확인·새로 고침·만지기가 일으킨 읽기 (폴트 수로 어림한 바이트 포함).
+    /// 오늘 올리기와 빠짐 확인에서 직접 센 캐시 미스 읽기 바이트.
     #[serde(default)]
     pub read_bytes_today: u64,
     /// 이어진 빠른 종료 횟수. 정상 플레이가 끝나면 0.
     #[serde(default)]
     pub fast_exit_streak: u32,
+    /// 게임별 누적 쥐지 않은 플레이 수.
+    #[serde(default)]
+    pub no_hold_plays: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,10 +51,17 @@ impl Ledger {
         g.read_bytes_today = g.read_bytes_today.saturating_add(bytes);
     }
 
-    /// 플레이가 끝났을 때: 빠른 종료면 횟수를 늘리고 아니면 0 으로 돌림.
-    pub fn note_play_end(&mut self, game: &str, fast_exit: bool) {
+    /// 플레이가 끝났을 때: 빠른 종료 연속 수와 누적 쥐지 않은 팔 횟수를 기록합니다.
+    pub fn note_play_end(&mut self, game: &str, fast_exit: bool, no_hold: bool) {
         let g = self.games.entry(game.to_string()).or_default();
         g.fast_exit_streak = if fast_exit { g.fast_exit_streak.saturating_add(1) } else { 0 };
+        if no_hold {
+            g.no_hold_plays = g.no_hold_plays.saturating_add(1);
+        }
+    }
+
+    pub fn no_hold_plays(&self, game: &str) -> u32 {
+        self.games.get(game).map_or(0, |g| g.no_hold_plays)
     }
 
     /// 빠른 종료가 두 번 이어졌으면 다음 정상 플레이까지 그 게임의 만지기·쥐기를 쉽니다 (R-7).
@@ -92,7 +102,7 @@ mod tests {
         let mut l = Ledger::default();
         l.roll_day(7);
         l.add_read("g", 300 * MIB);
-        l.note_play_end("g", true);
+        l.note_play_end("g", true, false);
         l.roll_day(7);
         assert_eq!(l.games["g"].read_bytes_today, 300 * MIB);
         l.roll_day(8);
@@ -103,18 +113,30 @@ mod tests {
     #[test]
     fn r7_two_fast_exits_in_a_row_pause_actions_until_a_normal_play() {
         let mut l = Ledger::default();
-        l.note_play_end("g", true);
+        l.note_play_end("g", true, false);
         assert!(!l.actions_paused("g"));
-        l.note_play_end("g", true);
+        l.note_play_end("g", true, false);
         assert!(l.actions_paused("g"));
         assert!(!l.actions_paused("other"));
-        l.note_play_end("g", false);
+        l.note_play_end("g", false, false);
         assert!(!l.actions_paused("g"));
     }
 
     #[test]
     fn a_state_file_with_missing_or_unknown_keys_still_loads() {
         let l: Ledger = serde_json::from_str(r#"{"day": 3, "games": {"g": {"read_bytes_today": 5}}, "extra": 1}"#).unwrap();
-        assert_eq!((l.day, l.games["g"].read_bytes_today, l.games["g"].fast_exit_streak), (3, 5, 0));
+        assert_eq!((l.day, l.games["g"].read_bytes_today, l.games["g"].fast_exit_streak, l.games["g"].no_hold_plays), (3, 5, 0, 0));
+    }
+
+    #[test]
+    fn no_hold_play_count_is_saved_per_game_and_old_state_defaults_to_zero() {
+        let mut l: Ledger = serde_json::from_str(r#"{"games":{"g":{"read_bytes_today":1,"fast_exit_streak":0}}}"#).unwrap();
+        assert_eq!(l.no_hold_plays("g"), 0);
+        l.note_play_end("g", false, true);
+        l.note_play_end("g", false, true);
+        assert_eq!(l.no_hold_plays("g"), 2);
+        assert_eq!(l.no_hold_plays("other"), 0);
+        let again: Ledger = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
+        assert_eq!(again.no_hold_plays("g"), 2);
     }
 }

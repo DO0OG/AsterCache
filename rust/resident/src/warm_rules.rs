@@ -1,8 +1,12 @@
 //! 게임이 없을 때의 올리기(R-2)를 정하는 규칙: 대상 고르기, 읽을 양, 디스크가 한가한지. 순수 코드입니다.
 //! 디스크 한가함 판정은 `Prewarm.DiskGate.cs`·`SystemProbes.cs` 의 `DiskActivity` 를 옮긴 것입니다.
 
-use crate::constants::{AVAIL_FLOOR_MIB, DISK_BUSY_BYTES_PER_SEC, DISK_BUSY_IDLE_PERCENT, DISK_OBSERVE_EVERY_MS, MIB};
+use crate::constants::{
+    AVAIL_FLOOR_MIB, DISK_BUSY_BYTES_PER_SEC, DISK_BUSY_IDLE_PERCENT, DISK_OBSERVE_EVERY_MS, FOREIGN_BUSY_BYTES_PER_SEC, FOREIGN_WINDOW_MAX_MS, FOREIGN_WINDOW_MIN_MS, MIB, READ_DELAY_LIMIT,
+    READ_DELAY_LIMIT_MS, READ_DELAY_WINDOW,
+};
 use crate::plan::{Game, Plan};
+use std::collections::VecDeque;
 
 /// 올릴 게임 하나: 런처가 새로 떴으면 그 런처의 게임, 아니면 가장 최근에 한 게임. 올릴 집합과 `idle_warm` 이 있는 게임 가운데 `usable`(변경 감시가 서 있고 쉬는 중이 아님 등)인 것만 후보입니다.
 pub fn choose_target(plan: &Plan, launcher_game: Option<&str>, usable: &dyn Fn(&Game) -> bool) -> Option<usize> {
@@ -20,6 +24,99 @@ pub fn choose_target(plan: &Plan, launcher_game: Option<&str>, usable: &dyn Fn(&
     }
 
     best.map(|(i, _)| i)
+}
+
+/// 한 표본에 여러 런처가 있으면 올릴 수 있는 게임 중 마지막 플레이가 가장 최근인 게임을 고릅니다.
+pub fn choose_launcher_target(plan: &Plan, launcher_games: &[String], usable: &dyn Fn(&Game) -> bool) -> Option<usize> {
+    let mut best: Option<(usize, u64)> = None;
+    for (i, game) in plan.games.iter().enumerate() {
+        if !launcher_games.iter().any(|name| name == &game.name) || game.warm_set().is_none() || !usable(game) {
+            continue;
+        }
+
+        let played = game.last_play_end_filetime.unwrap_or(0);
+        if best.map_or(true, |(_, previous)| played > previous) {
+            best = Some((i, played));
+        }
+    }
+
+    best.map(|(i, _)| i)
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct DiskReadDelayWindow {
+    slow: VecDeque<bool>,
+    slow_count: usize,
+}
+
+impl DiskReadDelayWindow {
+    /// 캐시에 없던 읽기의 지연을 셉니다 (64 KiB 올리기와 4 KiB 빠짐 확인 모두: 크기와 상관없이 250 ms 이상 걸린 읽기는 느린 읽기).
+    pub fn observe(&mut self, cache_hit: bool, elapsed_ms: f64) {
+        if cache_hit {
+            return;
+        }
+
+        let slow = elapsed_ms >= READ_DELAY_LIMIT_MS;
+        self.slow.push_back(slow);
+        self.slow_count += usize::from(slow);
+        if self.slow.len() > READ_DELAY_WINDOW {
+            self.slow_count -= usize::from(self.slow.pop_front().unwrap_or(false));
+        }
+    }
+
+    pub fn disk_busy(&self) -> bool {
+        self.slow_count >= READ_DELAY_LIMIT
+    }
+}
+
+/// 읽는 도중 짧은 간격으로 쌓는 표본: 디스크 성능 누계(읽은·쓴 바이트)와 우리가 "디스크 읽기"로 센 바이트의 누계.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadSample {
+    pub at_ms: u64,
+    pub disk_read_bytes: u64,
+    pub disk_write_bytes: u64,
+    pub own_read_bytes: u64,
+}
+
+/// 10초 관측 사이에도 다른 프로그램의 디스크 작업을 알아채는 창. 지난 창(0.5~1초)에서 디스크가 읽은 바이트에서 우리가 센 바이트를 뺀 값과 쓴 바이트의 합이
+/// 초당 문턱 이상이면 바쁨입니다 (혼자 읽을 때 디스크 읽기 ÷ 센 바이트가 0.997~1.0005 였으므로 뺀 값은 거의 0).
+#[derive(Debug, Default, Clone)]
+pub struct ForeignLoadWindow {
+    samples: VecDeque<LoadSample>,
+}
+
+impl ForeignLoadWindow {
+    pub fn clear(&mut self) {
+        self.samples.clear();
+    }
+
+    /// 새 표본을 더하고 다른 프로그램이 디스크를 쓰고 있는지 돌려줍니다. 창이 0.5초에 못 미치거나 누계가 줄었으면(드라이버가 다시 켜짐) 모름이라 false.
+    pub fn push(&mut self, now: LoadSample) -> bool {
+        self.push_rate(now).is_some_and(|rate| rate >= FOREIGN_BUSY_BYTES_PER_SEC)
+    }
+
+    /// `push` 의 값: 지난 창에서 다른 프로그램이 일으킨 디스크 읽기·쓰기(바이트/초). 판정할 수 없으면 None (문턱을 정하는 실측에도 씁니다).
+    pub fn push_rate(&mut self, now: LoadSample) -> Option<f64> {
+        self.samples.push_back(now);
+        while self.samples.front().is_some_and(|s| now.at_ms.saturating_sub(s.at_ms) > FOREIGN_WINDOW_MAX_MS) {
+            self.samples.pop_front();
+        }
+
+        let oldest = self.samples.front().copied()?;
+        let span_ms = now.at_ms.saturating_sub(oldest.at_ms);
+        if span_ms < FOREIGN_WINDOW_MIN_MS {
+            return None;
+        }
+
+        let (Some(read), Some(write), Some(own)) =
+            (now.disk_read_bytes.checked_sub(oldest.disk_read_bytes), now.disk_write_bytes.checked_sub(oldest.disk_write_bytes), now.own_read_bytes.checked_sub(oldest.own_read_bytes))
+        else {
+            self.samples.clear();
+            return None;
+        };
+        let foreign = read.saturating_sub(own).saturating_add(write);
+        Some(foreign as f64 * 1000.0 / span_ms as f64)
+    }
 }
 
 /// 이번에 읽어도 되는 양의 상한: 집합 크기, 올린 뒤에도 가용 메모리가 4,096 MiB 밑으로 내려가지 않을 양, 오늘 남은 예산 가운데 가장 작은 값.
@@ -99,11 +196,18 @@ pub fn observe_due(now_ms: u64, last_observed_ms: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r2_observe_every_10_seconds() {
+        assert!(!observe_due(9_999, 0));
+        assert!(observe_due(10_000, 0));
+    }
+
     use crate::plan::parse;
     use serde_json::json;
 
     fn plan_with(a: (bool, Option<u64>), b: (bool, Option<u64>)) -> Plan {
-        let mut v: serde_json::Value = serde_json::from_str(include_str!("../tests/data/plan_v1_example.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(include_str!("../tests/data/plan_v2_example.json")).unwrap();
         let cod_set = v["games"][0]["set"].clone();
         v["games"][1]["set"] = cod_set;
         for (i, (warm, played)) in [a, b].into_iter().enumerate() {
@@ -125,7 +229,7 @@ mod tests {
     fn r2_target_skips_games_without_idle_warm_or_set() {
         assert_eq!(choose_target(&plan_with((true, Some(5)), (false, Some(9))), None, &|_| true), Some(0));
         assert_eq!(choose_target(&plan_with((false, Some(5)), (false, Some(9))), None, &|_| true), None);
-        let example = parse(include_bytes!("../tests/data/plan_v1_example.json")).unwrap();
+        let example = parse(include_bytes!("../tests/data/plan_v2_example.json")).unwrap();
         assert_eq!(choose_target(&example, None, &|_| true), Some(0)); // VALORANT 은 집합이 없음
     }
 
@@ -144,6 +248,80 @@ mod tests {
         let plan = plan_with((false, Some(5)), (true, Some(9)));
         assert_eq!(choose_target(&plan, Some("Call of Duty"), &|_| true), Some(1)); // 그 게임이 올릴 수 없으면 가장 최근 게임
         assert_eq!(choose_target(&plan, Some("unknown"), &|_| true), Some(1));
+    }
+
+    #[test]
+    fn r2_multiple_launcher_matches_choose_the_most_recent_eligible_game() {
+        let plan = plan_with((true, Some(5)), (true, Some(9)));
+        let matches = ["Call of Duty".to_string(), "VALORANT".to_string()];
+        assert_eq!(choose_launcher_target(&plan, &matches, &|_| true), Some(1));
+        assert_eq!(choose_launcher_target(&plan, &matches, &|g| g.name != "VALORANT"), Some(0));
+        assert_eq!(choose_launcher_target(&plan, &matches, &|_| false), None);
+    }
+
+    #[test]
+    fn read_delay_stops_after_two_slow_misses_in_the_latest_64_64k_reads() {
+        let mut window = DiskReadDelayWindow::default();
+        window.observe(false, READ_DELAY_LIMIT_MS);
+        assert!(!window.disk_busy());
+        window.observe(true, 500.0);
+        assert!(!window.disk_busy());
+        window.observe(false, READ_DELAY_LIMIT_MS + 1.0);
+        assert!(window.disk_busy());
+
+        for _ in 0..READ_DELAY_WINDOW {
+            window.observe(false, 1.0);
+        }
+        assert!(!window.disk_busy());
+        // 4 KiB 빠짐 확인 읽기도 같은 규칙: 느린 읽기 두 번이면 바쁨
+        window.observe(false, 500.0);
+        assert!(!window.disk_busy());
+        window.observe(false, 500.0);
+        assert!(window.disk_busy());
+    }
+
+    fn sample(at_ms: u64, disk_read: u64, disk_write: u64, own: u64) -> LoadSample {
+        LoadSample { at_ms, disk_read_bytes: disk_read, disk_write_bytes: disk_write, own_read_bytes: own }
+    }
+
+    #[test]
+    fn our_own_reads_alone_never_look_like_another_program() {
+        let mut window = ForeignLoadWindow::default();
+        // 100 MiB/초로 읽고, 디스크는 우리가 센 것의 1.0005 배(미리 읽기 몫)를 읽음
+        for i in 0..40u64 {
+            let own = i * 10 * MIB;
+            assert!(!window.push(sample(i * 100, own + own / 2000, 0, own)), "false stop at {i}");
+        }
+    }
+
+    #[test]
+    fn a_reader_or_writer_appearing_during_the_read_is_noticed_within_a_second() {
+        for (extra_read, extra_write) in [(4 * MIB, 0), (0, 3 * MIB)] {
+            // extra_* 는 100 ms 당 늘어나는 양: 초당 40 MiB 읽기 또는 30 MiB 쓰기
+            let mut window = ForeignLoadWindow::default();
+            let mut noticed_at = None;
+            for i in 0..40u64 {
+                let late = i.saturating_sub(10);
+                let own = i * 10 * MIB;
+                let busy = window.push(sample(i * 100, own + late * extra_read, late * extra_write, own));
+                if busy && noticed_at.is_none() {
+                    noticed_at = Some(i * 100);
+                }
+            }
+            // 1000 ms 에 시작: 1초 안(2000 ms 이전)에 알아챔
+            let at = noticed_at.expect("noticed");
+            assert!(at > 1000 && at <= 2000, "{at}");
+        }
+    }
+
+    #[test]
+    fn a_window_shorter_than_half_a_second_or_a_counter_that_goes_back_decides_nothing() {
+        let mut window = ForeignLoadWindow::default();
+        assert!(!window.push(sample(0, 0, 0, 0)));
+        assert!(!window.push(sample(400, 400 * MIB, 0, 0))); // 아직 0.4초
+        let mut window = ForeignLoadWindow::default();
+        window.push(sample(0, 500 * MIB, 0, 0));
+        assert!(!window.push(sample(600, 10 * MIB, 0, 0))); // 누계가 줄어듦
     }
 
     #[test]
@@ -218,11 +396,5 @@ mod tests {
         let busy = disk(9 * MIB, 0, 9_900_000, 10_000_000);
         let quiet = disk(0, 0, 9_900_000, 10_000_000);
         assert_eq!(disk_state(&[b, b], &[quiet, busy]), DiskState::Busy);
-    }
-
-    #[test]
-    fn r2_observe_every_10_seconds() {
-        assert!(!observe_due(9_999, 0));
-        assert!(observe_due(10_000, 0));
     }
 }

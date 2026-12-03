@@ -49,9 +49,26 @@ pub struct Range {
     pub length: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetSource {
+    LoadPhases,
+    PriorRanges,
+}
+
+impl SetSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LoadPhases => "load_phases",
+            Self::PriorRanges => "prior_ranges",
+        }
+    }
+}
+
 /// 검증을 통과한 첫 로딩 집합. `ranges` 는 물리 위치 순서 그대로입니다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetData {
+    pub source: SetSource,
     pub built_at_filetime: u64,
     pub plays: u64,
     pub cap_bytes: u64,
@@ -157,6 +174,7 @@ struct RawGame {
 
 #[derive(Deserialize)]
 struct RawSet {
+    source: SetSource,
     built_at_filetime: u64,
     plays: u64,
     cap_bytes: u64,
@@ -280,7 +298,7 @@ fn convert_set(raw: RawSet, roots: &[String]) -> Result<SetData, String> {
     }
 
     let fingerprint = fingerprint(raw.built_at_filetime, raw.bytes, roots, &files, &ranges);
-    Ok(SetData { built_at_filetime: raw.built_at_filetime, plays: raw.plays, cap_bytes: raw.cap_bytes, bytes: raw.bytes, files, ranges, fingerprint })
+    Ok(SetData { source: raw.source, built_at_filetime: raw.built_at_filetime, plays: raw.plays, cap_bytes: raw.cap_bytes, bytes: raw.bytes, files, ranges, fingerprint })
 }
 
 fn has_overlap(ranges: &[Range]) -> bool {
@@ -371,7 +389,7 @@ mod tests {
     use super::*;
     use serde_json::{json, Value};
 
-    const EXAMPLE: &str = include_str!("../tests/data/plan_v1_example.json");
+    const EXAMPLE: &str = include_str!("../tests/data/plan_v2_example.json");
 
     fn example() -> Value {
         serde_json::from_str(EXAMPLE).unwrap()
@@ -390,6 +408,7 @@ mod tests {
         assert_eq!(cod.exe_names, ["cod.exe", "sp26-cod.exe"]);
         let set = cod.set.as_ref().unwrap();
         assert_eq!(set.bytes, 1_114_112);
+        assert_eq!(set.source, SetSource::LoadPhases);
         assert_eq!(set.files[0].file_ref, 0x0005_0000_0001_a2b3);
         assert!(set.files[0].in_roots);
         assert!(plan.games[1].set.is_none() && plan.games[1].set_problem.is_none());
@@ -398,7 +417,7 @@ mod tests {
     #[test]
     fn r1_rejects_other_version_or_format_without_reading_the_rest() {
         let mut v = example();
-        v["version"] = json!(2);
+        v["version"] = json!(1);
         assert!(matches!(parse_value(&v), Err(PlanError::Unsupported(_))));
         let mut v = example();
         v["format"] = json!("other");
@@ -428,6 +447,24 @@ mod tests {
         assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))));
         let mut v = example();
         v["generation"] = json!("7");
+        assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))));
+    }
+
+    #[test]
+    fn r2_requires_a_known_set_source_and_keeps_it_as_metadata() {
+        let original = parse_value(&example()).unwrap();
+        let mut v = example();
+        v["games"][0]["set"]["source"] = json!("prior_ranges");
+        let changed_source = parse_value(&v).unwrap();
+        assert_eq!(changed_source.games[0].set.as_ref().unwrap().source, SetSource::PriorRanges);
+        assert_eq!(changed_source.games[0].set.as_ref().unwrap().fingerprint, original.games[0].set.as_ref().unwrap().fingerprint);
+
+        let mut v = example();
+        v["games"][0]["set"].as_object_mut().unwrap().remove("source");
+        assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))));
+
+        let mut v = example();
+        v["games"][0]["set"]["source"] = json!("future_source");
         assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))));
     }
 

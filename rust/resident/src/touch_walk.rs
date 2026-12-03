@@ -1,14 +1,13 @@
-//! 집합을 1 MiB 이하 묶음으로 물리 위치 순서로 만지는 걸음 (R-2·R-4·R-5, 5.1).
+//! 집합을 1 MiB 이하 묶음으로 물리 위치 순서로 만지는 걸음 (R-5, 5.1).
 //! 만지기가 운영체제에서 하는 일(열기·매핑·읽기·하드 폴트 수 조회)은 `TouchBackend` 로 받고, 이 모듈은 순서·멈춤·예산 규칙만 가집니다.
 //! 시계도 읽지 않습니다: 묶음마다 걸린 시간은 백엔드가 재어 돌려주고, 걸음 전체의 경과 시간은 호출한 쪽이 잽니다.
 //!
-//! 올리기도 같은 걸음입니다: 메모리에 없는 묶음을 만지면 페이지 폴트로 읽히고, 그 양은 하드 폴트 수로 어림해 예산에 넣습니다.
+//! 유휴 올리기와 빠짐 확인은 `guarded_walk` 에서 실제 파일 읽기로 처리하고, 이 모듈은 게임이 뜬 순간의 만지기만 맡습니다.
+//! 만지기가 일으킨 읽기는 하드 폴트 수로 어림해 예산에 넣습니다: 메모리에 있던 묶음은 예산을 쓰지 않고, 식은 파일을 만지면 하루 누계에 반영합니다.
 //! 하드 폴트 조회는 약 수 ms 의 CPU 가 들므로 묶음마다 하지 않고 64 MiB 마다 (느린 조각이 나오면 8 MiB 마다) 합니다 (`StandbyTouch.cs` 와 같은 방식, R-11).
 
 use crate::constants::{BUNDLE_BYTES, FAULT_CHECK_BYTES, FAULT_READ_BYTES, MIB, SUSPECT_CHECK_BYTES, SUSPECT_CHECK_MIN_MS, SUSPECT_MIN_MS, SUSPECT_MS_PER_MIB};
 use crate::plan::SetData;
-use crate::probe_rules::Sample;
-use crate::refresh_rules::bundle_missing_exceeds_limit;
 use std::collections::{BTreeMap, HashSet};
 
 /// 창 하나가 덮는 파일 안 구간의 폭 상한 (`StandbyTouch.ViewBytes`): 읽기 오류가 나면 그 창의 나머지를 포기하므로 창을 이만큼으로 제한합니다. 뷰의 시작은 할당 단위의 배수여야 합니다.
@@ -56,7 +55,7 @@ pub fn view_span(offset: u64, len: u64) -> (u64, u64) {
     (start, offset + len - start)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SkipReason {
     /// 파일이 없거나 열 수 없음 (오류 번호).
     Open(i32),
@@ -68,6 +67,10 @@ pub enum SkipReason {
     OutsideRoots,
     /// 섹션 만들기나 뷰 매핑 실패 (오류 번호).
     Map(i32),
+    OplockNotGranted(i32),
+    OplockBroken,
+    Read(i32),
+    ResponseThreadUnavailable,
 }
 
 impl SkipReason {
@@ -78,6 +81,10 @@ impl SkipReason {
             SkipReason::IdentityChanged => "identity_changed",
             SkipReason::OutsideRoots => "outside_allowed_roots",
             SkipReason::Map(_) => "map_failed",
+            SkipReason::OplockNotGranted(_) => "oplock_not_granted",
+            SkipReason::OplockBroken => "oplock_broken",
+            SkipReason::Read(_) => "read_failed",
+            SkipReason::ResponseThreadUnavailable => "response_thread_unavailable",
         }
     }
 }
@@ -109,8 +116,6 @@ pub enum StopReason {
     FilesChanged,
     /// 지시 파일의 길이·수정 시각이 바뀜: 걸음이 끝난 뒤 바로 다시 읽음.
     PlanChanged,
-    /// 새로 고침에서 폴트 조회 구간의 빠진 몫이 10% 를 넘음: 올리기로 넘김.
-    MissLimit,
     /// 읽기 예산(하루 상한이나 이번 허용량)을 다 씀.
     BudgetExhausted,
     /// 하드 폴트 수를 읽을 수 없어 읽은 양을 가릴 수 없음.
@@ -136,7 +141,6 @@ impl StopReason {
             StopReason::UpdateProcess => "update_process_started",
             StopReason::FilesChanged => "set_file_changed_or_watch_failed",
             StopReason::PlanChanged => "plan_file_changed",
-            StopReason::MissLimit => "check_interval_missing_over_10_percent",
             StopReason::BudgetExhausted => "read_budget_exhausted",
             StopReason::FaultCountUnavailable => "fault_count_unavailable",
         }
@@ -175,8 +179,18 @@ pub trait TouchBackend {
 pub trait StopCheck {
     fn should_stop(&mut self, touched_bytes: u64, next_bundle_bytes: u64) -> Option<StopReason>;
 
-    /// 폴트 조회가 끝날 때마다 지금까지 읽은 양의 어림 누계를 알립니다 (호출한 쪽이 읽기 예산을 걸음 도중에도 저장하게 함).
-    fn on_read_progress(&mut self, _est_read_bytes: u64) {}
+    fn should_interrupt(&mut self, touched_bytes: u64, next_bundle_bytes: u64) -> Option<StopReason> {
+        self.should_stop(touched_bytes, next_bundle_bytes)
+    }
+
+    /// 겹친 읽기의 실제 캐시 미스 바이트 누계를 알립니다 (호출한 쪽이 예산을 걸음 도중에도 저장하게 함).
+    fn on_read_progress(&mut self, _read_bytes: u64) {}
+
+    fn on_cache_read(&mut self, _cache_hit: bool, _bytes: u64, _elapsed_ms: f64) {}
+
+    fn stop_for_read_delay(&mut self) -> Option<StopReason> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -185,8 +199,6 @@ pub struct WalkOptions {
     pub keep_views: bool,
     /// 읽기로 어림한 양이 이 값을 넘지 않게 멈춤. 다음 묶음의 최악(전부 디스크 읽기) 비용이 남은 예산을 넘으면 그 묶음을 시작하지 않습니다.
     pub read_budget_bytes: u64,
-    /// 폴트 조회 구간의 빠진 몫이 10% 를 넘으면 멈춤 (새로 고침).
-    pub stop_on_miss: bool,
 }
 
 /// 만진 묶음 하나의 뷰. 쥐는 범위는 이 묶음(과 시작 정렬분)뿐입니다.
@@ -229,7 +241,7 @@ struct Meter {
 
 impl Meter {
     /// 폴트 수를 조회해 앞의 조회 뒤 읽은 양을 어림해 보고에 더합니다. 조회에 실패하면 그 구간을 모두 읽은 것으로 셉니다 (읽은 양을 잴 수 없음).
-    fn check<B: TouchBackend>(&mut self, backend: &mut B, report: &mut WalkReport<B::View>, stop_on_miss: bool) -> Option<StopReason> {
+    fn check<B: TouchBackend>(&mut self, backend: &mut B, report: &mut WalkReport<B::View>) -> Option<StopReason> {
         let unmeasured = std::mem::take(&mut self.since_bytes);
         self.since_ms = 0.0;
         report.checks += 1;
@@ -244,7 +256,7 @@ impl Meter {
         let est = estimate_read_bytes(delta, unmeasured);
         report.hard_faults += u64::from(delta);
         report.est_read_bytes += est;
-        (stop_on_miss && bundle_missing_exceeds_limit(est, unmeasured)).then_some(StopReason::MissLimit)
+        None
     }
 }
 
@@ -292,7 +304,7 @@ pub fn walk<B: TouchBackend>(backend: &mut B, windows: &[Window], opts: WalkOpti
             // 다음 묶음이 전부 디스크 읽기라도 남은 예산 안인지: 아니면 앞 구간의 읽기를 먼저 재서 확정한 뒤 다시 따짐
             if report.est_read_bytes + meter.since_bytes + len > opts.read_budget_bytes {
                 if meter.since_bytes > 0 {
-                    let outcome = meter.check(backend, &mut report, opts.stop_on_miss);
+                    let outcome = meter.check(backend, &mut report);
                     stop.on_read_progress(report.est_read_bytes);
                     if let Some(why) = outcome {
                         report.stop = why;
@@ -337,7 +349,7 @@ pub fn walk<B: TouchBackend>(backend: &mut B, windows: &[Window], opts: WalkOpti
 
             let due = meter.since_bytes >= FAULT_CHECK_BYTES || (suspect && meter.since_bytes >= SUSPECT_CHECK_BYTES && meter.since_ms >= SUSPECT_CHECK_MIN_MS);
             if due {
-                let outcome = meter.check(backend, &mut report, opts.stop_on_miss);
+                let outcome = meter.check(backend, &mut report);
                 stop.on_read_progress(report.est_read_bytes);
                 if let Some(why) = outcome {
                     report.stop = why;
@@ -349,7 +361,7 @@ pub fn walk<B: TouchBackend>(backend: &mut B, windows: &[Window], opts: WalkOpti
 
     // 마지막 조회 뒤 만진 몫도 예산에 넣음 (멈춘 까닭이 무엇이든)
     if meter.since_bytes > 0 {
-        let outcome = meter.check(backend, &mut report, opts.stop_on_miss);
+        let outcome = meter.check(backend, &mut report);
         stop.on_read_progress(report.est_read_bytes);
         if report.stop == StopReason::Completed {
             report.stop = outcome.unwrap_or(StopReason::Completed);
@@ -359,62 +371,10 @@ pub fn walk<B: TouchBackend>(backend: &mut B, windows: &[Window], opts: WalkOpti
     report
 }
 
-#[derive(Debug)]
-pub struct ProbeReport {
-    /// 표본마다 만지는 동안 늘어난 하드 폴트 수 (표본과 같은 순서). 열 수 없거나 만지지 못했거나 멈춰서 건너뛴 표본은 None.
-    pub faults: Vec<Option<u32>>,
-    /// 폴트 하나를 64 KiB 읽기로 센 어림 (4 KiB 표본이라고 자르지 않음).
-    pub est_read_bytes: u64,
-    pub stop: StopReason,
-}
-
-/// 표본마다 만지고 그 사이 늘어난 하드 폴트 수를 돌려줍니다. 표본마다 멈춤을 확인하고, 다음 표본의 최악 비용(폴트 하나 = 64 KiB)이 남은 예산을 넘으면 시작하지 않습니다.
-/// 폴트 수를 읽을 수 없으면 거기서 멈춥니다. 첫 조회는 `hard_faults` 구현이 버립니다.
-pub fn probe<B: TouchBackend>(backend: &mut B, samples: &[Sample], budget_bytes: u64, stop: &mut dyn StopCheck) -> ProbeReport {
-    let mut out = ProbeReport { faults: vec![None; samples.len()], est_read_bytes: 0, stop: StopReason::Completed };
-    let Some(mut before) = backend.hard_faults() else {
-        out.stop = StopReason::FaultCountUnavailable;
-        return out;
-    };
-
-    for (slot, s) in out.faults.iter_mut().zip(samples) {
-        if let Some(why) = stop.should_stop(0, s.length) {
-            out.stop = why;
-            break;
-        }
-
-        if out.est_read_bytes + FAULT_READ_BYTES > budget_bytes {
-            out.stop = StopReason::BudgetExhausted;
-            break;
-        }
-
-        let Ok(section) = backend.open_section(s.file) else { continue };
-        let (start, len) = view_span(s.offset, s.length);
-        let Ok(view) = backend.map_view(&section, start, len) else { continue };
-        let touched = backend.touch(&view, s.offset - start, s.length).is_some();
-        let after = backend.hard_faults();
-        backend.unmap(view);
-        let Some(after) = after else {
-            out.stop = StopReason::FaultCountUnavailable;
-            break;
-        };
-
-        let delta = after.wrapping_sub(before);
-        before = after;
-        out.est_read_bytes += u64::from(delta) * FAULT_READ_BYTES;
-        stop.on_read_progress(out.est_read_bytes);
-        if touched {
-            *slot = Some(delta);
-        }
-    }
-
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::{Range, SetFile};
+    use crate::plan::{Range, SetFile, SetSource};
 
     fn file(in_roots: bool) -> SetFile {
         SetFile { path: "x".into(), file_ref: 1, length: 1 << 40, mtime_filetime: 0, in_roots }
@@ -423,7 +383,7 @@ mod tests {
     fn set(ranges: &[(usize, u64, u64)], files: Vec<SetFile>) -> SetData {
         let ranges: Vec<Range> = ranges.iter().map(|&(file, offset, length)| Range { file, offset, length }).collect();
         let bytes = ranges.iter().map(|r| r.length).sum();
-        SetData { built_at_filetime: 0, plays: 1, cap_bytes: bytes, bytes, files, ranges, fingerprint: 0 }
+        SetData { source: SetSource::LoadPhases, built_at_filetime: 0, plays: 1, cap_bytes: bytes, bytes, files, ranges, fingerprint: 0 }
     }
 
     #[test]
@@ -496,7 +456,7 @@ mod tests {
         fn open_section(&mut self, file: usize) -> Result<usize, SkipReason> {
             if let Some((f, why)) = &self.refuse_file {
                 if *f == file {
-                    return Err(why.clone());
+                    return Err(*why);
                 }
             }
 
@@ -547,7 +507,7 @@ mod tests {
         }
     }
 
-    const OPTS: WalkOptions = WalkOptions { keep_views: false, read_budget_bytes: u64::MAX, stop_on_miss: false };
+    const OPTS: WalkOptions = WalkOptions { keep_views: false, read_budget_bytes: u64::MAX };
 
     fn four_mib() -> Vec<Window> {
         plan_windows(&set(&[(0, 0, 2 * MIB), (1, 0, 2 * MIB)], vec![file(true), file(true)]))
@@ -716,19 +676,6 @@ mod tests {
     }
 
     #[test]
-    fn r4_refresh_stops_when_a_check_interval_is_over_10_percent_missing() {
-        // 4 MiB 구간에서 폴트 7번 = 448 KiB (10.9%)
-        let mut b = Fake { fault_plan: vec![0, 3, 4, 0], ..Fake::default() };
-        let r = walk(&mut b, &four_mib(), WalkOptions { stop_on_miss: true, ..OPTS }, &mut Never);
-        assert_eq!(r.stop, StopReason::MissLimit);
-        let mut b = Fake { fault_plan: vec![0, 3, 4, 0], ..Fake::default() };
-        assert_eq!(walk(&mut b, &four_mib(), OPTS, &mut Never).stop, StopReason::Completed);
-        // 폴트 3번 = 192 KiB (4.7%) 는 지나감
-        let mut b = Fake { fault_plan: vec![0, 1, 2, 0], ..Fake::default() };
-        assert_eq!(walk(&mut b, &four_mib(), WalkOptions { stop_on_miss: true, ..OPTS }, &mut Never).stop, StopReason::Completed);
-    }
-
-    #[test]
     fn r5_a_file_that_fails_the_identity_check_is_skipped_and_recorded_and_the_rest_continues() {
         let mut b = Fake { refuse_file: Some((0, SkipReason::IdentityChanged)), ..Fake::default() };
         let r = walk(&mut b, &four_mib(), OPTS, &mut Never);
@@ -757,32 +704,6 @@ mod tests {
         assert_eq!(b.touched.len(), 3); // 첫 파일의 둘째 묶음은 실패, 둘째 파일은 모두 만짐
         assert_eq!(b.unmapped, [1]); // 실패한 묶음의 뷰는 바로 풂
         assert_eq!(r.held.len(), 3);
-    }
-
-    #[test]
-    fn r3_probe_reports_the_fault_increase_per_sample_and_none_for_unopenable_files() {
-        let samples = [Sample { file: 0, offset: 0, length: 4096 }, Sample { file: 1, offset: 8192, length: 4096 }, Sample { file: 0, offset: 4096, length: 4096 }];
-        let mut b = Fake { fault_plan: vec![0, 3], refuse_file: Some((1, SkipReason::IdentityChanged)), ..Fake::default() };
-        let r = probe(&mut b, &samples, u64::MAX, &mut Never);
-        assert_eq!(r.faults, [Some(0), None, Some(3)]);
-        assert_eq!(r.est_read_bytes, 3 * FAULT_READ_BYTES); // 4 KiB 표본이어도 폴트 하나는 64 KiB 로 셈
-        assert_eq!(b.unmapped.len(), 2);
-        let mut b = Fake { faults_unavailable: true, ..Fake::default() };
-        let r = probe(&mut b, &samples, u64::MAX, &mut Never);
-        assert_eq!((r.faults, r.stop), (vec![None, None, None], StopReason::FaultCountUnavailable));
-    }
-
-    #[test]
-    fn r3_probe_does_not_start_a_sample_whose_worst_case_exceeds_the_budget_and_checks_the_stop_before_each_sample() {
-        let samples: Vec<Sample> = (0..64).map(|i| Sample { file: 0, offset: i * 4096, length: 4096 }).collect();
-        let mut b = Fake { fault_plan: vec![1; 64], ..Fake::default() };
-        let r = probe(&mut b, &samples, 10 * FAULT_READ_BYTES, &mut Never);
-        assert_eq!((r.stop, r.est_read_bytes, r.faults.iter().flatten().count()), (StopReason::BudgetExhausted, 10 * FAULT_READ_BYTES, 10));
-        let mut b = Fake::default();
-        assert_eq!(probe(&mut b, &samples, FAULT_READ_BYTES - 1, &mut Never).faults.iter().flatten().count(), 0);
-        let mut b = Fake::default();
-        let r = probe(&mut b, &samples, u64::MAX, &mut StopAfter(0, StopReason::GameStarted));
-        assert_eq!((r.stop, b.touched.len()), (StopReason::GameStarted, 0));
     }
 
     #[test]

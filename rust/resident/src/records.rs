@@ -47,12 +47,13 @@ impl PlayRecord {
     }
 }
 
-/// 올리기·빠짐 확인·새로 고침의 결과 한 줄 (`resident.log`).
+/// 실제 겹친 읽기·빠짐 확인의 결과 한 줄 (`resident.log`).
 pub struct OpLine<'a> {
     pub op: &'a str,
     pub game: &'a str,
-    pub read_bytes_fault_estimate: u64,
-    pub hard_faults: u64,
+    pub read_bytes: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
     pub seconds: f64,
     pub stopped_because: &'a str,
     pub budget_left_bytes: u64,
@@ -61,11 +62,12 @@ pub struct OpLine<'a> {
 impl OpLine<'_> {
     pub fn format(&self) -> String {
         format!(
-            "{} {}: read {} KiB (hard faults x 64 KiB estimate), {} hard faults, {:.1} s, stopped: {}, daily read budget left {} MiB",
+            "{} {}: read {} KiB, cache hits {}, cache misses {}, {:.1} s, stopped: {}, daily read budget left {} MiB",
             self.op,
             self.game,
-            self.read_bytes_fault_estimate >> 10,
-            self.hard_faults,
+            self.read_bytes >> 10,
+            self.cache_hits,
+            self.cache_misses,
             self.seconds,
             self.stopped_because,
             self.budget_left_bytes >> 20
@@ -106,8 +108,9 @@ mod tests {
     }
 
     #[test]
-    fn op_line_states_the_estimate_basis_and_the_stop_reason() {
-        let line = OpLine { op: "warm", game: "Call of Duty", read_bytes_fault_estimate: 5 << 20, hard_faults: 80, seconds: 1.25, stopped_because: "completed", budget_left_bytes: 100 << 20 }.format();
-        assert!(line.contains("hard faults x 64 KiB estimate") && line.contains("80 hard faults") && line.contains("completed") && line.contains("100 MiB"));
+    fn op_line_reports_direct_read_bytes_cache_status_and_the_stop_reason() {
+        let line =
+            OpLine { op: "warm", game: "Call of Duty", read_bytes: 5 << 20, cache_hits: 8, cache_misses: 80, seconds: 1.25, stopped_because: "completed", budget_left_bytes: 100 << 20 }.format();
+        assert!(line.contains("5120 KiB") && line.contains("cache hits 8") && line.contains("cache misses 80") && line.contains("completed") && line.contains("100 MiB"));
     }
 }

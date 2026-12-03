@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Text;
 using AsterCache.Core.Json;
 using AsterCache.Core.Settings;
+using AsterCache.Core.Trace;
 using AsterCache.Service;
 using AsterCache.Tests.Windows;
 using Xunit;
@@ -132,6 +133,42 @@ public sealed class ResidentPlanExporterTests
         _ = Assert.Throws<PlanAbortedException>(() => queries.Info(file));
     }
 
+    [Fact]
+    public void BatchFileLookupStopsBeforeReadingWhenAGameIsRunning()
+    {
+        using var dir = new TempDir();
+        string file = dir.Combine("a.bin");
+        File.WriteAllBytes(file, new byte[16]);
+        var queries = new ResidentFileQueries { Abort = static () => true };
+
+        _ = Assert.Throws<PlanAbortedException>(() => queries.BeginBatch().Info(file));
+    }
+
+    [Fact]
+    public void InfoIsReadWithoutTheContentAndTheHeadAndLayoutAreReadOnlyWhenAsked()
+    {
+        using var dir = new TempDir();
+        string file = dir.Combine("a.bin");
+        byte[] content = new byte[1 << 16]; // 파일 안에 들어가는 작은 파일은 배치(extent)가 없음
+        content[0] = (byte)'M';
+        content[1] = (byte)'Z';
+        File.WriteAllBytes(file, content);
+        bool gameUp = false;
+        var queries = new ResidentFileQueries { Abort = () => gameUp };
+        ResidentFileQueries.Batch batch = queries.BeginBatch();
+
+        ResidentPlanFileInfo info = Assert.IsType<ResidentPlanFileInfo>(batch.Info(file));
+        Assert.Equal(content.Length, info.Length);
+        Assert.NotEqual(0UL, info.FileReference);
+        Assert.Equal([(byte)'M', (byte)'Z'], batch.Head(file)!);
+        Assert.NotNull(batch.Layout(file));
+
+        gameUp = true; // 이미 읽은 파일은 묶음 안에서 다시 조회하지 않지만, 새 파일의 내용은 게임이 뜬 뒤에는 읽지 않음
+        string other = dir.Combine("b.bin");
+        File.WriteAllBytes(other, [0, 0, 0]);
+        _ = Assert.Throws<PlanAbortedException>(() => batch.Head(other));
+    }
+
     private static JObject PlanWithSets(params (string Name, long? LastPlay)[] games) => new()
     {
         { "format", "astercache-resident-plan" },
@@ -159,8 +196,17 @@ public sealed class ResidentPlanExporterTests
         Assert.Equal(3, games.Count);
         JObject never = Assert.IsType<JObject>(games[1]);
         Assert.Null(never["set"]);
-        Assert.All(Assert.IsType<JObject>(never["allow"]), kv => Assert.Equal(false, kv.Value));
-        Assert.All(Assert.IsType<JObject>(never["allow_reasons"]), kv => Assert.Equal("plan size limit", kv.Value));
+        JObject allow = Assert.IsType<JObject>(never["allow"]);
+        Assert.Equal(false, allow["idle_warm"]);
+        Assert.Equal(false, allow["start_touch"]);
+        Assert.Equal(false, allow["hold"]);
+        Assert.Equal(true, allow["trace"]);
+        JObject reasons = Assert.IsType<JObject>(never["allow_reasons"]);
+        Assert.Equal("plan size limit", reasons["idle_warm"]);
+        Assert.Equal("plan size limit", reasons["start_touch"]);
+        Assert.Equal("plan size limit", reasons["hold"]);
+        Assert.Equal("ok", reasons["trace"]);
+        Assert.Equal("plan size limit", never["set_problem"]);
         Assert.NotNull(Assert.IsType<JObject>(games[0])["set"]);
         Assert.NotNull(Assert.IsType<JObject>(games[2])["set"]);
 

@@ -2,7 +2,8 @@
 //! 모두 프로세스를 열지 않는 시스템 통계입니다.
 
 use super::ntdll::{NtQuerySystemInformation, SYSTEM_PERFORMANCE_INFORMATION};
-use crate::constants::MIB;
+use crate::constants::{MIB, REREAD_PRIORITY_FIRST, REREAD_PRIORITY_LAST};
+use crate::reread_rules::StandbySample;
 use std::mem::{size_of, zeroed};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows_sys::Win32::System::Memory::{CreateMemoryResourceNotification, LowMemoryResourceNotification, QueryMemoryResourceNotification};
@@ -11,6 +12,10 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 const PAGE: u64 = 4096;
 // SYSTEM_PERFORMANCE_INFORMATION.DirtyPagesWriteCount: 수정된 페이지를 페이지 파일에 쓴 쪽 수 (SystemPageReads.cs 와 같음)
 const PAGEFILE_WRITE_COUNT: usize = 96;
+const SYSTEM_MEMORY_LIST_INFORMATION: i32 = 80;
+const MEMORY_LIST_VALUE_COUNT: usize = 22;
+const PAGE_COUNT_BY_PRIORITY: usize = 5;
+const REPURPOSED_BY_PRIORITY: usize = 13;
 
 /// 가용 물리 메모리와 커밋 여유 (MiB).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,9 +68,39 @@ pub fn pagefile_written_bytes() -> Option<u64> {
     (status >= 0).then(|| u64::from(u32::from_le_bytes(buf[PAGEFILE_WRITE_COUNT..PAGEFILE_WRITE_COUNT + 4].try_into().unwrap_or([0; 4]))) * PAGE)
 }
 
+/// 우선순위 0~7 대기 페이지와 재사용 누계의 합 (C# `MemoryListInfo` 와 같은 22 SIZE_T 해석).
+/// 조회 실패는 None 이며, 새 권한을 켜거나 다른 프로세스를 열지 않습니다.
+pub fn standby_sample(at_ms: u64) -> Option<StandbySample> {
+    let mut values = [0usize; MEMORY_LIST_VALUE_COUNT];
+    // SAFETY: 클래스 80 은 22 SIZE_T 를 채우며 버퍼는 정확히 그 크기입니다.
+    let status = unsafe { NtQuerySystemInformation(SYSTEM_MEMORY_LIST_INFORMATION, values.as_mut_ptr().cast(), std::mem::size_of_val(&values) as u32, std::ptr::null_mut()) };
+    if status < 0 {
+        return None;
+    }
+    Some(StandbySample { at_ms, standby_pages: sum_priority_pages(&values, PAGE_COUNT_BY_PRIORITY)?, repurposed_pages: sum_priority_pages(&values, REPURPOSED_BY_PRIORITY)? })
+}
+
+fn sum_priority_pages(values: &[usize], start: usize) -> Option<u64> {
+    let end = start.checked_add(REREAD_PRIORITY_LAST + 1)?;
+    let counts = values.get(start + REREAD_PRIORITY_FIRST..end)?;
+    counts.iter().try_fold(0u64, |total, pages| total.checked_add(*pages as u64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priority_lists_sum_priorities_zero_through_seven_and_reject_short_results() {
+        let mut values = [0usize; MEMORY_LIST_VALUE_COUNT];
+        for priority in 0..8 {
+            values[PAGE_COUNT_BY_PRIORITY + priority] = priority + 1;
+            values[REPURPOSED_BY_PRIORITY + priority] = (priority + 1) * 2;
+        }
+        assert_eq!(sum_priority_pages(&values, PAGE_COUNT_BY_PRIORITY), Some(36));
+        assert_eq!(sum_priority_pages(&values, REPURPOSED_BY_PRIORITY), Some(72));
+        assert_eq!(sum_priority_pages(&values[..20], REPURPOSED_BY_PRIORITY), None);
+    }
 
     #[test]
     fn the_status_reports_available_memory_and_commit_headroom_and_the_notice_can_be_queried() {

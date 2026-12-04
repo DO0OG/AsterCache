@@ -14,6 +14,8 @@ pub struct ReadObservation {
     /// 호출 직후 `OVERLAPPED.Internal` 이 펜딩이었는가, 그리고 호출부터 그 값을 읽은 직후까지 걸린 시간 (적중 판별의 근거, 실측용).
     pub pending_at_return: bool,
     pub issue_ms: f64,
+    /// R4 에서 펜딩 요청을 취소한 뒤 완료까지 기다린 시간.
+    pub cancel_wait_ms: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -422,7 +424,7 @@ mod tests {
             }
             self.read_offsets.push((*session, offset));
             let cache_hit = self.hits.pop().unwrap_or(false);
-            ReadResult::Completed(ReadObservation { cache_hit, elapsed_ms: if cache_hit { 1.0 } else { 250.0 }, pending_at_return: !cache_hit, issue_ms: 0.0 })
+            ReadResult::Completed(ReadObservation { cache_hit, elapsed_ms: if cache_hit { 1.0 } else { 250.0 }, pending_at_return: !cache_hit, issue_ms: 0.0, cancel_wait_ms: 0.0 })
         }
     }
 
@@ -432,7 +434,7 @@ mod tests {
 
     fn set(ranges: Vec<Range>, files: Vec<SetFile>) -> SetData {
         let bytes = ranges.iter().map(|range| range.length).sum();
-        SetData { source: SetSource::LoadPhases, built_at_filetime: 0, plays: 1, cap_bytes: bytes, bytes, files, ranges, fingerprint: 0 }
+        SetData { source: SetSource::LoadPhases, built_at_filetime: 0, plays: 1, cap_bytes: bytes, bytes, files, ranges, match_ranges: Vec::new(), match_ranges_problem: None, fingerprint: 0 }
     }
 
     #[test]

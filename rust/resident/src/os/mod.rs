@@ -13,6 +13,7 @@ pub mod memory;
 pub mod ntdll;
 pub mod processes;
 pub mod random;
+pub mod reread;
 pub mod service;
 pub mod watch;
 

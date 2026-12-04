@@ -6,7 +6,7 @@
 use super::processes::Sampler;
 use super::CURRENT_PROCESS;
 use crate::constants::BUNDLE_BYTES;
-use crate::plan::{is_under, SetData};
+use crate::plan::{is_under, Range, SetData};
 use crate::staged_release::Releasable;
 use crate::touch_walk::{HeldView, SkipReason, TouchBackend, VIEW_GRANULARITY};
 use std::cmp::Reverse;
@@ -257,6 +257,7 @@ impl TouchBackend for Mapper<'_> {
 #[derive(Default)]
 pub struct HeldViews {
     views: Vec<HeldView<MappedView>>,
+    released_ranges: Vec<Range>,
 }
 
 impl HeldViews {
@@ -303,9 +304,18 @@ impl HeldViews {
         self.views.iter().map(|v| v.bytes).sum()
     }
 
+    /// 지금 쥔 뷰가 실제로 만진 파일 범위입니다.
+    pub fn held_ranges(&self) -> Vec<Range> {
+        self.views.iter().map(|v| Range { file: v.file, offset: v.file_offset.saturating_add(v.offset_in_view), length: v.bytes, grade: v.grade }).collect()
+    }
+
     /// 뷰를 모두 풉니다 (뷰마다 소유 값이 버려지며 풀림).
     pub fn release_all(&mut self) {
-        self.views.clear();
+        self.released_ranges.extend(self.views.drain(..).map(released_range));
+    }
+
+    pub fn take_released_ranges(&mut self) -> Vec<Range> {
+        std::mem::take(&mut self.released_ranges)
     }
 
     /// 쥔 구간(만진 묶음)의 페이지 가운데 지금 작업 집합에 있는 바이트. 뷰를 열어 둔 페이지도 메모리 압박에서 작업 집합에서 잘릴 수 있어 매핑한 양과 따로 잼 (5.5).
@@ -359,6 +369,7 @@ impl Releasable for HeldViews {
             let Some(v) = self.views.pop() else { break };
             released += v.view.byte_len() as u64;
             count += 1;
+            self.released_ranges.push(released_range(v));
         }
 
         released
@@ -371,6 +382,14 @@ impl Releasable for HeldViews {
     fn is_empty(&self) -> bool {
         HeldViews::is_empty(self)
     }
+
+    fn take_released_ranges(&mut self) -> Vec<Range> {
+        HeldViews::take_released_ranges(self)
+    }
+}
+
+fn released_range(view: HeldView<MappedView>) -> Range {
+    Range { file: view.file, offset: view.file_offset.saturating_add(view.offset_in_view), length: view.bytes, grade: view.grade }
 }
 
 #[cfg(test)]
@@ -410,6 +429,8 @@ mod tests {
             bytes: length,
             files: vec![SetFile { path: p, file_ref, length, mtime_filetime, in_roots: true, hold: true }],
             ranges: vec![Range { file: 0, offset: 0, length, grade: 0 }],
+            match_ranges: Vec::new(),
+            match_ranges_problem: None,
             fingerprint: 0,
         }
     }
@@ -593,6 +614,7 @@ mod tests {
         assert_eq!(held.mapped_bytes(), 6 * MIB);
         assert_eq!(held.grade_span(), Some((3, 7)));
         assert_eq!(held.release_lowest(MIB, usize::MAX), 2 * MIB); // 등급 3 (파일 b) 한 뷰가 먼저 풀림
+        assert_eq!(held.take_released_ranges(), [Range { file: 1, offset: 0, length: 2 * MIB, grade: 3 }]);
         assert_eq!(held.grade_span(), Some((5, 7)));
         assert_eq!(held.mapped_bytes(), 4 * MIB);
         assert_eq!(held.release_files(&HashSet::from([0])), 2 * MIB); // 파일 a (등급 7) 만 풀림

@@ -29,17 +29,7 @@ internal static class ResidentPlanCommand
         foreach (JObject game in AssertGames(document))
         {
             JObject? set = game.TryGetValue("set", out object? value) ? value as JObject : null;
-            sets.Add(new JObject
-            {
-                { "name", game.TryGetValue("name", out object? name) ? name : null },
-                { "source", set is not null && set.TryGetValue("source", out object? source) ? source : null },
-                { "files", set is not null && set.TryGetValue("files", out object? files) && files is List<object?> list ? (long)list.Count : 0L },
-                { "bytes", set is not null && set.TryGetValue("bytes", out object? bytes) && bytes is long size ? size : 0L },
-                { "hold", Split(set, hold: true) },
-                { "lift_only", Split(set, hold: false) },
-                { "grade_bytes", GradeBytes(set) },
-                { "ranges", set is not null && set.TryGetValue("ranges", out object? ranges) && ranges is List<object?> rangeList ? (long)rangeList.Count : 0L },
-            });
+            sets.Add(SummarizeSet(game.TryGetValue("name", out object? name) ? name : null, set));
         }
 
         return AsterCli.Emit(stdout, new JObject
@@ -51,6 +41,21 @@ internal static class ResidentPlanCommand
         });
     }
 
+    internal static JObject SummarizeSet(object? name, JObject? set) => new()
+    {
+        { "name", name },
+        { "source", set is not null && set.TryGetValue("source", out object? source) ? source : null },
+        { "files", set is not null && set.TryGetValue("files", out object? files) && files is List<object?> list ? (long)list.Count : 0L },
+        { "bytes", set is not null && set.TryGetValue("bytes", out object? bytes) && bytes is long size ? size : 0L },
+        { "hold", Split(set, hold: true) },
+        { "lift_only", Split(set, hold: false) },
+        { "grade_bytes", GradeBytes(set) },
+        { "ranges", RangeCount(set, "ranges") },
+        { "match_bytes", RangeBytes(set, "match_ranges") },
+        { "match_grade_bytes", GradeBytes(set, "match_ranges") },
+        { "match_ranges", RangeCount(set, "match_ranges") },
+    };
+
     /// 쥐는 몫 (hold: true 파일) 또는 올리기 전용 몫 (hold: false 파일) 의 파일 수와 범위 길이의 합.
     private static JObject Split(JObject? set, bool hold)
     {
@@ -60,18 +65,27 @@ internal static class ResidentPlanCommand
             && set.TryGetValue("ranges", out object? rangeValue) && rangeValue is List<object?> rangeRows)
         {
             bool[] wanted = [.. fileRows.Select(row => row is JObject file && file.TryGetValue("hold", out object? flag) && flag is bool on && on == hold)];
-            files = wanted.Count(w => w);
-            bytes = rangeRows.OfType<List<object?>>().Where(r => r is [long index, _, _, ..] && index >= 0 && index < wanted.Length && wanted[index]).Sum(r => r[2] as long? ?? 0);
+            var referenced = new HashSet<int>();
+            foreach (List<object?> range in rangeRows.OfType<List<object?>>())
+            {
+                if (range is [long index, _, long length, ..] && index >= 0 && index < wanted.Length && wanted[(int)index])
+                {
+                    referenced.Add((int)index);
+                    bytes += length;
+                }
+            }
+
+            files = referenced.Count;
         }
 
         return new JObject { { "files", files }, { "bytes", bytes } };
     }
 
     /// 등급 0~7 의 범위 길이 합 (인덱스가 등급).
-    private static List<object?> GradeBytes(JObject? set)
+    private static List<object?> GradeBytes(JObject? set, string field = "ranges")
     {
         var sums = new long[8];
-        if (set is not null && set.TryGetValue("ranges", out object? rangeValue) && rangeValue is List<object?> rangeRows)
+        if (set is not null && set.TryGetValue(field, out object? rangeValue) && rangeValue is List<object?> rangeRows)
         {
             foreach (List<object?> row in rangeRows.OfType<List<object?>>())
             {
@@ -84,6 +98,14 @@ internal static class ResidentPlanCommand
 
         return [.. sums.Select(sum => (object?)sum)];
     }
+
+    private static long RangeBytes(JObject? set, string field) =>
+        set is not null && set.TryGetValue(field, out object? value) && value is List<object?> rows
+            ? rows.OfType<List<object?>>().Where(row => row.Count >= 3 && row[2] is long).Sum(row => (long)row[2]!)
+            : 0;
+
+    private static long RangeCount(JObject? set, string field) =>
+        set is not null && set.TryGetValue(field, out object? value) && value is List<object?> rows ? rows.Count : 0;
 
     private static IEnumerable<JObject> AssertGames(JObject document) =>
         document.TryGetValue("games", out object? value) && value is List<object?> games ? games.OfType<JObject>() : [];

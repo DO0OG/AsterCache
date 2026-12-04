@@ -7,6 +7,7 @@
 
 use super::wide;
 use crate::plan::normalize_path;
+use crate::stop::PublishGate;
 use std::collections::{HashMap, HashSet};
 use std::mem::zeroed;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -46,7 +47,7 @@ pub struct DirWatcher {
 impl DirWatcher {
     /// `root` 아래를 지켜봅니다. `files` 는 정규화한 집합 파일 경로 (`plan::normalize_path`). 폴더를 열지 못하거나 사건·스레드를 만들지 못하면 None.
     /// 핸들은 만들자마자 소유 타입에 담아, 어느 단계에서 실패해도 먼저 만든 핸들이 닫힙니다.
-    pub fn spawn(game: String, root: &str, files: Arc<HashSet<String>>, tx: Sender<Notice>) -> Option<DirWatcher> {
+    pub fn spawn(game: String, root: &str, files: Arc<HashSet<String>>, tx: Sender<Notice>, publish_gate: Arc<PublishGate>) -> Option<DirWatcher> {
         let path = wide(root);
         // SAFETY: path 는 NUL 로 끝나는 UTF-16. 폴더를 목록 읽기 권한과 모든 공유 모드로 엶 (게임·런처의 파일 접근을 막지 않음).
         let dir = unsafe {
@@ -70,7 +71,7 @@ impl DirWatcher {
         let stop_event = Arc::new(manual_reset_event()?);
         let root = normalize_path(root);
         let thread_stop = Arc::clone(&stop_event);
-        let thread = std::thread::Builder::new().name("dir-watch".into()).spawn(move || watch(game, root, files, tx, dir, io_event, thread_stop)).ok()?;
+        let thread = std::thread::Builder::new().name("dir-watch".into()).spawn(move || watch(game, root, files, tx, dir, io_event, thread_stop, publish_gate)).ok()?;
         Some(DirWatcher { stop_event, thread: Some(thread) })
     }
 }
@@ -93,7 +94,8 @@ fn manual_reset_event() -> Option<OwnedHandle> {
     (!event.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(event) })
 }
 
-fn watch(game: String, root: String, files: Arc<HashSet<String>>, tx: Sender<Notice>, dir: OwnedHandle, io_event: OwnedHandle, stop_event: Arc<OwnedHandle>) {
+#[allow(clippy::too_many_arguments)] // 스레드 입력 하나를 더하는 변경이라 구조체로 묶지 않음
+fn watch(game: String, root: String, files: Arc<HashSet<String>>, tx: Sender<Notice>, dir: OwnedHandle, io_event: OwnedHandle, stop_event: Arc<OwnedHandle>, publish_gate: Arc<PublishGate>) {
     let (dir, io, stop) = (dir.as_raw_handle() as HANDLE, io_event.as_raw_handle() as HANDLE, stop_event.as_raw_handle() as HANDLE);
     let index = SetIndex::new(&files);
     let mut buffer = vec![0u32; 16 * 1024]; // 64 KiB, DWORD 정렬
@@ -118,6 +120,7 @@ fn watch(game: String, root: String, files: Arc<HashSet<String>>, tx: Sender<Not
         } != 0
             || unsafe { GetLastError() } == ERROR_IO_PENDING;
         if !started {
+            publish_gate.block();
             let _ = tx.send(Notice::WatchFailed(game));
             return;
         }
@@ -132,6 +135,7 @@ fn watch(game: String, root: String, files: Arc<HashSet<String>>, tx: Sender<Not
             }
 
             if which != WAIT_OBJECT_0 + 1 {
+                publish_gate.block();
                 let _ = tx.send(Notice::WatchFailed(game)); // 대기 자체가 실패함 (멈춤 사건이 아님)
             }
 
@@ -153,6 +157,7 @@ fn watch(game: String, root: String, files: Arc<HashSet<String>>, tx: Sender<Not
             }
         };
         if let Some(files) = changed {
+            publish_gate.block();
             if tx.send(Notice::Changed { game: game.clone(), files }).is_err() {
                 return;
             }
@@ -336,7 +341,7 @@ mod tests {
     fn r9_a_watch_that_cannot_be_set_up_is_reported_as_none_so_the_game_is_not_acted_on() {
         let (tx, _rx) = channel();
         let missing = std::env::temp_dir().join(format!("astercache_resident_nowatch_{}", std::process::id()));
-        assert!(DirWatcher::spawn("g".into(), &missing.to_string_lossy(), Arc::new(HashSet::new()), tx).is_none());
+        assert!(DirWatcher::spawn("g".into(), &missing.to_string_lossy(), Arc::new(HashSet::new()), tx, Arc::new(PublishGate::new())).is_none());
     }
 
     #[test]
@@ -350,11 +355,13 @@ mod tests {
         let (tx, rx) = channel();
         let set_path = normalize_path(&set_file.to_string_lossy());
         let files: Arc<HashSet<String>> = Arc::new([set_path.clone()].into());
-        let watcher = DirWatcher::spawn("g".into(), &dir.to_string_lossy(), files, tx).expect("watch");
+        let publish_gate = Arc::new(PublishGate::new());
+        let watcher = DirWatcher::spawn("g".into(), &dir.to_string_lossy(), files, tx, Arc::clone(&publish_gate)).expect("watch");
         std::fs::write(&other, b"22").unwrap();
         assert!(rx.recv_timeout(Duration::from_millis(700)).is_err(), "unrelated file must not notify");
         std::fs::write(&set_file, b"333").unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Notice::Changed { game: "g".into(), files: vec![set_path.clone()] });
+        assert!(publish_gate.is_blocked(), "a matching set-file change must close the reread publication gate before notification");
         // 임시 파일에 쓰고 바꿔 끼우는 갱신도 그 집합 파일이 바뀐 것으로 알림
         while rx.recv_timeout(Duration::from_millis(700)).is_ok() {}
         let tmp = dir.join("set.bin.tmp");
@@ -375,7 +382,7 @@ mod tests {
         std::fs::write(&set_file, b"1").unwrap();
         let (tx, rx) = channel();
         let files: Arc<HashSet<String>> = Arc::new([normalize_path(&set_file.to_string_lossy())].into());
-        let watcher = DirWatcher::spawn("g".into(), &dir.to_string_lossy(), files, tx).expect("watch");
+        let watcher = DirWatcher::spawn("g".into(), &dir.to_string_lossy(), files, tx, Arc::new(PublishGate::new())).expect("watch");
         std::fs::rename(dir.join("data"), dir.join("data2")).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Notice::Changed { game: "g".into(), files: vec![] });
         drop(watcher);

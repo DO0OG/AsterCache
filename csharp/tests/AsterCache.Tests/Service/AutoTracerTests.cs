@@ -846,17 +846,76 @@ public sealed class AutoTracerTests : IDisposable
         Assert.Equal(0, PhaseSetRebuilds);
     }
 
-    [Fact]
-    public void TheRebuiltPhaseSetsWakeTheDirectiveExport()
+    // 실제 파일과 회차·요약을 가진 게임: 이전 판의 집합을 올린 직후를 만들 때 씀.
+    private GameSettings PhaseGame()
     {
-        AutoTracer tracer = PhaseTracer(_game);
-        WritePhaseSets(_game, null);
-        int woken = 0;
-        tracer.LoadPhaseRebuilt = _ => woken++;
+        string root = Path.Combine(_rig.Dir, "Game");
+        Directory.CreateDirectory(root);
+        foreach (string name in new[] { "a.bin", "b.bin" })
+        {
+            string file = Path.Combine(root, name);
+            File.WriteAllBytes(file, new byte[4 << 20]);
+            File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddYears(-1)); // 지시 파일 전용 블록은 파일이 바뀌기 전 플레이의 기록을 세지 않음
+        }
+
+        string plan = Path.Combine(_rig.Dir, "plans", "foo.plan.json");
+        return new GameSettings("foo", ["foo.exe"], plan + ".prefetch.json", plan, root, [root], "GAMES", 1440) { Source = "auto" };
+    }
+
+    private void WritePhasePlay(GameSettings game, int run)
+    {
+        string logical = TraceWriter.RunPath(AutoTracer.RawTracePath(game), run);
+        (string File, int Sec)[] reads = [("a.bin", 1), ("b.bin", 5)];
+        File.WriteAllText(logical, "[" + string.Join(",", reads.Select(r => $"{{\"path\":\"{Path.Combine(game.OriginRoot, r.File).Replace("\\", "\\\\", StringComparison.Ordinal)}\",\"offset\":0,\"length\":1048576,\"t_ms\":{r.Sec * 1000}}}")) + "]");
+        DateTimeOffset observed = new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero).AddHours(run);
+        var totals = new IoClassTotals(0, 0, 0);
+        var quality = new IoSummaryQuality(totals, 0, totals, default, default, default, default, 0, 0, 0);
+        IoSummaryStore.WriteForRun(logical, new IoSummary(observed, observed.AddHours(1), [new IoSummaryWindow(0, 600_000_000)], quality,
+            [.. reads.Select(r => new IoSummaryFile(Path.Combine(game.OriginRoot, r.File)))], [], Guid.NewGuid().ToString("N"), null, 0, observed, [], [0], null));
+    }
+
+    [Fact]
+    public void TheUpgradeRebuildSavesTheSetWithResidentBlocksBeforeTheExportIsWoken()
+    {
+        GameSettings game = PhaseGame();
+        AutoTracer tracer = PhaseTracer(game);
+        WritePhaseSets(game, null);
+        WritePhasePlay(game, 1);
+        WritePhasePlay(game, 2);
+        List<bool> residentAtWake = [];
+        tracer.LoadPhaseRebuilt = _ => residentAtWake.Add(LoadPhasePlans.Load(game) is { Keys.Count: > 0 } file && file.Keys.All(k => k.ResidentBlocks is not null));
 
         tracer.RebuildStaleLoadRefills(default);
 
-        Assert.Equal(1, woken);
+        Assert.Equal([true], residentAtWake);
+        LoadPhasePlans.Forget(game);
+    }
+
+    [Fact]
+    public void TheUpgradeRebuildKeepsTheExistingSetWhenTheInputsAreTooFew()
+    {
+        AutoTracer tracer = PhaseTracer(_game);
+        WritePhaseSets(_game, null); // 회차도 요약도 없음
+
+        tracer.RebuildStaleLoadRefills(default);
+
+        LoadPhaseSetFile kept = Assert.IsType<LoadPhaseSetFile>(LoadPhaseSetStore.Read(LoadPhasePlans.PathOf(_game)));
+        Assert.Equal(["1:foo.exe"], kept.Keys.Select(k => k.Key));
+        Assert.Contains(_rig.Log.Lines, l => l.Contains("the existing file is kept", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ServiceStartDoesNotRebuildPhaseSetsOfAPausedOrSwitchedOffGame()
+    {
+        foreach (GameSettings game in new[] { _game with { Paused = true }, _game with { Mode = GameMode.Off } })
+        {
+            AutoTracer tracer = PhaseTracer(game);
+            WritePhaseSets(game, null);
+
+            tracer.RebuildStaleLoadRefills(default);
+
+            Assert.Equal(0, PhaseSetRebuilds);
+        }
     }
 
     [Theory]

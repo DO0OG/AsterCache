@@ -190,13 +190,16 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
             string? noSetReason = !GamePolicy.AllowsPrewarm(game) ? "game settings disable prewarm"
                 : new[] { Capabilities.Decide(CapabilityFeature.BaselineRead, game.AntiCheat), Capabilities.Decide(CapabilityFeature.BaselineRead, detected) }
                     .FirstOrDefault(decision => decision.Outcome != CapabilityOutcome.Allow)?.Reason;
-            LoadPhaseSetFile? setFile = noSetReason is null && traceAllowed && LoadPhasePlans.Load(game) is { Keys.Count: > 0 } phaseSet ? phaseSet : null;
+            LoadPhaseSetFile? setFile = noSetReason is null && traceAllowed && LoadPhasePlans.Load(game) is { } phaseSet
+                && (phaseSet.Keys.Count > 0 || phaseSet.MatchBlocks is { Count: > 0 }) ? phaseSet : null;
             (List<TraceEvent>? priorRows, long? priorBuiltAt, string? priorProblem) = noSetReason is not null ? (null, null, noSetReason)
                 : setFile is null ? LoadPriorRanges(game, queries, gameStarted)
                 : (null, null, null);
             var exclusions = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
             var liftOnly = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            string[] rangePaths = setFile is null ? [] : [.. setFile.Candidates().Select(candidate => candidate.Path).Distinct(StringComparer.OrdinalIgnoreCase)];
+            string[] rangePaths = setFile is null ? [] : [.. setFile.Candidates().Select(candidate => candidate.Path)
+                .Concat(setFile.MatchBlocks?.Select(block => block.Path) ?? [])
+                .Distinct(StringComparer.OrdinalIgnoreCase)];
             if (rangePaths.Length > 0)
             {
                 HoldFileRules? rules = PrewarmEnv.HoldRules(game, false, static (_, _, _) => null);
@@ -437,8 +440,34 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
             return bytes;
         }
 
-        foreach (JObject game in games.OfType<JObject>().Where(g => g.TryGetValue("set", out object? set) && set is not null)
-            .OrderBy(g => g.TryGetValue("last_play_end_filetime", out object? end) && end is long at ? at : long.MinValue))
+        JObject[] orderedGames = [.. games.OfType<JObject>().Where(g => g.TryGetValue("set", out object? set) && set is JObject)
+            .OrderBy(g => g.TryGetValue("last_play_end_filetime", out object? end) && end is long at ? at : long.MinValue)];
+        foreach (JObject game in orderedGames)
+        {
+            if (game["set"] is not JObject set || !set.TryGetValue("match_ranges", out object? rawMatch) || rawMatch is not List<object?> matchRanges)
+            {
+                continue;
+            }
+
+            while (bytes.Length > maxBytes && matchRanges.Count > 0)
+            {
+                long excess = bytes.Length - maxBytes;
+                int removeCount = (int)Math.Min(matchRanges.Count, Math.Max(1, (excess + 31) / 32));
+                if (!TrimMatchRanges(set, removeCount))
+                {
+                    break;
+                }
+
+                bytes = Serialize(document);
+            }
+
+            if (bytes.Length <= maxBytes)
+            {
+                return bytes;
+            }
+        }
+
+        foreach (JObject game in orderedGames)
         {
             game["set"] = null;
             game["set_problem"] = "plan size limit";
@@ -464,6 +493,91 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
         }
 
         return bytes;
+    }
+
+    private static bool TrimMatchRanges(JObject set, int removeCount)
+    {
+        if (!set.TryGetValue("match_ranges", out object? rawMatch) || rawMatch is not List<object?> matches || matches.Count == 0)
+        {
+            return false;
+        }
+
+        int[] removed = [.. matches.Select((row, index) => (Row: row, Index: index))
+            .OrderBy(item => item.Row is List<object?> { Count: 4 } cells && cells[3] is long grade ? grade : 0)
+            .ThenByDescending(item => item.Index)
+            .Take(removeCount)
+            .Select(item => item.Index)];
+        foreach (int index in removed.OrderByDescending(index => index))
+        {
+            matches.RemoveAt(index);
+        }
+
+        if (matches.Count == 0)
+        {
+            _ = set.Remove("match_ranges");
+        }
+
+        PruneUnusedSetFiles(set);
+        return removed.Length > 0;
+    }
+
+    private static void PruneUnusedSetFiles(JObject set)
+    {
+        if (set["files"] is not List<object?> files)
+        {
+            return;
+        }
+
+        var used = new HashSet<int>();
+        AddUsed(set["ranges"]);
+        object? matchRows = set.TryGetValue("match_ranges", out object? rawMatch) ? rawMatch : null;
+        AddUsed(matchRows);
+        var remap = new int[files.Count];
+        var kept = new List<object?>();
+        for (int i = 0; i < files.Count; i++)
+        {
+            if (used.Contains(i))
+            {
+                remap[i] = kept.Count;
+                kept.Add(files[i]);
+            }
+            else
+            {
+                remap[i] = -1;
+            }
+        }
+
+        Remap(set["ranges"]);
+        Remap(matchRows);
+        set["files"] = kept;
+
+        void AddUsed(object? value)
+        {
+            if (value is List<object?> rows)
+            {
+                foreach (List<object?> row in rows.OfType<List<object?>>())
+                {
+                    if (row.Count > 0 && row[0] is long index && index >= 0 && index < files.Count)
+                    {
+                        used.Add((int)index);
+                    }
+                }
+            }
+        }
+
+        void Remap(object? value)
+        {
+            if (value is List<object?> rows)
+            {
+                foreach (List<object?> row in rows.OfType<List<object?>>())
+                {
+                    if (row.Count > 0 && row[0] is long index && index >= 0 && index < remap.Length && remap[(int)index] >= 0)
+                    {
+                        row[0] = (long)remap[(int)index];
+                    }
+                }
+            }
+        }
     }
 
     private static byte[] Serialize(JObject document) => PyJson.Utf8.GetBytes(PyJson.Dumps(document, ensureAscii: false, compact: true));

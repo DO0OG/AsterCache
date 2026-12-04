@@ -14,12 +14,14 @@ use crate::os::mapping::{HeldViews, Mapper};
 use crate::os::memory::{available_mib, memory_status, pagefile_written_bytes, LowMemoryNotice, MemoryStatus};
 use crate::os::processes::Sampler;
 use crate::os::random::random_byte;
+use crate::os::reread::{RereadOutcome, RereadTicket, RereadWorker};
 use crate::os::watch::{DirWatcher, Notice};
-use crate::plan::{normalize_path, Game, Plan, SetData};
+use crate::plan::{normalize_path, ConfigStamp, Game, Plan, Range, SetData};
 use crate::plan_io::{config_stamp, PlanFile, PlanRead};
 use crate::plan_watch::{Input, PlanWatch, Verdict};
 use crate::probe_rules::{missing_ratio, needs_rewarm, pick_samples};
 use crate::records::{OpLine, PlayRecord};
+use crate::reread_rules::{decide_round, CandidateCohort, RereadCandidate, RoundDecision, StandbySample};
 use crate::staged_release::{step_release, StepEnd, StepReport};
 use crate::stop::StopSignal;
 use crate::store::Store;
@@ -29,7 +31,7 @@ use crate::tracker::{Event, Tracker};
 use crate::walk_stops::{idle_may_start, start_blocker, stop_reason, IdleGate, Kind, SampleState, Signals, StartGate};
 use crate::warm_rules::{choose_launcher_target, choose_target, disk_state, observe_due, warm_allowance, DiskReadDelayWindow, DiskState, ForeignLoadWindow};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -67,6 +69,10 @@ pub struct Engine<'a> {
     next_probe_ms: u64,
     next_watch_retry_ms: u64,
     last_op_log: String,
+    reread_worker: Option<RereadWorker>,
+    reread_finishing: VecDeque<PlayState>,
+    pagefile_samples: VecDeque<(u64, Option<u64>)>,
+    bad_match_ranges_logged: HashSet<(String, u64)>,
 }
 
 /// 진행 중인 플레이 하나의 상태.
@@ -78,6 +84,7 @@ struct PlayState {
     held: HeldViews,
     hold_started: Option<Instant>,
     set_fingerprint: Option<u64>,
+    plan_config_stamp: Option<ConfigStamp>,
     available_min_mib: Option<u64>,
     pagefile_at_hold_start: Option<u64>,
     next_ws_ms: u64,
@@ -90,6 +97,39 @@ struct PlayState {
     /// 이 플레이에서 단계로 푼 묶음 수와 그 매핑 바이트.
     staged_batches: u32,
     staged_released_bytes: u64,
+    reread: RereadPlayState,
+}
+
+#[derive(Default)]
+struct RereadPlayState {
+    started: bool,
+    stopped: bool,
+    stop_reason: Option<String>,
+    previous: Option<StandbySample>,
+    last_sample: Option<StandbySample>,
+    released_ranges: Vec<Range>,
+    resume_ranges: Vec<Range>,
+    excluded_ranges: Vec<Range>,
+    excluded_files: HashSet<usize>,
+    ticket: Option<RereadTicket>,
+    requested_billed: u64,
+    disks: Vec<String>,
+    consecutive_miss_rounds: u32,
+    candidate_r4a1_bytes: u64,
+    candidate_r4a2_bytes: u64,
+    candidate_r4c_bytes: u64,
+    kept_r4a1_bytes: u64,
+    kept_r4a2_bytes: u64,
+    kept_r4c_bytes: u64,
+    trimmed_bytes: u64,
+    rounds: u32,
+    round_elapsed_ms: u64,
+    thread_cpu_ms: u64,
+    oplock_rejected: u32,
+    oplock_broken: u32,
+    open_errors: u32,
+    misses: u32,
+    miss_request_bytes: u64,
 }
 
 /// 변경 알림이 가리키는 범위: 바뀐 집합 파일만, 아니면 (경로를 알 수 없음·감시 실패) 게임 전체.
@@ -235,6 +275,7 @@ impl<'a> Engine<'a> {
         let (changes_tx, changes_rx) = channel();
         let ledger = store.load_ledger();
         let started = Instant::now();
+        let initial_pagefile_sample = pagefile_written_bytes();
         Ok(Engine {
             plan_file: PlanFile::new(&data_dir),
             data_dir,
@@ -260,6 +301,10 @@ impl<'a> Engine<'a> {
             next_probe_ms: PROBE_EVERY_MS,
             next_watch_retry_ms: PROBE_EVERY_MS,
             last_op_log: String::new(),
+            reread_worker: RereadWorker::spawn(started).ok(),
+            reread_finishing: VecDeque::new(),
+            pagefile_samples: VecDeque::from([(0, initial_pagefile_sample)]),
+            bad_match_ranges_logged: HashSet::new(),
         })
     }
 
@@ -291,7 +336,28 @@ impl<'a> Engine<'a> {
 
     fn shutdown(&mut self) {
         if let Some(mut play) = self.play.take() {
+            self.stop_reread(&mut play, "service_stopping");
             finish_hold(&mut play, ReleaseReason::GameExit);
+            if self.reread_worker.as_ref().is_some_and(RereadWorker::has_round_in_flight) {
+                self.reread_finishing.push_back(play);
+            } else {
+                sync_reread_record(&mut play);
+                self.store.append_play(&play.record);
+            }
+        }
+
+        let outcome = if let Some(worker) = self.reread_worker.as_mut().filter(|worker| worker.has_round_in_flight()) {
+            worker.invalidate();
+            worker.wait_outcome()
+        } else {
+            None
+        };
+        self.bill_all_reread_requests();
+        if let Some(outcome) = outcome {
+            self.apply_reread_outcome(outcome, self.now_ms());
+        }
+        while let Some(mut play) = self.reread_finishing.pop_front() {
+            sync_reread_record(&mut play);
             self.store.append_play(&play.record);
         }
 
@@ -302,6 +368,7 @@ impl<'a> Engine<'a> {
     /// 한 걸음. 지시 파일이 오래돼 끝내야 하면 true.
     fn tick(&mut self) -> bool {
         let (now_ms, now_ft) = (self.now_ms(), filetime_now());
+        self.record_pagefile_sample(now_ms);
         if self.world.plan_dirty {
             self.next_plan_check_ms = 0; // 걸음 도중 지시 파일이 바뀜: 바로 다시 읽어 R-1 판정을 적용
         }
@@ -314,6 +381,7 @@ impl<'a> Engine<'a> {
         }
 
         self.ledger.roll_day(day_number(now_ft));
+        self.collect_reread_outcome(now_ms);
         if let Some(plan) = self.plan.clone() {
             let sample = self.world.poll(&plan, 0);
             self.process_changes(&plan, now_ms);
@@ -327,6 +395,8 @@ impl<'a> Engine<'a> {
             }
 
             self.maintain_hold(now_ms, &plan);
+            self.maintain_reread(now_ms, &plan);
+            self.collect_reread_outcome(now_ms);
             self.retry_watchers(now_ms, &plan);
             self.idle_work(now_ms, &plan);
         }
@@ -358,6 +428,14 @@ impl<'a> Engine<'a> {
         }
 
         if let PlanRead::Ok(new) = read {
+            for game in &new.games {
+                if let Some(why) = game.set.as_ref().and_then(|set| set.match_ranges_problem.as_ref()) {
+                    let key = (game.name.clone(), new.generation);
+                    if self.bad_match_ranges_logged.insert(key) {
+                        self.log(&format!("{}: invalid match_ranges ignored ({why})", game.name));
+                    }
+                }
+            }
             let changed_generation = self.plan.as_ref().map(|p| p.generation) != Some(new.generation);
             self.plan = Some(Arc::clone(&new));
             if changed_generation {
@@ -447,10 +525,19 @@ impl<'a> Engine<'a> {
     /// 올리기·빠짐 확인은 쉬지 않습니다: 런처는 떠 있는 동안 아무 때나 업데이트하므로 "런처가 뜬 뒤 30분" 은 업데이트를 가려내지 못하고,
     /// 런처가 뜨는 때는 곧 게임을 할 때라 올리기가 가장 필요한 때입니다. 런처의 업데이트로부터는 집합 파일 변경 알림(`on_files_may_change`)이 지킵니다.
     fn on_update_process_started(&mut self, game: &str) {
-        let Some(p) = self.play.as_mut().filter(|p| p.game == game) else { return };
+        let Some(mut p) = self.play.take() else { return };
+        if p.game != game {
+            self.play = Some(p);
+            return;
+        }
         p.update_started = true;
-        if !p.held.is_empty() {
-            finish_hold(p, ReleaseReason::UpdateProcess);
+        let released = !p.held.is_empty();
+        if released {
+            finish_hold(&mut p, ReleaseReason::UpdateProcess);
+        }
+        self.stop_reread(&mut p, "update_process");
+        self.play = Some(p);
+        if released {
             self.log(&format!("{game}: update process started; held views released"));
         }
     }
@@ -461,6 +548,11 @@ impl<'a> Engine<'a> {
         let until = now_ms + UPDATE_PAUSE_MS;
         let set = plan.game_index(game).and_then(|i| plan.games[i].set.as_ref());
         let mut released = false;
+        if let Some(play) = self.play.as_mut().filter(|p| p.game == game) {
+            if play.reread.started && !play.reread.stopped {
+                play.files_changed = true;
+            }
+        }
         let what = match scope {
             ChangeScope::Game => {
                 self.pause_until_ms.insert(game.to_string(), until);
@@ -492,6 +584,13 @@ impl<'a> Engine<'a> {
                 format!("{} set file(s)", paths.len())
             }
         };
+
+        if let Some(mut p) = self.play.take() {
+            if p.game == game {
+                self.stop_reread(&mut p, "set_file_changed");
+            }
+            self.play = Some(p);
+        }
 
         self.log(&format!("{game}: {why}; {what} changed, lifting, probing and touching paused for 30 min{}", if released { ", held views released" } else { "" }));
     }
@@ -545,6 +644,7 @@ impl<'a> Engine<'a> {
             held: HeldViews::default(),
             hold_started: None,
             set_fingerprint: None,
+            plan_config_stamp: Some(plan.config_stamp),
             available_min_mib: None,
             pagefile_at_hold_start: None,
             next_ws_ms: 0,
@@ -554,6 +654,7 @@ impl<'a> Engine<'a> {
             stepping: false,
             staged_batches: 0,
             staged_released_bytes: 0,
+            reread: RereadPlayState::default(),
         };
 
         let game = plan.game_index(game_name).map(|i| &plan.games[i]);
@@ -607,18 +708,34 @@ impl<'a> Engine<'a> {
             self.log(&format!("{}: hold arm could not be randomized; not touching", game.name));
             return;
         }
+
+        if arm == Some(Arm::Hold) && game.allow.hold {
+            play.reread.started = true;
+            play.reread.disks = game.disk_keys();
+            play.record.reread_started = Some(true);
+            self.log(&format!("{}: R4 started (hold arm)", game.name));
+            if let Some(worker) = self.reread_worker.as_ref() {
+                worker.start_sampling();
+            } else {
+                self.stop_reread(play, "worker_unavailable");
+            }
+        } else {
+            // 쥐지 않는 비교 팔에는 경기 중 다시 읽기도 켜지 않습니다.
+            play.record.reread_started = Some(false);
+        }
+
+        // R4 는 낮은 I/O 우선순위 힌트를 쓰지 않으며, 쥐지 않아도 알림은 압박 문턱에 필요합니다.
+        let notice = LowMemoryNotice::create();
+        if notice.is_none() && arm == Some(Arm::Hold) {
+            self.log("system low-memory notification could not be created; R4 rounds will be skipped while its state is unknown");
+        }
         // 낮은 I/O 우선순위 설정에 실패하면 읽기가 날 수 있는 만지기를 하지 않습니다 (5.6).
         let Some(_low) = LowIoPriority::enter() else {
             play.record.no_action_reason = Some("io_priority_lowering_failed".into());
             self.log(&format!("{}: I/O priority could not be lowered; not touching", game.name));
+            play.low_memory = notice;
             return;
         };
-
-        // 시스템의 메모리 부족 알림은 첫 섹션을 만들기 전에 등록해, 묶음마다 쥐는 동안과 같은 긴급 판정을 합니다. 만들지 못하면 재는 가용 메모리·커밋 여유만으로 지킴.
-        let notice = LowMemoryNotice::create();
-        if notice.is_none() {
-            self.log("system low-memory notification could not be created; the measured available memory still guards the touch");
-        }
 
         // 쉬는 파일은 빼고, 쥘 수 없는 파일(`hold: false`)은 `plan_windows` 가 뺍니다: 어느 팔에서도 그 파일들에는 섹션을 만들지 않음.
         let set = self.live_set(&game.name, full_set, self.now_ms());
@@ -641,7 +758,7 @@ impl<'a> Engine<'a> {
         check.spend.settle(report.est_read_bytes);
         let save_failed = check.spend.save_failed;
         self.finish_touch(game, report, set.source.label(), started.elapsed().as_secs_f64(), save_failed, play);
-        if !play.held.is_empty() {
+        if !play.held.is_empty() || play.reread.started {
             play.low_memory = notice; // 쥐는 동안에도 같은 알림을 씀
         }
     }
@@ -699,6 +816,7 @@ impl<'a> Engine<'a> {
 
     fn on_play_ended(&mut self, game: &str, ran_ms: u64, fast_exit: bool) {
         let Some(mut play) = self.play.take().filter(|p| p.game == game) else { return };
+        self.stop_reread(&mut play, "game_exit");
         let held = !play.held.is_empty();
         finish_hold(&mut play, ReleaseReason::GameExit);
         if held {
@@ -710,9 +828,18 @@ impl<'a> Engine<'a> {
         // 쥐지 않는 팔의 횟수는 만지기를 실제로 한 플레이만 셉니다 (우선순위 설정 실패 등으로 건너뛴 플레이는 비교에 쓸 수 없음).
         let no_hold = play.record.arm.as_deref() == Some(Arm::NoHold.label()) && play.record.touch_bytes > 0;
         self.ledger.note_play_end(game, fast_exit, no_hold);
-        self.store.append_play(&play.record);
+        self.bill_reread_requests(&mut play);
         self.save_ledger();
-        self.log(&format!("{game}: play ended after {:.0} s{}", play.record.ran_seconds, if fast_exit { " (fast exit)" } else { "" }));
+        let has_in_flight = self.reread_worker.as_ref().is_some_and(RereadWorker::has_round_in_flight);
+        let ended_seconds = play.record.ran_seconds;
+        let stop_summary = play.record.reread_stop_reason.clone().unwrap_or_else(|| "not enabled".into());
+        if has_in_flight {
+            self.reread_finishing.push_back(play);
+        } else {
+            sync_reread_record(&mut play);
+            self.store.append_play(&play.record);
+        }
+        self.log(&format!("{game}: play ended after {:.0} s{}; R4 {stop_summary}", ended_seconds, if fast_exit { " (fast exit)" } else { "" }));
     }
 
     // ---- 쥐는 동안 (R-6) ----
@@ -754,6 +881,9 @@ impl<'a> Engine<'a> {
         } else if decision == MemoryDecision::Step {
             let notice = play.low_memory.as_ref();
             let report = step_release(&mut play.held, reading, &mut || measure_memory(notice), floor, RELEASE_BATCH_BYTES, RELEASE_MAX_BATCHES_PER_STEP, RELEASE_MAX_VIEWS_PER_STEP);
+            if play.reread.started && !play.reread.stopped {
+                play.reread.released_ranges.extend(report.released_ranges.iter().copied());
+            }
             play.staged_batches += report.batches;
             play.staged_released_bytes += report.released_bytes;
             play.stepping = report.end == StepEnd::Limited;
@@ -781,6 +911,250 @@ impl<'a> Engine<'a> {
             play.record.working_set_bytes_last_sampled_while_holding = play.held.working_set_bytes();
         } else {
             play.stepping = false;
+        }
+    }
+
+    /// R4 는 쥐기 유지 확인 뒤에만 움직입니다. 파일 읽기는 작업 스레드에 맡기고 이 루프는 표본·허락·압박만 살핍니다.
+    fn maintain_reread(&mut self, now_ms: u64, plan: &Plan) {
+        let Some(mut play) = self.play.take() else { return };
+        if !play.reread.started || play.reread.stopped {
+            self.play = Some(play);
+            return;
+        }
+
+        if let Some(reason) = self.reread_stop_gate(&play, plan, now_ms) {
+            self.stop_reread(&mut play, reason);
+            self.play = Some(play);
+            return;
+        }
+        if self.world.sample != SampleState::Fresh {
+            if let Some(worker) = self.reread_worker.as_ref() {
+                worker.discard_samples();
+            }
+            play.reread.previous = None;
+            play.reread.last_sample = None;
+            if play.reread.ticket.is_some() {
+                self.stop_reread(&mut play, "process_sample_unavailable");
+            }
+            sync_reread_record(&mut play);
+            self.play = Some(play);
+            return;
+        }
+        let samples = self.reread_worker.as_ref().map_or_else(Vec::new, RereadWorker::take_samples);
+        if play.reread.ticket.is_some() {
+            let latest_sample = samples.iter().rev().find_map(|sample| *sample).or(play.reread.last_sample);
+            let invalid_sample = latest_sample.map_or(true, |sample| now_ms.saturating_sub(sample.at_ms) > 2 * REREAD_SAMPLE_EVERY_MS) || samples.iter().any(Option::is_none);
+            if invalid_sample {
+                self.stop_reread(&mut play, "standby_sample_unavailable_or_stale");
+                self.play = Some(play);
+                return;
+            }
+            play.reread.previous = None;
+            self.play = Some(play);
+            return;
+        }
+        if samples.is_empty() {
+            self.play = Some(play);
+            return;
+        }
+        let Some(game) = plan.game_index(&play.game).map(|i| &plan.games[i]) else {
+            self.stop_reread(&mut play, "game_removed_from_plan");
+            self.play = Some(play);
+            return;
+        };
+        let Some(set) = game.set.as_ref() else {
+            self.stop_reread(&mut play, "set_removed_from_plan");
+            self.play = Some(play);
+            return;
+        };
+        let candidates = reread_candidates(&play, set);
+        let pressure = self.reread_pressure(now_ms, play.low_memory.as_ref());
+        for sample in samples {
+            let Some(current) = sample else {
+                play.reread.last_sample = None;
+                play.reread.previous = None;
+                sync_reread_record(&mut play);
+                continue;
+            };
+            play.reread.last_sample = Some(current);
+            if now_ms.saturating_sub(current.at_ms) > 2 * REREAD_SAMPLE_EVERY_MS {
+                play.reread.previous = None;
+                sync_reread_record(&mut play);
+                continue;
+            }
+
+            match decide_round(play.reread.previous, Some(current), &candidates, play.load.first_long_load_ended(), pressure) {
+                RoundDecision::Reset(sample) => play.reread.previous = sample,
+                RoundDecision::Skip(sample) => play.reread.previous = Some(sample),
+                RoundDecision::Wait => {}
+                RoundDecision::Issue(ranges) => {
+                    let candidate_bytes = cohort_bytes(&candidates);
+                    let kept_bytes = selected_cohort_bytes(&candidates, &ranges);
+                    let remaining_resume = unselected_resume_ranges(&play.reread.resume_ranges, &ranges, &set.files);
+                    let mut file_indices: Vec<usize> = ranges.iter().map(|r| r.file).collect();
+                    file_indices.sort_unstable();
+                    file_indices.dedup();
+                    let files = file_indices.into_iter().filter_map(|index| set.files.get(index).cloned().map(|file| (index, file))).collect();
+                    let budget = self.ledger.read_room_of(&play.reread.disks);
+                    let started = self.reread_worker.as_mut().and_then(|worker| worker.start_round(game.normalized_roots(), files, ranges, budget, play.reread.miss_request_bytes));
+                    if let Some(ticket) = started {
+                        play.reread.ticket = Some(ticket);
+                        play.reread.resume_ranges = remaining_resume;
+                        play.reread.candidate_r4a1_bytes = play.reread.candidate_r4a1_bytes.saturating_add(candidate_bytes[0]);
+                        play.reread.candidate_r4a2_bytes = play.reread.candidate_r4a2_bytes.saturating_add(candidate_bytes[1]);
+                        play.reread.candidate_r4c_bytes = play.reread.candidate_r4c_bytes.saturating_add(candidate_bytes[2]);
+                        play.reread.kept_r4a1_bytes = play.reread.kept_r4a1_bytes.saturating_add(kept_bytes[0]);
+                        play.reread.kept_r4a2_bytes = play.reread.kept_r4a2_bytes.saturating_add(kept_bytes[1]);
+                        play.reread.kept_r4c_bytes = play.reread.kept_r4c_bytes.saturating_add(kept_bytes[2]);
+                        play.reread.trimmed_bytes = play.reread.trimmed_bytes.saturating_add(candidate_bytes.iter().sum::<u64>().saturating_sub(kept_bytes.iter().sum()));
+                        play.reread.rounds = play.reread.rounds.saturating_add(1);
+                        // 기준은 회차가 끝난 뒤 새 표본으로 다시 잡습니다.
+                        play.reread.previous = None;
+                        sync_reread_record(&mut play);
+                        break;
+                    }
+                    if self.reread_worker.as_ref().is_some_and(|worker| !worker.has_round_in_flight()) {
+                        self.stop_reread(&mut play, "worker_unavailable");
+                        break;
+                    }
+                    play.reread.previous = Some(current);
+                }
+            }
+            sync_reread_record(&mut play);
+        }
+        self.play = Some(play);
+    }
+
+    fn reread_stop_gate(&mut self, play: &PlayState, plan: &Plan, now_ms: u64) -> Option<&'static str> {
+        self.world.recheck_plan_stamp(&mut self.plan_file, plan, PLAN_START_REREAD_MAX_BYTES);
+        if self.stop.is_stopped() {
+            return Some("service_stopping");
+        }
+        if !self.plan_active || self.world.plan_dirty {
+            return Some("plan_inactive_or_changed");
+        }
+        if plan.generation != play.record.plan_generation || Some(plan.config_stamp) != play.plan_config_stamp {
+            return Some("plan_generation_or_config_changed");
+        }
+        if play.record.arm.as_deref() != Some(Arm::Hold.label()) {
+            return Some("hold_arm_disabled");
+        }
+        let Some(game) = plan.game_index(&play.game).map(|i| &plan.games[i]) else { return Some("game_removed_from_plan") };
+        if !game.allow.hold {
+            return Some("hold_permission_revoked");
+        }
+        if game.set.as_ref().map(|set| set.fingerprint) != play.set_fingerprint {
+            return Some("set_changed");
+        }
+        if !self.world.tracker.game_present_now() || self.world.tracker.play().map_or(true, |p| p.game != play.game) {
+            return Some("game_absent");
+        }
+        if self.world.tracker.play().is_some_and(|p| p.ambiguous) {
+            return Some("ambiguous_game_process");
+        }
+        if self.world.tracker.overlapping() {
+            return Some("overlapping_game_processes");
+        }
+        if play.update_started || self.world.tracker.has_update_process(&play.game) || self.world.pending.iter().any(|e| matches!(e, Event::UpdateProcessStarted { game } if game == &play.game)) {
+            return Some("update_process_present");
+        }
+        if play.files_changed || self.world.changed.contains_key(&play.game) || self.world.unwatched.contains(&play.game) {
+            return Some("set_file_changed_or_unwatched");
+        }
+        if self.ledger.read_room_of(&play.reread.disks) == 0 {
+            return Some("daily_read_budget_exhausted");
+        }
+        let _ = now_ms;
+        None
+    }
+
+    fn record_pagefile_sample(&mut self, now_ms: u64) {
+        if self.pagefile_samples.back().is_some_and(|(at, _)| *at == now_ms) {
+            return;
+        }
+        self.pagefile_samples.push_back((now_ms, pagefile_written_bytes()));
+        let cutoff = now_ms.saturating_sub(REREAD_PAGEFILE_WINDOW_MS + REREAD_SAMPLE_EVERY_MS);
+        while self.pagefile_samples.len() > 2 && self.pagefile_samples.get(1).is_some_and(|(at, _)| *at < cutoff) {
+            self.pagefile_samples.pop_front();
+        }
+    }
+
+    fn reread_pressure(&self, now_ms: u64, notice: Option<&LowMemoryNotice>) -> bool {
+        let commit_low = memory_status().map_or(true, |status| status.commit_headroom_mib < REREAD_COMMIT_HEADROOM_MIN_MIB);
+        let low_memory = notice.and_then(LowMemoryNotice::is_low) != Some(false);
+        commit_low || low_memory || pagefile_write_pressure(&self.pagefile_samples, now_ms)
+    }
+
+    fn stop_reread(&mut self, play: &mut PlayState, reason: &str) {
+        if !play.reread.started || play.reread.stopped {
+            return;
+        }
+        play.reread.stopped = true;
+        play.reread.stop_reason = Some(reason.to_string());
+        if let Some(worker) = self.reread_worker.as_mut() {
+            worker.stop_sampling();
+            worker.invalidate();
+        }
+        sync_reread_record(play);
+        self.log(&format!("{}: R4 stopped ({reason})", play.game));
+    }
+
+    fn bill_reread_requests(&mut self, play: &mut PlayState) {
+        if bill_reread_requests(play, &mut self.ledger) {
+            self.save_ledger();
+        }
+        sync_reread_record(play);
+    }
+
+    fn bill_all_reread_requests(&mut self) {
+        let mut changed = false;
+        if let Some(play) = self.play.as_mut() {
+            changed |= bill_reread_requests(play, &mut self.ledger);
+            sync_reread_record(play);
+        }
+        for play in &mut self.reread_finishing {
+            changed |= bill_reread_requests(play, &mut self.ledger);
+            sync_reread_record(play);
+        }
+        if changed {
+            self.save_ledger();
+        }
+    }
+
+    fn collect_reread_outcome(&mut self, now_ms: u64) {
+        let outcome = self.reread_worker.as_mut().and_then(RereadWorker::try_outcome);
+        // 결과가 도착한 뒤에는 작업 스레드가 더는 요청량을 늘리지 않으므로 마지막 바이트까지 정확히 정산합니다.
+        self.bill_all_reread_requests();
+        if let Some(outcome) = outcome {
+            self.apply_reread_outcome(outcome, now_ms);
+        }
+        let mut index = 0;
+        while index < self.reread_finishing.len() {
+            if self.reread_finishing[index].reread.ticket.is_none() {
+                let mut play = self.reread_finishing.remove(index).expect("play index exists");
+                sync_reread_record(&mut play);
+                self.store.append_play(&play.record);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn apply_reread_outcome(&mut self, outcome: RereadOutcome, now_ms: u64) {
+        let mut active_stop = None;
+        if let Some(play) = self.play.as_mut().filter(|play| play.reread.ticket.as_ref().is_some_and(|ticket| ticket.generation == outcome.generation)) {
+            active_stop = absorb_reread_outcome(play, &outcome, now_ms);
+            if let Some(worker) = self.reread_worker.as_ref() {
+                worker.discard_samples();
+            }
+        } else if let Some(play) = self.reread_finishing.iter_mut().find(|play| play.reread.ticket.as_ref().is_some_and(|ticket| ticket.generation == outcome.generation)) {
+            let _ = absorb_reread_outcome(play, &outcome, now_ms);
+        }
+        if let Some(reason) = active_stop {
+            if let Some(mut play) = self.play.take() {
+                self.stop_reread(&mut play, reason);
+                self.play = Some(play);
+            }
         }
     }
 
@@ -857,7 +1231,8 @@ impl<'a> Engine<'a> {
     /// 올리기: 메모리에 없는 블록을 물리 위치 순서로, 낮은 I/O 우선순위로, 디스크가 한가할 때만 읽습니다.
     fn warm(&mut self, plan: &Arc<Plan>, target: usize, now_ms: u64) {
         let game = &plan.games[target];
-        let Some(set) = game.warm_set() else { return };
+        let Some(base_set) = game.warm_set() else { return };
+        let set = base_set.warm_set();
         if !self.can_start_idle(game, now_ms) {
             return;
         }
@@ -901,7 +1276,7 @@ impl<'a> Engine<'a> {
         }
 
         // 변경이 알려진 파일은 30분 뺍니다 (그 파일만).
-        let live = self.live_set(&game.name, set, now_ms);
+        let live = self.live_set(&game.name, &set, now_ms);
         let set = &*live;
         let mut reader = GuardedReader::new(set, game.normalized_roots());
         let observed_at = self.world.now_ms();
@@ -932,7 +1307,8 @@ impl<'a> Engine<'a> {
     /// 빠짐 확인(R-3): 64 개의 4 KiB 조각을 겹친 읽기로 읽고 캐시에 없는 표본이 10% 를 넘으면 올리기로 넘깁니다.
     fn probe_game(&mut self, plan: &Arc<Plan>, target: usize) {
         let game = &plan.games[target];
-        let Some(set) = game.warm_set() else { return };
+        let Some(base_set) = game.warm_set() else { return };
+        let set = base_set.warm_set();
         let Some(monitor) = DiskMonitor::open(&game.disk_numbers) else {
             self.log_once(&format!("{}: probe skipped, the game disk is unknown or cannot be sampled", game.name));
             return;
@@ -954,7 +1330,7 @@ impl<'a> Engine<'a> {
             return;
         }
 
-        let live = self.live_set(&game.name, set, self.world.now_ms());
+        let live = self.live_set(&game.name, &set, self.world.now_ms());
         let set = &*live;
         let samples = pick_samples(set, PROBE_SAMPLES);
         let started = Instant::now();
@@ -1034,8 +1410,12 @@ fn finish_hold(play: &mut PlayState, reason: ReleaseReason) {
         return;
     }
 
+    if play.reread.started && !play.reread.stopped && matches!(reason, ReleaseReason::LoadEnded | ReleaseReason::Deadline) {
+        play.reread.released_ranges.extend(play.held.held_ranges());
+    }
     let held_at_end_mib = play.held.mapped_bytes() >> 20;
     play.held.release_all();
+    let _ = play.held.take_released_ranges();
     close_hold_record(play, reason, held_at_end_mib);
 }
 
@@ -1255,6 +1635,308 @@ impl StopCheck for WalkCheck<'_> {
     }
 }
 
+fn pagefile_write_pressure(samples: &VecDeque<(u64, Option<u64>)>, now_ms: u64) -> bool {
+    let Some((latest_at, latest_value)) = samples.back().copied() else { return true };
+    // Pagefile counters are sampled by the one-second engine loop, not the 500 ms standby sampler.
+    let max_gap_ms = 2 * PROCESS_SAMPLE_MS;
+    if latest_value.is_none() || now_ms.saturating_sub(latest_at) > max_gap_ms {
+        return true;
+    }
+
+    let cutoff = now_ms.saturating_sub(REREAD_PAGEFILE_WINDOW_MS);
+    let baseline = samples.iter().rev().copied().find(|(at, _)| *at <= cutoff);
+    let Some((baseline_at, Some(mut previous))) = baseline else { return true };
+    if cutoff.saturating_sub(baseline_at) > max_gap_ms {
+        return true;
+    }
+
+    let mut previous_at = baseline_at;
+    for (at, value) in samples.iter().copied().filter(|(at, _)| *at > baseline_at && *at <= now_ms) {
+        if at.saturating_sub(previous_at) > max_gap_ms {
+            return true;
+        }
+        let Some(value) = value else { return true };
+        if value < previous {
+            return true;
+        }
+        if value > previous {
+            return true;
+        }
+        previous = value;
+        previous_at = at;
+    }
+    false
+}
+
+fn reread_candidates(play: &PlayState, set: &SetData) -> Vec<RereadCandidate> {
+    let excluded_file_refs: HashSet<u64> = play.reread.excluded_files.iter().filter_map(|i| set.files.get(*i).map(|f| f.file_ref)).collect();
+    let mut blocked: HashMap<u64, BTreeMap<u64, u64>> = HashMap::new();
+    for range in &play.reread.excluded_ranges {
+        let Some(file_ref) = set.files.get(range.file).map(|file| file.file_ref) else { continue };
+        let Some(end) = range.offset.checked_add(range.length).filter(|end| range.length > 0 && *end > range.offset) else { continue };
+        insert_interval(blocked.entry(file_ref).or_default(), range.offset, end);
+    }
+    let mut output = Vec::new();
+    append_reread_candidates(&mut output, &mut blocked, set, &set.ranges, CandidateCohort::FirstLoad, false, &excluded_file_refs);
+    append_reread_candidates(&mut output, &mut blocked, set, &play.reread.released_ranges, CandidateCohort::Released, true, &excluded_file_refs);
+    append_reread_candidates(&mut output, &mut blocked, set, &set.match_ranges, CandidateCohort::Match, false, &excluded_file_refs);
+    prioritize_resume_candidates(output, &play.reread.resume_ranges, &set.files)
+}
+
+fn append_reread_candidates(
+    output: &mut Vec<RereadCandidate>,
+    blocked: &mut HashMap<u64, BTreeMap<u64, u64>>,
+    set: &SetData,
+    ranges: &[Range],
+    cohort: CandidateCohort,
+    hold: bool,
+    excluded_file_refs: &HashSet<u64>,
+) {
+    for range in ranges {
+        let Some(file) = set.files.get(range.file).filter(|file| file.in_roots && file.hold == hold && !excluded_file_refs.contains(&file.file_ref)) else { continue };
+        let Some(end) = range.offset.checked_add(range.length).filter(|end| range.length > 0 && *end > range.offset) else { continue };
+        let blocked_file = blocked.entry(file.file_ref).or_default();
+        let pieces = unblocked_pieces(blocked_file, range.offset, end);
+        insert_interval(blocked_file, range.offset, end);
+        for (start, end) in pieces.into_iter().filter(|(start, end)| start < end) {
+            let piece = Range { file: range.file, offset: start, length: end - start, grade: range.grade };
+            output.push(RereadCandidate { range: piece, cohort, resume: false });
+        }
+    }
+}
+
+fn prioritize_resume_candidates(candidates: Vec<RereadCandidate>, resume_ranges: &[Range], files: &[crate::plan::SetFile]) -> Vec<RereadCandidate> {
+    let mut resume_by_file: HashMap<u64, BTreeMap<u64, u64>> = HashMap::new();
+    for range in resume_ranges {
+        let Some(file_ref) = files.get(range.file).map(|file| file.file_ref) else { continue };
+        let Some(end) = range.offset.checked_add(range.length).filter(|end| range.length > 0 && *end > range.offset) else { continue };
+        insert_interval(resume_by_file.entry(file_ref).or_default(), range.offset, end);
+    }
+    let mut output = Vec::new();
+    for candidate in candidates {
+        let Some(file_ref) = files.get(candidate.range.file).map(|file| file.file_ref) else { continue };
+        let Some(end) = candidate.range.offset.checked_add(candidate.range.length) else { continue };
+        let pieces = resume_by_file.get(&file_ref).map_or_else(|| vec![(candidate.range.offset, end, false)], |spans| resume_pieces(spans, candidate.range.offset, end));
+        output.extend(pieces.into_iter().filter(|(start, end, _)| start < end).map(|(start, end, resume)| RereadCandidate {
+            range: Range { file: candidate.range.file, offset: start, length: end - start, grade: candidate.range.grade },
+            cohort: candidate.cohort,
+            resume,
+        }));
+    }
+    output
+}
+
+fn unselected_resume_ranges(pending: &[Range], selected: &[Range], files: &[crate::plan::SetFile]) -> Vec<Range> {
+    let mut selected_by_file: HashMap<u64, BTreeMap<u64, u64>> = HashMap::new();
+    for range in selected {
+        let Some(file_ref) = files.get(range.file).map(|file| file.file_ref) else { continue };
+        let Some(end) = range.offset.checked_add(range.length).filter(|end| range.length > 0 && *end > range.offset) else { continue };
+        insert_interval(selected_by_file.entry(file_ref).or_default(), range.offset, end);
+    }
+    let mut remaining = Vec::new();
+    for range in pending {
+        let Some(file_ref) = files.get(range.file).map(|file| file.file_ref) else { continue };
+        let Some(end) = range.offset.checked_add(range.length).filter(|end| range.length > 0 && *end > range.offset) else { continue };
+        let pieces = selected_by_file.get(&file_ref).map_or_else(|| vec![(range.offset, end)], |spans| unblocked_pieces(spans, range.offset, end));
+        remaining.extend(pieces.into_iter().filter(|(start, end)| start < end).map(|(start, end)| Range { file: range.file, offset: start, length: end - start, grade: range.grade }));
+    }
+    remaining
+}
+
+fn unblocked_pieces(spans: &BTreeMap<u64, u64>, start: u64, end: u64) -> Vec<(u64, u64)> {
+    let mut pieces = Vec::new();
+    let mut cursor = start;
+    if let Some((_, &block_end)) = spans.range(..=start).next_back() {
+        if block_end > cursor {
+            cursor = block_end.min(end);
+        }
+    }
+    for (&block_start, &block_end) in spans.range(start..end) {
+        if block_end <= cursor {
+            continue;
+        }
+        if cursor < block_start {
+            pieces.push((cursor, block_start.min(end)));
+        }
+        cursor = cursor.max(block_end.min(end));
+        if cursor >= end {
+            break;
+        }
+    }
+    if cursor < end {
+        pieces.push((cursor, end));
+    }
+    pieces
+}
+
+fn resume_pieces(spans: &BTreeMap<u64, u64>, start: u64, end: u64) -> Vec<(u64, u64, bool)> {
+    let mut pieces = Vec::new();
+    let mut cursor = start;
+    if let Some((_, &block_end)) = spans.range(..=start).next_back() {
+        if block_end > cursor {
+            let overlap_end = block_end.min(end);
+            pieces.push((cursor, overlap_end, true));
+            cursor = overlap_end;
+        }
+    }
+    for (&block_start, &block_end) in spans.range(start..end) {
+        if block_end <= cursor {
+            continue;
+        }
+        if cursor < block_start {
+            pieces.push((cursor, block_start.min(end), false));
+        }
+        let overlap_start = cursor.max(block_start);
+        let overlap_end = block_end.min(end);
+        if overlap_start < overlap_end {
+            pieces.push((overlap_start, overlap_end, true));
+            cursor = overlap_end;
+        }
+        if cursor >= end {
+            break;
+        }
+    }
+    if cursor < end {
+        pieces.push((cursor, end, false));
+    }
+    pieces
+}
+
+fn insert_interval(spans: &mut BTreeMap<u64, u64>, start: u64, end: u64) {
+    let mut merged_start = start;
+    let mut merged_end = end;
+    let previous = spans.range(..=start).next_back().map(|(&span_start, &span_end)| (span_start, span_end));
+    if let Some((previous_start, previous_end)) = previous {
+        if previous_end >= start {
+            merged_start = previous_start;
+            merged_end = merged_end.max(previous_end);
+            spans.remove(&previous_start);
+        }
+    }
+    loop {
+        let starts: Vec<u64> = spans.range(merged_start..=merged_end).map(|(&span_start, _)| span_start).collect();
+        if starts.is_empty() {
+            break;
+        }
+        for span_start in starts {
+            if let Some(span_end) = spans.remove(&span_start) {
+                merged_end = merged_end.max(span_end);
+            }
+        }
+    }
+    spans.insert(merged_start, merged_end);
+}
+
+fn cohort_bytes(candidates: &[RereadCandidate]) -> [u64; 3] {
+    let mut bytes = [0u64; 3];
+    for candidate in candidates {
+        let index = match candidate.cohort {
+            CandidateCohort::FirstLoad => 0,
+            CandidateCohort::Released => 1,
+            CandidateCohort::Match => 2,
+        };
+        bytes[index] = bytes[index].saturating_add(candidate.range.length);
+    }
+    bytes
+}
+
+fn selected_cohort_bytes(candidates: &[RereadCandidate], selected: &[Range]) -> [u64; 3] {
+    let cohort_by_range: HashMap<(usize, u64, u8), CandidateCohort> =
+        candidates.iter().map(|candidate| ((candidate.range.file, candidate.range.offset, candidate.range.grade), candidate.cohort)).collect();
+    let mut bytes = [0u64; 3];
+    for range in selected {
+        let Some(cohort) = cohort_by_range.get(&(range.file, range.offset, range.grade)) else {
+            continue;
+        };
+        let index = match cohort {
+            CandidateCohort::FirstLoad => 0,
+            CandidateCohort::Released => 1,
+            CandidateCohort::Match => 2,
+        };
+        bytes[index] = bytes[index].saturating_add(range.length);
+    }
+    bytes
+}
+
+fn bill_reread_requests(play: &mut PlayState, ledger: &mut Ledger) -> bool {
+    let requested = play.reread.ticket.as_ref().map_or(play.reread.requested_billed, |ticket| ticket.requested_bytes.load(std::sync::atomic::Ordering::Acquire));
+    let delta = requested.saturating_sub(play.reread.requested_billed);
+    if delta == 0 {
+        return false;
+    }
+    ledger.add_read_to(&play.reread.disks, delta);
+    play.reread.requested_billed = requested;
+    true
+}
+
+fn sync_reread_record(play: &mut PlayState) {
+    if !play.reread.started {
+        return;
+    }
+    let record = &mut play.record;
+    record.reread_started = Some(true);
+    record.reread_stop_reason = play.reread.stop_reason.clone();
+    record.reread_standby_pages_last = play.reread.last_sample.map(|sample| sample.standby_pages);
+    record.reread_repurposed_pages_last = play.reread.last_sample.map(|sample| sample.repurposed_pages);
+    record.reread_candidate_r4a1_bytes = Some(play.reread.candidate_r4a1_bytes);
+    record.reread_candidate_r4a2_bytes = Some(play.reread.candidate_r4a2_bytes);
+    record.reread_candidate_r4c_bytes = Some(play.reread.candidate_r4c_bytes);
+    record.reread_kept_r4a1_bytes = Some(play.reread.kept_r4a1_bytes);
+    record.reread_kept_r4a2_bytes = Some(play.reread.kept_r4a2_bytes);
+    record.reread_kept_r4c_bytes = Some(play.reread.kept_r4c_bytes);
+    record.reread_trimmed_bytes = Some(play.reread.trimmed_bytes);
+    record.reread_rounds = Some(play.reread.rounds);
+    record.reread_round_elapsed_ms = Some(play.reread.round_elapsed_ms);
+    record.reread_thread_cpu_ms = Some(play.reread.thread_cpu_ms);
+    record.reread_oplock_rejected = Some(play.reread.oplock_rejected);
+    record.reread_oplock_broken = Some(play.reread.oplock_broken);
+    record.reread_open_errors = Some(play.reread.open_errors);
+    record.reread_misses = Some(play.reread.misses);
+    record.reread_miss_request_bytes = Some(play.reread.miss_request_bytes);
+    record.reread_requested_bytes = Some(play.reread.ticket.as_ref().map_or(play.reread.requested_billed, |ticket| ticket.requested_bytes.load(std::sync::atomic::Ordering::Acquire)));
+}
+
+fn absorb_reread_outcome(play: &mut PlayState, outcome: &RereadOutcome, _now_ms: u64) -> Option<&'static str> {
+    if !play.reread.ticket.as_ref().is_some_and(|ticket| ticket.generation == outcome.generation) {
+        return None;
+    }
+    play.reread.ticket = None;
+    play.reread.previous = None;
+    play.reread.round_elapsed_ms = play.reread.round_elapsed_ms.saturating_add(outcome.elapsed_ms);
+    play.reread.thread_cpu_ms = play.reread.thread_cpu_ms.saturating_add(outcome.thread_cpu_ms);
+    play.reread.oplock_rejected = play.reread.oplock_rejected.saturating_add(outcome.oplock_rejected);
+    play.reread.oplock_broken = play.reread.oplock_broken.saturating_add(outcome.oplock_broken);
+    play.reread.open_errors = play.reread.open_errors.saturating_add(outcome.open_errors);
+    play.reread.misses = play.reread.misses.saturating_add(outcome.misses);
+    play.reread.miss_request_bytes = play.reread.miss_request_bytes.saturating_add(outcome.miss_bytes);
+    if outcome.had_miss {
+        play.reread.consecutive_miss_rounds = play.reread.consecutive_miss_rounds.saturating_add(1);
+    } else {
+        play.reread.consecutive_miss_rounds = 0;
+    }
+    play.reread.excluded_files.extend(outcome.excluded_files.iter().copied());
+    play.reread.excluded_ranges.extend(outcome.excluded_ranges.iter().copied());
+    play.reread.resume_ranges.extend(outcome.resume_ranges.iter().copied());
+
+    let stop_reason = if outcome.cancel_wait_max_ms > REREAD_CANCEL_MAX_MS as f64 {
+        Some("cancel_completion_over_100ms")
+    } else if outcome.opened_files > 0 && u64::from(outcome.oplock_rejected) * 2 > u64::from(outcome.opened_files) {
+        Some("oplock_not_granted_for_most_files")
+    } else if outcome.stopped_reason == Some("play_miss_budget") {
+        Some("miss_request_budget_16_mib")
+    } else if outcome.stopped_reason == Some("daily_read_budget") {
+        Some("daily_read_budget_exhausted")
+    } else if outcome.stop_play {
+        Some(outcome.stopped_reason.unwrap_or("reread_worker_stopped"))
+    } else if play.reread.consecutive_miss_rounds >= 2 {
+        Some("two_consecutive_missed_rounds")
+    } else {
+        None
+    };
+    sync_reread_record(play);
+    stop_reason
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1283,6 +1965,110 @@ mod tests {
         assert!(!spend.save_failed);
         assert_eq!(ledger.disks["g"].read_bytes_today, 90 * MIB); // 걸음 안 누계가 줄거나 두 번 더해지지 않음
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r4_pagefile_pressure_skips_incomplete_stale_written_or_unknown_windows() {
+        let quiet: VecDeque<_> = (0..=30).map(|second| (1000 + second * 1000, Some(7 * MIB))).collect();
+        assert!(!pagefile_write_pressure(&quiet, 31_000));
+
+        let wrote: VecDeque<_> = (0..=30).map(|second| (1000 + second * 1000, Some(7 * MIB + if second >= 20 { 1 } else { 0 }))).collect();
+        assert!(pagefile_write_pressure(&wrote, 31_000));
+
+        let mut failed = quiet.clone();
+        failed[20] = (21_000, None);
+        assert!(pagefile_write_pressure(&failed, 31_000));
+        assert!(pagefile_write_pressure(&VecDeque::from([(10_000, Some(0)), (11_000, Some(0))]), 11_000), "30초 기준이 없으면 압박 여부를 모름");
+        assert!(pagefile_write_pressure(&quiet, 40_000), "낡은 표본은 압박으로 취급");
+
+        let normal_engine_ticks: VecDeque<_> = (0..=30).map(|second| (1000 + second * 1020, Some(0))).collect();
+        assert!(!pagefile_write_pressure(&normal_engine_ticks, 31_600), "1초 엔진 걸음에 처리 시간이 더해져도 완전한 표본 창으로 인정");
+    }
+
+    #[test]
+    fn r4_candidates_use_only_allowed_touched_ranges_exclude_misses_and_deduplicate_match_ranges() {
+        let files = vec![
+            crate::plan::SetFile { path: "a".into(), file_ref: 10, length: 8 * MIB, mtime_filetime: 0, in_roots: true, hold: false },
+            crate::plan::SetFile { path: "b".into(), file_ref: 11, length: 8 * MIB, mtime_filetime: 0, in_roots: true, hold: true },
+            crate::plan::SetFile { path: "c".into(), file_ref: 12, length: 8 * MIB, mtime_filetime: 0, in_roots: true, hold: false },
+        ];
+        let set = SetData {
+            source: crate::plan::SetSource::LoadPhases,
+            built_at_filetime: 0,
+            plays: 0,
+            cap_bytes: 8 * MIB,
+            bytes: 6 * MIB,
+            files,
+            ranges: vec![Range { file: 0, offset: 0, length: 3 * MIB, grade: 4 }, Range { file: 1, offset: 0, length: 2 * MIB, grade: 2 }],
+            match_ranges: vec![Range { file: 0, offset: MIB, length: 2 * MIB, grade: 7 }, Range { file: 2, offset: 0, length: MIB, grade: 5 }],
+            match_ranges_problem: None,
+            fingerprint: 0,
+        };
+        let mut play = bare_play("g");
+        play.reread.released_ranges.push(Range { file: 1, offset: 4 * MIB, length: MIB, grade: 3 });
+        play.reread.excluded_ranges.push(Range { file: 0, offset: 0, length: MIB / 2, grade: 4 });
+
+        let candidates = reread_candidates(&play, &set);
+        assert_eq!(cohort_bytes(&candidates), [5 * MIB / 2, MIB, MIB]);
+        assert!(candidates.iter().any(|candidate| candidate.cohort == CandidateCohort::FirstLoad && candidate.range.offset == MIB / 2));
+        assert!(candidates.iter().any(|candidate| candidate.cohort == CandidateCohort::Released && candidate.range.file == 1));
+        assert!(candidates.iter().any(|candidate| candidate.cohort == CandidateCohort::Match && candidate.range.file == 2));
+        assert!(!candidates.iter().any(|candidate| candidate.cohort == CandidateCohort::Match && candidate.range.file == 0), "ranges 가 match_ranges 와 겹치는 바이트를 소유");
+    }
+
+    #[test]
+    fn r4_a_round_continues_its_unread_suffix_before_normal_candidates() {
+        let files = vec![crate::plan::SetFile { path: "a".into(), file_ref: 10, length: 8 * MIB, mtime_filetime: 0, in_roots: true, hold: false }];
+        let original = RereadCandidate { range: Range { file: 0, offset: 0, length: 3 * MIB, grade: 7 }, cohort: CandidateCohort::FirstLoad, resume: false };
+        let pending = [Range { file: 0, offset: MIB, length: MIB, grade: 7 }];
+        let prioritized = prioritize_resume_candidates(vec![original], &pending, &files);
+        assert_eq!(prioritized.len(), 3);
+        assert!(prioritized.iter().any(|candidate| candidate.resume && candidate.range.offset == MIB && candidate.range.length == MIB));
+
+        let not_sent = unselected_resume_ranges(&pending, &[Range { file: 0, offset: MIB, length: MIB / 2, grade: 7 }], &files);
+        assert_eq!(not_sent, [Range { file: 0, offset: 3 * MIB / 2, length: MIB / 2, grade: 7 }]);
+        let selected = crate::reread_rules::choose_ranges(&prioritized, 9 * MIB, false, MIB, 1);
+        assert_eq!(selected, [Range { file: 0, offset: MIB, length: MIB, grade: 7 }]);
+    }
+
+    #[test]
+    fn r4_daily_budget_is_billed_by_issued_request_bytes_only_once() {
+        let mut play = bare_play("g");
+        play.reread.disks = vec!["disk 1".into()];
+        let issued = Arc::new(std::sync::atomic::AtomicU64::new(2 * GUARDED_READ_BYTES));
+        play.reread.ticket = Some(RereadTicket { generation: 1, requested_bytes: Arc::clone(&issued) });
+        let mut ledger = Ledger::default();
+        assert!(bill_reread_requests(&mut play, &mut ledger));
+        assert_eq!(ledger.disks["disk 1"].read_bytes_today, 2 * GUARDED_READ_BYTES);
+        assert!(!bill_reread_requests(&mut play, &mut ledger));
+        issued.store(3 * GUARDED_READ_BYTES, std::sync::atomic::Ordering::Release);
+        assert!(bill_reread_requests(&mut play, &mut ledger));
+        assert_eq!(ledger.disks["disk 1"].read_bytes_today, 3 * GUARDED_READ_BYTES);
+    }
+
+    #[test]
+    fn r4_two_missed_rounds_or_a_slow_cancel_stop_the_play() {
+        let miss = |generation| RereadOutcome { generation, miss_bytes: GUARDED_READ_BYTES, misses: 1, had_miss: true, ..RereadOutcome::default() };
+        let mut play = bare_play("g");
+        play.reread.started = true;
+        play.reread.ticket = Some(RereadTicket { generation: 1, requested_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)) });
+        assert_eq!(absorb_reread_outcome(&mut play, &miss(1), 0), None);
+        assert_eq!(play.reread.consecutive_miss_rounds, 1);
+        play.reread.ticket = Some(RereadTicket { generation: 2, requested_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)) });
+        assert_eq!(absorb_reread_outcome(&mut play, &miss(2), 0), Some("two_consecutive_missed_rounds"));
+
+        play.reread.ticket = Some(RereadTicket { generation: 3, requested_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)) });
+        let slow = RereadOutcome { generation: 3, cancel_wait_max_ms: (REREAD_CANCEL_MAX_MS + 1) as f64, ..RereadOutcome::default() };
+        assert_eq!(absorb_reread_outcome(&mut play, &slow, 0), Some("cancel_completion_over_100ms"));
+    }
+
+    #[test]
+    fn r4_stops_when_rh_is_rejected_for_most_files_in_a_round() {
+        let mut play = bare_play("g");
+        play.reread.started = true;
+        play.reread.ticket = Some(RereadTicket { generation: 9, requested_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)) });
+        let outcome = RereadOutcome { generation: 9, opened_files: 3, oplock_rejected: 2, ..RereadOutcome::default() };
+        assert_eq!(absorb_reread_outcome(&mut play, &outcome, 0), Some("oplock_not_granted_for_most_files"));
     }
 
     #[test]
@@ -1335,6 +2121,8 @@ mod tests {
             bytes: length,
             files: vec![crate::plan::SetFile { path: p.clone(), file_ref, length, mtime_filetime, in_roots: true, hold: true }],
             ranges: vec![crate::plan::Range { file: 0, offset: 0, length, grade: 0 }],
+            match_ranges: Vec::new(),
+            match_ranges_problem: None,
             fingerprint: 0,
         };
         let mut mapper = Mapper::new(&set, vec![normalize_path(&std::fs::canonicalize(dir).unwrap().to_string_lossy())]);
@@ -1350,6 +2138,7 @@ mod tests {
             held,
             hold_started: None,
             set_fingerprint: None,
+            plan_config_stamp: None,
             available_min_mib: None,
             pagefile_at_hold_start: None,
             next_ws_ms: 0,
@@ -1359,7 +2148,26 @@ mod tests {
             stepping: false,
             staged_batches: 0,
             staged_released_bytes: 0,
+            reread: RereadPlayState::default(),
         }
+    }
+
+    #[test]
+    fn r4_hold_ranges_join_r4a2_only_when_load_or_deadline_releases_them() {
+        let dir = temp_dir("r4_release_reason");
+        std::fs::create_dir_all(&dir).unwrap();
+        for reason in [ReleaseReason::LoadEnded, ReleaseReason::Deadline] {
+            let mut released = play_holding_views(&dir, "g");
+            released.reread.started = true;
+            finish_hold(&mut released, reason);
+            assert_eq!(released.reread.released_ranges, [Range { file: 0, offset: 0, length: MIB, grade: 0 }]);
+        }
+
+        let mut pressure = play_holding_views(&dir, "g");
+        pressure.reread.started = true;
+        finish_hold(&mut pressure, ReleaseReason::LowMemory);
+        assert!(pressure.reread.released_ranges.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1562,6 +2370,7 @@ mod tests {
             held: HeldViews::default(),
             hold_started: None,
             set_fingerprint: None,
+            plan_config_stamp: None,
             available_min_mib: None,
             pagefile_at_hold_start: None,
             next_ws_ms: 0,
@@ -1571,6 +2380,7 @@ mod tests {
             stepping: false,
             staged_batches: 0,
             staged_released_bytes: 0,
+            reread: RereadPlayState::default(),
         }
     }
 
@@ -1588,7 +2398,18 @@ mod tests {
         };
         let files = vec![identity(&a), identity(&b)];
         let ranges = vec![crate::plan::Range { file: 0, offset: 0, length: MIB, grade: 7 }, crate::plan::Range { file: 1, offset: 0, length: MIB, grade: 2 }];
-        let set = crate::plan::SetData { source: crate::plan::SetSource::LoadPhases, built_at_filetime: 0, plays: 0, cap_bytes: 2 * MIB, bytes: 2 * MIB, files, ranges, fingerprint: 0 };
+        let set = crate::plan::SetData {
+            source: crate::plan::SetSource::LoadPhases,
+            built_at_filetime: 0,
+            plays: 0,
+            cap_bytes: 2 * MIB,
+            bytes: 2 * MIB,
+            files,
+            ranges,
+            match_ranges: Vec::new(),
+            match_ranges_problem: None,
+            fingerprint: 0,
+        };
         let mut mapper = Mapper::new(&set, vec![normalize_path(&std::fs::canonicalize(dir).unwrap().to_string_lossy())]);
         let report = walk(&mut mapper, &plan_windows(&set), WalkOptions::unlimited(true, u64::MAX), &mut Never);
         let mut play = bare_play(game);
@@ -1681,7 +2502,7 @@ mod tests {
         let dir = temp_dir("last_view");
         std::fs::create_dir_all(&dir).unwrap();
         let mut play = play_holding_views(&dir, "Call of Duty");
-        let report = StepReport { batches: 1, released_bytes: MIB, released_all_bytes: 0, end: StepEnd::Recovered };
+        let report = StepReport { batches: 1, released_bytes: MIB, released_all_bytes: 0, released_ranges: Vec::new(), end: StepEnd::Recovered };
         // 아직 쥔 뷰가 남아 있으면 닫지 않음
         close_step_record(&mut play, &report);
         assert!(play.record.release_reason.is_none());

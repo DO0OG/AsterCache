@@ -21,6 +21,8 @@ pub const HOLD_FLOOR_MIN_MIB: u64 = 1024;
 pub const HOLD_FLOOR_MAX_MIB: u64 = 16384;
 /// 한 게임의 집합이 가질 수 있는 범위 수의 상한 (형식 문서 8절 검증 실패): 넘으면 그 게임의 집합을 버립니다.
 pub const SET_MAX_RANGES: usize = 16_384;
+/// 경기 구간 전용 범위의 합 상한 (W297f_r4_final_design.md 3절).
+pub const MATCH_RANGES_CAP_BYTES: u64 = 512 * MIB;
 /// 범위 오프셋의 배수 (형식 문서 7절).
 pub const RANGE_ALIGN: u64 = 4096;
 
@@ -64,6 +66,33 @@ pub const DAILY_DISK_READ_BYTES: u64 = 12 * 1024 * MIB;
 // (식은 512 MiB 파일 전체 읽기 5회, 4 MiB 씩 8 MiB 간격으로 읽기 3회). 그래서 예산에 따로 곱하는 값 없이 센 바이트를 그대로 셉니다.
 /// 비켜 주는 읽기와 빠짐 확인의 단위.
 pub const GUARDED_READ_BYTES: u64 = 64 * KIB;
+// ---- R4 게임 중 다시 읽기 (`w297f_r4_final_design.md` 12절, 실측은 `w293_reread_keep_real_rates.md`) ----
+/// 재사용 누계가 기준 목록에서 지킬 양을 뺀 값의 이 비율 이상이면 한 회차를 냅니다.
+pub const REREAD_ALPHA: f64 = 0.25;
+/// W293 실측에 따른 대기 목록·재사용 누계 확인 간격과 회차 사이 최소 간격.
+pub const REREAD_SAMPLE_EVERY_MS: u64 = 500;
+pub const REREAD_MIN_ROUND_GAP_MS: u64 = 2000;
+/// W293 최종값이 없으므로 설계의 0~7 전체 우선순위 합을 사용합니다.
+pub const REREAD_PRIORITY_FIRST: usize = 0;
+pub const REREAD_PRIORITY_LAST: usize = 7;
+/// 지킬 양이 현재 대기 목록의 1/3 을 넘지 않게 합니다.
+pub const REREAD_BETA_NUMERATOR: u64 = 1;
+pub const REREAD_BETA_DENOMINATOR: u64 = 3;
+/// 한 플레이에서 발행하는 요청 바이트의 상한 (취소 요청도 요청 길이로 셉니다).
+pub const REREAD_PLAY_REQUEST_CAP_BYTES: u64 = 16 * MIB;
+/// 회차당 읽기·파일 열기·작업 스레드 CPU 상한.
+pub const REREAD_ROUND_CAP_BYTES: u64 = 1024 * MIB;
+pub const REREAD_ROUND_MAX_OPENS: usize = 128;
+pub const REREAD_ROUND_CPU_MS: u64 = 250;
+/// 동기 반환도 이 시간 이상 걸리면 빗나감입니다.
+pub const REREAD_SYNC_MISS_MS: f64 = 2.0;
+/// 취소 완료가 이 시간을 넘으면 그 플레이의 R4 를 멈춥니다.
+pub const REREAD_CANCEL_MAX_MS: u64 = 100;
+/// 최근 페이지 파일 쓰기 창, 커밋 여유 하한.
+pub const REREAD_PAGEFILE_WINDOW_MS: u64 = 30_000;
+pub const REREAD_COMMIT_HEADROOM_MIN_MIB: u64 = 3 * 1024;
+/// 한 회차에서 버퍼 복사용으로 하나만 둡니다.
+pub const REREAD_COPY_BUFFER_BYTES: u64 = MIB;
 /// `ReadFile` 호출부터 `OVERLAPPED.Internal` 을 읽은 직후까지 이 시간 이상 걸렸으면, 펜딩이 아니어도 디스크 읽기로 셉니다 (읽는 스레드가 밀린 사이에 끝난 읽기를 적중으로 세지 않음).
 pub const CACHE_HIT_MAX_MS: f64 = 1.0;
 /// 최근 읽기 가운데 이 지연이 두 번 나오면 디스크가 바쁜 것으로 봅니다.

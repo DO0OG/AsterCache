@@ -14,6 +14,9 @@ public static class LoadPhaseRules
     /// 집합을 배우려고 읽는 최근 회차 수 (평가 명령의 기본값과 서비스의 재계산이 같이 씀).
     public const int ReadPlays = 8;
 
+    /// 경기 구간에서 둘 이상의 플레이에 반복된 블록을 담는 최대 크기.
+    public const long MatchCapBytes = 512L << 20;
+
     /// 집합 상한은 min(2,560 MiB, 물리 메모리의 8%).
     public const long SetCapBytes = 2560L << 20;
     public const double SetRamShare = 0.08;
@@ -85,6 +88,9 @@ public sealed record LoadPhaseSetRule(bool Weighted, double MinScore, int MinApp
 /// 집합의 블록 하나: Key 는 (파일 번호 &lt;&lt; 32 | 블록 번호), Score 는 가중 점수, TauS 는 구간 시작 뒤 처음 읽힌 시각의 중앙값 (초), Appearances 는 나온 플레이 수 (고를 때만 채움).
 public readonly record struct LoadPhaseSetBlock(long Key, double Score, double TauS, int Appearances = 0);
 
+/// 경기 구간에서 둘 이상의 플레이에 반복된 블록과 가장 최근에 관측한 플레이 시각.
+public readonly record struct LoadPhaseMatchBlock(string Path, long Block, int Appearances, long LastSeenUtcTicks);
+
 /// 여러 구간의 집합을 합칠 때 블록을 소유한 구간과 그 구간에서의 점수를 함께 보존합니다.
 internal readonly record struct LoadPhaseSetKeyBlock(int KeyIndex, LoadPhaseSetBlock Block);
 
@@ -104,6 +110,91 @@ public static class LoadPhaseKeys
 public static class LoadPhaseSet
 {
     public static long KeyOf(int fileId, long block) => ((long)fileId << 32) | (uint)block;
+
+    /// 경기 창에서 같은 세션이 한 번 이상 읽은 블록만 세고, 서로 다른 두 세션 이상에서 나온 블록을 빈도·최근성 순으로 고릅니다.
+    /// 현재 파일 표지는 호출자가 제공하며, 플레이 뒤 수정된 파일과 지금 파일 끝을 넘는 블록은 해당 플레이에서 제외합니다.
+    public static List<LoadPhaseMatchBlock> SelectMatchRanges(
+        IReadOnlyList<LoadPhasePlayRecord> plays,
+        IReadOnlyList<string> paths,
+        IReadOnlyDictionary<string, LoadRefillFileStat?> currentFiles,
+        long capBytes,
+        IReadOnlySet<long>? excludedKeys = null)
+    {
+        ArgumentNullException.ThrowIfNull(plays);
+        ArgumentNullException.ThrowIfNull(paths);
+        ArgumentNullException.ThrowIfNull(currentFiles);
+        long capBlocks = Math.Min(LoadPhaseRules.MatchCapBytes, Math.Max(0, capBytes)) / LoadBoundaries.Block;
+        if (capBlocks == 0)
+        {
+            return [];
+        }
+
+        IGrouping<string, LoadPhasePlayRecord>[] sessionGroups = [.. plays
+            .Where(play => play.MatchWindowCovered && play.SessionId.Length > 0)
+            .GroupBy(play => play.SessionId, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(group => group.Max(play => play.ObservedAtUtc))
+            .ThenBy(group => group.Key, StringComparer.Ordinal)];
+        if (sessionGroups.Length < 2)
+        {
+            return [];
+        }
+
+        var counts = new Dictionary<long, int>();
+        var lastSeen = new Dictionary<long, long>();
+        foreach (IGrouping<string, LoadPhasePlayRecord> session in sessionGroups)
+        {
+            var sessionLastSeen = new Dictionary<long, long>();
+            foreach (LoadPhasePlayRecord play in session)
+            {
+                foreach (long key in play.MatchNeed.Keys)
+                {
+                    if (key < 0 || excludedKeys?.Contains(key) == true)
+                    {
+                        continue;
+                    }
+
+                    int fileId = (int)(key >> 32);
+                    long block = key & 0xFFFFFFFFL;
+                    if ((uint)fileId >= (uint)paths.Count)
+                    {
+                        continue;
+                    }
+
+                    string path = paths[fileId];
+                    if (play.WrittenPaths?.Contains(path) == true
+                        || !currentFiles.TryGetValue(path, out LoadRefillFileStat? file)
+                        || file is not { } stat
+                        || stat.MTimeTicks > play.ObservedAtUtc.UtcTicks
+                        || stat.Size <= 0
+                        || block * LoadBoundaries.Block >= stat.Size)
+                    {
+                        continue;
+                    }
+
+                    sessionLastSeen[key] = Math.Max(sessionLastSeen.GetValueOrDefault(key), play.ObservedAtUtc.UtcTicks);
+                }
+            }
+
+            foreach ((long key, long observedTicks) in sessionLastSeen)
+            {
+                counts[key] = counts.GetValueOrDefault(key) + 1;
+                lastSeen[key] = Math.Max(lastSeen.GetValueOrDefault(key), observedTicks);
+            }
+        }
+
+        return [.. counts
+            .Where(candidate => candidate.Value >= 2)
+            .OrderByDescending(candidate => candidate.Value)
+            .ThenByDescending(candidate => lastSeen[candidate.Key])
+            .ThenBy(candidate => candidate.Key >> 32)
+            .ThenBy(candidate => candidate.Key & 0xFFFFFFFFL)
+            .Take((int)Math.Min(capBlocks, int.MaxValue))
+            .Select(candidate => new LoadPhaseMatchBlock(
+                paths[(int)(candidate.Key >> 32)],
+                candidate.Key & 0xFFFFFFFFL,
+                candidate.Value,
+                lastSeen[candidate.Key]))];
+    }
 
     /// 여러 구간의 후보를 점수순으로 합칩니다. 같은 블록은 가장 높은 점수의 구간에 한 번만 남깁니다.
     internal static List<LoadPhaseSetKeyBlock> SelectAcrossKeys(

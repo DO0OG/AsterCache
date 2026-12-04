@@ -215,4 +215,45 @@ public sealed class ResidentPlanExporterTests
         Assert.All(games.OfType<JObject>(), game => Assert.Null(game["set"]));
         Assert.Contains("plan size limit", Encoding.UTF8.GetString(tiny), StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void AnOversizedPlanTrimsLowGradeMatchRangesBeforeDroppingTheSetAndReindexesFiles()
+    {
+        JObject set = new()
+        {
+            { "source", "load_phases" },
+            { "bytes", 65_536L },
+            { "files", new List<object?>
+                {
+                    new JObject { { "path", "base.pak" }, { "hold", true } },
+                    new JObject { { "path", new string('x', 1000) }, { "hold", false } },
+                    new JObject { { "path", "kept-match.pak" }, { "hold", false } },
+                }
+            },
+            { "ranges", new List<object?> { new List<object?> { 0L, 0L, 65_536L, 7L } } },
+            { "match_ranges", new List<object?>
+                {
+                    new List<object?> { 1L, 0L, 65_536L, 0L },
+                    new List<object?> { 2L, 0L, 65_536L, 7L },
+                }
+            },
+        };
+        JObject plan = new()
+        {
+            { "games", new List<object?> { new JObject { { "name", "game" }, { "last_play_end_filetime", 1L }, { "set", set } } } },
+        };
+        int fullLength = ResidentPlanExporter.FitToLimit(plan, long.MaxValue).Length;
+
+        byte[] fitted = ResidentPlanExporter.FitToLimit(plan, fullLength - 1);
+
+        JObject game = Assert.IsType<JObject>(Assert.IsType<List<object?>>(plan["games"])[0]);
+        JObject keptSet = Assert.IsType<JObject>(game["set"]);
+        Assert.True(fitted.Length <= fullLength - 1);
+        Assert.Equal(65_536L, keptSet["bytes"]);
+        Assert.Single(Assert.IsType<List<object?>>(keptSet["ranges"]));
+        List<JObject> files = [.. Assert.IsType<List<object?>>(keptSet["files"]).Select(row => Assert.IsType<JObject>(row))];
+        Assert.Equal(["base.pak", "kept-match.pak"], files.Select(file => file["path"]));
+        List<object?> matchRanges = Assert.IsType<List<object?>>(keptSet["match_ranges"]);
+        Assert.Equal([1L, 0L, 65_536L, 7L], Assert.IsType<List<object?>>(matchRanges[0]));
+    }
 }

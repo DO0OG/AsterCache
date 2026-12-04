@@ -19,7 +19,13 @@ public sealed record LoadPhaseKeySet(string Key, IReadOnlyList<(string Path, lon
 public readonly record struct LoadPhaseCandidate(string Path, long Block, double Score);
 
 /// 게임 하나의 구간별 집합 파일의 내용. Files 는 집합을 만들 때의 파일 크기·수정 시각입니다 (지금 파일과 다르면 그 파일의 블록은 읽을 때 빠짐).
-public sealed record LoadPhaseSetFile(DateTimeOffset BuiltAtUtc, IReadOnlyDictionary<string, LoadRefillFileStat> Files, IReadOnlyList<LoadPhaseKeySet> Keys, int Plays)
+public sealed record LoadPhaseSetFile(
+    DateTimeOffset BuiltAtUtc,
+    IReadOnlyDictionary<string, LoadRefillFileStat> Files,
+    IReadOnlyList<LoadPhaseKeySet> Keys,
+    int Plays,
+    int MatchPlays = 0,
+    IReadOnlyList<LoadPhaseMatchBlock>? MatchBlocks = null)
 {
     /// 구간 순서대로 이어 붙인 읽기 목록의 행: 열쇠마다 처음 읽히는 순서 (연속한 블록은 한 행) 로 놓습니다. 지금 파일의 크기·수정 시각이 저장한 값과 다르거나 (current 가 null) 파일이 없으면 그 파일의 블록은 뺍니다.
     public List<TraceEvent> Rows(Func<string, LoadRefillFileStat?> current, LoadPhaseKeySet? only = null)
@@ -123,6 +129,18 @@ public static class LoadPhaseSetStore
             { "files", paths.Select(p => (object?)new JObject { { "path", p }, { "size", file.Files[p].Size }, { "mtime_ticks", file.Files[p].MTimeTicks } }).ToList() },
             { "keys", file.Keys.Select(k => (object?)KeyRow(k, index)).ToList() },
         };
+        if (file.MatchBlocks is { } matchBlocks)
+        {
+            root.Add("match_plays", (long)file.MatchPlays);
+            root.Add("match_blocks", matchBlocks.Select(block => (object?)new List<object?>
+            {
+                (long)index[block.Path],
+                block.Block,
+                (long)block.Appearances,
+                block.LastSeenUtcTicks,
+            }).ToList());
+        }
+
         string temp = path + ".tmp";
         string text = PyJson.Dumps(root, ensureAscii: false) + "\n";
         DurableFile.WriteAllBytes(temp, PyJson.Utf8.GetBytes(PyJson.ToCrlf(text)));
@@ -221,7 +239,52 @@ public static class LoadPhaseSetStore
                 keys.Add(new LoadPhaseKeySet(key, blocks, gaps, (int)Math.Clamp(phases, 0, int.MaxValue), Real(k, "window_s"), Real(k, "max_ws_mib"), resident));
             }
 
-            return new LoadPhaseSetFile(builtAt, files, keys, (int)Math.Clamp(plays, 0, int.MaxValue));
+            List<LoadPhaseMatchBlock>? matchBlocks = null;
+            int matchPlays = 0;
+            if (root.TryGetValue("match_blocks", out object? matchValue))
+            {
+                if (matchValue is not List<object?> matchRows
+                    || root.TryGetValue("match_plays", out object? matchPlaysValue) && matchPlaysValue is not long)
+                {
+                    return null;
+                }
+
+                if (root.TryGetValue("match_plays", out matchPlaysValue) && matchPlaysValue is long matchCount)
+                {
+                    if (matchCount < 0)
+                    {
+                        return null;
+                    }
+
+                    matchPlays = (int)Math.Clamp(matchCount, 0, int.MaxValue);
+                }
+
+                matchBlocks = [];
+                var seenMatch = new HashSet<(string Path, long Block)>(new MatchBlockComparer());
+                foreach (object? row in matchRows)
+                {
+                    if (row is not List<object?> { Count: 4 } cells
+                        || cells[0] is not long file || file < 0 || file >= paths.Count
+                        || cells[1] is not long block || block < 0
+                        || cells[2] is not long appearances || appearances < 2
+                        || cells[3] is not long lastSeen)
+                    {
+                        return null;
+                    }
+
+                    string matchPath = paths[(int)file];
+                    if (!files.TryGetValue(matchPath, out LoadRefillFileStat stat)
+                        || stat.Size <= 0 || block > (stat.Size - 1) / LoadBoundaries.Block
+                        || !seenMatch.Add((matchPath, block)))
+                    {
+                        return null;
+                    }
+
+                    matchBlocks.Add(new LoadPhaseMatchBlock(matchPath, block, (int)Math.Min(appearances, int.MaxValue), lastSeen));
+                }
+            }
+
+            return new LoadPhaseSetFile(builtAt, files, keys, (int)Math.Clamp(plays, 0, int.MaxValue), matchPlays, matchBlocks);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or PyValueException or OverflowException or FormatException or ArgumentException)
         {
@@ -247,6 +310,15 @@ public static class LoadPhaseSetStore
     }
 
     private static double? Real(JObject o, string key) => o.TryGetValue(key, out object? raw) ? raw switch { long l => l, double d when double.IsFinite(d) => d, _ => null } : null;
+
+    private sealed class MatchBlockComparer : IEqualityComparer<(string Path, long Block)>
+    {
+        public bool Equals((string Path, long Block) left, (string Path, long Block) right) =>
+            left.Block == right.Block && string.Equals(left.Path, right.Path, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((string Path, long Block) value) =>
+            HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(value.Path), value.Block);
+    }
 
     private static bool Long(JObject o, string key, out long value)
     {
@@ -279,7 +351,7 @@ public static class LoadPhaseSetBuilder
     /// stat: 지금 있고 허용 루트 안인 파일의 크기·수정 시각 (아니면 null → 그 파일의 블록 뺌). excluded: 집합에서 뺄 파일 (캐시 없이 읽힌 적이 있거나 스파스인 파일 등).
     /// 열쇠마다 최근 HistoryPlays 개 구간으로 후보를 고르고, 같은 블록은 가장 높은 점수를 남긴 뒤 전체 후보를 점수순으로 capBlocks 까지 담습니다.
     /// residentRule 이 있으면 같은 구간 기록에서 지시 파일 전용 블록 (ResidentBlocks) 도 따로 고릅니다: 그 규칙의 점수·횟수·플레이 수로 residentCapBlocks 까지, residentExcluded 인 파일만 빼고
-    /// (스파스 파일도 담음), 파일의 수정 시각이 그 플레이를 관찰하기 시작한 때보다 뒤이면 (업데이트 전의 낡은 기록) 그 플레이에서 나온 것으로 세지 않습니다. 기존 읽기 목록 (Blocks) 은 이 값과 무관합니다.
+    /// (스파스 파일도 담음), 파일의 수정 시각이 그 플레이를 관찰하기 시작한 때보다 뒤이면 (업데이트 전의 낡은 기록) 그 플레이에서 나온 것으로 세지 않습니다. MatchBlocks 도 같은 제외 규칙을 씁니다.
     public static LoadPhaseSetFile Build(IReadOnlyList<LoadPhasePlayRecord> plays, LoadPhasePaths table, Func<string, LoadRefillFileStat?> stat, Func<string, bool> excluded, long capBlocks, LoadPhaseSetRule rule, DateTimeOffset now,
         LoadPhaseSetRule? residentRule = null, long residentCapBlocks = 0, Func<string, bool>? residentExcluded = null)
     {
@@ -379,6 +451,62 @@ public static class LoadPhaseSetBuilder
             }
         }
 
+        var matchFiles = new Dictionary<string, LoadRefillFileStat?>(StringComparer.OrdinalIgnoreCase);
+        foreach (LoadPhasePlayRecord play in plays.Where(play => play.MatchWindowCovered))
+        {
+            foreach (long key in play.MatchNeed.Keys)
+            {
+                int fileId = (int)(key >> 32);
+                if ((uint)fileId >= (uint)table.Paths.Count)
+                {
+                    continue;
+                }
+
+                string path = table.Paths[fileId];
+                if (!matchFiles.ContainsKey(path))
+                {
+                    bool excludedForMatch = residentExcluded?.Invoke(path) ?? excluded(path);
+                    matchFiles[path] = excludedForMatch ? null : stat(path);
+                }
+            }
+        }
+
+        List<LoadPhaseMatchBlock> matchBlocks = LoadPhaseSet.SelectMatchRanges(plays, table.Paths, matchFiles, LoadPhaseRules.MatchCapBytes);
+        var matchKeys = new HashSet<long>();
+        foreach (LoadPhaseMatchBlock block in matchBlocks)
+        {
+            int? fileId = table.Find(block.Path);
+            if (fileId is { } id)
+            {
+                matchKeys.Add(LoadPhaseSet.KeyOf(id, block.Block));
+                if (matchFiles.TryGetValue(block.Path, out LoadRefillFileStat? matchStat) && matchStat is { } saved)
+                {
+                    files[block.Path] = saved;
+                }
+            }
+        }
+
+        int matchPlays = plays
+            .Where(play => play.MatchWindowCovered)
+            .GroupBy(play => play.SessionId, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.OrderByDescending(play => play.ObservedAtUtc).First())
+            .Count(play => play.MatchNeed.Keys.Any(key =>
+            {
+                if (!matchKeys.Contains(key))
+                {
+                    return false;
+                }
+
+                int fileId = (int)(key >> 32);
+                string path = table.Paths[fileId];
+                return play.WrittenPaths?.Contains(path) != true
+                    && matchFiles.TryGetValue(path, out LoadRefillFileStat? matchStat)
+                    && matchStat is { } current
+                    && current.MTimeTicks <= play.ObservedAtUtc.UtcTicks
+                    && current.Size > 0
+                    && (key & 0xFFFFFFFFL) * LoadBoundaries.Block < current.Size;
+            }));
+
         var keys = new List<LoadPhaseKeySet>(phaseGroups.Length);
         for (int keyIndex = 0; keyIndex < phaseGroups.Length; keyIndex++)
         {
@@ -388,7 +516,7 @@ public static class LoadPhaseSetBuilder
             keys.Add(new LoadPhaseKeySet(phases[0].Key, chosenByKey[keyIndex], gaps, phases.Length, Median([.. phases.Select(p => p.WindowS)]), maxWs.Length == 0 ? null : Median(maxWs), residentByKey?[keyIndex]));
         }
 
-        return new LoadPhaseSetFile(now, files, keys, plays.Count);
+        return new LoadPhaseSetFile(now, files, keys, plays.Count, matchPlays, matchBlocks);
 
         // 지금 파일의 수정 시각이 그 플레이를 관찰하기 시작한 때보다 뒤이면 그 플레이는 바뀌기 전 파일을 읽은 것입니다 (파일을 알 수 없으면 그대로 둠: 뒤의 지금 파일 대조가 거름).
         bool OlderThanFile(long key, long observed) => ResidentUsable(table.Paths[(int)(key >> 32)]) is { } current && current.MTimeTicks > observed;

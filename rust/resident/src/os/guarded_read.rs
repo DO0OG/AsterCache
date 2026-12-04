@@ -5,7 +5,7 @@
 
 use super::mapping::{file_identity_handle, final_path_allowed, final_path_handle};
 use super::wide;
-use crate::constants::{CACHE_HIT_MAX_MS, GUARDED_READ_BYTES};
+use crate::constants::{CACHE_HIT_MAX_MS, GUARDED_READ_BYTES, REREAD_COPY_BUFFER_BYTES};
 use crate::guarded_walk::{is_cache_hit, GuardedReadBackend, ReadObservation, ReadResult};
 use crate::plan::{SetData, SetFile};
 use crate::touch_walk::{SkipReason, StopCheck};
@@ -17,7 +17,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFile2, ReadFile, SetFileInformationByHandle, CREATEFILE2_EXTENDED_PARAMETERS, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFile2, ReadFile, SetFileInformationByHandle, CREATEFILE2_EXTENDED_PARAMETERS, FILE_FLAG_OVERLAPPED, FILE_FLAG_RANDOM_ACCESS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject};
 use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl};
@@ -26,6 +27,9 @@ const ERROR_IO_PENDING: i32 = 997;
 const ERROR_INVALID_PARAMETER: i32 = 87;
 const STATUS_PENDING: usize = 0x103;
 const STATUS_SUCCESS: usize = 0;
+/// 읽기(1) + 핸들 캐시(2). 1 만 주면 읽기 oplock 뿐이라 공유 없는 열기를 기다리게 하지 못합니다 (시험으로 확인).
+const OPLOCK_LEVEL_READ_HANDLE: u32 = 3;
+const OPLOCK_LEVEL_READ_WRITE_HANDLE: u32 = 7;
 const FSCTL_REQUEST_OPLOCK: u32 = 0x0009_0240;
 /// 열기와 oplock 요청을 한 덩어리로 묶는 플래그: 요청을 하기 전에 다른 프로세스가 여는 일이 실패하지 않고 요청이 끝날 때까지 기다림 (W270 실측, `CreateFile2` 로만 듣습니다).
 const FILE_FLAG_OPEN_REQUIRING_OPLOCK: u32 = 0x0004_0000;
@@ -91,7 +95,8 @@ unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
 impl Shared {
-    fn new() -> Result<Self, SkipReason> {
+    fn new(buffer_bytes: u64) -> Result<Self, SkipReason> {
+        let buffer_bytes = usize::try_from(buffer_bytes).map_err(|_| SkipReason::Open(ERROR_INVALID_PARAMETER))?;
         let events = create_events()?;
         let handle = |i: usize| -> HANDLE { events[i].as_raw_handle().cast() };
         let (oplock, read) = (handle(EV_OPLOCK), handle(EV_READ));
@@ -100,7 +105,7 @@ impl Shared {
             oplock_overlapped: UnsafeCell::new(Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: oplock }),
             read_overlapped: UnsafeCell::new(Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: read }),
             events,
-            read_buffer: UnsafeCell::new(vec![0; GUARDED_READ_BYTES as usize].into_boxed_slice()),
+            read_buffer: UnsafeCell::new(vec![0; buffer_bytes].into_boxed_slice()),
             read_bytes_returned: UnsafeCell::new(0),
             oplock_input: UnsafeCell::new(OplockRequestInput { structure_version: 1, structure_length: 12, requested_oplock_level: 7, flags: 1 }),
             oplock_output: UnsafeCell::new([0; 24]),
@@ -123,6 +128,7 @@ impl Shared {
 pub struct GuardedFile {
     shared: Arc<Shared>,
     responder: Option<JoinHandle<()>>,
+    buffer_bytes: u64,
 }
 
 impl GuardedFile {
@@ -132,23 +138,32 @@ impl GuardedFile {
 
     /// `handle_hint` 가 false 면 파일 핸들의 I/O 우선순위 힌트를 주지 않습니다 (우선순위 방식 비교 실측용; 서비스는 `open` 을 씁니다).
     pub fn open_tuned(expected: &SetFile, roots: &[String], handle_hint: bool) -> Result<Self, SkipReason> {
+        Self::open_with_policy(expected, roots, handle_hint, OPLOCK_LEVEL_READ_WRITE_HANDLE, false, GUARDED_READ_BYTES)
+    }
+
+    /// 게임 중 R4 용 읽기·핸들 캐시 oplock (RH). 낮은 I/O 힌트를 설정하지 않습니다.
+    pub fn open_reread(expected: &SetFile, roots: &[String]) -> Result<Self, SkipReason> {
+        Self::open_with_policy(expected, roots, false, OPLOCK_LEVEL_READ_HANDLE, true, REREAD_COPY_BUFFER_BYTES)
+    }
+
+    fn open_with_policy(expected: &SetFile, roots: &[String], handle_hint: bool, oplock_level: u32, random_access: bool, buffer_bytes: u64) -> Result<Self, SkipReason> {
         // 응답 스레드를 먼저 만듭니다: 열기와 RWH 요청 사이에 스레드 생성 같은 느린 일을 두지 않으려는 것입니다.
-        let shared = Arc::new(Shared::new()?);
+        let shared = Arc::new(Shared::new(buffer_bytes)?);
         let thread_shared = Arc::clone(&shared);
         let responder = thread::Builder::new().name("aster-oplock-response".into()).spawn(move || respond_to_break(thread_shared)).map_err(|_| SkipReason::ResponseThreadUnavailable)?;
         // 이 뒤의 모든 실패는 `Drop` 이 같은 중단 경로로 정리합니다.
-        let opened = Self { shared, responder: Some(responder) };
+        let opened = Self { shared, responder: Some(responder), buffer_bytes };
 
         let path = wide(&expected.path);
         let params = CREATEFILE2_EXTENDED_PARAMETERS {
             dwSize: std::mem::size_of::<CREATEFILE2_EXTENDED_PARAMETERS>() as u32,
             dwFileAttributes: 0,
-            dwFileFlags: FILE_FLAG_OVERLAPPED | FILE_FLAG_OPEN_REQUIRING_OPLOCK,
+            dwFileFlags: FILE_FLAG_OVERLAPPED | FILE_FLAG_OPEN_REQUIRING_OPLOCK | if random_access { FILE_FLAG_RANDOM_ACCESS } else { 0 },
             dwSecurityQosFlags: 0,
             lpSecurityAttributes: std::ptr::null_mut(),
             hTemplateFile: std::ptr::null_mut(),
         };
-        // SAFETY: path 는 NUL 로 끝나는 UTF-16 이고 params 는 이 호출 동안 살아 있습니다. 공유 전부 + 겹친 읽기 + oplock 요구 플래그.
+        // SAFETY: path 는 NUL 로 끝나는 UTF-16 이고 params 는 이 호출 동안 살아 있습니다. 읽기 전용, 모든 공유 모드, 겹친 읽기와 oplock 요구.
         let file = unsafe { CreateFile2(path.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING, &params) };
         if file == INVALID_HANDLE_VALUE {
             // SAFETY: 방금 이 스레드에서 실패한 CreateFile2 의 오류를 바로 읽습니다.
@@ -158,6 +173,8 @@ impl GuardedFile {
         // 열자마자 요청합니다: 이 사이가 다른 프로그램의 공유 없는 열기를 막을 수 있는 유일한 틈입니다 (플래그가 그 열기를 기다리게 함).
         opened.shared.file.store(file as isize, Ordering::SeqCst);
         opened.shared.oplock_issued.store(true, Ordering::SeqCst);
+        // SAFETY: 아직 oplock 요청 전이며 입력 구조체는 Shared 안에서 완료까지 살아 있습니다.
+        unsafe { (*opened.shared.oplock_input.get()).requested_oplock_level = oplock_level };
         // SAFETY: 입력·출력 버퍼와 OVERLAPPED 는 응답 스레드가 요청의 완료를 확인할 때까지 Shared 안에 살아 있습니다.
         let request = unsafe {
             DeviceIoControl(
@@ -215,8 +232,17 @@ impl GuardedFile {
     }
 
     pub fn read_at(&mut self, offset: u64, length: u32, processed_bytes: u64, stop: &mut dyn StopCheck) -> ReadResult {
+        self.read_at_with_policy(offset, length, processed_bytes, stop, false)
+    }
+
+    /// R4 용 읽기. 펜딩으로 반환되면 즉시 취소하고 완료를 받을 때까지 버퍼를 보존합니다.
+    pub fn read_at_reread(&mut self, offset: u64, length: u32, processed_bytes: u64, stop: &mut dyn StopCheck) -> ReadResult {
+        self.read_at_with_policy(offset, length, processed_bytes, stop, true)
+    }
+
+    fn read_at_with_policy(&mut self, offset: u64, length: u32, processed_bytes: u64, stop: &mut dyn StopCheck, cancel_pending: bool) -> ReadResult {
         // 버퍼 크기를 넘는 요청은 FFI 호출 전에 거부합니다.
-        if length == 0 || u64::from(length) > GUARDED_READ_BYTES || offset.checked_add(u64::from(length)).is_none() {
+        if length == 0 || u64::from(length) > GUARDED_READ_BYTES || u64::from(length) > self.buffer_bytes || offset.checked_add(u64::from(length)).is_none() {
             return ReadResult::Failed { reason: SkipReason::Read(ERROR_INVALID_PARAMETER), observation: None };
         }
         if self.break_detected() {
@@ -251,6 +277,7 @@ impl GuardedFile {
         let bytes_returned = shared.read_bytes_returned.get();
         // SAFETY: 이전 읽기는 끝났고 이 출력 값은 다음 ReadFile 가 끝날 때까지 재사용하지 않습니다.
         unsafe { *bytes_returned = 0 };
+        stop.on_read_request(u64::from(length));
         shared.read_issued.store(true, Ordering::SeqCst);
         let started = Instant::now();
         // SAFETY: 파일은 겹친 읽기로 열렸고 버퍼·OVERLAPPED·출력 값은 완료될 때까지 살아 있습니다.
@@ -272,10 +299,18 @@ impl GuardedFile {
         }
 
         // 호출 직후 완료돼 있어도 호출이 오래 걸렸으면 디스크 읽기입니다 (읽는 스레드가 밀린 사이에 끝났을 수 있음).
-        let pending_at_return = status_at_return == STATUS_PENDING;
+        let pending_at_return = error == ERROR_IO_PENDING || status_at_return == STATUS_PENDING;
         let cache_hit = is_cache_hit(pending_at_return, issue_ms, CACHE_HIT_MAX_MS);
-        let mut observation = ReadObservation { cache_hit, elapsed_ms: issue_ms, pending_at_return, issue_ms };
-        if ok == 0 {
+        let mut observation = ReadObservation { cache_hit, elapsed_ms: issue_ms, pending_at_return, issue_ms, cancel_wait_ms: 0.0 };
+        let cancel_started = if cancel_pending && pending_at_return {
+            let started = Instant::now();
+            // SAFETY: 이번 읽기 하나만 그 OVERLAPPED 로 취소하며 완료까지 Shared 의 버퍼를 유지합니다.
+            unsafe { CancelIoEx(shared.file(), overlapped.cast()) };
+            Some(started)
+        } else {
+            None
+        };
+        if ok == 0 || (cancel_pending && pending_at_return) {
             loop {
                 // SAFETY: EV_READ 는 이번 읽기의 OVERLAPPED 에 연결된 수동 초기화 이벤트입니다.
                 let waited = unsafe { WaitForSingleObject(shared.event(EV_READ), 50) };
@@ -301,6 +336,7 @@ impl GuardedFile {
         }
         shared.read_issued.store(false, Ordering::SeqCst);
         observation.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        observation.cancel_wait_ms = cancel_started.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         if self.break_detected() {
             self.abort_and_wait();
             return ReadResult::Failed { reason: self.abort_reason(), observation: Some(observation) };
@@ -529,6 +565,8 @@ mod tests {
             bytes: length,
             files: vec![file],
             ranges: vec![Range { file: 0, offset: 0, length, grade: 0 }],
+            match_ranges: Vec::new(),
+            match_ranges_problem: None,
             fingerprint: 0,
         }
     }
@@ -544,6 +582,14 @@ mod tests {
         write_file(&path, 4096);
         let roots = vec![normalize_path(&dir.0.to_string_lossy())];
         GuardedFile::open(&expected(&path), &roots).is_ok()
+    }
+
+    /// 임시 폴더의 볼륨이 R4 에 필요한 RH 를 주는지.
+    fn volume_grants_rh(dir: &TempDir) -> bool {
+        let path = dir.0.join("probe-rh.bin");
+        write_file(&path, 4096);
+        let roots = vec![normalize_path(&dir.0.to_string_lossy())];
+        GuardedFile::open_reread(&expected(&path), &roots).is_ok()
     }
 
     fn exclusive_open_within_limit(path: PathBuf) -> std::io::Result<std::fs::File> {
@@ -602,6 +648,39 @@ mod tests {
         let roots = vec![normalize_path(&dir.0.to_string_lossy())];
         assert!(matches!(GuardedFile::open(&file, &roots), Err(SkipReason::OplockNotGranted(ERROR_OPLOCK_NOT_GRANTED))));
         drop(already_open);
+    }
+
+    #[test]
+    fn r4_rh_oplock_is_granted_while_another_shared_read_handle_is_open() {
+        let dir = TempDir::new();
+        if !volume_grants_rh(&dir) {
+            return;
+        }
+        let path = dir.0.join("sample-rh.bin");
+        write_file(&path, 128 * 1024);
+        let already_open = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).open(&path).unwrap();
+        let roots = vec![normalize_path(&dir.0.to_string_lossy())];
+        let guarded = GuardedFile::open_reread(&expected(&path), &roots).expect("RH should coexist with an existing read handle");
+        drop(guarded);
+        drop(already_open);
+    }
+
+    #[test]
+    fn r4_rh_break_closes_the_read_handle_before_a_no_share_open_finishes() {
+        let dir = TempDir::new();
+        if !volume_grants_rh(&dir) {
+            return;
+        }
+        let path = dir.0.join("sample-rh-break.bin");
+        write_file(&path, 128 * 1024);
+        let roots = vec![normalize_path(&dir.0.to_string_lossy())];
+        let guarded = GuardedFile::open_reread(&expected(&path), &roots).unwrap();
+        let started = Instant::now();
+        let exclusive = exclusive_open_within_limit(path).expect("the no-share open should succeed after the RH break");
+        assert!(started.elapsed() < Duration::from_millis(10), "break handling took {:?}", started.elapsed());
+        assert!(guarded.shared.broken.load(Ordering::SeqCst));
+        drop(exclusive);
+        drop(guarded);
     }
 
     #[test]

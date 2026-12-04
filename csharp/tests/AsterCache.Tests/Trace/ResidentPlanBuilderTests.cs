@@ -125,6 +125,79 @@ public sealed class ResidentPlanBuilderTests
     }
 
     [Fact]
+    public void MatchRangesRemoveFirstLoadOverlapAppendMatchOnlyFilesAndKeepBytesAsTheFirstLoadSum()
+    {
+        const string first = @"D:\game\first.pak";
+        const string shared = @"D:\game\shared.pak";
+        const string matchOnly = @"D:\game\match-only.pak";
+        string[] paths = [first, shared, matchOnly];
+        var saved = paths.ToDictionary(path => path, _ => new LoadRefillFileStat(32 * Mib, 123), StringComparer.OrdinalIgnoreCase);
+        var source = new LoadPhaseSetFile(BuiltAt, saved,
+            [new LoadPhaseKeySet("1:game.exe", [(first, 0, 1d, 1d), (shared, 0, 0.9d, 2d)], [], 3)], 5, 2,
+            [new LoadPhaseMatchBlock(shared, 0, 3, 300), new LoadPhaseMatchBlock(shared, 1, 3, 300), new LoadPhaseMatchBlock(matchOnly, 0, 4, 400)]);
+        var exclusions = paths.ToDictionary(path => path, _ => (string?)null, StringComparer.OrdinalIgnoreCase);
+        ResidentPlanGameInput game = Game(source, exclusions, 4 * BlockBytes);
+
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), _ => Info(32 * Mib), _ => [0, 0], _ => Layout(1)));
+
+        List<JObject> files = [.. Assert.IsType<List<object?>>(set["files"]).Select(row => Assert.IsType<JObject>(row))];
+        Assert.Equal(matchOnly, files[^1]["path"]);
+        Assert.Equal(false, files[^1]["hold"]);
+        Assert.Equal(2 * BlockBytes, set["bytes"]);
+        List<object?> firstRanges = Assert.IsType<List<object?>>(set["ranges"]);
+        Assert.Equal(firstRanges.Sum(row => (long)Assert.IsType<List<object?>>(row)[2]!), set["bytes"]);
+
+        List<object?> matchRanges = Assert.IsType<List<object?>>(set["match_ranges"]);
+        Assert.Equal(
+            [(shared, BlockBytes), (matchOnly, 0L)],
+            matchRanges.Select(row =>
+            {
+                List<object?> cells = Assert.IsType<List<object?>>(row);
+                return ((string)files[(int)(long)cells[0]!]["path"]!, (long)cells[1]!);
+            }));
+        Assert.True(firstRanges.Sum(row => (long)Assert.IsType<List<object?>>(row)[2]!)
+            + matchRanges.Sum(row => (long)Assert.IsType<List<object?>>(row)[2]!) <= (long)set["cap_bytes"]!);
+        AssertTheResidentServiceAccepts(set);
+    }
+
+    [Fact]
+    public void MatchRangesUseOnlyTheRemainingTotalCap()
+    {
+        const string path = @"D:\game\shared.pak";
+        LoadPhaseSetFile source = SetOf([(path, 0, 1d)]) with
+        {
+            MatchPlays = 2,
+            MatchBlocks = [new LoadPhaseMatchBlock(path, 1, 3, 300), new LoadPhaseMatchBlock(path, 2, 2, 200)],
+        };
+        ResidentPlanGameInput game = Game(source, new Dictionary<string, string?> { [path] = null }, 2 * BlockBytes);
+
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), _ => Info(32 * Mib), _ => [0, 0], _ => Layout(1)));
+
+        Assert.Equal(BlockBytes, set["bytes"]);
+        List<object?> matchRanges = Assert.IsType<List<object?>>(set["match_ranges"]);
+        Assert.Equal(BlockBytes, matchRanges.Sum(row => (long)Assert.IsType<List<object?>>(row)[2]!));
+        Assert.Equal(2 * BlockBytes, (long)set["bytes"]! + matchRanges.Sum(row => (long)Assert.IsType<List<object?>>(row)[2]!));
+    }
+
+    [Fact]
+    public void AMatchOnlySetCanBeExportedWithoutInventingFirstLoadBytes()
+    {
+        const string path = @"D:\game\match-only.pak";
+        LoadPhaseSetFile source = new(BuiltAt,
+            new Dictionary<string, LoadRefillFileStat>(StringComparer.OrdinalIgnoreCase) { [path] = new LoadRefillFileStat(32 * Mib, 123) },
+            [], 3, 2, [new LoadPhaseMatchBlock(path, 0, 2, 200)]);
+        ResidentPlanGameInput game = Game(source, new Dictionary<string, string?> { [path] = null }, BlockBytes);
+
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), _ => Info(32 * Mib), _ => [0, 0], _ => Layout(1)));
+
+        Assert.Empty(Assert.IsType<List<object?>>(set["ranges"]));
+        Assert.Equal(0L, set["bytes"]);
+        Assert.Single(Assert.IsType<List<object?>>(set["match_ranges"]));
+        Assert.Equal(false, Assert.IsType<JObject>(Assert.IsType<List<object?>>(set["files"])[0])["hold"]);
+        AssertTheResidentServiceAccepts(set);
+    }
+
+    [Fact]
     public void ARangeCountThatGrowsTooLargeIsBoundedByGradingBiggerUnits()
     {
         const string path = @"D:\game\a.pak";
@@ -145,7 +218,11 @@ public sealed class ResidentPlanBuilderTests
         const string path = @"D:\game\scattered.pak";
         const int candidates = 16_385;
         long fileLength = (2L * candidates + 1) * BlockBytes;
-        LoadPhaseSetFile source = SetOf([.. Enumerable.Range(0, candidates).Select(i => (path, 2L * i, (double)(candidates - i)))], size: fileLength);
+        LoadPhaseSetFile source = SetOf([.. Enumerable.Range(0, candidates).Select(i => (path, 2L * i, (double)(candidates - i)))], size: fileLength) with
+        {
+            MatchPlays = 2,
+            MatchBlocks = [new LoadPhaseMatchBlock(path, 1, 2, 200)],
+        };
         ResidentPlanGameInput game = Game(source, new Dictionary<string, string?> { [path] = null }, candidates * BlockBytes);
 
         JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), _ => Info(fileLength), _ => [0, 0], _ => Layout(1)));
@@ -153,6 +230,7 @@ public sealed class ResidentPlanBuilderTests
         List<object?> ranges = Assert.IsType<List<object?>>(set["ranges"]);
         Assert.Equal(16_384, ranges.Count);
         Assert.Equal(16_384L * BlockBytes, set["bytes"]);
+        Assert.False(set.ContainsKey("match_ranges")); // 전체 항목 수 상한에서는 경기 확장분부터 비웁니다
         Assert.Equal(2L * (candidates - 2) * BlockBytes, Assert.IsType<long>(Assert.IsType<List<object?>>(ranges[^1])[1])); // 가장 낮은 점수 후보 하나를 덜어 냄
         AssertTheResidentServiceAccepts(set);
     }
@@ -512,8 +590,10 @@ public sealed class ResidentPlanBuilderTests
         List<JObject> files = [.. Assert.IsType<List<object?>>(set["files"]).Select(row => Assert.IsType<JObject>(row))];
         var spans = new Dictionary<long, List<(long Start, long End)>>();
         long total = 0;
+        int rangeCount = 0;
         foreach (object? row in Assert.IsType<List<object?>>(set["ranges"]))
         {
+            rangeCount++;
             List<object?> range = Assert.IsType<List<object?>>(row);
             long file = Assert.IsType<long>(range[0]);
             long offset = Assert.IsType<long>(range[1]);
@@ -531,9 +611,40 @@ public sealed class ResidentPlanBuilderTests
             total += length;
         }
 
-        Assert.InRange(Assert.IsType<List<object?>>(set["ranges"]).Count, 1, 16_384);
         Assert.Equal(total, Assert.IsType<long>(set["bytes"]));
-        Assert.True(total <= Assert.IsType<long>(set["cap_bytes"]));
+        long matchTotal = 0;
+        int matchCount = 0;
+        long previousFile = -1;
+        long previousEnd = -1;
+        if (set.TryGetValue("match_ranges", out object? matchValue) && matchValue is List<object?> matchRows)
+        {
+            foreach (object? row in matchRows)
+            {
+                matchCount++;
+                List<object?> range = Assert.IsType<List<object?>>(row);
+                long file = Assert.IsType<long>(range[0]);
+                long offset = Assert.IsType<long>(range[1]);
+                long length = Assert.IsType<long>(range[2]);
+                Assert.InRange(file, 0L, files.Count - 1L);
+                Assert.Equal(0, offset % 4096);
+                Assert.True(length > 0);
+                Assert.InRange(Assert.IsType<long>(range[3]), 0L, 7L);
+                Assert.True(offset + length <= Assert.IsType<long>(files[(int)file]["length"]), $"match range [{file}, {offset}, {length}] is outside the file");
+                Assert.True(file > previousFile || file == previousFile && offset >= previousEnd, "match ranges are not sorted by file and offset");
+                previousFile = file;
+                previousEnd = offset + length;
+                if (!spans.TryGetValue(file, out List<(long Start, long End)>? list))
+                {
+                    spans[file] = list = [];
+                }
+
+                list.Add((offset, offset + length));
+                matchTotal += length;
+            }
+        }
+
+        Assert.InRange(rangeCount + matchCount, 1, 16_384);
+        Assert.True(total + matchTotal <= Assert.IsType<long>(set["cap_bytes"]));
         foreach (List<(long Start, long End)> list in spans.Values)
         {
             list.Sort();

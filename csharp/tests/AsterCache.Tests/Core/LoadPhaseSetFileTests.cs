@@ -42,6 +42,29 @@ public sealed class LoadPhaseSetFileTests : IDisposable
     }
 
     [Fact]
+    public void MatchBlocksRoundTripAndLegacyFilesWithoutMatchFieldsRemainReadable()
+    {
+        LoadPhaseSetFile source = File2() with
+        {
+            MatchPlays = 3,
+            MatchBlocks = [new LoadPhaseMatchBlock("D:\\g\\a.bin", 7, 4, DateTimeOffset.UnixEpoch.AddHours(4).UtcTicks)],
+        };
+        string path = _dir.Combine("match-set.json");
+        LoadPhaseSetStore.Write(path, source);
+
+        LoadPhaseSetFile read = LoadPhaseSetStore.Read(path)!;
+
+        Assert.Equal(3, read.MatchPlays);
+        Assert.Equal([new LoadPhaseMatchBlock("D:\\g\\a.bin", 7, 4, DateTimeOffset.UnixEpoch.AddHours(4).UtcTicks)], read.MatchBlocks);
+
+        string legacyPath = _dir.Combine("legacy-set.json");
+        LoadPhaseSetStore.Write(legacyPath, File2());
+        LoadPhaseSetFile legacy = LoadPhaseSetStore.Read(legacyPath)!;
+        Assert.Equal(0, legacy.MatchPlays);
+        Assert.Null(legacy.MatchBlocks);
+    }
+
+    [Fact]
     public void RowsFollowKeyOrderThenFirstReadAndJoinNeighbouringBlocks()
     {
         LoadPhaseSetFile file = File2(

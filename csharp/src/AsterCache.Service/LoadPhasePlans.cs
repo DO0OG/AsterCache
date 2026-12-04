@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using AsterCache.Core.Plan;
 using AsterCache.Core.Prefetch;
 using AsterCache.Core.Settings;
@@ -81,8 +83,29 @@ internal static class LoadPhasePlans
     }
 
     /// 읽는 목록의 캐시 서명: 집합 파일의 표시와 실제로 고른 목록 (행 수와 바이트 합). 집합이 목록이 되지 않으면 null.
-    public static string? ActiveMark(GameSettings g) =>
-        Rows(g) is { } rows ? $"{Mark(g)}|{rows.Count}:{rows.Sum(r => r.Length)}" : null;
+    public static string? ActiveMark(GameSettings g)
+    {
+        if (Rows(g) is not { } rows)
+        {
+            return null;
+        }
+
+        string matchFingerprint = MatchFingerprint(Load(g)?.MatchBlocks ?? []);
+        return $"{Mark(g)}|{rows.Count}:{rows.Sum(r => r.Length)}|match:{matchFingerprint}";
+    }
+
+    internal static string MatchFingerprint(IReadOnlyList<LoadPhaseMatchBlock> blocks)
+    {
+        using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (LoadPhaseMatchBlock block in blocks)
+        {
+            string row = string.Create(CultureInfo.InvariantCulture,
+                $"{block.Path.ToUpperInvariant()}\0{block.Block}\0{block.Appearances}\0{block.LastSeenUtcTicks}\n");
+            hash.AppendData(Encoding.UTF8.GetBytes(row));
+        }
+
+        return Convert.ToHexString(hash.GetHashAndReset());
+    }
 
     /// 한 열쇠 (구간) 가 읽을 목록: 지금 파일 상태로 거른 행을 디스크 위치 순으로 (캐시 없이만 읽히는 파일과 스파스 파일은 지금 예열 목록처럼 뜸). 쓸 블록이 없으면 null.
     public static List<ReadOp>? Ops(GameSettings g, LoadPhaseSetFile file, LoadPhaseKeySet key, Func<string, FileLayoutInfo?>? layout, CancellationToken stop)
@@ -202,11 +225,12 @@ internal static class LoadPhasePlans
             LoadPhaseSetRule.FillByFrequency, LoadPhaseRules.TotalCapBlocks(ramMib), unbuffered.Contains);
         var lines = new List<string>();
         string path = PathOf(g);
-        if (file.Keys.Count == 0 && keepIfEmpty)
+        bool hasSet = file.Keys.Count > 0 || file.MatchBlocks is { Count: > 0 };
+        if (!hasSet && keepIfEmpty)
         {
             lines.Add($"load phase sets: none built from {plays.Count} plays ({skipped.Count} left out), the existing file is kept");
         }
-        else if (file.Keys.Count == 0)
+        else if (!hasSet)
         {
             File.Delete(path);
             Forget(g);
@@ -216,9 +240,20 @@ internal static class LoadPhasePlans
         {
             LoadPhaseSetStore.Write(path, file);
             Forget(g);
-            lines.Add($"load phase sets built from {plays.Count} plays ({skipped.Count} left out): " + string.Join(", ", file.Keys.Select(k =>
-                string.Create(CultureInfo.InvariantCulture, $"{k.Key} {k.Blocks.Count} blocks/{k.Blocks.Count * 64 / 1024} MiB from {k.Phases} phases, {k.Gaps.Count} gap observations{(k.ResidentBlocks is { } resident ? $", {resident.Count} resident blocks/{resident.Count * 64 / 1024} MiB" : string.Empty)}"))));
+            string summary = file.Keys.Count == 0 ? "no load phase ranges" : string.Join(", ", file.Keys.Select(k =>
+                string.Create(CultureInfo.InvariantCulture, $"{k.Key} {k.Blocks.Count} blocks/{k.Blocks.Count * 64 / 1024} MiB from {k.Phases} phases, {k.Gaps.Count} gap observations{(k.ResidentBlocks is { } resident ? $", {resident.Count} resident blocks/{resident.Count * 64 / 1024} MiB" : string.Empty)}")));
+            lines.Add($"load phase sets built from {plays.Count} plays ({skipped.Count} left out): {summary}");
         }
+
+        int coveredMatchPlays = plays.Where(play => play.MatchWindowCovered).Select(play => play.SessionId)
+            .Distinct(StringComparer.OrdinalIgnoreCase).Count();
+        IReadOnlyList<LoadPhaseMatchBlock> matchBlocks = file.MatchBlocks ?? [];
+        long matchBytes = matchBlocks.Sum(block => Math.Min(LoadBoundaries.Block, file.Files[block.Path].Size - (block.Block * LoadBoundaries.Block)));
+        string matchNote = matchBlocks.Count > 0 ? string.Empty
+            : coveredMatchPlays < 2 ? $" (empty: needs two distinct covered plays; found {coveredMatchPlays})"
+            : " (empty: no repeated eligible cacheable blocks)";
+        lines.Add(string.Create(CultureInfo.InvariantCulture,
+            $"match ranges: {matchBytes / (double)(1 << 20):0.0} MiB/{matchBlocks.Count} blocks from {file.MatchPlays} plays{matchNote}"));
 
         if (volatileLine is not null)
         {

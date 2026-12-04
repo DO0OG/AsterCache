@@ -128,4 +128,111 @@ public sealed class LoadPhaseSetTests
         Assert.Equal(2560L * 16, LoadPhaseRules.CapBlocks(64 * 1024)); // 64 GiB 의 8% 는 상한 2,560 MiB 보다 큼
         Assert.Equal(1280, LoadPhaseRules.CapBlocks(1000)); // 80 MiB
     }
+
+    [Fact]
+    public void MatchSelectionRequiresTwoDistinctCoveredSessionsAndRanksFrequencyThenRecency()
+    {
+        const long blockBytes = LoadBoundaries.Block;
+        string[] paths = [@"D:\game\a.bin"];
+        var current = new Dictionary<string, LoadRefillFileStat?>(StringComparer.OrdinalIgnoreCase)
+        {
+            [paths[0]] = new LoadRefillFileStat(8 * blockBytes, 0),
+        };
+        LoadPhasePlayRecord Play(int run, string session, int hour, params long[] blocks)
+        {
+            var need = new Dictionary<long, float>();
+            foreach (long block in blocks)
+            {
+                need[LoadPhaseSet.KeyOf(0, block)] = 1;
+            }
+
+            return new LoadPhasePlayRecord(run, session, DateTimeOffset.UnixEpoch.AddHours(hour), [], new HashSet<string>())
+            {
+                MatchNeed = need,
+                MatchWindowCovered = true,
+            };
+        }
+
+        LoadPhasePlayRecord[] plays =
+        [
+            Play(1, "session-1", 1, 0, 1, 2),
+            Play(2, "session-2", 2, 0, 1, 2),
+            Play(3, "session-3", 3, 0, 2),
+            Play(4, "session-3", 4, 2), // 같은 세션의 두 기록은 한 번만 세지만 해당 세션의 블록은 합침
+        ];
+
+        List<LoadPhaseMatchBlock> selected = LoadPhaseSet.SelectMatchRanges(plays, paths, current, 2 * blockBytes);
+
+        Assert.Equal([2L, 0L], selected.Select(block => block.Block));
+        Assert.Equal([3, 3], selected.Select(block => block.Appearances));
+        Assert.Equal(DateTimeOffset.UnixEpoch.AddHours(4).UtcTicks, selected[0].LastSeenUtcTicks);
+        Assert.Empty(LoadPhaseSet.SelectMatchRanges([plays[0]], paths, current, 8 * blockBytes));
+    }
+
+    [Fact]
+    public void MatchSelectionExcludesFilesChangedAfterAPlayAndCapsAt512Mib()
+    {
+        const long blockBytes = LoadBoundaries.Block;
+        const int candidateCount = (int)(LoadPhaseRules.MatchCapBytes / blockBytes) + 1;
+        string path = @"D:\game\a.bin";
+        var table = new LoadPhasePaths();
+        int file = table.Id(path);
+        var all = Enumerable.Range(0, candidateCount).ToDictionary(block => LoadPhaseSet.KeyOf(file, block), _ => 1f);
+        var previous = new LoadPhasePlayRecord(1, "old", DateTimeOffset.UnixEpoch.AddHours(1), [], new HashSet<string>())
+        {
+            MatchNeed = all,
+            MatchWindowCovered = true,
+        };
+        var latest = new LoadPhasePlayRecord(2, "new", DateTimeOffset.UnixEpoch.AddHours(3), [], new HashSet<string>())
+        {
+            MatchNeed = all,
+            MatchWindowCovered = true,
+        };
+        var changed = new Dictionary<string, LoadRefillFileStat?>(StringComparer.OrdinalIgnoreCase)
+        {
+            [path] = new LoadRefillFileStat((long)candidateCount * blockBytes, DateTimeOffset.UnixEpoch.AddHours(2).UtcTicks),
+        };
+
+        Assert.Empty(LoadPhaseSet.SelectMatchRanges([previous, latest], table.Paths, changed, long.MaxValue));
+
+        var unchanged = new Dictionary<string, LoadRefillFileStat?>(StringComparer.OrdinalIgnoreCase)
+        {
+            [path] = new LoadRefillFileStat((long)candidateCount * blockBytes, 0),
+        };
+        List<LoadPhaseMatchBlock> kept = LoadPhaseSet.SelectMatchRanges([previous, latest], table.Paths, unchanged, long.MaxValue);
+
+        Assert.Equal((int)(LoadPhaseRules.MatchCapBytes / blockBytes), kept.Count);
+        Assert.DoesNotContain(kept, block => block.Block >= candidateCount - 1);
+        Assert.Single(LoadPhaseSet.SelectMatchRanges([previous, latest], table.Paths, unchanged, blockBytes));
+    }
+
+    [Fact]
+    public void MatchSelectionKeepsSparseCandidatesAsWarmOnlyRanges()
+    {
+        const string path = @"D:\game\sparse.bin";
+        const long blockBytes = LoadBoundaries.Block;
+        var table = new LoadPhasePaths();
+        long key = LoadPhaseSet.KeyOf(table.Id(path), 0);
+        LoadPhasePlayRecord Play(int run, string session) => new(run, session, DateTimeOffset.UnixEpoch.AddHours(run), [], new HashSet<string>())
+        {
+            MatchNeed = new Dictionary<long, float> { [key] = 1 },
+            MatchWindowCovered = true,
+        };
+
+        LoadPhaseSetFile selected = LoadPhaseSetBuilder.Build(
+            [Play(1, "first"), Play(2, "second")],
+            table,
+            _ => new LoadRefillFileStat(blockBytes, 0),
+            _ => true, // 첫 로딩의 기존 선택은 스파스 파일을 제외함
+            0,
+            LoadPhaseSetRule.Default,
+            DateTimeOffset.UnixEpoch,
+            residentRule: LoadPhaseSetRule.FillByFrequency,
+            residentCapBlocks: 0,
+            residentExcluded: _ => false);
+
+        Assert.Empty(selected.Keys);
+        Assert.Equal([new LoadPhaseMatchBlock(path, 0, 2, DateTimeOffset.UnixEpoch.AddHours(2).UtcTicks)], selected.MatchBlocks);
+        Assert.Equal(2, selected.MatchPlays);
+    }
 }

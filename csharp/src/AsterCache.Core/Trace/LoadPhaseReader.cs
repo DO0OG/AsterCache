@@ -57,7 +57,12 @@ public sealed class LoadPhaseRecord(int run, int order, string exe)
 }
 
 /// 읽은 플레이 하나: 집계에 든 시각·세션 식별자와 그 플레이가 연 구간들. NoCachePaths 는 그 플레이에서 한 번이라도 캐시 없이 읽힌 파일, WrittenPaths 는 게임이 쓴 파일 (집계가 남긴 것, 옛 집계는 null) 입니다.
-public sealed record LoadPhasePlayRecord(int Run, string SessionId, DateTimeOffset ObservedAtUtc, List<LoadPhaseRecord> Phases, IReadOnlySet<string> NoCachePaths, IReadOnlySet<string>? WrittenPaths = null);
+public sealed record LoadPhasePlayRecord(int Run, string SessionId, DateTimeOffset ObservedAtUtc, List<LoadPhaseRecord> Phases, IReadOnlySet<string> NoCachePaths, IReadOnlySet<string>? WrittenPaths = null)
+{
+    public IReadOnlyDictionary<long, float> MatchNeed { get; init; } = new Dictionary<long, float>();
+    public bool MatchWindowCovered { get; init; }
+    public string? MatchSkipReason { get; init; }
+}
 
 /// 계획 폴더의 회차별 논리 트레이스와 집계, 초 단위 기록에서 플레이마다 로딩 구간 기록을 읽습니다 (파일 시스템 조회 없음, 게임 데이터 파일은 읽지 않음).
 /// 플레이는 집계에 든 시각과 세션 식별자로 순서를 정하고, 자기 트레이스의 지문과 맞는 집계가 없으면 순서를 정할 수 없어 뺍니다. 평가 명령과 서비스의 집합 계산이 같은 코드를 씁니다.
@@ -142,7 +147,7 @@ public static class LoadPhaseReader
             return null;
         }
 
-        if (trace.Rows.FirstOrDefault(e => e.Offset < 0 || e.Length < 0 || e.Length > MaxReadBytes) is { Path: not null } bad)
+        if (trace.Rows.FirstOrDefault(e => e.Offset < 0 || e.Length < 0 || e.Length > MaxReadBytes || e.Offset > long.MaxValue - e.Length) is { Path: not null } bad)
         {
             reason = $"damaged trace (read range out of bounds at offset {bad.Offset} length {bad.Length}): left out";
             return null;
@@ -242,9 +247,207 @@ public static class LoadPhaseReader
             result.Add(phase);
         }
 
+        (Dictionary<long, float> matchNeed, bool matchCovered, string? matchReason) = ReadMatchWindow(trace.Rows, io, series, table);
         HashSet<string> everNoCache = new((io.ReadModes ?? []).Where(m => m.NoCacheRequests > 0).Select(m => m.Path), StringComparer.OrdinalIgnoreCase);
         HashSet<string>? written = io.WriteFiles is { Count: > 0 } writes ? new(writes.Select(w => w.Path), StringComparer.OrdinalIgnoreCase) : null;
-        return new LoadPhasePlayRecord(run, io.SessionId, io.ObservedAtUtc, result, everNoCache, written);
+        return new LoadPhasePlayRecord(run, io.SessionId, io.ObservedAtUtc, result, everNoCache, written)
+        {
+            MatchNeed = matchNeed,
+            MatchWindowCovered = matchCovered,
+            MatchSkipReason = matchReason,
+        };
+    }
+
+    private const long MatchWindowUs = 300_000_000;
+
+    /// 경기 창 시작 시각을 첫 긴 loading 구간의 다음 상태 행으로 정합니다.
+    internal static double? FirstLongLoadingEnd(IReadOnlyList<double> times, IReadOnlyList<bool> loading)
+    {
+        if (times.Count != loading.Count)
+        {
+            return null;
+        }
+
+        int start = -1;
+        for (int i = 0; i < times.Count; i++)
+        {
+            if (loading[i])
+            {
+                if (start < 0)
+                {
+                    start = i;
+                }
+
+                continue;
+            }
+
+            if (start >= 0)
+            {
+                double first = times[start];
+                double end = times[i];
+                if (double.IsFinite(first) && double.IsFinite(end) && end >= first && end - first >= 60)
+                {
+                    return end;
+                }
+
+                start = -1;
+            }
+        }
+
+        return null; // 끝 행이 loading 이면 다음 상태 시각이 없어 종료를 정할 수 없음
+    }
+
+    private static (Dictionary<long, float> Need, bool Covered, string? Reason) ReadMatchWindow(
+        IReadOnlyList<TraceEvent> trace,
+        IoSummary io,
+        IReadOnlyList<Series> series,
+        LoadPhasePaths table)
+    {
+        var need = new Dictionary<long, float>();
+        if (io.RawTraceZeroUs is not { } zeroUs)
+        {
+            return (need, false, "raw trace clock origin is missing");
+        }
+
+        long anchorUs = io.TargetStartsUs is { Count: > 0 } starts ? starts.Min() : 0;
+        DateTimeOffset anchor;
+        try
+        {
+            anchor = io.ObservedAtUtc.AddTicks(checked(anchorUs * TimeSpan.TicksPerMicrosecond));
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return (need, false, "the matching play timestamp is out of range");
+        }
+        catch (OverflowException)
+        {
+            return (need, false, "the matching play timestamp is out of range");
+        }
+
+        Series? matched = series.LastOrDefault(s => s.StartUtc <= anchor && s.T.Count > 0
+            && (anchor - s.StartUtc).TotalSeconds <= s.T[^1] + 5);
+        if (matched is null)
+        {
+            return (need, false, "no matching play_series CSV");
+        }
+
+        double? loadEndS = FirstLongLoadingEnd(matched.T, matched.Loading);
+        if (loadEndS is not { } endSeconds)
+        {
+            return (need, false, "no completed loading segment lasting at least 60 seconds");
+        }
+
+        DateTimeOffset windowStartUtc;
+        long windowStartUs;
+        long windowEndUs;
+        try
+        {
+            windowStartUtc = matched.StartUtc.AddSeconds(endSeconds);
+            windowStartUs = (windowStartUtc.UtcTicks - io.ObservedAtUtc.UtcTicks) / TimeSpan.TicksPerMicrosecond;
+            windowEndUs = checked(windowStartUs + MatchWindowUs);
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return (need, false, "the match window timestamp is out of range");
+        }
+        catch (OverflowException)
+        {
+            return (need, false, "the match window timestamp is out of range");
+        }
+
+        if (!CoversRawWindow(io.RawWindows, windowStartUs, windowEndUs))
+        {
+            return (need, false, "the logical trace does not cover the 300-second match window");
+        }
+
+        var modes = new Dictionary<string, IoSummaryReadMode>(StringComparer.OrdinalIgnoreCase);
+        foreach (IoSummaryReadMode mode in io.ReadModes ?? [])
+        {
+            modes[mode.Path] = mode;
+        }
+
+        var changedPaths = new HashSet<string>(io.Files.Where(file => file.ChangedDuringSession).Select(file => file.Path), StringComparer.OrdinalIgnoreCase);
+        if (io.WriteFiles is { Count: > 0 } writes)
+        {
+            changedPaths.UnionWith(writes.Select(write => write.Path));
+        }
+
+        foreach (TraceEvent e in trace)
+        {
+            if (e.TMs is not { } tMs || e.Length <= 0 || changedPaths.Contains(e.Path)
+                || !modes.TryGetValue(e.Path, out IoSummaryReadMode? mode)
+                || !CacheableMatchRead(e, mode))
+            {
+                continue;
+            }
+
+            long atUs;
+            try
+            {
+                atUs = checked((tMs * 1000) + zeroUs);
+            }
+            catch (OverflowException)
+            {
+                continue;
+            }
+
+            if (atUs < windowStartUs || atUs >= windowEndUs)
+            {
+                continue;
+            }
+
+            double relativeSeconds = (atUs - windowStartUs) / 1_000_000d;
+            for (long block = e.Offset / Block; block <= (e.Offset + e.Length - 1) / Block; block++)
+            {
+                long key = LoadPhaseSet.KeyOf(table.Id(e.Path), block);
+                if (!need.TryGetValue(key, out float previous) || previous > relativeSeconds)
+                {
+                    need[key] = (float)relativeSeconds;
+                }
+            }
+        }
+
+        return (need, true, need.Count == 0 ? "no cacheable reads in the covered match window" : null);
+    }
+
+    private static bool CacheableMatchRead(TraceEvent e, IoSummaryReadMode mode)
+    {
+        if (mode.NoCacheRequests == 0)
+        {
+            return true;
+        }
+
+        if (mode.CacheRequests + mode.PagingRequests == 0)
+        {
+            return false; // 캐시 없는 읽기만 있는 파일
+        }
+
+        return e.Offset % 512 != 0 || e.Length % 512 != 0; // 섞인 파일은 비정렬 요청만 캐시 경유로 확정
+    }
+
+    private static bool CoversRawWindow(IReadOnlyList<IoSummaryWindow> windows, long startUs, long endUs)
+    {
+        long coveredUntil = startUs;
+        foreach (IoSummaryWindow window in windows.OrderBy(window => window.StartedUs))
+        {
+            if (window.EndedUs < coveredUntil)
+            {
+                continue;
+            }
+
+            if (window.StartedUs > coveredUntil)
+            {
+                return false;
+            }
+
+            coveredUntil = Math.Max(coveredUntil, window.EndedUs);
+            if (coveredUntil >= endUs)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// 캐시 없는 읽기 바이트가 그 파일 읽기의 절반 이상인 파일 (캐시로 미리 올려도 게임이 쓰지 못함). 이 플레이 자신의 집계만 씁니다.
@@ -300,7 +503,7 @@ public static class LoadPhaseReader
             foreach (string line in lines.Skip(1))
             {
                 string[] f = line.Split(',');
-                if (f.Length <= phase || !double.TryParse(f[t], NumberStyles.Float, CultureInfo.InvariantCulture, out double seconds))
+                if (t >= f.Length || f.Length <= phase || !double.TryParse(f[t], NumberStyles.Float, CultureInfo.InvariantCulture, out double seconds) || !double.IsFinite(seconds))
                 {
                     continue;
                 }

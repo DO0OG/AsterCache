@@ -26,7 +26,7 @@ public sealed class LoadPhasePlansTests : IDisposable
         _plans = _dir.Combine("plans");
         Directory.CreateDirectory(_root);
         Directory.CreateDirectory(_plans);
-        foreach (string name in new[] { "a.bin", "b.bin", "c.bin" })
+        foreach (string name in new[] { "a.bin", "b.bin", "c.bin", "match.bin" })
         {
             File.WriteAllBytes(Path.Combine(_root, name), new byte[4 << 20]);
         }
@@ -43,10 +43,14 @@ public sealed class LoadPhasePlansTests : IDisposable
     }
 
     // 플레이: a.bin 의 앞 1 MiB 를 1 초에, b.bin 의 앞 1 MiB 를 5 초에, extra 로 준 파일을 9 초에 읽음. 실행 파일은 starts (관찰 시작 뒤 마이크로초, 기본은 관찰 시작) 에 뜸. 세션 식별자를 돌려줌.
-    private string WritePlay(int run, string[]? extra = null, long[]? starts = null, string[]? written = null)
+    private string WritePlay(int run, string[]? extra = null, long[]? starts = null, string[]? written = null, int? matchReadSec = null)
     {
         string logical = Path.Combine(_plans, $"Foo.trace.run{run}.json");
         List<(string File, int Sec)> reads = [("a.bin", 1), ("b.bin", 5), .. (extra ?? []).Select(e => (e, 9))];
+        if (matchReadSec is { } matchSecond)
+        {
+            reads.Add(("match.bin", matchSecond));
+        }
         File.WriteAllText(logical, "[" + string.Join(",", reads.Select(r => $"{{\"path\":\"{Path.Combine(_root, r.File).Replace("\\", "\\\\", StringComparison.Ordinal)}\",\"offset\":0,\"length\":1048576,\"t_ms\":{r.Sec * 1000}}}")) + "]");
         DateTimeOffset observed = Origin.AddHours(run);
         string session = Guid.NewGuid().ToString("N");
@@ -54,9 +58,19 @@ public sealed class LoadPhasePlansTests : IDisposable
         var totals = new IoClassTotals(0, 0, 0);
         var quality = new IoSummaryQuality(totals, 0, totals, default, default, default, default, 0, 0, 0);
         IoSummaryStore.WriteForRun(logical, new IoSummary(observed, observed.AddHours(1), [new IoSummaryWindow(0, 600_000_000)], quality,
-            [.. names.Select(n => new IoSummaryFile(Path.Combine(_root, n)))], [], session, null, 0, observed, [], starts ?? [0],
+            [.. names.Select(n => new IoSummaryFile(Path.Combine(_root, n)))], [], session, null, 0, observed,
+            [.. names.Select(n => new IoSummaryReadMode(Path.Combine(_root, n), 1, 1, 0, 0, 0, 0))], starts ?? [0],
             written is null ? null : [.. written.Select(n => new IoSummaryWriteFile(Path.Combine(_root, n), 1, 4096, 0, 0, 0, 0, [], false))]));
         return session;
+    }
+
+    private void WriteSeries(int run)
+    {
+        DateTime local = Origin.AddHours(run).ToLocalTime().DateTime;
+        string directory = _dir.Combine("play_series");
+        Directory.CreateDirectory(directory);
+        File.WriteAllLines(Path.Combine(directory, $"Foo_{local:yyyyMMdd-HHmmss}.csv"),
+            ["t_s,game_read_bytes,avail_mib,game_ws_mib,load_phase", .. Enumerable.Range(0, 361).Select(t => $"{t},0,20000,1000,{(t < 60 ? "loading" : "not_loading")}")]);
     }
 
     [Fact]
@@ -69,14 +83,16 @@ public sealed class LoadPhasePlansTests : IDisposable
         List<string> lines = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch, last);
 
         Assert.StartsWith("load phase sets built from 3 plays (0 left out): 1:? 32 blocks/2 MiB from 3 phases, 0 gap observations", lines[0], StringComparison.Ordinal);
-        Assert.Equal(["load phase result run3 1:?: need 3 MiB, first reads in memory 100.0%, window 180 s, gap n/a"], lines.Skip(1)); // 앞선 플레이 (run1·run2) 는 다시 보고하지 않음
+        Assert.StartsWith("match ranges: 0.0 MiB/0 blocks from 0 plays (empty: needs two distinct covered plays; found 0)", lines[1], StringComparison.Ordinal);
+        Assert.Equal(["load phase result run3 1:?: need 3 MiB, first reads in memory 100.0%, window 180 s, gap n/a"], lines.Where(line => line.StartsWith("load phase result ", StringComparison.Ordinal))); // 앞선 플레이 (run1·run2) 는 다시 보고하지 않음
         LoadPhaseSetFile file = LoadPhasePlans.Load(_game)!;
         Assert.Equal(["1:?"], file.Keys.Select(k => k.Key));
         Assert.Equal(180d, file.Keys[0].WindowS);
+        Assert.Empty(file.MatchBlocks!); // 경기 기록이 없어도 기존 첫 로딩 학습은 그대로 남음
         List<TraceEvent> rows = LoadPhasePlans.Rows(_game)!;
         Assert.Equal(new[] { "a.bin", "b.bin" }, rows.Select(r => Path.GetFileName(r.Path)));
         Assert.All(rows, r => Assert.Equal(1L << 20, r.Length));
-        Assert.Single(LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch)); // 세션을 주지 않으면 결과 줄이 없음
+        Assert.Contains(LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch), line => line.StartsWith("match ranges: ", StringComparison.Ordinal)); // 세션을 주지 않으면 결과 줄은 없고 경기 집합 상태만 기록
     }
 
     [Fact]
@@ -89,7 +105,7 @@ public sealed class LoadPhasePlansTests : IDisposable
 
         List<string> lines = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch, last);
 
-        Assert.Contains("need 2 MiB", lines[1], StringComparison.Ordinal); // 2 MiB (a, b) + c 의 첫 블록 1개 = 2.06 → 정수 MiB 2
+        Assert.Contains("need 2 MiB", lines.Single(line => line.StartsWith("load phase result ", StringComparison.Ordinal)), StringComparison.Ordinal); // 2 MiB (a, b) + c 의 첫 블록 1개 = 2.06 → 정수 MiB 2
     }
 
     [Fact]
@@ -184,6 +200,32 @@ public sealed class LoadPhasePlansTests : IDisposable
         Assert.Null(LoadPhasePlans.Rows(_game));
         Assert.Null(LoadPhasePlans.ActiveMark(_game)); // 집합 파일이 남아 있어도 기존 목록의 동작이 달라지지 않음
         Assert.Null(PrefetchStreamer.WarmBytes(_game));
+    }
+
+    [Fact]
+    public void MatchSelectionParticipatesInItsFingerprint()
+    {
+        LoadPhaseMatchBlock first = new(@"D:\game\a.bin", 1, 2, 100);
+        LoadPhaseMatchBlock changed = first with { Block = 2 };
+
+        Assert.NotEqual(LoadPhasePlans.MatchFingerprint([first]), LoadPhasePlans.MatchFingerprint([changed]));
+    }
+
+    [Fact]
+    public void RebuildLogsOneMatchSummaryWithBytesBlocksAndContributingPlays()
+    {
+        string matchPath = Path.Combine(_root, "match.bin");
+        File.SetLastWriteTimeUtc(matchPath, Origin.AddDays(-1).UtcDateTime);
+        WriteSeries(1);
+        WriteSeries(2);
+        _ = WritePlay(1, matchReadSec: 300);
+        _ = WritePlay(2, matchReadSec: 300);
+
+        List<string> lines = LoadPhasePlans.Rebuild(_game, _dir.Combine("play_series"), DateTimeOffset.UnixEpoch);
+        string matchLine = Assert.Single(lines, line => line.StartsWith("match ranges: ", StringComparison.Ordinal));
+
+        Assert.StartsWith("match ranges: 1.0 MiB/16 blocks from 2 plays", matchLine, StringComparison.Ordinal);
+        Assert.Equal(16, LoadPhasePlans.Load(_game)!.MatchBlocks!.Count);
     }
 
     // 기본 설정 (load_phase_prewarm_enabled 꺼짐) 으로 지시 파일을 만들어 게임 한 칸을 돌려줌

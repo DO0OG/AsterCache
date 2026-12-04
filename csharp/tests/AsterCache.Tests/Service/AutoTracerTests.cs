@@ -2806,7 +2806,8 @@ public sealed class AutoTracerTests : IDisposable
 
     private string PerReadPath(int run = 1) => PerReadDiskReadLogStore.RunPath(TraceWriter.RunPath(Raw, run));
 
-    private static bool WaitFor(Func<bool> condition) => SpinWait.SpinUntil(condition, TimeSpan.FromSeconds(20));
+    // 읽기별 기록의 쓰기·보관 정리를 하는 스레드가 끝나기를 기다림 (회차 저장 뒤 따로 돌므로 시험은 그 완료를 신호로 씀)
+    private void WaitForPerReadLogs(AutoTracer? tracer = null) => Assert.True((tracer ?? _tracer).WaitForPerReadLogWrites(TimeSpan.FromSeconds(30)));
 
     private bool HasLogLine(string text) => _rig.Log.Lines.Any(line => line.Contains(text, StringComparison.Ordinal));
 
@@ -2832,7 +2833,7 @@ public sealed class AutoTracerTests : IDisposable
         _tracer.Start(_game);
         EndAfterExitGrace();
 
-        Assert.True(WaitFor(() => File.Exists(PerReadPath())));
+        WaitForPerReadLogs();
         PerReadDiskReadLog log = PerReadDiskReadLogStore.Read(PerReadPath());
         Assert.Equal(playStartedAt, log.PlayStartedAtUtc);
         Assert.Equal([@"D:\Games\Foo\a.bin"], log.Files);
@@ -2881,10 +2882,10 @@ public sealed class AutoTracerTests : IDisposable
 
         EndAfterExitGrace();
 
-        Assert.True(WaitFor(() => stillAllowed is not null));
+        WaitForPerReadLogs();
         Assert.False(stillAllowed);
         Assert.Equal([@"D:\Games\Foo2"], seenRoots);
-        Assert.True(WaitFor(() => HasLogLine("per-read disk log discarded, tracing is no longer allowed")));
+        Assert.True(HasLogLine("per-read disk log discarded, tracing is no longer allowed"));
     }
 
     [Fact]
@@ -2902,8 +2903,9 @@ public sealed class AutoTracerTests : IDisposable
 
         Assert.True(File.Exists(Raw));
         Assert.True(File.Exists(IoSummaryStore.RunPath(TraceWriter.RunPath(Raw, 1))));
-        Assert.True(WaitFor(() => HasLogLine("per-read disk log not saved (IOException)")));
-        Assert.True(WaitFor(() => lease.Released)); // 실패해도 버퍼 예산은 돌려줌
+        WaitForPerReadLogs();
+        Assert.True(HasLogLine("per-read disk log not saved (IOException)"));
+        Assert.True(lease.Released); // 실패해도 버퍼 예산은 돌려줌
     }
 
     [Fact]
@@ -2934,6 +2936,7 @@ public sealed class AutoTracerTests : IDisposable
         Assert.Equal(ThreadPriority.BelowNormal, writer.Value.Priority);
         Assert.False(_tracer.Active);
         release.Set();
+        WaitForPerReadLogs();
     }
 
     [Fact]
@@ -2953,9 +2956,10 @@ public sealed class AutoTracerTests : IDisposable
 
         EndAfterExitGrace();
 
-        Assert.True(WaitFor(() => HasLogLine("per-read disk log dropped (a registered game is running)")));
+        WaitForPerReadLogs();
+        Assert.True(HasLogLine("per-read disk log dropped (a registered game is running)"));
         Assert.Equal(0, writes);
-        Assert.True(WaitFor(() => lease.Released));
+        Assert.True(lease.Released);
     }
 
     [Fact]
@@ -2972,7 +2976,8 @@ public sealed class AutoTracerTests : IDisposable
 
         EndAfterExitGrace();
 
-        Assert.True(WaitFor(() => HasLogLine("per-read disk log not written (the data folder is on the game's disk)")));
+        WaitForPerReadLogs();
+        Assert.True(HasLogLine("per-read disk log not written (the data folder is on the game's disk)"));
         Assert.Equal(0, writes);
         Assert.True(File.Exists(Raw)); // 기존 저장은 그대로
     }
@@ -3001,13 +3006,14 @@ public sealed class AutoTracerTests : IDisposable
         tracer.Start(_game);
         EndAfterExitGrace(tracer);
 
-        Thread.Sleep(200); // 비동기 쓰기가 잘못 시작됐다면 그 시간 안에 보임
+        WaitForPerReadLogs(tracer); // 잘못 맡겨졌다면 쓰기가 끝난 뒤에 보임 (맡기는 일은 저장이 끝나기 전에 동기로 일어남)
         Assert.Equal(0, writes);
 
         neighbour = false;
         tracer.Step();
 
-        Assert.True(WaitFor(() => writes == 1));
+        WaitForPerReadLogs(tracer);
+        Assert.Equal(1, writes);
         Assert.Equal(@"D:\Games\Foo\a.bin", Assert.Single(written!.Files).Path); // 풀린 배치로 씀
     }
 
@@ -3037,7 +3043,8 @@ public sealed class AutoTracerTests : IDisposable
 
         tracer.Step();
 
-        Assert.True(WaitFor(() => wrote));
+        WaitForPerReadLogs(tracer);
+        Assert.True(wrote);
         Assert.Null(written);
     }
 
@@ -3075,7 +3082,8 @@ public sealed class AutoTracerTests : IDisposable
         _tracer.Start(_game);
         EndAfterExitGrace();
 
-        Assert.True(WaitFor(() => File.Exists(PerReadPath(11)) && !File.Exists(PerReadPath(3))));
+        WaitForPerReadLogs(); // 쓰기 뒤의 보관 정리 (오래된 것부터가 아니라 번호 큰 쪽부터 지움) 까지 끝난 뒤에 봄
+        Assert.True(File.Exists(PerReadPath(11)));
         Assert.All(Enumerable.Range(1, 3), run => Assert.False(File.Exists(PerReadPath(run))));
         Assert.All(Enumerable.Range(4, 8), run => Assert.True(File.Exists(PerReadPath(run))));
     }

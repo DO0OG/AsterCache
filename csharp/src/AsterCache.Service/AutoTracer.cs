@@ -30,6 +30,7 @@ public sealed class AutoTracer
     private OrbitModel _orbitModel = new();
     private Run? _run;
     private readonly List<Run> _stopped = []; // 상한에 닿아 세션을 멈췄지만 게임이 끝나길 기다리는 기록 (저장 전)
+    private readonly HashSet<string> _residentRebuildTried = new(StringComparer.OrdinalIgnoreCase); // 서비스 시작 때 지시 파일 전용 블록을 위해 구간별 집합을 다시 만들어 본 게임, _lock 으로 보호
     private readonly List<Run> _ioDeferred = []; // 끝난 플레이 중 같은 디스크의 다른 게임이 떠 있어 I/O 집계를 미룬 것 (그 게임이 끝나면 만듦), _lock 으로 보호. 서비스가 다시 시작되면 사라짐 (원시 읽기 요청은 메모리에만 있음)
     private readonly HashSet<string> _cheatLogged = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _startedSinceOpen = new(StringComparer.OrdinalIgnoreCase); // 세션을 열려고 확인한 뒤 감시기가 알린 프로세스 시작 (_lock 으로 보호). 점검 사이에 떴다가 사라진 금지 게임도 놓치지 않음
@@ -2471,9 +2472,18 @@ public sealed class AutoTracer
             bool unbufferedStale = UnbufferedFiles.IsStale(g, _env.FileWriteTime);
             bool rankedStale = LoadRefillPlans.RankedIsStale(g, _env.FileWriteTime);
             bool phaseStale = (_recordOnly || _settings().Auto.LoadPhasePrewarmEnabled) && LoadRefillPlans.IsStale(g, _env.FileWriteTime, LoadPhasePlans.PathOf(g));
-            if (_env.AnyRunning(g.ExeNames) || !(refillStale || unbufferedStale || rankedStale || phaseStale))
+            bool phaseOld = !phaseStale && PhaseSetsLackResidentBlocks(g);
+            if (_env.AnyRunning(g.ExeNames) || !(refillStale || unbufferedStale || rankedStale || phaseStale || phaseOld))
             {
                 continue;
+            }
+
+            if (phaseOld)
+            {
+                lock (_lock)
+                {
+                    _residentRebuildTried.Add(g.Name); // 이 서비스 실행에서 그 게임은 한 번만 (다시 만든 뒤에도 없으면 되풀이하지 않음)
+                }
             }
 
             RunBelowNormal(() =>
@@ -2500,13 +2510,32 @@ public sealed class AutoTracer
                         RebuildRanked(g, " (service start)");
                     }
 
-                    if (phaseStale)
+                    if (phaseStale || phaseOld)
                     {
                         RebuildLoadPhases(g, " (service start)");
                     }
                 }
             });
         }
+    }
+
+    // 이전 판이 만든 구간별 집합 파일: 파일이 있는데 어느 구간에도 지시 파일 전용 블록 (ResidentBlocks) 이 없음. 게임이 끝난 뒤의 학습이 만들기 전까지 옛 블록 목록으로 지시 파일이 나가므로 서비스 시작 때 한 번 다시 만듦.
+    private bool PhaseSetsLackResidentBlocks(GameSettings g)
+    {
+        if (!(_recordOnly || _settings().Auto.LoadPhasePrewarmEnabled) || _env.AutoTraceBlocker(g) is not null)
+        {
+            return false;
+        }
+
+        lock (_lock)
+        {
+            if (_residentRebuildTried.Contains(g.Name))
+            {
+                return false;
+            }
+        }
+
+        return LoadPhasePlans.Load(g) is { Keys.Count: > 0 } file && file.Keys.All(k => k.ResidentBlocks is null);
     }
 
     // 집계가 바뀔 때마다 다음 로드에 다시 채울 블록 목록을 새로 만듦 (게임이 끝난 뒤 낮은 우선순위 스레드, 폴더 잠금 안). 부가 정보라 실패해도 기록 저장은 계속.

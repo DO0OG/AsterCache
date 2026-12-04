@@ -795,6 +795,70 @@ public sealed class AutoTracerTests : IDisposable
         Assert.Equal(recordOnly && !forbidden, PhaseSetsRebuilt(" (service start)"));
     }
 
+    // 이전 판이 만든 구간별 집합 파일 (resident_blocks 없음) 은 서비스 시작 뒤 한 번 다시 만들고, 있으면 만들지 않음. 금지 판정이거나 게임이 실행 중이면 만들지 않음.
+    private void WritePhaseSets(GameSettings game, IReadOnlyList<(string Path, long Block, double Score, double TauS)>? resident)
+    {
+        string path = LoadPhasePlans.PathOf(game);
+        LoadPhaseSetStore.Write(path, new LoadPhaseSetFile(_rig.World.Now, new Dictionary<string, LoadRefillFileStat>(), [new LoadPhaseKeySet("1:foo.exe", [], [], 3, ResidentBlocks: resident)], 3));
+    }
+
+    private int PhaseSetRebuilds => _rig.Log.Lines.Count(l => l.Contains("load phase sets", StringComparison.Ordinal) && l.Contains("(service start)", StringComparison.Ordinal));
+
+    private AutoTracer PhaseTracer(GameSettings game)
+    {
+        _rig.Settings = _rig.Settings with { Games = [game], Auto = _rig.Settings.Auto with { LoadPhasePrewarmEnabled = true } };
+        return new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings);
+    }
+
+    [Fact]
+    public void ServiceStartRebuildsPhaseSetsWithoutResidentBlocksOnceAndLeavesOnesThatHaveThem()
+    {
+        AutoTracer tracer = PhaseTracer(_game);
+        WritePhaseSets(_game, null);
+
+        tracer.RebuildStaleLoadRefills(default);
+        Assert.Equal(1, PhaseSetRebuilds);
+
+        WritePhaseSets(_game, null); // 다시 만든 뒤에도 없다고 가정: 이 서비스 실행에서는 되풀이하지 않음
+        tracer.RebuildStaleLoadRefills(default);
+        Assert.Equal(1, PhaseSetRebuilds);
+
+        AutoTracer other = PhaseTracer(_game);
+        WritePhaseSets(_game, []); // 지시 파일 전용 블록이 있는 파일
+        other.RebuildStaleLoadRefills(default);
+        Assert.Equal(1, PhaseSetRebuilds);
+    }
+
+    [Fact]
+    public void ServiceStartDoesNotRebuildPhaseSetsWhileTheGameRunsOrForAForbiddenGame()
+    {
+        AutoTracer running = PhaseTracer(_game);
+        WritePhaseSets(_game, null);
+        _rig.World.Running = true;
+        running.RebuildStaleLoadRefills(default);
+        Assert.Equal(0, PhaseSetRebuilds);
+
+        GameSettings forbidden = _game with { AntiCheat = "vanguard" };
+        AutoTracer blocked = PhaseTracer(forbidden);
+        _rig.World.Running = false;
+        WritePhaseSets(forbidden, null);
+        blocked.RebuildStaleLoadRefills(default);
+        Assert.Equal(0, PhaseSetRebuilds);
+    }
+
+    [Fact]
+    public void TheRebuiltPhaseSetsWakeTheDirectiveExport()
+    {
+        AutoTracer tracer = PhaseTracer(_game);
+        WritePhaseSets(_game, null);
+        int woken = 0;
+        tracer.LoadPhaseRebuilt = _ => woken++;
+
+        tracer.RebuildStaleLoadRefills(default);
+
+        Assert.Equal(1, woken);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

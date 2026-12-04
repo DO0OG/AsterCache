@@ -174,8 +174,9 @@ internal static class LoadPhasePlans
 
     /// 플레이 기록으로 집합 파일을 다시 만들어 저장하고 (구간을 가진 열쇠가 없으면 낡은 파일을 지움) 로그 줄들을 돌려줍니다.
     /// sessionId 가 있으면 그 세션 (방금 끝난 플레이) 의 구간마다 처음 읽을 때 메모리에 있던 비율 (prewarm-eval 과 같은 계산, 같은 입력 필터) 한 줄도 냅니다.
+    /// keepIfEmpty 가 참이면 (이전 판의 집합을 올린 직후 다시 만드는 경우) 구간을 하나도 만들지 못해도 기존 파일을 지우지 않습니다.
     /// cancelled 가 참이 되면 (다른 등록 게임이 시작됨) 읽기를 멈추고 OperationCanceledException 으로 물러납니다: 아무것도 쓰지 않음.
-    public static List<string> Rebuild(GameSettings g, string seriesDirectory, DateTimeOffset now, string? sessionId = null, Func<bool>? cancelled = null)
+    public static List<string> Rebuild(GameSettings g, string seriesDirectory, DateTimeOffset now, string? sessionId = null, Func<bool>? cancelled = null, bool keepIfEmpty = false)
     {
         string raw = AutoTracer.RawTracePath(g);
         var table = new LoadPhasePaths();
@@ -201,7 +202,11 @@ internal static class LoadPhasePlans
             LoadPhaseSetRule.FillByFrequency, LoadPhaseRules.TotalCapBlocks(ramMib), unbuffered.Contains);
         var lines = new List<string>();
         string path = PathOf(g);
-        if (file.Keys.Count == 0)
+        if (file.Keys.Count == 0 && keepIfEmpty)
+        {
+            lines.Add($"load phase sets: none built from {plays.Count} plays ({skipped.Count} left out), the existing file is kept");
+        }
+        else if (file.Keys.Count == 0)
         {
             File.Delete(path);
             Forget(g);

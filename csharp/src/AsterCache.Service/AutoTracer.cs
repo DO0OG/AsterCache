@@ -30,6 +30,7 @@ public sealed class AutoTracer
     private OrbitModel _orbitModel = new();
     private Run? _run;
     private readonly List<Run> _stopped = []; // 상한에 닿아 세션을 멈췄지만 게임이 끝나길 기다리는 기록 (저장 전)
+    private readonly HashSet<string> _residentRebuildTried = new(StringComparer.OrdinalIgnoreCase); // 서비스 시작 때 지시 파일 전용 블록을 위해 구간별 집합을 다시 만들어 본 게임, _lock 으로 보호
     private readonly List<Run> _ioDeferred = []; // 끝난 플레이 중 같은 디스크의 다른 게임이 떠 있어 I/O 집계를 미룬 것 (그 게임이 끝나면 만듦), _lock 으로 보호. 서비스가 다시 시작되면 사라짐 (원시 읽기 요청은 메모리에만 있음)
     private readonly HashSet<string> _cheatLogged = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _startedSinceOpen = new(StringComparer.OrdinalIgnoreCase); // 세션을 열려고 확인한 뒤 감시기가 알린 프로세스 시작 (_lock 으로 보호). 점검 사이에 떴다가 사라진 금지 게임도 놓치지 않음
@@ -2009,7 +2010,7 @@ public sealed class AutoTracer
         RebuildLoadRefill(run.Game);
         RebuildUnbufferedFiles(run.Game);
         RebuildRanked(run.Game);
-        RebuildLoadPhases(run.Game, sessionId: summary.SessionId);
+        _ = RebuildLoadPhases(run.Game, sessionId: summary.SessionId);
     }
 
     // 요청별 읽기 기록은 부가 파일입니다: 회차 저장 (원시 트레이스·집계) 이 끝난 뒤에만, 낮은 우선순위 별도 스레드에서 씁니다.
@@ -2471,7 +2472,9 @@ public sealed class AutoTracer
             bool unbufferedStale = UnbufferedFiles.IsStale(g, _env.FileWriteTime);
             bool rankedStale = LoadRefillPlans.RankedIsStale(g, _env.FileWriteTime);
             bool phaseStale = (_recordOnly || _settings().Auto.LoadPhasePrewarmEnabled) && LoadRefillPlans.IsStale(g, _env.FileWriteTime, LoadPhasePlans.PathOf(g));
-            if (_env.AnyRunning(g.ExeNames) || !(refillStale || unbufferedStale || rankedStale || phaseStale))
+            bool running = _env.AnyRunning(g.ExeNames); // 실행 중이면 집합 파일도 안티치트 판정도 보지 않음
+            bool phaseOld = !running && !phaseStale && PhaseSetsLackResidentBlocks(g);
+            if (running || !(refillStale || unbufferedStale || rankedStale || phaseStale || phaseOld))
             {
                 continue;
             }
@@ -2502,11 +2505,41 @@ public sealed class AutoTracer
 
                     if (phaseStale)
                     {
-                        RebuildLoadPhases(g, " (service start)");
+                        _ = RebuildLoadPhases(g, " (service start)");
+                    }
+                    else if (phaseOld && PhaseSetsLackResidentBlocks(g)) // 잠금을 기다리는 사이 바뀌었을 수 있어 한 번 더 확인
+                    {
+                        if (RebuildLoadPhases(g, " (service start)", upgrade: true))
+                        {
+                            lock (_lock)
+                            {
+                                _residentRebuildTried.Add(g.Name); // 실제로 시도한 뒤에만: 이 서비스 실행에서 그 게임은 한 번 (다시 만든 뒤에도 없으면 되풀이하지 않음)
+                            }
+                        }
                     }
                 }
             });
         }
+    }
+
+    // 이전 판이 만든 구간별 집합 파일: 파일이 있는데 어느 구간에도 지시 파일 전용 블록 (ResidentBlocks) 이 없음. 게임이 끝난 뒤의 학습이 만들기 전까지 옛 블록 목록으로 지시 파일이 나가므로 서비스 시작 때 한 번 다시 만듦.
+    private bool PhaseSetsLackResidentBlocks(GameSettings g)
+    {
+        GameSettings latest = _settings().Games.FirstOrDefault(x => string.Equals(x.Name, g.Name, StringComparison.OrdinalIgnoreCase)) ?? g;
+        if (!(_recordOnly || _settings().Auto.LoadPhasePrewarmEnabled) || !GamePolicy.AllowsTracking(latest) || _env.AutoTraceBlocker(g) is not null) // 추적을 끄거나 멈춘 게임은 들어가지 않음
+        {
+            return false;
+        }
+
+        lock (_lock)
+        {
+            if (_residentRebuildTried.Contains(g.Name))
+            {
+                return false;
+            }
+        }
+
+        return LoadPhasePlans.Load(g) is { Keys.Count: > 0 } file && file.Keys.All(k => k.ResidentBlocks is null);
     }
 
     // 집계가 바뀔 때마다 다음 로드에 다시 채울 블록 목록을 새로 만듦 (게임이 끝난 뒤 낮은 우선순위 스레드, 폴더 잠금 안). 부가 정보라 실패해도 기록 저장은 계속.
@@ -2523,18 +2556,26 @@ public sealed class AutoTracer
     }
 
     // 구간별 집합 파일 (기록 전용 서비스는 늘, 일반 경로는 auto.load_phase_prewarm_enabled 가 켜졌을 때만): 같은 때 새로 만들고, 마지막 구간마다 그 플레이의 제때 비율 한 줄을 남김. 실패해도 기록 저장은 계속.
-    private void RebuildLoadPhases(GameSettings g, string logSuffix = "", string? sessionId = null)
+    // upgrade: 이전 판의 집합을 서비스 시작 때 다시 만드는 경우. 그 게임 자신이 떠도 물러나고, 만들 구간이 하나도 없으면 기존 파일을 지우지 않음. 실제로 시도했으면 true (건너뛰었으면 false).
+    private bool RebuildLoadPhases(GameSettings g, string logSuffix = "", string? sessionId = null, bool upgrade = false)
     {
         if (!(_recordOnly || _settings().Auto.LoadPhasePrewarmEnabled) || _env.AutoTraceBlocker(g) is not null) // 자동 트레이스를 막는 게임은 집합을 만들지 않음 (쓰는 쪽도 같은 게이트)
         {
-            return;
+            return false;
         }
 
+        // 다른 등록 게임이 시작되면 재계산은 물러남 (읽기와 계산이 그 게임과 CPU·디스크를 다투지 않게)
+        bool Cancelled() => (upgrade && _env.AnyRunning(g.ExeNames))
+            || _settings().Games.Any(other => !string.Equals(other.Name, g.Name, StringComparison.OrdinalIgnoreCase) && _env.AnyRunning(other.ExeNames));
         try
         {
-            // 다른 등록 게임이 시작되면 재계산은 물러남 (읽기와 계산이 그 게임과 CPU·디스크를 다투지 않게)
-            foreach (string line in LoadPhasePlans.Rebuild(g, _env.SeriesDirectory ?? string.Empty, _env.Now(), sessionId,
-                () => _settings().Games.Any(other => !string.Equals(other.Name, g.Name, StringComparison.OrdinalIgnoreCase) && _env.AnyRunning(other.ExeNames))))
+            if (upgrade && Cancelled())
+            {
+                _log.Info($"{g.Name}: load phase sets not rebuilt (a game is running){logSuffix}"); // 시계열을 읽기 전에 물러남
+                return false;
+            }
+
+            foreach (string line in LoadPhasePlans.Rebuild(g, _env.SeriesDirectory ?? string.Empty, _env.Now(), sessionId, Cancelled, keepIfEmpty: upgrade))
             {
                 _log.Info($"{g.Name}: {line}{logSuffix}");
             }
@@ -2543,12 +2584,15 @@ public sealed class AutoTracer
         }
         catch (OperationCanceledException)
         {
-            _log.Info($"{g.Name}: load phase sets not rebuilt (another game started){logSuffix}");
+            _log.Info($"{g.Name}: load phase sets not rebuilt (a game started){logSuffix}");
+            return false;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             _log.Warn($"{g.Name}: load phase sets not saved ({e.GetType().Name})");
         }
+
+        return true;
     }
 
     // 집계가 바뀔 때마다 캐시 없이만 읽히는 파일 목록도 새로 만듦 (부가 정보라 실패해도 기록 저장은 계속).

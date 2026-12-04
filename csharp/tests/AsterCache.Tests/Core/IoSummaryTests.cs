@@ -135,6 +135,32 @@ public sealed class IoSummaryTests : IDisposable
     }
 
     [Fact]
+    public void DiagnosticCollectorKeepsDiskTotalsWithoutRequestTableOrSelfReadObserver()
+    {
+        var collector = new IoSummaryCollector(Started, new HashSet<uint> { 4 }, maxRequests: 0, observeSelfReads: false);
+        collector.AddDiskRead(4, 4096, 512, 120, 17, paging: false);
+
+        IoRequestSnapshot snapshot = collector.Snapshot(Started.AddSeconds(1), [], 0, null);
+
+        Assert.Empty(snapshot.Requests);
+        Assert.Equal(new IoClassTotals(1, 512, 120), snapshot.Total);
+        Assert.Null(snapshot.SelfReads);
+        Assert.Empty(snapshot.SelfReadBatches!);
+    }
+
+    [Fact]
+    public void DiskLayoutMappingStopsWhenItsCancellationTokenIsCancelled()
+    {
+        var collector = new IoSummaryCollector(Started);
+        collector.AddDiskRead(1, 0, 4096, 100, 1, paging: false);
+        IoRequestSnapshot snapshot = collector.Snapshot(Started.AddSeconds(1), [], 0, null);
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        Assert.Throws<OperationCanceledException>(() => new IoBlockMapper(snapshot, cancellationToken: cancellation.Token));
+    }
+
+    [Fact]
     public void FileReadFlagCountsKeepThirtyTwoValuesAndAggregateTheRest()
     {
         var collector = new IoSummaryCollector(Started);

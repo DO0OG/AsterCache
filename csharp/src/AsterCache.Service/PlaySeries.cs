@@ -459,6 +459,17 @@ internal sealed class PlaySeriesFile(string directory, string gameName, DateTime
     /// 초 단위 기록 파일 이름: `<게임 키>_<시작 시각>.csv` (시작 시각은 PC 시계, 목록 파일은 `.lists.csv`).
     public string FileName => $"{_key}_{Stamp(_stampAt)}.csv";
 
+    public string FileStem
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return $"{_key}_{Stamp(_stampAt)}";
+            }
+        }
+    }
+
     public string ListsFileName => $"{_key}_{Stamp(_stampAt)}.lists.csv";
 
     public void AddRow(string line) => Add(_rows, line);
@@ -493,10 +504,65 @@ internal sealed class PlaySeriesFile(string directory, string gameName, DateTime
         }
     }
 
-    /// 게임 이름에서 파일 이름에 쓸 키 (글자·숫자·`-`·`.` 이외는 밑줄).
-    public static string Key(string name) => new(name.Select(c => char.IsLetterOrDigit(c) || c is '-' or '.' ? c : '_').ToArray());
+    /// 게임 이름에서 충돌 없이 파일 이름에 쓸 키. 공백은 밑줄, 밑줄은 두 개로 적습니다.
+    public static string Key(string name)
+    {
+        var key = new StringBuilder(name.Length);
+        foreach (char c in name)
+        {
+            if (char.IsLetterOrDigit(c) || c is '-' or '.')
+            {
+                _ = key.Append(c);
+            }
+            else if (c == ' ')
+            {
+                _ = key.Append('_');
+            }
+            else if (c == '_')
+            {
+                _ = key.Append("__");
+            }
+            else
+            {
+                _ = key.Append('_').Append(((int)c).ToString("X4", CultureInfo.InvariantCulture)).Append('_');
+            }
+        }
+
+        return key.ToString();
+    }
 
     public static string Stamp(DateTimeOffset at) => at.ToLocalTime().ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+
+    public static string StemFor(string gameName, DateTimeOffset startedAt) => $"{Key(gameName)}_{Stamp(startedAt)}";
+
+    /// 플레이 진단 세 파일을 같은 게임의 실제 플레이 키와 시각으로 묶어 최근 8회만 남깁니다.
+    internal static void PruneDiagnosticFiles(string directory, string gameName)
+    {
+        string key = Key(gameName);
+        var pattern = new Regex($@"^{Regex.Escape(key)}_(\d{{8}}-\d{{6}})\.(?:reads\.bin|diskio\.csv|longframes\.csv)$", RegexOptions.CultureInvariant);
+        var files = new List<(string Path, string Stamp)>();
+        foreach (string path in Directory.EnumerateFiles(directory, key + "_*"))
+        {
+            Match match = pattern.Match(Path.GetFileName(path));
+            if (match.Success)
+            {
+                files.Add((path, match.Groups[1].Value));
+            }
+        }
+
+        HashSet<string> keep = [.. files.Select(file => file.Stamp).Distinct().OrderByDescending(stamp => stamp, StringComparer.Ordinal).Take(KeepPerGame)];
+        foreach ((string path, string stamp) in files.Where(file => !keep.Contains(file.Stamp)))
+        {
+            try
+            {
+                File.Delete(path);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // 다음 플레이의 보존 정리에서 다시 시도합니다.
+            }
+        }
+    }
 
     private void Add(StringBuilder buffer, string line)
     {
@@ -604,7 +670,7 @@ internal sealed class PlaySeriesFile(string directory, string gameName, DateTime
 
 /// 한 플레이의 초 단위 기록: 시스템 값을 읽고 (Read), 앞뒤 차이로 초 단위 값을 만들고 (Point), 프레임 값과 합쳐 줄을 파일에 더하고 (AddSecond), 30 초마다 우선순위별 대기 목록을 남깁니다 (SampleLists).
 /// 서비스의 동작에는 쓰지 않고 파일에만 남깁니다.
-internal sealed class PlaySeriesRecorder(IPlaySeriesProbe probe, PlaySeriesFile file, LongFrameLog? longFrames = null) : IDisposable
+internal sealed class PlaySeriesRecorder(IPlaySeriesProbe probe, PlaySeriesFile file) : IDisposable
 {
     /// 우선순위별 대기 목록을 남기는 간격 (초).
     public const int ListsEverySeconds = 30;
@@ -612,6 +678,8 @@ internal sealed class PlaySeriesRecorder(IPlaySeriesProbe probe, PlaySeriesFile 
     private readonly PlaySeriesBuilder _builder = new();
     private readonly object _probeGate = new(); // 조회 (그래픽 카운터를 포함) 와 그래픽 닫기를 직렬화함: 닫은 뒤에는 어느 조회도 그래픽을 읽지 않음
     private long _nextLists;
+
+    public string FileStem => file.FileStem;
 
     private PlaySeriesSystemRaw? _wide;
 
@@ -650,10 +718,6 @@ internal sealed class PlaySeriesRecorder(IPlaySeriesProbe probe, PlaySeriesFile 
     public void AddSecond(long second, FrameSecond frame, PlaySeriesPoint? point, bool withFrames = true)
     {
         file.AddRow(PlaySeriesFormat.Line(second, frame, point, withFrames));
-        if (withFrames)
-        {
-            longFrames?.Add(frame, point?.Load ?? LoadState.Unknown); // 이 초에 끝난 긴 프레임이 걸친 디스크 요청 (줄이 못 만들어져도 초 단위 기록은 이미 적힘)
-        }
     }
 
     /// 시작 뒤 elapsedSeconds 초에 부르면 ListsEverySeconds 마다 한 줄 (처음 부를 때 한 줄) 남깁니다.
@@ -681,7 +745,6 @@ internal sealed class PlaySeriesRecorder(IPlaySeriesProbe probe, PlaySeriesFile 
             file.Note(summary);
         }
 
-        longFrames?.Close();
         file.Close();
         probe.Dispose();
     }

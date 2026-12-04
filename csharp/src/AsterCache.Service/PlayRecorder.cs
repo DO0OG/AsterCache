@@ -180,6 +180,24 @@ public sealed class PlayRecorder : IDisposable
         }
     }
 
+    internal PlayIdentity? SessionIdentity(string gameName, DateTimeOffset? endedAt = null)
+    {
+        lock (_gate)
+        {
+            if (!_active.TryGetValue(gameName, out Session? session))
+            {
+                return null;
+            }
+
+            if (endedAt is not { } at)
+            {
+                return session.Identity();
+            }
+
+            return session.IdentityAt(at, _now(), _timestamp());
+        }
+    }
+
     /// 시작 이벤트 시각으로 세션을 만듭니다. 같은 게임의 후속 exe 는 현재 세션에 연결합니다.
     internal bool ObserveStart(GameSettings game, ProcessStart start, PlayWarmSnapshot? warm)
     {
@@ -198,7 +216,10 @@ public sealed class PlayRecorder : IDisposable
             {
                 long startedTick = start.Timestamp > 0 ? start.Timestamp : _timestamp();
                 long ram = SafeAvailableRam();
-                session = new Session(game, _now(), startedTick, ram, warm, _checkpoints, _sampleInterval.TotalSeconds, observedAfterGameStart: false, stageCheckpoints: _stageCheckpoints, periodSeconds: _periodSeconds);
+                DateTimeOffset startedAt = _now();
+                string sessionId = Guid.NewGuid().ToString("N");
+                session = new Session(game, startedAt, startedTick, ram, warm, _checkpoints, _sampleInterval.TotalSeconds, observedAfterGameStart: false,
+                    stageCheckpoints: _stageCheckpoints, periodSeconds: _periodSeconds, longFrames: OpenLongFrameLog(game.Name, startedAt, startedTick, sessionId), sessionId: sessionId);
                 _active.Add(game.Name, session);
                 session.AddProcess(start.Pid, Math.Max(0, start.Timestamp));
                 session.NoteExeStart();
@@ -267,8 +288,11 @@ public sealed class PlayRecorder : IDisposable
 
             long tick = _timestamp();
             var skippedStream = new PlayStreamResult("skipped", ExistingGameStreamReason, null, null, null);
-            var session = new Session(game, _now(), tick, SafeAvailableRam(), null, _checkpoints, _sampleInterval.TotalSeconds,
-                observedAfterGameStart: true, initialStartStream: skippedStream, stageCheckpoints: _stageCheckpoints, periodSeconds: _periodSeconds);
+            DateTimeOffset startedAt = _now();
+            string sessionId = Guid.NewGuid().ToString("N");
+            var session = new Session(game, startedAt, tick, SafeAvailableRam(), null, _checkpoints, _sampleInterval.TotalSeconds,
+                observedAfterGameStart: true, initialStartStream: skippedStream, stageCheckpoints: _stageCheckpoints, periodSeconds: _periodSeconds,
+                longFrames: OpenLongFrameLog(game.Name, startedAt, tick, sessionId), sessionId: sessionId);
             _active.Add(game.Name, session);
             foreach (int pid in pids ?? [])
             {
@@ -354,14 +378,14 @@ public sealed class PlayRecorder : IDisposable
     }
 
     /// 게임 종료 유예가 끝났을 때 세션을 끝냅니다.
-    internal void EndSession(string game, string reason = "game_exit", DateTimeOffset? exitedAt = null)
+    internal PlayIdentity? EndSession(string game, string reason = "game_exit", DateTimeOffset? exitedAt = null)
     {
         Session? session;
         lock (_gate)
         {
             if (!_active.TryGetValue(game, out session) || exitedAt is { } at && at < session.StartedAt)
             {
-                return;
+                return null;
             }
 
             _active.Remove(game);
@@ -376,6 +400,8 @@ public sealed class PlayRecorder : IDisposable
         {
             _log.Info($"{record.Game}: play record periods: {PlayPeriods.Format(record.Periods, record.FrameStatus, record.FrameStoppedAtSeconds)}");
         }
+
+        return session.Identity();
     }
 
     /// 설정 재적재나 서비스 정지 때 실행 중인 표본 루프를 끝냅니다.
@@ -575,6 +601,25 @@ public sealed class PlayRecorder : IDisposable
 
             CloseFrames(session);
             CloseSeries(series);
+            session.CloseLongFrames();
+        }
+    }
+
+    private LongFrameLog? OpenLongFrameLog(string gameName, DateTimeOffset startedAt, long startedTick, string sessionId)
+    {
+        if (_seriesDirectory is null || _diskRequests is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return new LongFrameLog(_seriesDirectory, gameName, startedAt, startedTick, _diskRequests, _log, enabled: _seriesEnabled(), playId: sessionId);
+        }
+        catch (Exception e) when (e is not (StackOverflowException or OutOfMemoryException))
+        {
+            _log.Warn($"{gameName}: long frame disk log unavailable ({e.GetType().Name})");
+            return null;
         }
     }
 
@@ -595,8 +640,7 @@ public sealed class PlayRecorder : IDisposable
                 return null;
             }
 
-            var recorder = new PlaySeriesRecorder(probe, new PlaySeriesFile(_seriesDirectory, session.Game.Name, session.StartedAt, _log, _now),
-                _diskRequests is null ? null : new LongFrameLog(_seriesDirectory, session.Game.Name, session.StartedAt, session.StartedTick, _diskRequests, _log));
+            var recorder = new PlaySeriesRecorder(probe, new PlaySeriesFile(_seriesDirectory, session.Game.Name, session.StartedAt, _log, _now));
             session.AttachSeries(recorder, e => _log.Warn($"{session.Game.Name}: play series stopped ({e.GetType().Name})")); // 초 단위 기록의 실패는 그 플레이의 초 단위 기록만 멈춤
             if (session.FramesBlocked)
             {
@@ -959,10 +1003,11 @@ public sealed class PlayRecorder : IDisposable
     private readonly record struct ProcessKey(int Pid, long Timestamp);
 
     private sealed class Session(GameSettings game, DateTimeOffset startedAt, long startedTick, long availableRamMib, PlayWarmSnapshot? warm,
-        int[] checkpoints, double sampleIntervalSeconds, bool observedAfterGameStart, PlayStreamResult? initialStartStream = null, int[]? stageCheckpoints = null, int periodSeconds = PlayPeriods.DefaultSeconds)
+        int[] checkpoints, double sampleIntervalSeconds, bool observedAfterGameStart, PlayStreamResult? initialStartStream = null, int[]? stageCheckpoints = null,
+        int periodSeconds = PlayPeriods.DefaultSeconds, LongFrameLog? longFrames = null, string? sessionId = null)
     {
         private readonly object _gate = new();
-        private readonly string _sessionId = Guid.NewGuid().ToString("N");
+        private readonly string _sessionId = sessionId ?? Guid.NewGuid().ToString("N");
         private readonly PlayRecordAccumulator _accumulator = new(checkpoints, sampleIntervalSeconds);
         private readonly List<PlayWindowSummary> _windows = [];
         private readonly List<LaterStart> _laterStarts = [];
@@ -976,6 +1021,7 @@ public sealed class PlayRecorder : IDisposable
         private string? _physicalDisk;
         private PlayStreamResult _startStream = initialStartStream ?? new("pending", null, null, null, null);
         private DateTimeOffset? _endedAt;
+        private long? _endedTick;
         private double _finalDurationSeconds;
         private DateTimeOffset? _goneAt; // 프로세스가 사라진 것을 처음 본 시각 (종료 유예 중에만 있음)
         private long _goneTick;
@@ -994,19 +1040,43 @@ public sealed class PlayRecorder : IDisposable
         private long _frameLost;
         private long _frameLate;
         private long _frameOutOfOrder;
+        private bool _frameEventsAccepted;
+        private long _frameIntervals;
         private double? _frameStoppedAt;
         private bool _framesClosedAtExit;
 
         private PlaySeriesRecorder? _series; // 초 단위 기록 (없거나 실패해 멈췄으면 null)
+        private readonly LongFrameLog? _longFrames = longFrames;
         private bool _seriesWithoutFrames; // 게이트가 프레임 세션을 막았지만 추적을 허용한 게임이라 초 단위 기록은 프레임 없이 이어 감 (끄거나 일시 중지한 게임은 아님)
         private long _framelessRow = -1; // 프레임 없이 마지막으로 적은 초: 같은 초에 두 표본이 들어와도 줄은 하나
         private Action<Exception>? _seriesFailed;
         private bool _exeStarted; // 실행 파일이 새로 떴고 표본 루프가 아직 로딩 판정에 알리지 않음
 
-        private readonly record struct PendingSecond(ulong Reads, double MeanReadMs, bool Slow, PlaySystemSample System, PlaySeriesPoint? Series = null);
+        private readonly record struct PendingSecond(ulong Reads, double MeanReadMs, bool Slow, PlaySystemSample System, PlaySeriesPoint? Series = null, LoadState Load = LoadState.Unknown);
 
         public GameSettings Game { get; } = game;
         public DateTimeOffset StartedAt { get; } = startedAt;
+
+        public PlayIdentity Identity()
+        {
+            lock (_gate)
+            {
+                return new PlayIdentity(_sessionId, new PlayOrigin(StartedAt, StartedTick),
+                    _series?.FileStem ?? PlaySeriesFile.StemFor(Game.Name, StartedAt), _endedTick);
+            }
+        }
+
+        public PlayIdentity IdentityAt(DateTimeOffset endedAt, DateTimeOffset now, long timestamp)
+        {
+            lock (_gate)
+            {
+                long tick = _goneAt is { } goneAt && goneAt <= endedAt
+                    ? _goneTick
+                    : timestamp - Math.Max(0, (long)((now - endedAt).TotalSeconds * Stopwatch.Frequency));
+                return new PlayIdentity(_sessionId, new PlayOrigin(StartedAt, StartedTick),
+                    _series?.FileStem ?? PlaySeriesFile.StemFor(Game.Name, StartedAt), tick);
+            }
+        }
         public long StartedTick { get; } = startedTick;
         public long AvailableRamMib { get; } = availableRamMib;
         private long? _minAvailableMib;
@@ -1287,6 +1357,8 @@ public sealed class PlayRecorder : IDisposable
                 if (source is not null)
                 {
                     _frameStatus = source.AcceptedEvents == 0 ? "no_events" : "ok"; // 끝날 때 이벤트가 하나도 없었으면 30 초가 안 됐어도 0 프레임 정상과 구분함
+                    _frameEventsAccepted |= source.AcceptedEvents > 0;
+                    _frameIntervals += source.ConfirmedIntervals;
                     (_frameLost, _frameLate, _frameOutOfOrder) = (_frameLost + source.EventsLost, _frameLate + source.EventsLate, _frameOutOfOrder + source.EventsOutOfOrder); // 닫았다 다시 열어도 앞의 수를 잃지 않음
                     (_frames, _frameSlot, _seriesWithoutFrames) = (null, -1, false);
                 }
@@ -1297,6 +1369,42 @@ public sealed class PlayRecorder : IDisposable
 
         private string? FrameStatusLocked(long tick) => _frames is null ? _frameStatus
             : _frames.AcceptedEvents == 0 && Stopwatch.GetElapsedTime(_framesAttachedTick, tick).TotalSeconds >= NoEventsSeconds ? "no_events" : "ok";
+
+        private string LongFrameMeasureStatusLocked(long tick)
+        {
+            long intervals = _frameIntervals + (_frames?.ConfirmedIntervals ?? 0);
+            if (intervals == 0 || _frames is { AcceptedEvents: 0 } || _frames is null && !_frameEventsAccepted)
+            {
+                return "not_measured";
+            }
+
+            return FrameStatusLocked(tick) switch
+            {
+                "ok" => "measured",
+                "blocked" when _frameStoppedAt is > 0 => "partial",
+                _ => "not_measured",
+            };
+        }
+
+        public void CloseLongFrames()
+        {
+            string measureStatus;
+            long intervals;
+            lock (_gate)
+            {
+                measureStatus = LongFrameMeasureStatusLocked(Stopwatch.GetTimestamp());
+                intervals = _frameIntervals + (_frames?.ConfirmedIntervals ?? 0);
+            }
+
+            try
+            {
+                _longFrames?.Close(measureStatus, intervals);
+            }
+            catch (Exception e) when (e is not (StackOverflowException or OutOfMemoryException))
+            {
+                // 디스크 진단 파일 실패는 플레이 기록을 중단하지 않습니다.
+            }
+        }
 
         // 목록이 넘칠 때 버리는 순서의 기준: 1 초 미만 간격의 최대와 1 초 이상 멈춤의 길이 중 큰 쪽 (경기 중 긴 멈춤이 먼저 버려지지 않게)
         private static double Severity(PlayFrameSecond e) => Math.Max(e.MaxMs, e.PauseMaxMs);
@@ -1313,6 +1421,7 @@ public sealed class PlayRecorder : IDisposable
                 try
                 {
                     _series?.AddSecond(t, frame, disk.Series); // 모든 초를 초 단위 기록에 (끊긴 초 목록과 따로)
+                    _longFrames?.Add(frame, disk.Load); // 긴 프레임 기록은 초 단위 기록 설정과 독립적으로 수집
                 }
                 catch (Exception e) when (e is not (StackOverflowException or OutOfMemoryException))
                 {
@@ -1452,7 +1561,7 @@ public sealed class PlayRecorder : IDisposable
                         (reads, meanReadMs, slow) = MergeDiskSecond(earlier.Reads, earlier.MeanReadMs, earlier.Slow, reads, meanReadMs, slow); // shortcut: 시스템 값·초 단위 기록은 뒤 구간의 것만 남김, 같은 초에 두 구간이 드문 경우라 합산하지 않음
                     }
 
-                    _pending[row] = new PendingSecond(reads, meanReadMs, slow, system, point);
+                    _pending[row] = new PendingSecond(reads, meanReadMs, slow, system, point, load);
                     ApplyFrameSeconds(frames, through);
                 }
                 else
@@ -1573,6 +1682,7 @@ public sealed class PlayRecorder : IDisposable
                 _endedAt = _goneAt ?? exitedAt ?? now;
                 long endTick = _goneAt is not null ? _goneTick
                     : tick - Math.Max(0, (long)((now - _endedAt.Value).TotalSeconds * Stopwatch.Frequency));
+                _endedTick = endTick;
                 _finalDurationSeconds = Math.Max(0, Stopwatch.GetElapsedTime(StartedTick, endTick).TotalSeconds);
                 _requestedEndReason = reason;
                 if (_status != "unavailable")

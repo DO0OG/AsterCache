@@ -137,6 +137,23 @@ public sealed class KernelCollectorTests
     }
 
     [Fact]
+    public void DiskOnlyCollectionTracksTheGameAndReadsWithoutKeepingRawRecords()
+    {
+        var summary = new IoSummaryCollector(new DateTimeOffset(T0), new HashSet<uint> { 3 });
+        var collector = new KernelCollector(["game.exe"], new DevicePaths([]), ioSummary: summary, recordRaw: false);
+        collector.StartProcess(T0, 10, 1, "game.exe");
+        collector.AddDiskRead(3, 4096, 8192, 2.5, T0.AddSeconds(1), paging: false, pid: 10, qpc: 7_000_000_000);
+
+        IoRequestSnapshot requests = Assert.IsType<IoRequestSnapshot>(collector.FinishIoRequests(new DateTimeOffset(T0.AddSeconds(2)), eventsLost: 0));
+        PerReadDiskReadSnapshot reads = Assert.IsType<PerReadDiskReadSnapshot>(collector.FinishPerReadDiskReads(new DateTimeOffset(T0.AddSeconds(2))));
+
+        Assert.Empty(collector.Finish());
+        Assert.Single(requests.Requests);
+        Assert.Equal(ReadProcessAttribution.GameTree, Assert.Single(reads.Reads).Process);
+        Assert.NotNull(requests.DiskIo);
+    }
+
+    [Fact]
     public void TwoCompletionsAtTheSameDiskOffsetStayAsTwoPerReadRecords()
     {
         KernelCollector c = WithSummary(out _);

@@ -181,6 +181,26 @@ public sealed class PerReadDiskReadLogStoreTests
         Assert.All(Enumerable.Range(3, 8), run => Assert.True(File.Exists(PerReadDiskReadLogStore.RunPath(TraceWriter.RunPath(raw, run)))));
     }
 
+    [Fact]
+    public void OnlyTheEightNewestPerPlayDiagnosticFilesAreRetained()
+    {
+        using var dir = new TestDirectory();
+        for (int play = 0; play < 10; play++)
+        {
+            string stamp = $"20261201-0000{play:00}";
+            File.WriteAllBytes(Path.Combine(dir.Path, $"foo_{stamp}.reads.bin"), []);
+        }
+
+        File.WriteAllBytes(Path.Combine(dir.Path, "bar_20261201-000010.reads.bin"), []);
+        File.WriteAllBytes(Path.Combine(dir.Path, "foo_not-a-stamp.reads.bin"), []);
+        PerReadDiskReadLogStore.KeepRecentPlayFiles(dir.Path, "foo");
+
+        Assert.All(Enumerable.Range(0, 2), play => Assert.False(File.Exists(Path.Combine(dir.Path, $"foo_20261201-0000{play:00}.reads.bin"))));
+        Assert.All(Enumerable.Range(2, 8), play => Assert.True(File.Exists(Path.Combine(dir.Path, $"foo_20261201-0000{play:00}.reads.bin"))));
+        Assert.True(File.Exists(Path.Combine(dir.Path, "bar_20261201-000010.reads.bin")));
+        Assert.True(File.Exists(Path.Combine(dir.Path, "foo_not-a-stamp.reads.bin")));
+    }
+
     private sealed class TestDirectory : IDisposable
     {
         public TestDirectory()

@@ -124,6 +124,7 @@ public sealed class AutoMode
     public async Task OnGameStart(GameSettings g, bool backOff = false, DateTimeOffset? startedAt = null, Func<bool>? isLatestRunningStart = null)
     {
         Task<bool>? traceRetry = null;
+        Task<bool>? diskReadLogRetry = null;
         try
         {
             DateTimeOffset sessionStartedAt = startedAt ?? _env.Now();
@@ -149,10 +150,18 @@ public sealed class AutoMode
                     traceRetry = WaitAndRetryTraceStartAsync(g, previousFinish, isLatestRunningStart);
                 }
             }
-            else if (a.Trace && tracking && _tracer.NotNeededLine(g) is var notNeeded && _notNeededLogged.GetValueOrDefault(g.Name) != notNeeded)
+            else if (a.Trace && tracking)
             {
-                _notNeededLogged[g.Name] = notNeeded; // 같은 게임에 같은 이유가 반복되면 한 번만 남김
-                _log.Info($"{g.Name}: {notNeeded}");
+                if (_tracer.NotNeededLine(g) is var notNeeded && _notNeededLogged.GetValueOrDefault(g.Name) != notNeeded)
+                {
+                    _notNeededLogged[g.Name] = notNeeded; // 같은 게임에 같은 이유가 반복되면 한 번만 남김
+                    _log.Info($"{g.Name}: {notNeeded}");
+                }
+
+                if (a.IoSummaryEnabled && !_tracer.StartDiskReadLog(g, out Task? previousFinish) && previousFinish is not null)
+                {
+                    diskReadLogRetry = WaitAndRetryDiskReadLogStartAsync(g, previousFinish, isLatestRunningStart);
+                }
             }
 
             if (!tracking)
@@ -232,6 +241,11 @@ public sealed class AutoMode
             {
                 return; // 대기 중 시작 세대나 게임 상태가 바뀌었으면 낡은 시작 작업을 끝냄
             }
+
+            if (diskReadLogRetry is not null && !await diskReadLogRetry.ConfigureAwait(false))
+            {
+                return;
+            }
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
@@ -266,8 +280,14 @@ public sealed class AutoMode
     }
 
     /// 게임 종료 때 (Worker 의 종료 감지에서 부름): 그 게임의 로딩 경계 감시를 멈춥니다.
-    public void NoteGameExit(GameSettings g, DateTimeOffset? exitedAt = null)
+    /// 플레이 CSV 를 닫기 전에 진단 수집의 종료 경계와 파일 이름 줄기를 전달합니다.
+    public void NoteDiskPlayEnding(GameSettings g, PlayIdentity? identity, DateTimeOffset? exitedAt = null) =>
+        _tracer.EndDiskReadLogForPlay(g, identity, exitedAt, finalized: false);
+
+    public void NoteGameExit(GameSettings g, DateTimeOffset? exitedAt = null, PlayIdentity? identity = null)
     {
+        _tracer.EndDiskReadLogForPlay(g, identity, exitedAt);
+        _tracer.ReleaseRawStartReservation(g.Name);
         RefreshAutoTraceVerdicts([g]); // 게임이 끝난 뒤 안티치트 탐지를 다시 함 (같은 경로에 새로 설치됐을 수 있음)
         _tracer.RecordWrittenSizesAtPlayEnd(g); // 트레이스를 뜨지 않은 플레이도 크기 이력을 남김 (플레이 기록은 이 호출 앞에서 이미 저장됨)
         if (_boundaryWatch.TryGetValue(g.Name, out BoundaryWatch? watch)
@@ -347,6 +367,53 @@ public sealed class AutoMode
         _log.Info(started
             ? $"{g.Name}: auto trace start resumed after waiting for the previous trace"
             : $"{g.Name}: auto trace start abandoned after waiting for the previous trace (retry is no longer eligible)");
+        return true;
+    }
+
+    private async Task<bool> WaitAndRetryDiskReadLogStartAsync(GameSettings g, Task previousFinish, Func<bool>? isLatestRunningStart)
+    {
+        bool finished;
+        try
+        {
+            finished = await TraceFinishWaiter(previousFinish, PreviousTraceFinishTimeout, _stop.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (_stop.IsCancellationRequested)
+        {
+            _log.Info($"{g.Name}: disk read log start abandoned after waiting for the previous session (service shutdown)");
+            return false;
+        }
+
+        if (!finished)
+        {
+            _log.Info($"{g.Name}: disk read log start abandoned after waiting for the previous session (previous session did not finish within {PreviousTraceFinishTimeout.TotalSeconds:0}s)");
+            return true;
+        }
+
+        if (_stop.IsCancellationRequested || isLatestRunningStart?.Invoke() == false)
+        {
+            _log.Info($"{g.Name}: disk read log start abandoned after waiting for the previous session (game exited or service stopped)");
+            return false;
+        }
+
+        AsterSettings latestSettings = _settings;
+        GameSettings? latest = latestSettings.Games.FirstOrDefault(x => string.Equals(x.Name, g.Name, StringComparison.OrdinalIgnoreCase));
+        if (latest is null || !_env.AnyRunning(latest.ExeNames))
+        {
+            _log.Info($"{g.Name}: disk read log start abandoned after waiting for the previous session (game exited before retry)");
+            return false;
+        }
+
+        AutoSettings auto = latestSettings.Auto;
+        if (!auto.Enabled || !auto.Trace || !auto.IoSummaryEnabled || !GamePolicy.AllowsTracking(latest))
+        {
+            _log.Info($"{g.Name}: disk read log start abandoned after waiting for the previous session (retry is no longer eligible)");
+            return true;
+        }
+
+        bool started = _tracer.StartDiskReadLog(latest, out _);
+        _log.Info(started
+            ? $"{g.Name}: disk read log start resumed after waiting for the previous session"
+            : $"{g.Name}: disk read log start abandoned after waiting for the previous session (retry is no longer eligible)");
         return true;
     }
 

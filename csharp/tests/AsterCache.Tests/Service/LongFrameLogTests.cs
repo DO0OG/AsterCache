@@ -45,6 +45,9 @@ public sealed class LongFrameLogTests : IDisposable
         return File.ReadAllText(path).Split('\n', StringSplitOptions.RemoveEmptyEntries);
     }
 
+    private string[] StagedRows() => File.ReadAllText(LongFrameLog.StagePath(_dir, "Game X"))
+        .Split('\n', StringSplitOptions.RemoveEmptyEntries);
+
     private static void Req(DiskRequestRing ring, bool write, double start, double end, long bytes) => ring.Add(write, T(end), (long)((end - start) * F), bytes);
 
     private string Summary() => Assert.Single(_log.Lines, l => l.Contains("long frames (100 ms or more)", StringComparison.Ordinal));
@@ -68,8 +71,8 @@ public sealed class LongFrameLogTests : IDisposable
 
         string[] rows = Rows();
         Assert.Equal(LongFrameLog.Header, rows[0]);
-        Assert.All(rows, r => Assert.Equal(18, r.Split(',').Length));
-        Assert.Equal("10000.0,10250.0,250.0,not_loading,ok,2,12288,1,65536,10050.0,10300.0,8192,10050.0,10200.0,65536,1,400.0,0.0", rows[1]);
+        Assert.All(rows, r => Assert.Equal(20, r.Split(',').Length));
+        Assert.Equal("10000.0,10250.0,250.0,not_loading,ok,2,12288,1,65536,10050.0,10300.0,8192,10050.0,10200.0,65536,1,400.0,0.0,,", rows[1]);
         Assert.Contains("long frames (100 ms or more): 1 (outside loading 1, loading 0, load unknown 0); with a disk record 1: write overlapped 1, read overlapped 1, neither 0 (verified), unverified without overlap 0 (incomplete 0, ring partial 0); no disk record 0", Summary());
     }
 
@@ -86,7 +89,7 @@ public sealed class LongFrameLogTests : IDisposable
         _now = T(10.25 + LongFrameLog.DeferSeconds + 1);
         log.Close();
 
-        Assert.Equal("10000.0,10250.0,250.0,not_loading,ok,0,0,1,32768,,,,10100.0,10900.0,32768,0,,0.0", Rows()[1]);
+        Assert.Equal("10000.0,10250.0,250.0,not_loading,ok,0,0,1,32768,,,,10100.0,10900.0,32768,0,,0.0,,", Rows()[1]);
         Assert.Contains("write overlapped 1, read overlapped 0, neither 0 (verified)", Summary());
     }
 
@@ -99,7 +102,7 @@ public sealed class LongFrameLogTests : IDisposable
         log.Add(Frame(10.0, 10.25), LoadState.Loading);
         log.Close(); // 미룬 시간이 안 됐는데 플레이가 끝남
 
-        Assert.Equal("10000.0,10250.0,250.0,loading,incomplete,0,0,0,0,,,,,,,0,,0.0", Rows()[1]);
+        Assert.Equal("10000.0,10250.0,250.0,loading,incomplete,0,0,0,0,,,,,,,0,,0.0,,", Rows()[1]);
         Assert.Contains("neither 0 (verified), unverified without overlap 1 (incomplete 1, ring partial 0)", Summary());
     }
 
@@ -169,8 +172,8 @@ public sealed class LongFrameLogTests : IDisposable
         log.Close();
 
         string[] rows = Rows();
-        Assert.Equal("30000.0,30200.0,200.0,loading,none" + new string(',', 13) + "0.0", rows[1]);
-        Assert.Equal("5000.0,5200.0,200.0,,incomplete,0,0,0,0,,,,,,,0,,0.0", rows[2]); // 관찰 안이지만 그 뒤로 디스크 이벤트가 전달되지 않아 확인하지 못함
+        Assert.Equal("30000.0,30200.0,200.0,loading,none" + new string(',', 13) + "0.0,,", rows[1]);
+        Assert.Equal("5000.0,5200.0,200.0,,incomplete,0,0,0,0,,,,,,,0,,0.0,,", rows[2]); // 관찰 안이지만 그 뒤로 디스크 이벤트가 전달되지 않아 확인하지 못함
         Assert.Contains("(outside loading 0, loading 1, load unknown 1)", Summary());
         Assert.Contains("with a disk record 1", Summary());
         Assert.Contains("no disk record 1", Summary());
@@ -196,9 +199,9 @@ public sealed class LongFrameLogTests : IDisposable
     }
 
     [Fact]
-    public void APlayWithoutLongFramesLeavesNoFileNoLogLineAndReleasesTheRing()
+    public void APlayWithoutLongFramesLeavesNoFileNoLogLineAndLeavesTheRingToItsOwner()
     {
-        _ = Ring();
+        DiskRequestRing ring = Ring();
         LongFrameLog log = Log();
 
         _now = T(60);
@@ -207,7 +210,57 @@ public sealed class LongFrameLogTests : IDisposable
 
         Assert.False(Directory.Exists(_dir));
         Assert.Empty(_log.Lines);
-        Assert.Null(_registry.TryGet("Game X")); // 긴 프레임이 없었던 플레이도 고리를 남기지 않음
+        Assert.Same(ring, _registry.TryGet("Game X")); // 고리는 ETW 세션 소유자가 닫고 뺍니다.
+    }
+
+    [Fact]
+    public void ADiagnosticPlayWritesAHeaderWhenMeasuredButHasNoLongFrames()
+    {
+        DiskRequestRing ring = _registry.Open("Game X", diskReadLogOnly: true);
+        ring.Begin(Base);
+        LongFrameLog log = Log();
+
+        log.Close("measured");
+        Assert.True(LongFrameLog.StagePending(_dir, "Game X", ring, CancellationToken.None, "game exit"));
+
+        string[] rows = StagedRows();
+        Assert.Equal(2, rows.Length);
+        Assert.Equal(LongFrameLog.Header, rows[0]);
+        Assert.Equal("measured", rows[1].Split(',')[4]);
+        Assert.Equal("0", rows[1].Split(',')[18]);
+        Assert.Equal("game exit", rows[1].Split(',')[19]);
+    }
+
+    [Theory]
+    [InlineData("partial")]
+    [InlineData("not_measured")]
+    public void ADiagnosticPlayMarksPartialOrUnmeasuredFrames(string status)
+    {
+        DiskRequestRing ring = _registry.Open("Game X", diskReadLogOnly: true);
+        ring.Begin(Base);
+        LongFrameLog log = Log();
+
+        log.Close(status, 3);
+        Assert.True(LongFrameLog.StagePending(_dir, "Game X", ring, CancellationToken.None, "game exit"));
+
+        string[] rows = StagedRows();
+        Assert.Equal(2, rows.Length);
+        Assert.Equal(status, rows[1].Split(',')[4]);
+        Assert.Equal("3", rows[1].Split(',')[18]);
+        Assert.Equal("game exit", rows[1].Split(',')[19]);
+        Assert.Equal(20, rows[1].Split(',').Length);
+    }
+
+    [Fact]
+    public void ADiscardedDiagnosticRingDoesNotPublishALongFrameFile()
+    {
+        DiskRequestRing ring = _registry.Open("Game X", diskReadLogOnly: true);
+        ring.Begin(Base);
+        ring.MarkDiscarded();
+
+        Log().Close("not_measured");
+
+        Assert.False(Directory.Exists(_dir));
     }
 
     [Fact]
@@ -227,7 +280,7 @@ public sealed class LongFrameLogTests : IDisposable
         string[] rows = Rows();
         Assert.Equal(LongFrameLog.MaxRows + 2, rows.Length); // 머리줄 + 상한 + cap 표지 줄
         Assert.Contains(",cap,", rows[^1]);
-        Assert.Equal(18, rows[^1].Split(',').Length);
+        Assert.Equal(20, rows[^1].Split(',').Length);
         Assert.Contains($"long frames (100 ms or more): {LongFrameLog.MaxRows + 5}", Summary());
         Assert.Contains("(capped)", Summary());
         Assert.Contains($"neither {LongFrameLog.MaxRows + 5} (verified)", Summary()); // 줄을 못 남긴 프레임도 대조해 셈

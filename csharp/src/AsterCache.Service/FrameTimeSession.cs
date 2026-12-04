@@ -33,6 +33,9 @@ internal interface IFrameSource : IDisposable
     /// 게임 프로세스에서 받은 Present 이벤트 수 (0 이면 이벤트가 안 오는 게임: 0 프레임과 구분함).
     long AcceptedEvents { get; }
 
+    /// 이전 Present 와 짝을 이뤄 확정된 실제 프레임 간격 수.
+    long ConfirmedIntervals => 0;
+
     /// 세션이 버퍼 부족으로 잃은 이벤트 수.
     long EventsLost { get; }
 
@@ -70,6 +73,7 @@ internal sealed class FrameBuckets(long originTick, long frequency, long startSe
     private int _pending;
     private long _next = startSecond; // 아직 가져가지 않은 가장 이른 초 (다시 열었으면 그 시각의 초부터: 닫혀 있던 때의 초를 늦은 이벤트로 세지 않음)
     private long _accepted;
+    private long _confirmedIntervals;
     private long _late;
     private long _outOfOrder;
 
@@ -85,6 +89,8 @@ internal sealed class FrameBuckets(long originTick, long frequency, long startSe
     }
 
     public long Accepted { get { lock (_gate) { return _accepted; } } }
+
+    public long ConfirmedIntervals { get { lock (_gate) { return _confirmedIntervals; } } }
 
     /// 이미 가져간 초에 늦게 도착해 버린 이벤트 수.
     public long Late { get { lock (_gate) { return _late; } } }
@@ -232,6 +238,7 @@ internal sealed class FrameBuckets(long originTick, long frequency, long startSe
                 if (previous != 0)
                 {
                     long delta = qpc - previous;
+                    _confirmedIntervals++;
                     if (delta >= _over100Ticks)
                     {
                         (t.Long ??= []).Add(new LongFrame(previous, qpc)); // 새 긴 프레임 기록의 기준: 100 ms 이상, 상한 없음 (1 초 이상의 멈춤 포함). 아래의 끊김·멈춤 집계 기준은 그대로
@@ -344,6 +351,8 @@ internal sealed class FrameTimeSession : IFrameSource
     }
 
     public long AcceptedEvents => _buckets.Accepted;
+
+    public long ConfirmedIntervals => _buckets.ConfirmedIntervals;
 
     public long EventsLost => Interlocked.Read(ref _lost);
 

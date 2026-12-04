@@ -29,7 +29,7 @@ public static class IoLayoutScan
     {
         readLayout = null;
         var clock = Stopwatch.StartNew();
-        var mapper = new IoBlockMapper(snapshot);
+        var mapper = new IoBlockMapper(snapshot, cancellationToken: ct);
         var volumes = new Dictionary<char, Volume?>();
         long scanned = 0;
         long changed = 0;
@@ -39,6 +39,7 @@ public static class IoLayoutScan
         var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
         foreach (string root in roots.Where(root => !string.IsNullOrWhiteSpace(root)).Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase))
         {
+            ct.ThrowIfCancellationRequested();
             if (!Directory.Exists(root))
             {
                 continue;
@@ -90,10 +91,10 @@ public static class IoLayoutScan
             }
         }
 
-        IoSummary summary = mapper.Build(scanned, changed, unreadable, skipped, clock.ElapsedMilliseconds, incomplete);
+        IoSummary summary = mapper.Build(scanned, changed, unreadable, skipped, clock.ElapsedMilliseconds, incomplete, ct);
         if (includeReadLayout)
         {
-            readLayout = mapper.ReadLayout();
+            readLayout = mapper.ReadLayout(ct);
         }
 
         return summary;

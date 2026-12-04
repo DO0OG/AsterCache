@@ -28,6 +28,10 @@ public sealed class DiskRequestRing
     public const double ClockFutureToleranceMs = 1;
     public const double ClockPastLimitMs = 60_000;
 
+    /// This ring belongs to an every-play diagnostic collection instead of a raw trace.
+    public bool DiskReadLogOnly { get; init; }
+    public bool Discarded => Volatile.Read(ref _discarded) != 0;
+
     private readonly object _gate = new();
     private Slot[]? _slots;
     private int _next;
@@ -43,6 +47,10 @@ public sealed class DiskRequestRing
     private long _maxDisorder;
     private long _overwrittenMaxEnd = long.MinValue;
     private long _watermark = long.MinValue;
+    private int _discarded;
+    private string? _stopReason;
+
+    public void MarkDiscarded() => Interlocked.Exchange(ref _discarded, 1);
 
     private struct Slot
     {
@@ -66,11 +74,23 @@ public sealed class DiskRequestRing
     }
 
     /// 관찰이 끝났습니다 (이미 닫았으면 처음 시각을 유지). 이 시각 뒤의 프레임에는 디스크 기록이 없고, 그 시각까지 끝나지 않은 요청은 알 수 없습니다.
-    public void Close(long tick)
+    public void Close(long tick, string? reason = null)
     {
         lock (_gate)
         {
             _closedTick = Math.Min(_closedTick, tick);
+            _stopReason ??= string.IsNullOrWhiteSpace(reason) ? null : reason;
+        }
+    }
+
+    public string? StopReason
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _stopReason;
+            }
         }
     }
 
@@ -88,7 +108,7 @@ public sealed class DiskRequestRing
     {
         lock (_gate)
         {
-            if (_observing)
+            if (_observing && tick <= _closedTick)
             {
                 _watermark = Math.Max(_watermark, tick);
             }
@@ -101,7 +121,7 @@ public sealed class DiskRequestRing
         long now = Stopwatch.GetTimestamp();
         lock (_gate)
         {
-            if (!_observing)
+            if (!_observing || endTick > _closedTick)
             {
                 return;
             }
@@ -253,25 +273,25 @@ public sealed class DiskRequestRing
     }
 }
 
-/// 게임 이름별 요청 고리. 디스크 요청을 받는 쪽 (트레이스 세션) 이 열고 세션이 끝나면 닫고 뺍니다. 긴 프레임을 확정하는 쪽 (플레이 기록) 은 필요한 때 찾아 고리를 쥡니다 (세션이 끝난 뒤에도 쥔 고리는 읽을 수 있음).
+/// 플레이 식별자별 요청 고리. 디스크 요청을 받는 쪽 (트레이스 세션) 이 열고 세션이 끝나면 닫고 뺍니다. 긴 프레임 기록은 플레이 식별자로 고리를 찾습니다.
 public sealed class DiskRequestRegistry
 {
     private readonly ConcurrentDictionary<string, DiskRequestRing> _rings = new(StringComparer.OrdinalIgnoreCase);
 
     /// 새 고리를 만들어 같은 게임의 앞 고리를 대신합니다 (트레이스 세션이 열릴 때).
-    public DiskRequestRing Open(string game)
+    public DiskRequestRing Open(string playId, bool diskReadLogOnly = false)
     {
-        var ring = new DiskRequestRing();
-        _rings[game] = ring;
+        var ring = new DiskRequestRing { DiskReadLogOnly = diskReadLogOnly };
+        _rings[playId] = ring;
         return ring;
     }
 
-    public DiskRequestRing? TryGet(string game) => _rings.TryGetValue(game, out DiskRequestRing? ring) ? ring : null;
+    public DiskRequestRing? TryGet(string playId) => _rings.TryGetValue(playId, out DiskRequestRing? ring) ? ring : null;
 
     /// 같은 고리일 때만 닫고 뺍니다 (그 사이 새 세션이 연 고리를 지우지 않게). 관찰이 끝난 시각으로 닫습니다.
-    public void Release(string game, DiskRequestRing ring)
+    public void Release(string playId, DiskRequestRing ring)
     {
         ring.Close(Stopwatch.GetTimestamp());
-        _ = _rings.TryRemove(new KeyValuePair<string, DiskRequestRing>(game, ring));
+        _ = _rings.TryRemove(new KeyValuePair<string, DiskRequestRing>(playId, ring));
     }
 }

@@ -17,6 +17,8 @@ namespace AsterCache.Service;
 /// 자동 트레이스가 쓰는 ETW 세션 하나. 시험은 가짜로 바꿉니다.
 public interface IAutoTrace : IDisposable
 {
+    long EventsLost => IoRequests?.EventsLost ?? 0;
+
     /// 세션을 멈춘 뒤의 디스크 읽기 요청 표 (집계를 켜지 않았으면 null).
     IoRequestSnapshot? IoRequests => null;
 
@@ -32,12 +34,18 @@ public interface IAutoTrace : IDisposable
     /// 세션을 멈추고 모은 기록을 돌려줍니다.
     IReadOnlyList<TraceRecord> Stop();
 
+    /// 진단 플레이가 끝난 시각을 기록해, 그 뒤에 완료된 디스크 요청은 수집 결과에서 뺍니다.
+    void StopObservationAt(DateTimeOffset endedAtUtc, long endedAtTick, string reason) { }
+
     /// 읽기 수집 구간을 닫습니다 (세션은 게임 끝까지 유지). 구간이 받은 읽기 집계를 돌려줍니다.
     WindowStats PauseWindow();
 
     /// 닫아 둔 읽기 수집 구간을 다시 엽니다.
     void ResumeWindow();
 }
+
+/// 플레이 기록 세션과 자동 트레이스·진단 파일을 연결하는 고유 식별자입니다.
+public sealed record PlayIdentity(string SessionId, PlayOrigin Origin, string FileStem, long? EndedAtTick = null);
 
 /// 드라이브에서 자동 모드가 할 수 있는 일. 시스템 볼륨이 회전 디스크면 읽기 전용 경로 (발견·트레이스·예열) 만 허용하고 재배치·SSD 보조 저장은 거절합니다.
 /// 시스템 볼륨이 SSD 이거나 종류를 모르면 전부 거절, 시스템 볼륨 밖은 HDD 로 확인된 때만 전부 허용합니다.
@@ -305,12 +313,21 @@ public sealed class AutoEnv
     /// 회차별 읽기 로그 저장. 부가 파일이므로 AutoTracer 가 예외를 기록하고 기존 산출물 저장은 이미 끝난 뒤입니다. 게시하면 true.
     public PerReadLogWriter WritePerReadDiskLog { get; init; } = PerReadDiskReadLogStore.WriteForRun;
 
+    /// 진단 회차의 읽기 로그 임시 파일 작성기. 최종 이동과 보존 정리는 AutoTracer 가 함께 처리합니다.
+    public PerReadStageWriter StagePerReadDiskLog { get; init; } = PerReadDiskReadLogStore.StageForPlay;
+
     /// 그 게임의 지금 플레이 기록 세션 시작 (UTC 와 틱). 플레이 기록이 연결하며, 없거나 세션이 없으면 null (추적을 연 시각을 원점으로 씀).
     public Func<string, PlayOrigin?>? PlayOriginOf { get; set; }
+
+    /// 현재 플레이의 고유 식별자와 초 단위 기록이 실제로 택한 파일 이름 줄기.
+    public Func<string, PlayIdentity?>? PlayIdentityOf { get; set; }
 
     /// 읽기별 기록을 쓰는 함수: 바꿔 끼우기 직전에 mayPublish 를 다시 확인해 거짓이면 게시하지 않고 false 를 돌려줍니다.
     public delegate bool PerReadLogWriter(string runPath, PerReadDiskReadSnapshot reads, string sessionId, PlayOrigin origin,
         IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, Func<bool> mayPublish);
+
+    public delegate bool PerReadStageWriter(string path, PerReadDiskReadSnapshot reads, string sessionId, PlayOrigin origin,
+        IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, CancellationToken cancellationToken);
 
     /// 원시 트레이스의 병합 결과 지문 (블록 집합·순서 해시), 읽을 수 없으면 null. 시험 기본값은 null.
     public Func<string, string?> TraceFingerprint { get; init; } = _ => null;
@@ -345,10 +362,13 @@ public sealed class AutoEnv
     public Func<(IReadOnlySet<string> Names, bool Complete)?>? ProcessNamesChecked { get; init; }
 
     /// (게임 exe 이름들, 선행 읽기 알림 또는 null) → ETW 세션. 알림이 있으면 읽기·열기를 실시간으로 알리고 세션 버퍼를 짧은 간격으로 내려 보냅니다.
-    public required Func<IReadOnlyCollection<string>, LiveListener?, IReadOnlyCollection<string>?, DiskRequestRing?, IAutoTrace> StartTrace { get; init; }
+    public required Func<IReadOnlyCollection<string>, LiveListener?, IReadOnlyCollection<string>?, DiskRequestRing?, bool, IAutoTrace> StartTrace { get; init; }
 
     /// 게임 이름별 디스크 요청 고리: 트레이스 세션이 열 때 만들고 (StartTrace 에 넘김) 플레이 기록이 긴 프레임에 걸친 요청을 찾는 데 씁니다. 시험 기본값은 null (만들지 않음).
     public DiskRequestRegistry? DiskRequests { get; init; }
+
+    /// 게임 루트가 놓인 물리 디스크 번호. 진단 모드는 모르면 세션을 열지 않습니다.
+    public Func<IReadOnlyCollection<string>, IReadOnlySet<uint>?>? GameDiskNumbers { get; init; }
 
     /// 부트스트랩 S2: 프리페치 기록 (.pf) 으로 이 게임의 boot 트레이스를 만듭니다. 만든 범위 수, 못 만들면 0 (이미 있거나 기록 없음). 시험 기본값은 0.
     public Func<GameSettings, int> PrefetchBoot { get; init; } = _ => 0;
@@ -581,6 +601,21 @@ public sealed class AutoEnv
             DirectoryExists = Directory.Exists,
             FileWriteTime = path => File.Exists(path) ? File.GetLastWriteTimeUtc(path) : null,
             PlaySessions = game => PlaySessionList.Read(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(journalDir)) ?? string.Empty, "play_samples.json"), game),
+            GameDiskNumbers = roots =>
+            {
+                var numbers = new HashSet<uint>();
+                foreach (string root in roots)
+                {
+                    if (VolumeDisks.DiskNumbers(root) is not { Count: > 0 } disks)
+                    {
+                        return null;
+                    }
+
+                    numbers.UnionWith(disks);
+                }
+
+                return numbers.Count > 0 ? numbers : null;
+            },
             SeriesDirectory = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(journalDir)) ?? string.Empty, "play_series"),
             FileReference = UsnJournal.FileReference,
             ReadUsn = (volume, frns, ct) =>
@@ -602,9 +637,11 @@ public sealed class AutoEnv
             GameProcesses = ProcessSnapshot.ReadCountersWithoutOpeningProcesses,
             AnyRunning = exes => ProcessSnapshot.IsRunning(exes),
             ProcessNamesChecked = () => ProcessSnapshot.NamesChecked(),
-            StartTrace = (exes, listener, roots, ring) => new LiveAutoTrace(LiveSession.Start(
+            StartTrace = (exes, listener, roots, ring, diskReadLogOnly) => new LiveAutoTrace(LiveSession.Start(
                 exes, TraceSessionName, restartExisting: true, listener: listener,
-                flushInterval: listener is null ? null : EtwProcessWatcher.FlushInterval, log: log, ioSummaryRoots: roots, requestRing: ring), log),
+                flushInterval: diskReadLogOnly ? LiveSession.DiskReadLogFlushInterval : listener is null ? null : EtwProcessWatcher.FlushInterval,
+                log: log, ioSummaryRoots: roots, requestRing: ring,
+                bufferMB: diskReadLogOnly ? LiveSession.DiskReadLogBufferMB : LiveSession.DefaultBufferMB, diskReadLogOnly: diskReadLogOnly), log, diskReadLogOnly),
             DiskRequests = diskRequests,
             Canonicalize = events => TraceBuilder.CanonicalizeCase(events),
             PrefetchBoot = g => AutoTracer.BootFromPrefetch(g),
@@ -764,8 +801,10 @@ public sealed class AutoEnv
         return new AutoTraceVerdict(blocked, eacOrBattlEye);
     }
 
-    private sealed class LiveAutoTrace(LiveSession session, ILog? log) : IAutoTrace
+    private sealed class LiveAutoTrace(LiveSession session, ILog? log, bool diskReadLogOnly) : IAutoTrace
     {
+        public long EventsLost => session.EventsLost;
+
         public IoRequestSnapshot? IoRequests => session.IoRequests;
 
         public PerReadDiskReadSnapshot? PerReadDiskReads => session.PerReadDiskReads;
@@ -778,9 +817,14 @@ public sealed class AutoEnv
         {
             List<TraceRecord> records = session.Stop();
             (int names, int recorded) = session.Footprint;
-            log?.Info($"trace session stopped: {session.EventsLost} events lost, {session.Unresolved} reads dropped (name unresolved), {names} file names, {recorded} records");
+            log?.Info(diskReadLogOnly
+                ? $"disk read log session stopped: {session.EventsLost} events lost"
+                : $"trace session stopped: {session.EventsLost} events lost, {session.Unresolved} reads dropped (name unresolved), {names} file names, {recorded} records");
             return records;
         }
+
+        public void StopObservationAt(DateTimeOffset endedAtUtc, long endedAtTick, string reason) =>
+            session.StopObservationAt(endedAtUtc, endedAtTick, reason);
 
         public WindowStats PauseWindow() => session.PauseWindow();
 

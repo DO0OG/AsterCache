@@ -105,6 +105,8 @@ pub enum SkipReason {
     OplockBroken,
     Read(i32),
     ResponseThreadUnavailable,
+    /// CancelIoEx·핸들 닫기 뒤에도 완료가 확인되지 않아 I/O 버퍼를 보존했습니다.
+    IoCompletionUnconfirmed,
 }
 
 impl SkipReason {
@@ -122,6 +124,7 @@ impl SkipReason {
             SkipReason::OplockBroken => "oplock_broken",
             SkipReason::Read(_) => "read_failed",
             SkipReason::ResponseThreadUnavailable => "response_thread_unavailable",
+            SkipReason::IoCompletionUnconfirmed => "io_completion_unconfirmed",
         }
     }
 }
@@ -242,6 +245,19 @@ pub trait TouchBackend {
 pub trait StopCheck {
     fn should_stop(&mut self, touched_bytes: u64, next_bundle_bytes: u64) -> Option<StopReason>;
 
+    /// ReadFile 을 실제로 호출하기 직전에 요청 길이를 예산 진행량에 반영합니다.
+    fn on_read_request(&mut self, _bytes: u64) {}
+
+    /// 기본 구현은 바로 발행합니다. R4 는 중단 표시와 ReadFile 발행을 잠금으로 직렬화합니다.
+    fn with_read_issue(&mut self, bytes: u64, issue: &mut dyn FnMut() -> bool) -> bool {
+        if issue() {
+            self.on_read_request(bytes);
+            true
+        } else {
+            false
+        }
+    }
+
     fn should_interrupt(&mut self, touched_bytes: u64, next_bundle_bytes: u64) -> Option<StopReason> {
         self.should_stop(touched_bytes, next_bundle_bytes)
     }
@@ -281,6 +297,8 @@ pub struct HeldView<V> {
     pub view: V,
     pub file: usize,
     pub grade: u8,
+    /// 파일 안에서 뷰가 시작한 오프셋.
+    pub file_offset: u64,
     /// 뷰 안에서 만진 구간의 시작과 길이: 작업 집합에 실제로 남은 몫을 이 구간만 셈하려고 둠.
     pub offset_in_view: u64,
     pub bytes: u64,
@@ -446,7 +464,7 @@ impl<B: TouchBackend> Walk<'_, B> {
 
         if let Some(v) = view {
             if self.opts.keep_views && touched > 0 {
-                self.report.held.push(HeldView { view: v, file: w.file, grade: w.grade, offset_in_view: run_start - view_start, bytes: touched });
+                self.report.held.push(HeldView { view: v, file: w.file, grade: w.grade, file_offset: view_start, offset_in_view: run_start - view_start, bytes: touched });
             } else {
                 self.backend.unmap(v);
             }
@@ -537,7 +555,7 @@ mod tests {
     fn set_graded(ranges: &[(usize, u64, u64, u8)], files: Vec<SetFile>) -> SetData {
         let ranges: Vec<Range> = ranges.iter().map(|&(file, offset, length, grade)| Range { file, offset, length, grade }).collect();
         let bytes = ranges.iter().map(|r| r.length).sum();
-        SetData { source: SetSource::LoadPhases, built_at_filetime: 0, plays: 1, cap_bytes: bytes, bytes, files, ranges, fingerprint: 0 }
+        SetData { source: SetSource::LoadPhases, built_at_filetime: 0, plays: 1, cap_bytes: bytes, bytes, files, ranges, match_ranges: Vec::new(), match_ranges_problem: None, fingerprint: 0 }
     }
 
     #[test]

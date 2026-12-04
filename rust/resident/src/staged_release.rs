@@ -3,6 +3,7 @@
 //! (다른 참조가 남은 페이지는 풀어도 가용 메모리가 늘지 않음). 운영체제를 부르지 않는 순수 코드입니다.
 
 use crate::hold_rules::{memory_decision, MemoryDecision, MemoryReading, ReleaseReason};
+use crate::plan::Range;
 
 /// 등급 순으로 풀 수 있는 쥔 뷰의 모음.
 pub trait Releasable {
@@ -10,6 +11,8 @@ pub trait Releasable {
     fn release_lowest(&mut self, bytes: u64, max_views: usize) -> u64;
     fn view_count(&self) -> usize;
     fn is_empty(&self) -> bool;
+    /// 직전 해제에서 실제로 만진 파일 범위. 긴급 전부 해제분은 호출자가 버립니다.
+    fn take_released_ranges(&mut self) -> Vec<Range>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,19 +27,21 @@ pub enum StepEnd {
     All(ReleaseReason),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepReport {
     /// 단계로 푼 묶음 수와 그 매핑 바이트.
     pub batches: u32,
     pub released_bytes: u64,
     /// 도중에 남은 것을 전부 풀었을 때(`StepEnd::All`) 그 마지막 한 번에 푼 매핑 바이트 (전부 놓기 직전까지 쥐고 있던 양).
     pub released_all_bytes: u64,
+    /// 단계 해제로 실제로 풀린 범위. 긴급 전부 해제분은 포함하지 않습니다.
+    pub released_ranges: Vec<Range>,
     pub end: StepEnd,
 }
 
 /// 한 걸음의 단계 해제. `first` 는 이 걸음에서 이미 잰 값이고, 묶음을 풀 때마다 `measure` 로 다시 잽니다. 한 걸음에 묶음은 `max_batches` 개, 뷰는 `max_views` 개까지만 풉니다 (긴급 전부 놓기는 제외).
 pub fn step_release(target: &mut dyn Releasable, first: MemoryReading, measure: &mut dyn FnMut() -> MemoryReading, floor_mib: u64, batch_bytes: u64, max_batches: u32, max_views: usize) -> StepReport {
-    let mut report = StepReport { batches: 0, released_bytes: 0, released_all_bytes: 0, end: StepEnd::Recovered };
+    let mut report = StepReport { batches: 0, released_bytes: 0, released_all_bytes: 0, released_ranges: Vec::new(), end: StepEnd::Recovered };
     let views_at_start = target.view_count();
     let mut reading = first;
     loop {
@@ -44,6 +49,7 @@ pub fn step_release(target: &mut dyn Releasable, first: MemoryReading, measure: 
             MemoryDecision::Keep => break,
             MemoryDecision::All(reason) => {
                 report.released_all_bytes = target.release_lowest(u64::MAX, usize::MAX);
+                let _ = target.take_released_ranges();
                 report.end = StepEnd::All(reason);
                 break;
             }
@@ -62,6 +68,7 @@ pub fn step_release(target: &mut dyn Releasable, first: MemoryReading, measure: 
         }
 
         report.released_bytes += target.release_lowest(batch_bytes, max_views - released_views);
+        report.released_ranges.extend(target.take_released_ranges());
         report.batches += 1;
         reading = measure();
     }
@@ -95,6 +102,10 @@ mod tests {
 
         fn is_empty(&self) -> bool {
             self.0.is_empty()
+        }
+
+        fn take_released_ranges(&mut self) -> Vec<Range> {
+            Vec::new()
         }
     }
 

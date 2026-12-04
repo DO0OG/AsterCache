@@ -1,17 +1,49 @@
 //! 서비스 멈춤 신호: 제어 관리자(또는 콘솔의 Ctrl+C)가 켜고, 한 걸음 사이의 대기를 바로 깨웁니다.
 
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
+
+/// R4 요청 발행과 서비스·파일 변경 중단을 한 경계로 직렬화합니다.
+#[derive(Default)]
+pub struct PublishGate {
+    blocked: Mutex<bool>,
+}
+
+impl PublishGate {
+    pub fn new() -> Self {
+        Self { blocked: Mutex::new(false) }
+    }
+
+    pub fn block(&self) {
+        if let Ok(mut blocked) = self.blocked.lock() {
+            *blocked = true;
+        }
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        self.blocked.lock().map(|blocked| *blocked).unwrap_or(true)
+    }
+
+    /// 중단 표시와 실제 발행 호출 사이에 틈이 생기지 않게 게이트를 잠근 채 호출합니다.
+    pub fn while_open<T>(&self, publish: impl FnOnce() -> T) -> Option<T> {
+        let blocked = self.blocked.lock().ok()?;
+        if *blocked {
+            return None;
+        }
+        Some(publish())
+    }
+}
 
 #[derive(Default)]
 pub struct StopSignal {
     stopped: Mutex<bool>,
+    publish_gates: Mutex<Vec<Weak<PublishGate>>>,
     wake: Condvar,
 }
 
 impl StopSignal {
     pub const fn new() -> Self {
-        Self { stopped: Mutex::new(false), wake: Condvar::new() }
+        Self { stopped: Mutex::new(false), publish_gates: Mutex::new(Vec::new()), wake: Condvar::new() }
     }
 
     pub fn stop(&self) {
@@ -19,7 +51,34 @@ impl StopSignal {
             *s = true;
         }
 
+        let gates = if let Ok(mut gates) = self.publish_gates.lock() {
+            let live = gates.iter().filter_map(Weak::upgrade).collect::<Vec<_>>();
+            gates.retain(|gate| gate.strong_count() > 0);
+            live
+        } else {
+            Vec::new()
+        };
+        for gate in gates {
+            gate.block();
+        }
+
         self.wake.notify_all();
+    }
+
+    pub fn register_publish_gate(&self, gate: &Arc<PublishGate>) {
+        let Ok(stopped) = self.stopped.lock() else {
+            gate.block();
+            return;
+        };
+        if *stopped {
+            gate.block();
+            return;
+        }
+        if let Ok(mut gates) = self.publish_gates.lock() {
+            gates.push(Arc::downgrade(gate));
+        } else {
+            gate.block();
+        }
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -51,5 +110,25 @@ mod tests {
         assert!(s.is_stopped());
         t.join().unwrap();
         assert!(s.sleep(Duration::from_secs(30))); // 이미 멈춘 뒤에는 기다리지 않음
+    }
+
+    #[test]
+    fn service_stop_blocks_a_registered_read_publication_gate() {
+        let signal = StopSignal::new();
+        let gate = Arc::new(PublishGate::new());
+        signal.register_publish_gate(&gate);
+        assert!(!gate.is_blocked());
+        signal.stop();
+        assert!(gate.is_blocked());
+        assert!(gate.while_open(|| ()).is_none());
+    }
+
+    #[test]
+    fn a_gate_registered_after_stop_starts_blocked() {
+        let signal = StopSignal::new();
+        signal.stop();
+        let gate = Arc::new(PublishGate::new());
+        signal.register_publish_gate(&gate);
+        assert!(gate.is_blocked());
     }
 }

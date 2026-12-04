@@ -197,6 +197,22 @@ mod tests {
     }
 
     #[test]
+    fn r4_adding_match_ranges_in_the_same_generation_is_not_a_restamp() {
+        let dir = temp_dir("match_ranges_restamp");
+        let path = dir.join("resident_plan.json");
+        let mut base: serde_json::Value = serde_json::from_slice(include_bytes!("../tests/data/plan_v3_example.json")).unwrap();
+        base["games"][0]["set"]["files"][0]["hold"] = serde_json::json!(false);
+        std::fs::write(&path, serde_json::to_vec(&base).unwrap()).unwrap();
+        let mut file = PlanFile::new(&dir);
+        let PlanRead::Ok(plan) = file.read() else { panic!("plan should read") };
+
+        base["games"][0]["set"]["match_ranges"] = serde_json::json!([[0, 8_388_608, 4096, 1]]);
+        std::fs::write(&path, serde_json::to_vec(&base).unwrap()).unwrap();
+        assert!(!file.is_restamp_of(&plan, crate::constants::PLAN_START_REREAD_MAX_BYTES));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn r7_a_changed_executable_or_update_process_list_in_the_same_generation_is_not_a_restamp() {
         let dir = temp_dir("restamp_fields");
         let path = dir.join("resident_plan.json");

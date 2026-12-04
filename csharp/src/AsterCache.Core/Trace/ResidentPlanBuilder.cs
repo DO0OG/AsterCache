@@ -61,6 +61,8 @@ public static class ResidentPlanBuilder
 
     private readonly record struct GradedOp(ReadOp Op, int Grade);
 
+    private readonly record struct PlannedMatchRange(string Path, long Offset, long Length, int Grade);
+
     public static JObject Build(
         ResidentPlanInput input,
         Func<string, ResidentPlanFileInfo?> fileInfo,
@@ -176,6 +178,7 @@ public static class ResidentPlanBuilder
         Func<ResidentPlanGameInput, string, bool>? fileAllowed,
         Func<bool>? cancelled)
     {
+        // 첫 로딩 열쇠가 없으면 경기 블록이 있어도 기존 예열 후보 (prior_ranges) 를 그대로 둡니다: 경기 범위는 첫 로딩 범위가 있는 집합에만 붙고, 없는 집합이 기존 예열을 지우지 않게.
         if (traceAllowed && game.SetFile is { Keys.Count: > 0 } source)
         {
             return BuildLoadPhaseSet(plan, game, source, fileInfo, headBytes, layout, fileAllowed, cancelled);
@@ -186,8 +189,8 @@ public static class ResidentPlanBuilder
             : (null, game.PriorProblem ?? "no set");
     }
 
-    /// 파일 하나의 판정: Info 는 지금 파일 정보, Hold 는 게임이 뜬 뒤 쥐어도 되는 파일인가 (거짓이면 올리기 전용).
-    private sealed record FileVerdict(ResidentPlanFileInfo Info, bool Hold);
+    /// 파일 하나의 판정: Path 는 같은 파일 (file_ref 가 같은 다른 경로 포함) 을 대표하는 경로, Info 는 지금 파일 정보, Hold 는 게임이 뜬 뒤 쥐어도 되는 파일인가 (거짓이면 올리기 전용).
+    private sealed record FileVerdict(string Path, ResidentPlanFileInfo Info, bool Hold);
 
     private static (JObject? Set, string? Reason) BuildLoadPhaseSet(
         ResidentPlanInput plan,
@@ -209,6 +212,8 @@ public static class ResidentPlanBuilder
         // 1 단계: 가벼운 파일 정보만으로 파일을 가립니다. 뺄 것: 허용 뿌리·볼륨 밖, 집합을 만든 때와 달라진 파일, 가변 파일, 압축 파일, 안티치트 구성요소.
         // 스파스·작은 파일·쥐면 손해인 파일·쥐기 판정이 없는 파일은 빼지 않고 올리기 전용 (hold: false) 으로 둡니다.
         var verdicts = new Dictionary<string, FileVerdict?>(StringComparer.OrdinalIgnoreCase);
+        var byReference = new Dictionary<ulong, FileVerdict>();
+        var holdOf = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase); // 대표 경로별 쥐는 몫: 같은 파일의 어느 경로든 올리기 전용이면 올리기 전용
         FileVerdict? Verdict(string path)
         {
             if (verdicts.TryGetValue(path, out FileVerdict? known))
@@ -227,7 +232,18 @@ public static class ResidentPlanBuilder
                 && IsAllowed(game, path, fileAllowed))
             {
                 bool liftOnly = FileHoldRules.IsSmall(info.Length, plan.MinFileBytes) || FileHoldRules.IsSparse(info.Attributes) || game.LiftOnlyPaths?.Contains(path) == true;
-                verdict = new FileVerdict(info, !liftOnly);
+                verdict = new FileVerdict(path, info, !liftOnly);
+                // 같은 파일 (하드 링크 등 file_ref 가 같은 다른 경로) 은 처음 본 경로 하나로 합쳐 지시 파일의 files[] 에 한 번만 싣습니다.
+                if (byReference.TryGetValue(info.FileReference, out FileVerdict? first))
+                {
+                    holdOf[first.Path] &= verdict.Hold;
+                    verdict = first;
+                }
+                else
+                {
+                    byReference[info.FileReference] = verdict;
+                    holdOf[path] = verdict.Hold;
+                }
             }
 
             verdicts[path] = verdict;
@@ -235,6 +251,7 @@ public static class ResidentPlanBuilder
         }
 
         var candidates = new List<(string Path, long Block, double Score, FileVerdict File)>();
+        var candidateBlocks = new HashSet<(string Path, long Block)>();
         int seen = 0;
         foreach (LoadPhaseCandidate candidate in source.Candidates())
         {
@@ -243,9 +260,10 @@ public static class ResidentPlanBuilder
                 throw new OperationCanceledException();
             }
 
-            if (Verdict(candidate.Path) is { } file && candidate.Block >= 0 && candidate.Block * LoadBoundaries.Block < file.Info.Length)
+            if (Verdict(candidate.Path) is { } file && candidate.Block >= 0 && candidate.Block * LoadBoundaries.Block < file.Info.Length
+                && candidateBlocks.Add((file.Path, candidate.Block)))
             {
-                candidates.Add((candidate.Path, candidate.Block, candidate.Score, file));
+                candidates.Add((file.Path, candidate.Block, candidate.Score, file));
             }
         }
 
@@ -285,19 +303,15 @@ public static class ResidentPlanBuilder
             }
 
             long length = Math.Min(LoadBoundaries.Block, file.Info.Length - (block * LoadBoundaries.Block));
-            if (bytes + length > totalCap || (file.Hold && holdBytes + length > holdCap) || !Vetted(path, file))
+            bool holdable = holdOf[file.Path];
+            if (bytes + length > totalCap || (holdable && holdBytes + length > holdCap) || !Vetted(path, file))
             {
                 continue;
             }
 
             selected.Add((path, block, length, score));
             bytes += length;
-            holdBytes += file.Hold ? length : 0;
-        }
-
-        if (selected.Count == 0)
-        {
-            return (null, "no eligible ranges");
+            holdBytes += holdable ? length : 0;
         }
 
         // 3 단계: 채운 순서의 바이트 8분위로 등급을 매기고 (앞이 7), 같은 파일·같은 등급의 이어진 블록만 범위로 합칩니다.
@@ -333,9 +347,150 @@ public static class ResidentPlanBuilder
         }
 
         List<ReadRange> ranges = [.. graded.Select(g => g.Range)];
+        if (ranges.Count == 0)
+        {
+            return (null, "no eligible ranges"); // 경기 범위만으로는 집합을 만들지 않음 (첫 로딩 범위가 없는 집합이 기존 예열을 대신하지 않게)
+        }
+
+        Dictionary<string, List<ReadRange>> rangesByPath = ranges.GroupBy(range => range.Path, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.OrderBy(range => range.Offset).ToList(), StringComparer.OrdinalIgnoreCase);
+        int matchEntryCap = Math.Max(0, MaxGradedRanges - graded.Count);
+        long matchByteCap = Math.Min(LoadPhaseRules.MatchCapBytes, Math.Max(0, totalCap - bytes));
+        var matchSelections = new List<List<(string Path, long Offset, long Length)>>();
+        long matchBytes = 0;
+        int matchPieceCount = 0;
+        if (source.MatchBlocks is { Count: > 0 } matchCandidates && matchEntryCap > 0 && matchByteCap > 0)
+        {
+            int checkedMatch = 0;
+            var seenMatchBlocks = new HashSet<(string Path, long Block)>();
+            foreach (LoadPhaseMatchBlock candidate in matchCandidates)
+            {
+                if (++checkedMatch % CancelCheckRows == 0 && cancelled?.Invoke() == true)
+                {
+                    throw new OperationCanceledException();
+                }
+
+                if (Verdict(candidate.Path) is not { } file || candidate.Block < 0 || file.Info.Length <= 0
+                    || candidate.Block > (file.Info.Length - 1) / LoadBoundaries.Block
+                    || !Vetted(file.Path, file)
+                    || !seenMatchBlocks.Add((file.Path, candidate.Block)))
+                {
+                    continue;
+                }
+
+                long offset = candidate.Block * LoadBoundaries.Block;
+                long length = Math.Min(LoadBoundaries.Block, file.Info.Length - offset);
+                List<(long Offset, long Length)> pieces = SubtractMatchOverlaps(offset, length, rangesByPath.GetValueOrDefault(file.Path));
+                long candidateBytes = pieces.Sum(piece => piece.Length);
+                if (pieces.Count == 0 || matchPieceCount + pieces.Count > matchEntryCap || matchBytes + candidateBytes > matchByteCap)
+                {
+                    continue;
+                }
+
+                matchSelections.Add([.. pieces.Select(piece => (file.Path, piece.Offset, piece.Length))]);
+                matchBytes += candidateBytes;
+                matchPieceCount += pieces.Count;
+                metadata[file.Path] = file.Info;
+            }
+        }
+
+        var matchRanges = new List<PlannedMatchRange>();
+        long matchBefore = 0;
+        foreach (List<(string Path, long Offset, long Length)> selection in matchSelections)
+        {
+            int grade = GradeOf(matchBefore, matchBytes);
+            foreach ((string path, long offset, long length) in selection)
+            {
+                matchRanges.Add(new PlannedMatchRange(path, offset, length, grade));
+                matchBefore += length;
+            }
+        }
+
+        matchRanges = MergeMatchRanges(matchRanges);
         (List<ReadOp> physical, _) = Scheduler.Schedule(ranges, "physical", gapBytes: 0, layoutFn: path => layouts.GetValueOrDefault(path), fullFileRatio: 2);
-        HashSet<string> holdPaths = new(graded.Select(g => g.Range.Path).Where(path => verdicts[path]!.Hold), StringComparer.OrdinalIgnoreCase);
-        return (BuildSetDocument("load_phases", source.BuiltAtUtc.UtcDateTime.ToFileTimeUtc(), (long)source.Plays, totalCap, bytes, InPhysicalOrder(ranges, physical, [.. graded.Select(g => g.Grade)]), metadata, holdPaths), null);
+        HashSet<string> holdPaths = new(graded.Select(g => g.Range.Path).Where(path => holdOf[path]), StringComparer.OrdinalIgnoreCase);
+        return (BuildSetDocument("load_phases", source.BuiltAtUtc.UtcDateTime.ToFileTimeUtc(), (long)source.Plays, totalCap, bytes,
+            InPhysicalOrder(ranges, physical, [.. graded.Select(g => g.Grade)]), metadata, holdPaths, matchRanges), null);
+    }
+
+    private static List<(long Offset, long Length)> SubtractMatchOverlaps(long offset, long length, IReadOnlyList<ReadRange>? ranges)
+    {
+        var pieces = new List<(long Offset, long Length)> { (offset, length) };
+        if (ranges is null || ranges.Count == 0)
+        {
+            return pieces;
+        }
+
+        long end = offset + length;
+        int low = 0;
+        int high = ranges.Count;
+        while (low < high)
+        {
+            int middle = low + ((high - low) / 2);
+            if (ranges[middle].Offset + ranges[middle].Length <= offset)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                high = middle;
+            }
+        }
+
+        for (int i = low; i < ranges.Count && ranges[i].Offset < end; i++)
+        {
+            ReadRange overlap = ranges[i];
+            long overlapStart = Math.Max(offset, overlap.Offset);
+            long overlapEnd = Math.Min(end, overlap.Offset + overlap.Length);
+            var next = new List<(long Offset, long Length)>(pieces.Count + 1);
+            foreach ((long start, long pieceLength) in pieces)
+            {
+                long pieceEnd = start + pieceLength;
+                if (overlapStart >= pieceEnd || overlapEnd <= start)
+                {
+                    next.Add((start, pieceLength));
+                    continue;
+                }
+
+                if (start < overlapStart)
+                {
+                    next.Add((start, overlapStart - start));
+                }
+
+                if (overlapEnd < pieceEnd)
+                {
+                    next.Add((overlapEnd, pieceEnd - overlapEnd));
+                }
+            }
+
+            pieces = next;
+            if (pieces.Count == 0)
+            {
+                break;
+            }
+        }
+
+        return pieces;
+    }
+
+    private static List<PlannedMatchRange> MergeMatchRanges(IReadOnlyList<PlannedMatchRange> ranges)
+    {
+        var merged = new List<PlannedMatchRange>();
+        foreach (PlannedMatchRange range in ranges.OrderBy(range => range.Path, StringComparer.OrdinalIgnoreCase).ThenBy(range => range.Offset))
+        {
+            if (merged.Count > 0 && merged[^1].Grade == range.Grade
+                && string.Equals(merged[^1].Path, range.Path, StringComparison.OrdinalIgnoreCase)
+                && merged[^1].Offset + merged[^1].Length == range.Offset)
+            {
+                merged[^1] = merged[^1] with { Length = merged[^1].Length + range.Length };
+            }
+            else
+            {
+                merged.Add(range);
+            }
+        }
+
+        return merged;
     }
 
     /// 앞에서 before 바이트를 채운 뒤 들어가는 블록의 등급: 전체 total 바이트를 8등분해 앞 8분의 1 이 7, 마지막 8분의 1 이 0 입니다.
@@ -717,9 +872,13 @@ public static class ResidentPlanBuilder
     }
 
     private static JObject BuildSetDocument(string source, long builtAt, long plays, long capBytes, long bytes, IReadOnlyList<GradedOp> ordered,
-        IReadOnlyDictionary<string, ResidentPlanFileInfo> metadata, IReadOnlySet<string> holdPaths)
+        IReadOnlyDictionary<string, ResidentPlanFileInfo> metadata, IReadOnlySet<string> holdPaths, IReadOnlyList<PlannedMatchRange>? matchRanges = null)
     {
-        string[] files = [.. ordered.Select(op => op.Op.Path).Distinct(StringComparer.OrdinalIgnoreCase)];
+        string[] rangeFiles = [.. ordered.Select(op => op.Op.Path).Distinct(StringComparer.OrdinalIgnoreCase)];
+        var rangeFileSet = new HashSet<string>(rangeFiles, StringComparer.OrdinalIgnoreCase);
+        string[] matchOnlyFiles = [.. (matchRanges ?? []).Select(range => range.Path).Where(path => !rangeFileSet.Contains(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase)];
+        string[] files = [.. rangeFiles, .. matchOnlyFiles];
         Dictionary<string, int> indexes = files.Select((path, index) => (path, index)).ToDictionary(x => x.path, x => x.index, StringComparer.OrdinalIgnoreCase);
         var fileRows = files.Select(path =>
         {
@@ -735,7 +894,7 @@ public static class ResidentPlanBuilder
             };
         }).ToList();
         List<object?> rangeRows = ordered.Select(op => (object?)new List<object?> { (long)indexes[op.Op.Path], op.Op.Offset, op.Op.Length, (long)op.Grade }).ToList();
-        return new JObject
+        var set = new JObject
         {
             { "source", source },
             { "built_at_filetime", builtAt },
@@ -745,6 +904,14 @@ public static class ResidentPlanBuilder
             { "files", fileRows },
             { "ranges", rangeRows },
         };
+        if (matchRanges is { Count: > 0 })
+        {
+            List<object?> matchRows = matchRanges.OrderBy(range => indexes[range.Path]).ThenBy(range => range.Offset)
+                .Select(range => (object?)new List<object?> { (long)indexes[range.Path], range.Offset, range.Length, (long)range.Grade }).ToList();
+            set.Add("match_ranges", matchRows);
+        }
+
+        return set;
     }
 
     private static bool IsAllowed(ResidentPlanGameInput game, string path, Func<ResidentPlanGameInput, string, bool>? fileAllowed) =>

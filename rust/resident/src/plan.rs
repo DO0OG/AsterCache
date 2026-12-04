@@ -1,8 +1,10 @@
 //! 지시 파일 읽기와 검증 (형식 문서 2·4~8절). 운영체제를 부르지 않는 순수 코드입니다.
 
-use crate::constants::{HOLD_FLOOR_MAX_MIB, HOLD_FLOOR_MIN_MIB, HOLD_SET_CAP_BYTES, MAX_GRADE, PLAN_FORMAT, PLAN_MAX_BYTES, PLAN_VERSION, RANGE_ALIGN, SET_CAP_BYTES, SET_MAX_RANGES};
+use crate::constants::{
+    HOLD_FLOOR_MAX_MIB, HOLD_FLOOR_MIN_MIB, HOLD_SET_CAP_BYTES, MATCH_RANGES_CAP_BYTES, MAX_GRADE, PLAN_FORMAT, PLAN_MAX_BYTES, PLAN_VERSION, RANGE_ALIGN, SET_CAP_BYTES, SET_MAX_RANGES,
+};
 use serde::{Deserialize, Deserializer};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// 지시 파일을 받아들이지 못한 까닭. 어느 쪽이든 모든 게임의 모든 기능을 하지 않습니다.
 #[derive(Debug, PartialEq, Eq)]
@@ -79,6 +81,10 @@ pub struct SetData {
     pub bytes: u64,
     pub files: Vec<SetFile>,
     pub ranges: Vec<Range>,
+    /// 경기 구간 전용 선택 필드. 잘못된 필드는 첫 로딩 집합을 유지한 채 비웁니다.
+    pub match_ranges: Vec<Range>,
+    /// 잘못된 `match_ranges` 한 줄 로그에 쓸 사유.
+    pub match_ranges_problem: Option<String>,
     /// 내용이 바뀌었는지 가리는 지문 (`generation` 이 바뀐 뒤 집합이 같은지 볼 때 씀).
     pub fingerprint: u64,
 }
@@ -142,6 +148,58 @@ impl SetData {
 
         self.files.iter().enumerate().filter(|(_, f)| normalized_paths.contains(&normalize_path(&f.path))).map(|(i, _)| i).collect()
     }
+
+    /// 유휴 올리기와 빠짐 확인용 중복 없는 합집합. 같은 바이트는 기존 `ranges` 쪽에 귀속합니다.
+    pub fn warm_set(&self) -> SetData {
+        let mut copy = self.clone();
+        copy.ranges = warm_ranges(&self.files, &self.ranges, &self.match_ranges);
+        copy.bytes = copy.ranges.iter().map(|r| r.length).sum();
+        copy.match_ranges.clear();
+        copy.match_ranges_problem = None;
+        copy
+    }
+
+    /// 첫 로딩 범위가 참조하는 파일과 범위만 지문화해, 경기 전용 데이터가 바뀌어도 쥔 뷰를 유지합니다.
+    pub fn first_load_fingerprint(&self, roots: &[String]) -> u64 {
+        let mut file_indexes: Vec<usize> = self.ranges.iter().map(|range| range.file).collect();
+        file_indexes.sort_unstable();
+        file_indexes.dedup();
+        let files = file_indexes.iter().filter_map(|&index| self.files.get(index));
+        let ranges = self.ranges.iter().filter_map(|range| file_indexes.binary_search(&range.file).ok().map(|file| Range { file, ..*range }));
+        fingerprint_parts(self.built_at_filetime, self.bytes, roots, files, ranges, std::iter::empty())
+    }
+}
+
+/// `ranges` 우선으로 `match_ranges` 와 겹치는 바이트를 잘라 유휴 읽기 합집합을 만듭니다.
+pub fn warm_ranges(files: &[SetFile], ranges: &[Range], match_ranges: &[Range]) -> Vec<Range> {
+    let mut output = ranges.to_vec();
+    for candidate in match_ranges {
+        let Some(file) = files.get(candidate.file) else { continue };
+        let mut pieces = vec![(candidate.offset, candidate.offset.saturating_add(candidate.length))];
+        for existing in ranges.iter().filter(|r| files.get(r.file).is_some_and(|f| f.file_ref == file.file_ref)) {
+            let covered_start = existing.offset;
+            let covered_end = existing.offset.saturating_add(existing.length);
+            pieces = pieces
+                .into_iter()
+                .flat_map(|(start, end)| {
+                    if covered_end <= start || covered_start >= end {
+                        vec![(start, end)]
+                    } else {
+                        let mut remaining = Vec::with_capacity(2);
+                        if start < covered_start {
+                            remaining.push((start, covered_start));
+                        }
+                        if covered_end < end {
+                            remaining.push((covered_end, end));
+                        }
+                        remaining
+                    }
+                })
+                .collect();
+        }
+        output.extend(pieces.into_iter().filter_map(|(start, end)| (start < end).then_some(Range { file: candidate.file, offset: start, length: end - start, grade: candidate.grade })));
+    }
+    output
 }
 
 impl Game {
@@ -226,6 +284,9 @@ struct RawSet {
     files: Vec<RawFile>,
     /// [파일 번호, 오프셋, 길이, 등급]
     ranges: Vec<[u64; 4]>,
+    /// 선택 필드이므로 타입이 틀려도 집합 전체 파싱을 실패시키지 않습니다.
+    #[serde(default)]
+    match_ranges: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -370,8 +431,102 @@ fn convert_set(raw: RawSet, roots: &[String]) -> Result<SetData, String> {
         return Err("ranges overlap inside a file".into());
     }
 
-    let fingerprint = fingerprint(raw.built_at_filetime, raw.bytes, roots, &files, &ranges);
-    Ok(SetData { source: raw.source, built_at_filetime: raw.built_at_filetime, plays: raw.plays, cap_bytes: raw.cap_bytes, bytes: raw.bytes, files, ranges, fingerprint })
+    let (match_ranges, match_ranges_problem) = match raw.match_ranges {
+        None | Some(serde_json::Value::Null) => (Vec::new(), None),
+        Some(value) => match convert_match_ranges(value, &files, &ranges, raw.cap_bytes) {
+            Ok(ranges) => (ranges, None),
+            Err(why) => (Vec::new(), Some(why)),
+        },
+    };
+
+    let fingerprint = fingerprint(raw.built_at_filetime, raw.bytes, roots, &files, &ranges, &match_ranges);
+    Ok(SetData {
+        source: raw.source,
+        built_at_filetime: raw.built_at_filetime,
+        plays: raw.plays,
+        cap_bytes: raw.cap_bytes,
+        bytes: raw.bytes,
+        files,
+        ranges,
+        match_ranges,
+        match_ranges_problem,
+        fingerprint,
+    })
+}
+
+fn convert_match_ranges(value: serde_json::Value, files: &[SetFile], ranges: &[Range], cap_bytes: u64) -> Result<Vec<Range>, String> {
+    let raw_ranges: Vec<[u64; 4]> = serde_json::from_value(value).map_err(|e| format!("invalid match_ranges array: {e}"))?;
+    if ranges.len().checked_add(raw_ranges.len()).map_or(true, |n| n > SET_MAX_RANGES) {
+        return Err(format!("ranges and match_ranges exceed the {SET_MAX_RANGES} item limit"));
+    }
+
+    let mut result = Vec::with_capacity(raw_ranges.len());
+    let mut total = 0u64;
+    let mut previous = None;
+    let mut file_ref_counts = HashMap::new();
+    for file in files {
+        *file_ref_counts.entry(file.file_ref).or_insert(0usize) += 1;
+    }
+    for [file, offset, length, grade] in raw_ranges {
+        let file_index = usize::try_from(file).map_err(|_| format!("match_ranges file index {file} is out of range"))?;
+        let Some(entry) = files.get(file_index) else {
+            return Err(format!("match_ranges file index {file} is out of the file list"));
+        };
+        if file_ref_counts.get(&entry.file_ref).is_some_and(|count| *count > 1) {
+            return Err(format!("match_ranges file_ref 0x{:016x} appears at multiple file numbers", entry.file_ref));
+        }
+        if offset % RANGE_ALIGN != 0 || length == 0 || offset.checked_add(length).map_or(true, |end| end > entry.length) {
+            return Err(format!("match_ranges [{file}, {offset}, {length}] is outside the file (length {})", entry.length));
+        }
+        if grade > u64::from(MAX_GRADE) {
+            return Err(format!("match_ranges [{file}, {offset}, {length}, {grade}] has a grade over {MAX_GRADE}"));
+        }
+        let key = (file_index, offset);
+        if previous.is_some_and(|prev| key <= prev) {
+            return Err("match_ranges are not sorted by file number and offset".into());
+        }
+        previous = Some(key);
+        total = total.checked_add(length).ok_or("match_ranges total overflows")?;
+        if total > MATCH_RANGES_CAP_BYTES {
+            return Err(format!("match_ranges total {total} is over {MATCH_RANGES_CAP_BYTES}"));
+        }
+        result.push(Range { file: file_index, offset, length, grade: grade as u8 });
+    }
+
+    if has_overlap(&result) {
+        return Err("match_ranges overlap inside a file".into());
+    }
+    if union_bytes(files, ranges, &result).map_or(true, |total| total > cap_bytes) {
+        return Err("ranges and match_ranges union is over cap_bytes".into());
+    }
+    Ok(result)
+}
+
+fn union_bytes(files: &[SetFile], first: &[Range], second: &[Range]) -> Option<u64> {
+    let mut by_file_ref: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
+    for range in first.iter().chain(second) {
+        let file_ref = files.get(range.file)?.file_ref;
+        by_file_ref.entry(file_ref).or_default().push((range.offset, range.offset.checked_add(range.length)?));
+    }
+    let mut total = 0u64;
+    for spans in by_file_ref.values_mut() {
+        spans.sort_unstable();
+        let mut current: Option<(u64, u64)> = None;
+        for &(start, end) in spans.iter() {
+            current = match current {
+                None => Some((start, end)),
+                Some((lo, hi)) if start <= hi => Some((lo, hi.max(end))),
+                Some((lo, hi)) => {
+                    total = total.checked_add(hi - lo)?;
+                    Some((start, end))
+                }
+            };
+        }
+        if let Some((lo, hi)) = current {
+            total = total.checked_add(hi - lo)?;
+        }
+    }
+    Some(total)
 }
 
 fn has_overlap(ranges: &[Range]) -> bool {
@@ -397,7 +552,11 @@ fn parse_file_ref(text: &str) -> Option<u64> {
 }
 
 /// 허용 폴더도 지문에 넣어, 새 세대에서 허용 폴더만 바뀌어도 집합이 바뀐 것으로 보고 쥔 뷰를 풀게 합니다.
-fn fingerprint(built_at: u64, bytes: u64, roots: &[String], files: &[SetFile], ranges: &[Range]) -> u64 {
+fn fingerprint(built_at: u64, bytes: u64, roots: &[String], files: &[SetFile], ranges: &[Range], match_ranges: &[Range]) -> u64 {
+    fingerprint_parts(built_at, bytes, roots, files.iter(), ranges.iter().copied(), match_ranges.iter().copied())
+}
+
+fn fingerprint_parts<'a>(built_at: u64, bytes: u64, roots: &[String], files: impl Iterator<Item = &'a SetFile>, ranges: impl Iterator<Item = Range>, match_ranges: impl Iterator<Item = Range>) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut feed = |data: &[u8]| {
         for b in data {
@@ -421,6 +580,13 @@ fn fingerprint(built_at: u64, bytes: u64, roots: &[String], files: &[SetFile], r
     }
 
     for r in ranges {
+        feed(&(r.file as u64).to_le_bytes());
+        feed(&r.offset.to_le_bytes());
+        feed(&r.length.to_le_bytes());
+        feed(&[r.grade]);
+    }
+
+    for r in match_ranges {
         feed(&(r.file as u64).to_le_bytes());
         feed(&r.offset.to_le_bytes());
         feed(&r.length.to_le_bytes());
@@ -741,6 +907,150 @@ mod tests {
         let mut v = example();
         v["games"][0]["set"]["ranges"][1][3] = json!(4);
         assert_ne!(parse_value(&v).unwrap().games[0].set.as_ref().unwrap().fingerprint, base);
+    }
+
+    #[test]
+    fn r4_an_absent_match_ranges_field_keeps_the_version_three_set_unchanged() {
+        let set = parse(EXAMPLE.as_bytes()).unwrap().games[0].set.clone().unwrap();
+        assert!(set.match_ranges.is_empty());
+        assert!(set.match_ranges_problem.is_none());
+        assert_eq!(set.bytes, set.ranges.iter().map(|range| range.length).sum::<u64>());
+    }
+
+    #[test]
+    fn r4_match_ranges_are_kept_separately_and_warm_union_gives_overlapping_bytes_to_ranges() {
+        let mut v = example();
+        v["games"][0]["set"]["files"][0]["hold"] = json!(false);
+        v["games"][0]["set"]["match_ranges"] = json!([[0, 4096, 1_048_576, 5]]);
+        let plan = parse_value(&v).unwrap();
+        let set = plan.games[0].set.as_ref().unwrap();
+        assert!(set.match_ranges_problem.is_none());
+        assert_eq!(set.bytes, 1_114_112, "set.bytes 는 ranges 합만 셉니다");
+        assert_eq!(set.match_ranges.len(), 1);
+
+        let warm = set.warm_set();
+        assert!(warm.match_ranges.is_empty());
+        assert_eq!(warm.bytes, 1_118_208, "ranges 와 match_ranges 합집합만 올립니다");
+        assert!(warm.ranges.iter().any(|range| range.file == 0 && range.offset == 1_048_576 && range.length == 4096 && range.grade == 5));
+    }
+
+    #[test]
+    fn r4_match_ranges_accept_held_files_and_the_match_only_file_at_the_end() {
+        let plan = parse(include_str!("../../../testdata/resident_plan_v3_match_ranges.json").as_bytes()).expect("shared R4 fixture should parse");
+        let game = &plan.games[0];
+        let set = game.set.as_ref().expect("fixture set should be accepted");
+        assert!(set.match_ranges_problem.is_none());
+        assert_eq!(set.match_ranges.iter().map(|range| range.file).collect::<Vec<_>>(), [0, 1]);
+        assert!(set.files[0].hold);
+        assert!(!set.files[1].hold);
+        let mut first_load_only = set.clone();
+        first_load_only.files.pop();
+        first_load_only.match_ranges.clear();
+        assert_eq!(set.first_load_fingerprint(&game.normalized_roots()), first_load_only.first_load_fingerprint(&game.normalized_roots()), "경기 전용 파일은 첫 로딩 지문을 바꾸지 않습니다");
+    }
+
+    #[test]
+    fn r7_warm_ranges_keep_first_load_order_and_append_only_non_overlapping_match_ranges() {
+        let files = [
+            SetFile { path: String::new(), file_ref: 1, length: 1 << 20, mtime_filetime: 0, in_roots: true, hold: true },
+            SetFile { path: String::new(), file_ref: 2, length: 1 << 20, mtime_filetime: 0, in_roots: true, hold: false },
+        ];
+        let ranges = [Range { file: 1, offset: 0, length: 4096, grade: 2 }, Range { file: 0, offset: 0, length: 4096, grade: 7 }];
+        let matches = [Range { file: 0, offset: 0, length: 8192, grade: 5 }, Range { file: 1, offset: 8192, length: 4096, grade: 1 }];
+        assert_eq!(warm_ranges(&files, &ranges, &matches), [ranges[0], ranges[1], Range { file: 0, offset: 4096, length: 4096, grade: 5 }, matches[1],]);
+    }
+
+    #[test]
+    fn r4_a_set_with_empty_ranges_and_only_match_ranges_is_accepted() {
+        let mut v = example();
+        v["games"][0]["set"]["files"][0]["hold"] = json!(false);
+        v["games"][0]["set"]["ranges"] = json!([]);
+        v["games"][0]["set"]["bytes"] = json!(0);
+        v["games"][0]["set"]["match_ranges"] = json!([[0, 4096, 1_048_576, 5]]);
+        let plan = parse_value(&v).unwrap();
+        let set = plan.games[0].set.as_ref().expect("a set with only match_ranges is kept");
+        assert!(set.match_ranges_problem.is_none());
+        assert!(set.ranges.is_empty() && set.bytes == 0);
+        assert_eq!(set.match_ranges.len(), 1);
+        assert_eq!(set.warm_set().bytes, 1_048_576, "올리기는 match_ranges 만으로도 합집합을 만듭니다");
+    }
+
+    #[test]
+    fn r4_invalid_match_ranges_drops_only_the_optional_field() {
+        for bad in [
+            json!({"not": "an array"}),
+            json!([[9, 0, 4096, 1]]),
+            json!([[0, 1, 4096, 1]]),
+            json!([[0, 0, 0, 1]]),
+            json!([[0, 3_221_221_376_u64, 8192, 1]]),
+            json!([[0, 8_388_608, 4096, 8]]),
+            json!([[0, 8192, 8192, 1], [0, 12_288, 4096, 2]]),
+            json!([[0, 8192, 4096, 1], [0, 4096, 4096, 2]]),
+        ] {
+            let mut v = example();
+            v["games"][0]["set"]["files"][0]["hold"] = json!(false);
+            v["games"][0]["set"]["match_ranges"] = bad;
+            let plan = parse_value(&v).unwrap();
+            let set = plan.games[0].set.as_ref().expect("the ordinary ranges remain usable");
+            assert!(!set.ranges.is_empty());
+            assert!(set.match_ranges.is_empty());
+            assert!(set.match_ranges_problem.is_some());
+        }
+    }
+
+    #[test]
+    fn r4_match_ranges_reject_repeated_file_refs_across_indices_and_enforce_both_caps() {
+        let mut repeated = example();
+        repeated["games"][0]["set"]["files"][0]["hold"] = json!(false);
+        let duplicate = repeated["games"][0]["set"]["files"][0].clone();
+        repeated["games"][0]["set"]["files"].as_array_mut().unwrap().push(duplicate);
+        repeated["games"][0]["set"]["match_ranges"] = json!([[0, 8_388_608, 4096, 1]]);
+        let plan = parse_value(&repeated).unwrap();
+        assert!(plan.games[0].set.as_ref().unwrap().match_ranges_problem.as_deref().unwrap().contains("file_ref"));
+
+        let mut over_bytes = example();
+        over_bytes["games"][0]["set"]["files"][0]["hold"] = json!(false);
+        over_bytes["games"][0]["set"]["match_ranges"] = json!([[0, 8_388_608, MATCH_RANGES_CAP_BYTES + RANGE_ALIGN, 1]]);
+        let plan = parse_value(&over_bytes).unwrap();
+        assert!(plan.games[0].set.as_ref().unwrap().match_ranges_problem.as_deref().unwrap().contains("total"));
+
+        let mut over_union = example();
+        over_union["games"][0]["set"]["files"][0]["hold"] = json!(false);
+        over_union["games"][0]["set"]["cap_bytes"] = json!(1_114_112);
+        over_union["games"][0]["set"]["match_ranges"] = json!([[0, 8_388_608, 4096, 1]]);
+        let plan = parse_value(&over_union).unwrap();
+        assert!(plan.games[0].set.as_ref().unwrap().match_ranges_problem.as_deref().unwrap().contains("union"));
+    }
+
+    #[test]
+    fn r4_match_ranges_count_together_with_ranges_toward_the_item_limit() {
+        let mut v = example();
+        v["games"][0]["set"]["files"][0]["hold"] = json!(false);
+        v["games"][0]["set"]["ranges"] = json!([[0, 0, 4096, 0]]);
+        v["games"][0]["set"]["bytes"] = json!(4096);
+        let at_limit = SET_MAX_RANGES - 1;
+        v["games"][0]["set"]["match_ranges"] = Value::Array((0..at_limit).map(|i| json!([0, (i as u64 + 200) * 8192, 4096, 0])).collect());
+        let plan = parse_value(&v).unwrap();
+        assert_eq!(plan.games[0].set.as_ref().unwrap().match_ranges.len(), at_limit);
+
+        let over_limit = SET_MAX_RANGES;
+        v["games"][0]["set"]["match_ranges"] = Value::Array((0..over_limit).map(|i| json!([0, (i as u64 + 200) * 8192, 4096, 0])).collect());
+        let plan = parse_value(&v).unwrap();
+        assert!(plan.games[0].set.as_ref().unwrap().match_ranges_problem.as_deref().unwrap().contains("item limit"));
+    }
+
+    #[test]
+    fn r4_match_ranges_change_the_set_fingerprint() {
+        let mut base = example();
+        let base_plan = parse_value(&base).unwrap();
+        let roots = base_plan.games[0].normalized_roots();
+        let base_fingerprint = base_plan.games[0].set.as_ref().unwrap().fingerprint;
+        let first_load_fingerprint = base_plan.games[0].set.as_ref().unwrap().first_load_fingerprint(&roots);
+        base["games"][0]["set"]["match_ranges"] = json!([[0, 8_388_608, 4096, 1]]);
+        let changed = parse_value(&base).unwrap();
+        let changed_set = changed.games[0].set.as_ref().unwrap();
+        assert_ne!(changed_set.fingerprint, base_fingerprint);
+        assert_eq!(changed_set.first_load_fingerprint(&roots), first_load_fingerprint, "경기 전용 범위만 바뀌면 첫 로딩 쥐기 지문은 유지됩니다");
     }
 
     #[test]

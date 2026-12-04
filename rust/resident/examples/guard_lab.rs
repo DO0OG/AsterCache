@@ -168,7 +168,7 @@ fn main() {
         }
     }
     let bytes = ranges.iter().map(|r| r.length).sum();
-    let set = SetData { source: SetSource::LoadPhases, built_at_filetime: 0, plays: 0, cap_bytes: bytes, bytes, files, ranges, fingerprint: 0 };
+    let set = SetData { source: SetSource::LoadPhases, built_at_filetime: 0, plays: 0, cap_bytes: bytes, bytes, files, ranges, match_ranges: Vec::new(), match_ranges_problem: None, fingerprint: 0 };
     let roots: Vec<String> = paths.iter().filter_map(|p| std::path::Path::new(p).parent()).map(|d| normalize_path(&d.to_string_lossy())).collect();
 
     let start = Instant::now();

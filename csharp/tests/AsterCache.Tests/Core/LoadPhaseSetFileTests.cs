@@ -42,6 +42,57 @@ public sealed class LoadPhaseSetFileTests : IDisposable
     }
 
     [Fact]
+    public void MatchBlocksRoundTripAndLegacyFilesWithoutMatchFieldsRemainReadable()
+    {
+        LoadPhaseSetFile source = File2() with
+        {
+            MatchPlays = 3,
+            MatchBlocks = [new LoadPhaseMatchBlock("D:\\g\\a.bin", 7, 4, DateTimeOffset.UnixEpoch.AddHours(4).UtcTicks)],
+        };
+        string path = _dir.Combine("match-set.json");
+        LoadPhaseSetStore.Write(path, source);
+
+        LoadPhaseSetFile read = LoadPhaseSetStore.Read(path)!;
+
+        Assert.Equal(3, read.MatchPlays);
+        Assert.Equal([new LoadPhaseMatchBlock("D:\\g\\a.bin", 7, 4, DateTimeOffset.UnixEpoch.AddHours(4).UtcTicks)], read.MatchBlocks);
+
+        string legacyPath = _dir.Combine("legacy-set.json");
+        LoadPhaseSetStore.Write(legacyPath, File2());
+        LoadPhaseSetFile legacy = LoadPhaseSetStore.Read(legacyPath)!;
+        Assert.Equal(0, legacy.MatchPlays);
+        Assert.Null(legacy.MatchBlocks);
+    }
+
+    [Theory]
+    [InlineData("[[0, 1, 2, 5], [0, 1, 2, 6]]")] // 같은 (파일, 블록) 이 중복
+    [InlineData("[[9, 1, 2, 5]]")] // 파일 인덱스가 목록 밖
+    [InlineData("[[0, 1, 1, 5]]")] // 나온 플레이 수가 2 미만
+    [InlineData("\"broken\"")] // 배열이 아님
+    public void AMalformedMatchPartIsDroppedButTheStoredKeysAreStillRead(string matchBlocks)
+    {
+        LoadPhaseSetFile source = File2(new LoadPhaseKeySet("1:cod.exe", [B("D:\\g\\a.bin", 3, 1.5, 0.8)], [3.5], 3)) with
+        {
+            MatchPlays = 2,
+            MatchBlocks = [new LoadPhaseMatchBlock("D:\\g\\a.bin", 7, 4, 1)],
+        };
+        string path = _dir.Combine("broken-match.json");
+        LoadPhaseSetStore.Write(path, source);
+        string text = File.ReadAllText(path);
+        int start = text.IndexOf("\"match_blocks\":", StringComparison.Ordinal);
+        Assert.True(start > 0);
+        int end = text.LastIndexOf(']');
+        File.WriteAllText(path, text[..start] + "\"match_blocks\": " + matchBlocks + text[(end + 1)..]);
+
+        LoadPhaseSetFile? read = LoadPhaseSetStore.Read(path);
+
+        Assert.NotNull(read);
+        Assert.Equal([B("D:\\g\\a.bin", 3, 1.5, 0.8)], Assert.Single(read!.Keys).Blocks); // 기존 열쇠는 그대로
+        Assert.Null(read.MatchBlocks);
+        Assert.Equal(0, read.MatchPlays);
+    }
+
+    [Fact]
     public void RowsFollowKeyOrderThenFirstReadAndJoinNeighbouringBlocks()
     {
         LoadPhaseSetFile file = File2(

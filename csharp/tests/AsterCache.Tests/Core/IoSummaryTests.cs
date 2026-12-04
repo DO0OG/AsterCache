@@ -292,6 +292,25 @@ public sealed class IoSummaryTests : IDisposable
     }
 
     [Fact]
+    public void TraceTimeFileMarksAreFilledOnlyForLinkedFilesAndRoundTripWhileOldFilesReadAsUnknown()
+    {
+        var mapper = new IoBlockMapper(Snapshot(Request(4, 100_000, 20_000, 1000)));
+        var asked = new List<string>();
+        mapper.AddFile(@"D:\Games\a.bin", false, true, 4, [new IoFileExtent(96_000, 60_000, 10_000)], 70_000, () => { asked.Add("a"); return 0xABCDUL; });
+        mapper.AddFile(@"D:\Games\far.bin", false, true, 4, [new IoFileExtent(900_000, 0, 100)], 100, () => { asked.Add("far"); return 5UL; }); // 요청이 닿지 않음
+        mapper.AddFile(@"D:\Games\b.bin", false, true, 4, [new IoFileExtent(106_000, 0, 14_000)]); // 표지를 주지 않은 옛 방식
+        IoSummary summary = mapper.Build(3, 0, 0, 0, 1, false);
+        string path = Path.Combine(_dir, "marks.trace.run1.json.io.json");
+
+        IoSummaryStore.Write(path, summary);
+        IoSummary read = Assert.IsType<IoSummary>(IoSummaryStore.Read(path));
+
+        Assert.Equal(["a"], asked); // 파일 ID 조회는 읽힌 파일만
+        Assert.Equal([new IoSummaryFile(@"D:\Games\a.bin", false, 0xABCDUL, 70_000), new IoSummaryFile(@"D:\Games\b.bin")], read.Files);
+        Assert.DoesNotContain("file_ref", File.ReadAllText(path).Split("b.bin")[1], StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void VersionThreeSummariesRemainReadableAndHaveUnknownReadModes()
     {
         string path = Path.Combine(_dir, "legacy.trace.run1.json.io.json");

@@ -239,50 +239,8 @@ public static class LoadPhaseSetStore
                 keys.Add(new LoadPhaseKeySet(key, blocks, gaps, (int)Math.Clamp(phases, 0, int.MaxValue), Real(k, "window_s"), Real(k, "max_ws_mib"), resident));
             }
 
-            List<LoadPhaseMatchBlock>? matchBlocks = null;
-            int matchPlays = 0;
-            if (root.TryGetValue("match_blocks", out object? matchValue))
-            {
-                if (matchValue is not List<object?> matchRows
-                    || root.TryGetValue("match_plays", out object? matchPlaysValue) && matchPlaysValue is not long)
-                {
-                    return null;
-                }
-
-                if (root.TryGetValue("match_plays", out matchPlaysValue) && matchPlaysValue is long matchCount)
-                {
-                    if (matchCount < 0)
-                    {
-                        return null;
-                    }
-
-                    matchPlays = (int)Math.Clamp(matchCount, 0, int.MaxValue);
-                }
-
-                matchBlocks = [];
-                var seenMatch = new HashSet<(string Path, long Block)>(new MatchBlockComparer());
-                foreach (object? row in matchRows)
-                {
-                    if (row is not List<object?> { Count: 4 } cells
-                        || cells[0] is not long file || file < 0 || file >= paths.Count
-                        || cells[1] is not long block || block < 0
-                        || cells[2] is not long appearances || appearances < 2
-                        || cells[3] is not long lastSeen)
-                    {
-                        return null;
-                    }
-
-                    string matchPath = paths[(int)file];
-                    if (!files.TryGetValue(matchPath, out LoadRefillFileStat stat)
-                        || stat.Size <= 0 || block > (stat.Size - 1) / LoadBoundaries.Block
-                        || !seenMatch.Add((matchPath, block)))
-                    {
-                        return null;
-                    }
-
-                    matchBlocks.Add(new LoadPhaseMatchBlock(matchPath, block, (int)Math.Min(appearances, int.MaxValue), lastSeen));
-                }
-            }
+            // 경기 부분 (선택 필드) 이 깨져도 기존 열쇠는 그대로 돌려줍니다: 경기 부분만 버림.
+            (List<LoadPhaseMatchBlock>? matchBlocks, int matchPlays) = ReadMatchBlocks(root, paths, files);
 
             return new LoadPhaseSetFile(builtAt, files, keys, (int)Math.Clamp(plays, 0, int.MaxValue), matchPlays, matchBlocks);
         }
@@ -290,6 +248,56 @@ public static class LoadPhaseSetStore
         {
             return null;
         }
+    }
+
+    private static (List<LoadPhaseMatchBlock>? Blocks, int Plays) ReadMatchBlocks(JObject root, List<string> paths, Dictionary<string, LoadRefillFileStat> files)
+    {
+        if (!root.TryGetValue("match_blocks", out object? matchValue))
+        {
+            return (null, 0);
+        }
+
+        int matchPlays = 0;
+        if (matchValue is not List<object?> matchRows)
+        {
+            return (null, 0);
+        }
+
+        if (root.TryGetValue("match_plays", out object? matchPlaysValue))
+        {
+            if (matchPlaysValue is not long matchCount || matchCount < 0)
+            {
+                return (null, 0);
+            }
+
+            matchPlays = (int)Math.Clamp(matchCount, 0, int.MaxValue);
+        }
+
+        var matchBlocks = new List<LoadPhaseMatchBlock>();
+        var seenMatch = new HashSet<(string Path, long Block)>(new MatchBlockComparer());
+        foreach (object? row in matchRows)
+        {
+            if (row is not List<object?> { Count: 4 } cells
+                || cells[0] is not long file || file < 0 || file >= paths.Count
+                || cells[1] is not long block || block < 0
+                || cells[2] is not long appearances || appearances < 2
+                || cells[3] is not long lastSeen)
+            {
+                return (null, 0);
+            }
+
+            string matchPath = paths[(int)file];
+            if (!files.TryGetValue(matchPath, out LoadRefillFileStat stat)
+                || stat.Size <= 0 || block > (stat.Size - 1) / LoadBoundaries.Block
+                || !seenMatch.Add((matchPath, block)))
+            {
+                return (null, 0);
+            }
+
+            matchBlocks.Add(new LoadPhaseMatchBlock(matchPath, block, (int)Math.Min(appearances, int.MaxValue), lastSeen));
+        }
+
+        return (matchBlocks, matchPlays);
     }
 
     private static List<(string, long, double, double)>? ParseBlocks(List<object?> rows, List<string> paths)
@@ -353,7 +361,7 @@ public static class LoadPhaseSetBuilder
     /// residentRule 이 있으면 같은 구간 기록에서 지시 파일 전용 블록 (ResidentBlocks) 도 따로 고릅니다: 그 규칙의 점수·횟수·플레이 수로 residentCapBlocks 까지, residentExcluded 인 파일만 빼고
     /// (스파스 파일도 담음), 파일의 수정 시각이 그 플레이를 관찰하기 시작한 때보다 뒤이면 (업데이트 전의 낡은 기록) 그 플레이에서 나온 것으로 세지 않습니다. MatchBlocks 도 같은 제외 규칙을 씁니다.
     public static LoadPhaseSetFile Build(IReadOnlyList<LoadPhasePlayRecord> plays, LoadPhasePaths table, Func<string, LoadRefillFileStat?> stat, Func<string, bool> excluded, long capBlocks, LoadPhaseSetRule rule, DateTimeOffset now,
-        LoadPhaseSetRule? residentRule = null, long residentCapBlocks = 0, Func<string, bool>? residentExcluded = null)
+        LoadPhaseSetRule? residentRule = null, long residentCapBlocks = 0, Func<string, bool>? residentExcluded = null, Func<string, ulong?>? fileReference = null)
     {
         var files = new Dictionary<string, LoadRefillFileStat>(StringComparer.OrdinalIgnoreCase);
         var verdict = new Dictionary<string, LoadRefillFileStat?>(StringComparer.OrdinalIgnoreCase);
@@ -471,7 +479,7 @@ public static class LoadPhaseSetBuilder
             }
         }
 
-        List<LoadPhaseMatchBlock> matchBlocks = LoadPhaseSet.SelectMatchRanges(plays, table.Paths, matchFiles, LoadPhaseRules.MatchCapBytes);
+        List<LoadPhaseMatchBlock> matchBlocks = LoadPhaseSet.SelectMatchRanges(plays, table.Paths, matchFiles, LoadPhaseRules.MatchCapBytes, null, fileReference);
         var matchKeys = new HashSet<long>();
         foreach (LoadPhaseMatchBlock block in matchBlocks)
         {
@@ -487,8 +495,8 @@ public static class LoadPhaseSetBuilder
         }
 
         int matchPlays = plays
-            .Where(play => play.MatchWindowCovered)
-            .GroupBy(play => play.SessionId, StringComparer.OrdinalIgnoreCase)
+            .Where(play => play.MatchWindowCovered && !string.IsNullOrEmpty(play.MatchPlayId))
+            .GroupBy(play => play.MatchPlayId!, StringComparer.OrdinalIgnoreCase)
             .Select(group => group.OrderByDescending(play => play.ObservedAtUtc).First())
             .Count(play => play.MatchNeed.Keys.Any(key =>
             {

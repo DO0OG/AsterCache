@@ -69,6 +69,21 @@ pub struct PlayRecord {
     pub reread_kept_r4a2_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_kept_r4c_bytes: Option<u64>,
+    /// 회차에서 선택한 양(실제 적중량과 구분).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_selected_r4a1_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_selected_r4a2_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_selected_r4c_bytes: Option<u64>,
+    /// 완료가 확인된 캐시 적중 바이트.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_cache_hit_bytes: Option<u64>,
+    /// 최근 발행 판정에 쓴 기준 대기량과 재사용 증가량.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_s0_bytes_last: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_reused_bytes_last: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_trimmed_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,6 +98,8 @@ pub struct PlayRecord {
     pub reread_oplock_broken: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_open_errors: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_open_failures: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_misses: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -166,6 +183,7 @@ mod tests {
         let old = PlayRecord { game: "old".into(), ..PlayRecord::default() }.to_line();
         let old_value: serde_json::Value = serde_json::from_str(&old).unwrap();
         assert!(old_value.get("reread_started").is_none());
+        assert!(old_value.get("reread_selected_r4a1_bytes").is_none());
 
         let record = PlayRecord {
             game: "new".into(),
@@ -173,6 +191,13 @@ mod tests {
             reread_stop_reason: Some("game_exit".into()),
             reread_standby_pages_last: Some(42),
             reread_repurposed_pages_last: Some(12),
+            reread_selected_r4a1_bytes: Some(10),
+            reread_selected_r4a2_bytes: Some(20),
+            reread_selected_r4c_bytes: Some(30),
+            reread_cache_hit_bytes: Some(40),
+            reread_s0_bytes_last: Some(50),
+            reread_reused_bytes_last: Some(60),
+            reread_open_failures: Some(2),
             reread_requested_bytes: Some(64 * 1024),
             ..PlayRecord::default()
         };
@@ -180,6 +205,13 @@ mod tests {
         assert_eq!(value["reread_started"], true);
         assert_eq!(value["reread_stop_reason"], "game_exit");
         assert_eq!(value["reread_standby_pages_last"], 42);
+        assert_eq!(value["reread_selected_r4a1_bytes"], 10);
+        assert_eq!(value["reread_selected_r4a2_bytes"], 20);
+        assert_eq!(value["reread_selected_r4c_bytes"], 30);
+        assert_eq!(value["reread_cache_hit_bytes"], 40);
+        assert_eq!(value["reread_s0_bytes_last"], 50);
+        assert_eq!(value["reread_reused_bytes_last"], 60);
+        assert_eq!(value["reread_open_failures"], 2);
         assert_eq!(value["reread_requested_bytes"], 64 * 1024);
     }
 

@@ -62,6 +62,12 @@ public sealed record LoadPhasePlayRecord(int Run, string SessionId, DateTimeOffs
     public IReadOnlyDictionary<long, float> MatchNeed { get; init; } = new Dictionary<long, float>();
     public bool MatchWindowCovered { get; init; }
     public string? MatchSkipReason { get; init; }
+
+    /// 플레이 기록 csv 로 이어진 플레이 식별자: 같은 csv 에 이어진 두 추적은 한 플레이입니다 (SessionId 는 추적마다 달라 플레이를 가르지 못함). 경기 창을 덮지 못한 플레이는 null.
+    public string? MatchPlayId { get; init; }
+
+    /// 추적 당시의 파일 ID·크기 (집계가 남긴 것만, 옛 집계에는 없음).
+    public IReadOnlyDictionary<string, IoSummaryFile> TraceFiles { get; init; } = new Dictionary<string, IoSummaryFile>();
 }
 
 /// 계획 폴더의 회차별 논리 트레이스와 집계, 초 단위 기록에서 플레이마다 로딩 구간 기록을 읽습니다 (파일 시스템 조회 없음, 게임 데이터 파일은 읽지 않음).
@@ -247,7 +253,7 @@ public static class LoadPhaseReader
             result.Add(phase);
         }
 
-        (Dictionary<long, float> matchNeed, bool matchCovered, string? matchReason) = ReadMatchWindow(trace.Rows, io, series, table);
+        (Dictionary<long, float> matchNeed, bool matchCovered, string? matchReason, string? matchPlayId) = ReadMatchWindow(trace.Rows, io, series, table);
         HashSet<string> everNoCache = new((io.ReadModes ?? []).Where(m => m.NoCacheRequests > 0).Select(m => m.Path), StringComparer.OrdinalIgnoreCase);
         HashSet<string>? written = io.WriteFiles is { Count: > 0 } writes ? new(writes.Select(w => w.Path), StringComparer.OrdinalIgnoreCase) : null;
         return new LoadPhasePlayRecord(run, io.SessionId, io.ObservedAtUtc, result, everNoCache, written)
@@ -255,6 +261,9 @@ public static class LoadPhaseReader
             MatchNeed = matchNeed,
             MatchWindowCovered = matchCovered,
             MatchSkipReason = matchReason,
+            MatchPlayId = matchPlayId,
+            TraceFiles = io.Files.Where(file => file.FileReference != 0 || file.Size >= 0).GroupBy(file => file.Path, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase),
         };
     }
 
@@ -297,7 +306,7 @@ public static class LoadPhaseReader
         return null; // 끝 행이 loading 이면 다음 상태 시각이 없어 종료를 정할 수 없음
     }
 
-    private static (Dictionary<long, float> Need, bool Covered, string? Reason) ReadMatchWindow(
+    private static (Dictionary<long, float> Need, bool Covered, string? Reason, string? PlayId) ReadMatchWindow(
         IReadOnlyList<TraceEvent> trace,
         IoSummary io,
         IReadOnlyList<Series> series,
@@ -306,7 +315,7 @@ public static class LoadPhaseReader
         var need = new Dictionary<long, float>();
         if (io.RawTraceZeroUs is not { } zeroUs)
         {
-            return (need, false, "raw trace clock origin is missing");
+            return (need, false, "raw trace clock origin is missing", null);
         }
 
         long anchorUs = io.TargetStartsUs is { Count: > 0 } starts ? starts.Min() : 0;
@@ -317,24 +326,24 @@ public static class LoadPhaseReader
         }
         catch (ArgumentOutOfRangeException)
         {
-            return (need, false, "the matching play timestamp is out of range");
+            return (need, false, "the matching play timestamp is out of range", null);
         }
         catch (OverflowException)
         {
-            return (need, false, "the matching play timestamp is out of range");
+            return (need, false, "the matching play timestamp is out of range", null);
         }
 
         Series? matched = series.LastOrDefault(s => s.StartUtc <= anchor && s.T.Count > 0
             && (anchor - s.StartUtc).TotalSeconds <= s.T[^1] + 5);
         if (matched is null)
         {
-            return (need, false, "no matching play_series CSV");
+            return (need, false, "no matching play_series CSV", null);
         }
 
         double? loadEndS = FirstLongLoadingEnd(matched.T, matched.Loading);
         if (loadEndS is not { } endSeconds)
         {
-            return (need, false, "no completed loading segment lasting at least 60 seconds");
+            return (need, false, "no completed loading segment lasting at least 60 seconds", null);
         }
 
         DateTimeOffset windowStartUtc;
@@ -348,16 +357,16 @@ public static class LoadPhaseReader
         }
         catch (ArgumentOutOfRangeException)
         {
-            return (need, false, "the match window timestamp is out of range");
+            return (need, false, "the match window timestamp is out of range", null);
         }
         catch (OverflowException)
         {
-            return (need, false, "the match window timestamp is out of range");
+            return (need, false, "the match window timestamp is out of range", null);
         }
 
         if (!CoversRawWindow(io.RawWindows, windowStartUs, windowEndUs))
         {
-            return (need, false, "the logical trace does not cover the 300-second match window");
+            return (need, false, "the logical trace does not cover the 300-second match window", null);
         }
 
         var modes = new Dictionary<string, IoSummaryReadMode>(StringComparer.OrdinalIgnoreCase);
@@ -407,7 +416,7 @@ public static class LoadPhaseReader
             }
         }
 
-        return (need, true, need.Count == 0 ? "no cacheable reads in the covered match window" : null);
+        return (need, true, need.Count == 0 ? "no cacheable reads in the covered match window" : null, Path.GetFullPath(matched.Path));
     }
 
     private static bool CacheableMatchRead(TraceEvent e, IoSummaryReadMode mode)

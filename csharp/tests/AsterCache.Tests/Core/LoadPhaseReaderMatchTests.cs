@@ -76,22 +76,51 @@ public sealed class LoadPhaseReaderMatchTests : IDisposable
         Assert.Equal("the logical trace does not cover the 300-second match window", play.MatchSkipReason);
     }
 
-    private void WritePlay(string[] names, IReadOnlyList<IoSummaryWindow> windows, IReadOnlyList<TraceEvent> reads,
-        IReadOnlyList<IoSummaryReadMode> modes, string[]? changed = null, string[]? written = null)
+    [Fact]
+    public void TwoTracesThatShareOnePlaySeriesCsvGetTheSamePlayIdAndKeepTheirTraceTimeFileMarks()
     {
-        string logical = Path.Combine(_plans, "Foo.trace.run1.json");
+        string[] names = ["cache.bin"];
+        IoSummaryWindow[] windows = [new IoSummaryWindow(0, 400_000_000)];
+        TraceEvent[] reads = [new("cache.bin", 0, 1, TMs: 100_000)];
+        IoSummaryReadMode[] modes = [Mode("cache.bin", cache: 1)];
+        WritePlay(names, windows, reads, modes, marks: new Dictionary<string, (ulong, long)> { ["cache.bin"] = (7UL, 4096) });
+        WritePlay(names, windows, reads, modes, run: 2, offsetSeconds: 20, writeSeries: false); // 같은 csv 에 이어진 두 번째 추적: 세션 식별자는 다름
+
+        List<LoadPhasePlayRecord> plays = LoadPhaseReader.Read(_plans, _series, "Foo", 8, new LoadPhasePaths(), []);
+
+        Assert.Equal(2, plays.Count);
+        Assert.NotEqual(plays[0].SessionId, plays[1].SessionId);
+        Assert.All(plays, play => Assert.True(play.MatchWindowCovered));
+        Assert.Single(plays.Select(play => play.MatchPlayId).Distinct(StringComparer.OrdinalIgnoreCase));
+        Assert.EndsWith(".csv", plays[0].MatchPlayId, StringComparison.OrdinalIgnoreCase);
+        IoSummaryFile traced = plays.Single(play => play.Run == 1).TraceFiles[Path.Combine(_dir.Path, "cache.bin")];
+        Assert.Equal((7UL, 4096L), (traced.FileReference, traced.Size));
+        Assert.Empty(plays.Single(play => play.Run == 2).TraceFiles); // 표지가 없는 옛 집계
+    }
+
+    private void WritePlay(string[] names, IReadOnlyList<IoSummaryWindow> windows, IReadOnlyList<TraceEvent> reads,
+        IReadOnlyList<IoSummaryReadMode> modes, string[]? changed = null, string[]? written = null,
+        int run = 1, int offsetSeconds = 0, bool writeSeries = true, IReadOnlyDictionary<string, (ulong Reference, long Size)>? marks = null)
+    {
+        DateTimeOffset observed = Observed.AddSeconds(offsetSeconds);
+        string logical = Path.Combine(_plans, $"Foo.trace.run{run}.json");
         File.WriteAllText(logical, "[" + string.Join(",", reads.Select(read =>
             $"{{\"path\":\"{Escape(Path.Combine(_dir.Path, read.Path))}\",\"offset\":{read.Offset},\"length\":{read.Length},\"t_ms\":{read.TMs}}}")) + "]");
 
         DateTime local = Observed.ToLocalTime().DateTime;
         string csv = Path.Combine(_series, $"Foo_{local:yyyyMMdd-HHmmss}.csv");
-        File.WriteAllLines(csv, ["t_s,load_phase", .. Enumerable.Range(0, 361).Select(t => $"{t},{(t < 60 ? "loading" : "not_loading")}")]);
+        if (writeSeries)
+        {
+            File.WriteAllLines(csv, ["t_s,load_phase", .. Enumerable.Range(0, 361).Select(t => $"{t},{(t < 60 ? "loading" : "not_loading")}")]);
+        }
 
         IoClassTotals totals = default;
         var quality = new IoSummaryQuality(totals, 0, totals, default, default, default, default, 0, 0, 0);
-        IoSummary summary = new(Observed, Observed.AddSeconds(400), windows, quality,
-            [.. names.Select(name => new IoSummaryFile(Path.Combine(_dir.Path, name), changed is not null && changed.Contains(name, StringComparer.OrdinalIgnoreCase)))], [],
-            Guid.NewGuid().ToString("N"), null, 0, Observed, modes,
+        IoSummary summary = new(observed, observed.AddSeconds(400), windows, quality,
+            [.. names.Select(name => marks is not null && marks.TryGetValue(name, out (ulong Reference, long Size) mark)
+                ? new IoSummaryFile(Path.Combine(_dir.Path, name), false, mark.Reference, mark.Size)
+                : new IoSummaryFile(Path.Combine(_dir.Path, name), changed is not null && changed.Contains(name, StringComparer.OrdinalIgnoreCase)))], [],
+            Guid.NewGuid().ToString("N"), null, 0, observed, modes,
             [0], written is null ? null : [.. written.Select(name => new IoSummaryWriteFile(Path.Combine(_dir.Path, name), 1, 1, 0, 0, 100_000, 100_000, [], false))]);
         IoSummaryStore.WriteForRun(logical, summary);
     }

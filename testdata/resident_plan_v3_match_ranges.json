@@ -1,0 +1,96 @@
+{
+  "format": "astercache-resident-plan",
+  "version": 3,
+  "generation": 2,
+  "service_version": "test",
+  "stamped_at_filetime": 111,
+  "built_at_filetime": 222,
+  "config_stamp": {
+    "length": 8,
+    "mtime_filetime": 9
+  },
+  "limits": {
+    "hold_floor_mib": 4096
+  },
+  "games": [
+    {
+      "name": "Test Game",
+      "exe_names": [
+        "game.exe"
+      ],
+      "launcher_names": [
+        "launcher.exe"
+      ],
+      "update_process_names": [
+        "update.exe"
+      ],
+      "origin_root": "D:\\game",
+      "allowed_roots": [
+        "D:\\game"
+      ],
+      "volume": "D:",
+      "disk_numbers": [
+        1
+      ],
+      "last_play_end_filetime": null,
+      "allow": {
+        "idle_warm": true,
+        "start_touch": true,
+        "hold": true,
+        "trace": true
+      },
+      "allow_reasons": {
+        "idle_warm": "existing read-only path",
+        "start_touch": "resident start touch is allowed for this anti-cheat kind",
+        "hold": "resident start touch is allowed for this anti-cheat kind",
+        "trace": "automatic disk trace is allowed for this anti-cheat kind"
+      },
+      "set": {
+        "source": "load_phases",
+        "built_at_filetime": 134406432000000000,
+        "plays": 5,
+        "cap_bytes": 524288,
+        "bytes": 65536,
+        "files": [
+          {
+            "path": "D:\\game\\a.pak",
+            "file_ref": "0x0000000000000001",
+            "length": 33554432,
+            "mtime_filetime": 134090208000000000,
+            "hold": true
+          },
+          {
+            "path": "D:\\game\\b.pak",
+            "file_ref": "0x0000000000000002",
+            "length": 33554432,
+            "mtime_filetime": 134090208000000000,
+            "hold": false
+          }
+        ],
+        "ranges": [
+          [
+            0,
+            0,
+            65536,
+            7
+          ]
+        ],
+        "match_ranges": [
+          [
+            0,
+            65536,
+            65536,
+            7
+          ],
+          [
+            1,
+            0,
+            65536,
+            3
+          ]
+        ]
+      },
+      "set_problem": null
+    }
+  ]
+}

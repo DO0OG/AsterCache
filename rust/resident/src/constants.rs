@@ -71,6 +71,7 @@ pub const GUARDED_READ_BYTES: u64 = 64 * KIB;
 pub const REREAD_ALPHA: f64 = 0.25;
 /// W293 실측에 따른 대기 목록·재사용 누계 확인 간격과 회차 사이 최소 간격.
 pub const REREAD_SAMPLE_EVERY_MS: u64 = 500;
+pub const REREAD_PROCESS_SAMPLE_MAX_AGE_MS: u64 = 3_000;
 pub const REREAD_MIN_ROUND_GAP_MS: u64 = 2000;
 /// W293 최종값이 없으므로 설계의 0~7 전체 우선순위 합을 사용합니다.
 pub const REREAD_PRIORITY_FIRST: usize = 0;
@@ -85,9 +86,11 @@ pub const REREAD_ROUND_CAP_BYTES: u64 = 1024 * MIB;
 pub const REREAD_ROUND_MAX_OPENS: usize = 128;
 pub const REREAD_ROUND_CPU_MS: u64 = 250;
 /// 동기 반환도 이 시간 이상 걸리면 빗나감입니다.
-pub const REREAD_SYNC_MISS_MS: f64 = 2.0;
+pub const REREAD_SYNC_MISS_MS: f64 = CACHE_HIT_MAX_MS;
 /// 취소 완료가 이 시간을 넘으면 그 플레이의 R4 를 멈춥니다.
 pub const REREAD_CANCEL_MAX_MS: u64 = 100;
+/// 플레이당 열기 실패와 oplock 거절 합계 상한.
+pub const REREAD_PLAY_OPEN_FAILURE_CAP: u32 = 64;
 /// 최근 페이지 파일 쓰기 창, 커밋 여유 하한.
 pub const REREAD_PAGEFILE_WINDOW_MS: u64 = 30_000;
 pub const REREAD_COMMIT_HEADROOM_MIN_MIB: u64 = 3 * 1024;

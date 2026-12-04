@@ -222,7 +222,7 @@ internal static class LoadPhasePlans
         // 읽기 목록의 블록 (Blocks) 은 지금 규칙 (Default, 스파스 파일 뺌) 그대로이고, 지시 파일 전용 블록 (ResidentBlocks) 은 빈도 순 규칙 (FillByFrequency, 한 번만 나온 블록·스파스 파일 포함) 으로 따로 고릅니다.
         double ramMib = SystemMemory.TotalBytes() / 1048576d;
         LoadPhaseSetFile file = LoadPhaseSetBuilder.Build(plays, table, stat, p => unbuffered.Contains(p) || IsSparse(p), LoadPhaseRules.CapBlocks(ramMib), LoadPhaseSetRule.Default, now,
-            LoadPhaseSetRule.FillByFrequency, LoadPhaseRules.TotalCapBlocks(ramMib), unbuffered.Contains);
+            LoadPhaseSetRule.FillByFrequency, LoadPhaseRules.TotalCapBlocks(ramMib), unbuffered.Contains, UsnJournal.FileReference);
         var lines = new List<string>();
         string path = PathOf(g);
         bool hasSet = file.Keys.Count > 0 || file.MatchBlocks is { Count: > 0 };
@@ -245,7 +245,7 @@ internal static class LoadPhasePlans
             lines.Add($"load phase sets built from {plays.Count} plays ({skipped.Count} left out): {summary}");
         }
 
-        int coveredMatchPlays = plays.Where(play => play.MatchWindowCovered).Select(play => play.SessionId)
+        int coveredMatchPlays = plays.Where(play => play.MatchWindowCovered && !string.IsNullOrEmpty(play.MatchPlayId)).Select(play => play.MatchPlayId!)
             .Distinct(StringComparer.OrdinalIgnoreCase).Count();
         IReadOnlyList<LoadPhaseMatchBlock> matchBlocks = file.MatchBlocks ?? [];
         long matchBytes = matchBlocks.Sum(block => Math.Min(LoadBoundaries.Block, file.Files[block.Path].Size - (block.Block * LoadBoundaries.Block)));

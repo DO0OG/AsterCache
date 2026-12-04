@@ -111,14 +111,17 @@ public static class LoadPhaseSet
 {
     public static long KeyOf(int fileId, long block) => ((long)fileId << 32) | (uint)block;
 
-    /// 경기 창에서 같은 세션이 한 번 이상 읽은 블록만 세고, 서로 다른 두 세션 이상에서 나온 블록을 빈도·최근성 순으로 고릅니다.
+    /// 경기 창에서 같은 플레이 (플레이 기록 csv 로 이어진 추적들) 가 한 번 이상 읽은 블록만 세고, 서로 다른 두 플레이 이상에서 나온 블록을 빈도·최근성 순으로 고릅니다.
     /// 현재 파일 표지는 호출자가 제공하며, 플레이 뒤 수정된 파일과 지금 파일 끝을 넘는 블록은 해당 플레이에서 제외합니다.
+    /// 한계: 추적 당시의 파일 ID·크기가 집계에 있으면 (TraceFiles) 지금 파일과 대조해 교체된 파일을 거르지만, 그 표지가 없는 옛 집계는 지금 수정 시각이 관찰 시작보다 뒤인지와 지금 크기로만 거르므로
+    /// 수정 시각을 보존한 채 같은 크기로 바꾼 파일은 놓칩니다 (옛 집계가 새 집계로 밀려날 때까지 남는 한계).
     public static List<LoadPhaseMatchBlock> SelectMatchRanges(
         IReadOnlyList<LoadPhasePlayRecord> plays,
         IReadOnlyList<string> paths,
         IReadOnlyDictionary<string, LoadRefillFileStat?> currentFiles,
         long capBytes,
-        IReadOnlySet<long>? excludedKeys = null)
+        IReadOnlySet<long>? excludedKeys = null,
+        Func<string, ulong?>? currentFileReference = null)
     {
         ArgumentNullException.ThrowIfNull(plays);
         ArgumentNullException.ThrowIfNull(paths);
@@ -129,9 +132,10 @@ public static class LoadPhaseSet
             return [];
         }
 
+        var references = new Dictionary<string, ulong?>(StringComparer.OrdinalIgnoreCase);
         IGrouping<string, LoadPhasePlayRecord>[] sessionGroups = [.. plays
-            .Where(play => play.MatchWindowCovered && play.SessionId.Length > 0)
-            .GroupBy(play => play.SessionId, StringComparer.OrdinalIgnoreCase)
+            .Where(play => play.MatchWindowCovered && !string.IsNullOrEmpty(play.MatchPlayId))
+            .GroupBy(play => play.MatchPlayId!, StringComparer.OrdinalIgnoreCase)
             .OrderBy(group => group.Max(play => play.ObservedAtUtc))
             .ThenBy(group => group.Key, StringComparer.Ordinal)];
         if (sessionGroups.Length < 2)
@@ -166,7 +170,8 @@ public static class LoadPhaseSet
                         || file is not { } stat
                         || stat.MTimeTicks > play.ObservedAtUtc.UtcTicks
                         || stat.Size <= 0
-                        || block * LoadBoundaries.Block >= stat.Size)
+                        || block * LoadBoundaries.Block >= stat.Size
+                        || ReplacedSinceTrace(play, path, stat, currentFileReference, references))
                     {
                         continue;
                     }
@@ -194,6 +199,32 @@ public static class LoadPhaseSet
                 candidate.Key & 0xFFFFFFFFL,
                 candidate.Value,
                 lastSeen[candidate.Key]))];
+    }
+
+    /// 추적 당시 크기나 파일 ID 가 지금 파일과 다르면 (교체된 파일) 참. 추적 당시 표지가 없으면 거짓 (위 한계).
+    private static bool ReplacedSinceTrace(LoadPhasePlayRecord play, string path, LoadRefillFileStat current, Func<string, ulong?>? currentFileReference, Dictionary<string, ulong?> references)
+    {
+        if (!play.TraceFiles.TryGetValue(path, out IoSummaryFile? traced))
+        {
+            return false;
+        }
+
+        if (traced.Size >= 0 && traced.Size != current.Size)
+        {
+            return true;
+        }
+
+        if (traced.FileReference == 0 || currentFileReference is null)
+        {
+            return false;
+        }
+
+        if (!references.TryGetValue(path, out ulong? reference))
+        {
+            references[path] = reference = currentFileReference(path);
+        }
+
+        return reference is { } now && now != traced.FileReference;
     }
 
     /// 여러 구간의 후보를 점수순으로 합칩니다. 같은 블록은 가장 높은 점수의 구간에 한 번만 남깁니다.

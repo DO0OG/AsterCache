@@ -190,8 +190,8 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
             string? noSetReason = !GamePolicy.AllowsPrewarm(game) ? "game settings disable prewarm"
                 : new[] { Capabilities.Decide(CapabilityFeature.BaselineRead, game.AntiCheat), Capabilities.Decide(CapabilityFeature.BaselineRead, detected) }
                     .FirstOrDefault(decision => decision.Outcome != CapabilityOutcome.Allow)?.Reason;
-            LoadPhaseSetFile? setFile = noSetReason is null && traceAllowed && LoadPhasePlans.Load(game) is { } phaseSet
-                && (phaseSet.Keys.Count > 0 || phaseSet.MatchBlocks is { Count: > 0 }) ? phaseSet : null;
+            // 첫 로딩 열쇠가 없는 집합 (경기 블록만 있는 것) 은 쓰지 않고 기존 예열 범위 (prior_ranges) 를 그대로 둡니다.
+            LoadPhaseSetFile? setFile = noSetReason is null && traceAllowed && LoadPhasePlans.Load(game) is { Keys.Count: > 0 } phaseSet ? phaseSet : null;
             (List<TraceEvent>? priorRows, long? priorBuiltAt, string? priorProblem) = noSetReason is not null ? (null, null, noSetReason)
                 : setFile is null ? LoadPriorRanges(game, queries, gameStarted)
                 : (null, null, null);

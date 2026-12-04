@@ -97,7 +97,12 @@ public static class IoSummaryStore
                     return null;
                 }
 
-                files.Add(new IoSummaryFile(name, changed));
+                // 추적 당시 표지는 선택 필드: 없거나 깨졌으면 옛 집계와 같게 모름으로 둡니다.
+                ulong reference = fileRow.TryGetValue("file_ref", out object? referenceValue) && referenceValue is string referenceText
+                    && referenceText.StartsWith("0x", StringComparison.Ordinal)
+                    && ulong.TryParse(referenceText.AsSpan(2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ulong parsedReference) ? parsedReference : 0;
+                long size = Long(fileRow, "size", out long sizeValue) && sizeValue >= 0 ? sizeValue : -1;
+                files.Add(new IoSummaryFile(name, changed, reference, size));
             }
 
             var rows = new List<IoSummaryRow>(dataRows.Count);
@@ -265,10 +270,24 @@ public static class IoSummaryStore
             { "start_us", window.StartedUs },
             { "end_us", window.EndedUs },
         }).ToList();
-        var files = summary.Files.Select(file => (object?)new JObject
+        var files = summary.Files.Select(file =>
         {
-            { "path", file.Path },
-            { "changed_during_session", file.ChangedDuringSession },
+            var row = new JObject
+            {
+                { "path", file.Path },
+                { "changed_during_session", file.ChangedDuringSession },
+            };
+            if (file.FileReference != 0)
+            {
+                row.Add("file_ref", "0x" + file.FileReference.ToString("x16", CultureInfo.InvariantCulture));
+            }
+
+            if (file.Size >= 0)
+            {
+                row.Add("size", file.Size);
+            }
+
+            return (object?)row;
         }).ToList();
         var rows = summary.Rows.Select(row => (object?)new JObject
         {

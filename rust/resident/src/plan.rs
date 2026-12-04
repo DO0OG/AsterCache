@@ -158,6 +158,16 @@ impl SetData {
         copy.match_ranges_problem = None;
         copy
     }
+
+    /// 첫 로딩 범위가 참조하는 파일과 범위만 지문화해, 경기 전용 데이터가 바뀌어도 쥔 뷰를 유지합니다.
+    pub fn first_load_fingerprint(&self, roots: &[String]) -> u64 {
+        let mut file_indexes: Vec<usize> = self.ranges.iter().map(|range| range.file).collect();
+        file_indexes.sort_unstable();
+        file_indexes.dedup();
+        let files = file_indexes.iter().filter_map(|&index| self.files.get(index));
+        let ranges = self.ranges.iter().filter_map(|range| file_indexes.binary_search(&range.file).ok().map(|file| Range { file, ..*range }));
+        fingerprint_parts(self.built_at_filetime, self.bytes, roots, files, ranges, std::iter::empty())
+    }
 }
 
 /// `ranges` 우선으로 `match_ranges` 와 겹치는 바이트를 잘라 유휴 읽기 합집합을 만듭니다.
@@ -189,7 +199,6 @@ pub fn warm_ranges(files: &[SetFile], ranges: &[Range], match_ranges: &[Range]) 
         }
         output.extend(pieces.into_iter().filter_map(|(start, end)| (start < end).then_some(Range { file: candidate.file, offset: start, length: end - start, grade: candidate.grade })));
     }
-    output.sort_by_key(|r| (r.file, r.offset));
     output
 }
 
@@ -463,9 +472,6 @@ fn convert_match_ranges(value: serde_json::Value, files: &[SetFile], ranges: &[R
         let Some(entry) = files.get(file_index) else {
             return Err(format!("match_ranges file index {file} is out of the file list"));
         };
-        if entry.hold {
-            return Err(format!("match_ranges file {file} must have hold false"));
-        }
         if file_ref_counts.get(&entry.file_ref).is_some_and(|count| *count > 1) {
             return Err(format!("match_ranges file_ref 0x{:016x} appears at multiple file numbers", entry.file_ref));
         }
@@ -547,6 +553,10 @@ fn parse_file_ref(text: &str) -> Option<u64> {
 
 /// 허용 폴더도 지문에 넣어, 새 세대에서 허용 폴더만 바뀌어도 집합이 바뀐 것으로 보고 쥔 뷰를 풀게 합니다.
 fn fingerprint(built_at: u64, bytes: u64, roots: &[String], files: &[SetFile], ranges: &[Range], match_ranges: &[Range]) -> u64 {
+    fingerprint_parts(built_at, bytes, roots, files.iter(), ranges.iter().copied(), match_ranges.iter().copied())
+}
+
+fn fingerprint_parts<'a>(built_at: u64, bytes: u64, roots: &[String], files: impl Iterator<Item = &'a SetFile>, ranges: impl Iterator<Item = Range>, match_ranges: impl Iterator<Item = Range>) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut feed = |data: &[u8]| {
         for b in data {
@@ -925,6 +935,32 @@ mod tests {
     }
 
     #[test]
+    fn r4_match_ranges_accept_held_files_and_the_match_only_file_at_the_end() {
+        let plan = parse(include_str!("../../../testdata/resident_plan_v3_match_ranges.json").as_bytes()).expect("shared R4 fixture should parse");
+        let game = &plan.games[0];
+        let set = game.set.as_ref().expect("fixture set should be accepted");
+        assert!(set.match_ranges_problem.is_none());
+        assert_eq!(set.match_ranges.iter().map(|range| range.file).collect::<Vec<_>>(), [0, 1]);
+        assert!(set.files[0].hold);
+        assert!(!set.files[1].hold);
+        let mut first_load_only = set.clone();
+        first_load_only.files.pop();
+        first_load_only.match_ranges.clear();
+        assert_eq!(set.first_load_fingerprint(&game.normalized_roots()), first_load_only.first_load_fingerprint(&game.normalized_roots()), "경기 전용 파일은 첫 로딩 지문을 바꾸지 않습니다");
+    }
+
+    #[test]
+    fn r7_warm_ranges_keep_first_load_order_and_append_only_non_overlapping_match_ranges() {
+        let files = [
+            SetFile { path: String::new(), file_ref: 1, length: 1 << 20, mtime_filetime: 0, in_roots: true, hold: true },
+            SetFile { path: String::new(), file_ref: 2, length: 1 << 20, mtime_filetime: 0, in_roots: true, hold: false },
+        ];
+        let ranges = [Range { file: 1, offset: 0, length: 4096, grade: 2 }, Range { file: 0, offset: 0, length: 4096, grade: 7 }];
+        let matches = [Range { file: 0, offset: 0, length: 8192, grade: 5 }, Range { file: 1, offset: 8192, length: 4096, grade: 1 }];
+        assert_eq!(warm_ranges(&files, &ranges, &matches), [ranges[0], ranges[1], Range { file: 0, offset: 4096, length: 4096, grade: 5 }, matches[1],]);
+    }
+
+    #[test]
     fn r4_a_set_with_empty_ranges_and_only_match_ranges_is_accepted() {
         let mut v = example();
         v["games"][0]["set"]["files"][0]["hold"] = json!(false);
@@ -960,13 +996,6 @@ mod tests {
             assert!(set.match_ranges.is_empty());
             assert!(set.match_ranges_problem.is_some());
         }
-
-        let mut held_file = example();
-        held_file["games"][0]["set"]["match_ranges"] = json!([[0, 8_388_608, 4096, 1]]);
-        let plan = parse_value(&held_file).unwrap();
-        let set = plan.games[0].set.as_ref().expect("invalid optional match ranges do not discard the set");
-        assert!(set.match_ranges.is_empty());
-        assert!(set.match_ranges_problem.as_deref().unwrap().contains("hold false"));
     }
 
     #[test]
@@ -1013,10 +1042,15 @@ mod tests {
     #[test]
     fn r4_match_ranges_change_the_set_fingerprint() {
         let mut base = example();
-        base["games"][0]["set"]["files"][0]["hold"] = json!(false);
-        let base_fingerprint = parse_value(&base).unwrap().games[0].set.as_ref().unwrap().fingerprint;
+        let base_plan = parse_value(&base).unwrap();
+        let roots = base_plan.games[0].normalized_roots();
+        let base_fingerprint = base_plan.games[0].set.as_ref().unwrap().fingerprint;
+        let first_load_fingerprint = base_plan.games[0].set.as_ref().unwrap().first_load_fingerprint(&roots);
         base["games"][0]["set"]["match_ranges"] = json!([[0, 8_388_608, 4096, 1]]);
-        assert_ne!(parse_value(&base).unwrap().games[0].set.as_ref().unwrap().fingerprint, base_fingerprint);
+        let changed = parse_value(&base).unwrap();
+        let changed_set = changed.games[0].set.as_ref().unwrap();
+        assert_ne!(changed_set.fingerprint, base_fingerprint);
+        assert_eq!(changed_set.first_load_fingerprint(&roots), first_load_fingerprint, "경기 전용 범위만 바뀌면 첫 로딩 쥐기 지문은 유지됩니다");
     }
 
     #[test]

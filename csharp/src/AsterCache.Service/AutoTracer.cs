@@ -31,7 +31,8 @@ public sealed class AutoTracer
     private Run? _run;
     private readonly List<Run> _stopped = []; // 상한에 닿아 세션을 멈췄지만 게임이 끝나길 기다리는 기록 (저장 전)
     private readonly HashSet<string> _residentRebuildTried = new(StringComparer.OrdinalIgnoreCase); // 서비스 시작 때 지시 파일 전용 블록을 위해 구간별 집합을 다시 만들어 본 게임, _lock 으로 보호
-    private readonly List<Thread> _perReadWriters = []; // 읽기별 기록 쓰기 스레드, _lock 으로 보호
+    private readonly object _perReadWritersLock = new(); // _lock 과 따로: 쓰기 스레드 목록만 보호
+    private readonly List<Thread> _perReadWriters = []; // 읽기별 기록 쓰기 스레드, _perReadWritersLock 으로 보호
     private readonly List<Run> _ioDeferred = []; // 끝난 플레이 중 같은 디스크의 다른 게임이 떠 있어 I/O 집계를 미룬 것 (그 게임이 끝나면 만듦), _lock 으로 보호. 서비스가 다시 시작되면 사라짐 (원시 읽기 요청은 메모리에만 있음)
     private readonly HashSet<string> _cheatLogged = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _startedSinceOpen = new(StringComparer.OrdinalIgnoreCase); // 세션을 열려고 확인한 뒤 감시기가 알린 프로세스 시작 (_lock 으로 보호). 점검 사이에 떴다가 사라진 금지 게임도 놓치지 않음
@@ -2067,26 +2068,40 @@ public sealed class AutoTracer
             return;
         }
 
-        var writer = new Thread(() => PublishPerReadLog(run)) { IsBackground = true, Priority = ThreadPriority.BelowNormal, Name = "per-read-log" };
-        writer.Start();
-        lock (_lock)
+        var writer = new Thread(() =>
         {
-            _ = _perReadWriters.RemoveAll(t => !t.IsAlive);
-            _perReadWriters.Add(writer);
+            try
+            {
+                PublishPerReadLog(run);
+            }
+            finally
+            {
+                lock (_perReadWritersLock)
+                {
+                    _ = _perReadWriters.Remove(Thread.CurrentThread); // 쓰기·보관 정리·버퍼 반환을 마친 뒤에 목록에서 뺌
+                }
+            }
+        })
+        { IsBackground = true, Priority = ThreadPriority.BelowNormal, Name = "per-read-log" };
+        lock (_perReadWritersLock)
+        {
+            _perReadWriters.Add(writer); // 등록과 시작을 한 잠금 안에서: 그 사이에 대기가 불려 진행 중인 쓰기를 놓치지 않음
+            writer.Start();
         }
     }
 
-    /// 지금까지 맡긴 읽기별 기록의 쓰기와 보관 정리가 모두 끝나기를 기다립니다 (끝났으면 true). 시험이 완료 신호로 씀: 쓰기는 회차 저장이 끝난 뒤 따로 돌기 때문입니다.
+    /// 지금까지 맡긴 읽기별 기록의 쓰기와 보관 정리가 모두 끝나기를 기다립니다 (끝났으면 true). 시험이 완료 신호로 씀: 쓰기는 회차 저장이 끝난 뒤 따로 돕니다.
+    /// 쓰기 예약이 끝난 뒤 (회차 저장 호출이 돌아온 뒤) 에 불러야 합니다: 아직 맡기지 않은 쓰기는 기다리지 않습니다.
     internal bool WaitForPerReadLogWrites(TimeSpan timeout)
     {
         Thread[] writers;
-        lock (_lock)
+        lock (_perReadWritersLock)
         {
             writers = [.. _perReadWriters];
         }
 
-        DateTime end = DateTime.UtcNow + timeout;
-        return writers.All(t => t.Join(TimeSpan.FromTicks(Math.Max(0, (end - DateTime.UtcNow).Ticks))));
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        return writers.All(t => t.Join(timeout - System.Diagnostics.Stopwatch.GetElapsedTime(start) is { Ticks: > 0 } left ? left : TimeSpan.Zero));
     }
 
     private void PublishPerReadLog(Run run)

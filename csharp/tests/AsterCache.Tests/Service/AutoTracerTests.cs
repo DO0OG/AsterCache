@@ -2917,26 +2917,37 @@ public sealed class AutoTracerTests : IDisposable
         _trace.PerReadDiskReads = PerReadSnapshot();
         using var entered = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
-        int testThread = Environment.CurrentManagedThreadId;
         (int Thread, ThreadPriority Priority)? writer = null;
         _rig.World.WritePerReadDiskLog = (_, _, _, _, _, _, _) =>
         {
             writer = (Environment.CurrentManagedThreadId, Thread.CurrentThread.Priority);
             entered.Set();
-            release.Wait(TimeSpan.FromSeconds(20));
+            release.Wait(TimeSpan.FromMinutes(2)); // 시험이 풀어 줄 때까지 붙들림 (만료에 기대지 않음: 아래 단언이 먼저 가림)
             return true;
         };
         _tracer.Start(_game);
+        int saveThread = -1;
+        try
+        {
+            var save = new Thread(() =>
+            {
+                saveThread = Environment.CurrentManagedThreadId;
+                EndAfterExitGrace();
+            });
+            save.Start();
 
-        EndAfterExitGrace(); // 쓰기가 붙들려 있어도 이 호출은 끝나야 함 (기존 저장의 완료를 늦추지 않음)
-
-        Assert.True(File.Exists(Raw));
-        Assert.True(entered.Wait(TimeSpan.FromSeconds(20)));
-        Assert.NotEqual(testThread, writer!.Value.Thread);
-        Assert.Equal(ThreadPriority.BelowNormal, writer.Value.Priority);
-        Assert.False(_tracer.Active);
-        release.Set();
-        WaitForPerReadLogs();
+            Assert.True(save.Join(TimeSpan.FromSeconds(10)), "the run save must return while the per-read write is still held"); // 쓰기가 붙들려 있어도 회차 저장은 돌아와야 함
+            Assert.True(File.Exists(Raw));
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+            Assert.NotEqual(saveThread, writer!.Value.Thread);
+            Assert.Equal(ThreadPriority.BelowNormal, writer.Value.Priority);
+            Assert.False(_tracer.Active);
+        }
+        finally
+        {
+            release.Set();
+            WaitForPerReadLogs();
+        }
     }
 
     [Fact]

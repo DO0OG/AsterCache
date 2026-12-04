@@ -171,6 +171,15 @@ public sealed class PlayRecorder : IDisposable
         _periodSeconds = Math.Max(1, periodSeconds);
     }
 
+    /// 그 게임의 지금 플레이 세션 시작 (UTC 와 틱): play_series 의 t_s 와 같은 원점입니다. 세션이 없으면 null.
+    internal PlayOrigin? SessionOrigin(string gameName)
+    {
+        lock (_gate)
+        {
+            return _active.TryGetValue(gameName, out Session? session) ? new PlayOrigin(session.StartedAt, session.StartedTick) : null;
+        }
+    }
+
     /// 시작 이벤트 시각으로 세션을 만듭니다. 같은 게임의 후속 exe 는 현재 세션에 연결합니다.
     internal bool ObserveStart(GameSettings game, ProcessStart start, PlayWarmSnapshot? warm)
     {
@@ -1803,7 +1812,7 @@ public sealed class PlayRecorder : IDisposable
         private static PlayDiskCounters Convert(DiskPerformanceSample sample) =>
             new(sample.DiskNumber, sample.ReadBytes, sample.ReadCount, sample.ReadTime100ns, sample.IdleTime100ns, sample.QueueDepth, sample.WriteBytes, sample.WriteCount, sample.WriteTime100ns);
 
-        public static IPlayDiskCounter? Open(string path) => DiskInfo.OpenPerformanceMonitor(path) is { } monitor ? new WindowsPlayDiskCounter(monitor) : null;
+        public static IPlayDiskCounter? Open(string path) => DiskInfo.OpenPerformanceMonitor(path, keepEnabled: true) is { } monitor ? new WindowsPlayDiskCounter(monitor) : null;
     }
 
     /// 전체 CPU 사용률 (GetSystemTimes) 과 그래픽 메모리 전용 사용량 (성능 카운터): 둘 다 프로세스를 열지 않습니다.

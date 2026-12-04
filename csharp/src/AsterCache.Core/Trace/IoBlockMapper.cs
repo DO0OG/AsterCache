@@ -117,6 +117,11 @@ public sealed class IoBlockMapper
             null, zero, zero is { } at ? _snapshot.ObservedAtUtc.AddTicks(at * TimeSpan.TicksPerMicrosecond) : null, _snapshot.ReadModes ?? [], _snapshot.TargetStartsUs, _snapshot.WriteFiles);
     }
 
+    /// 파일 배치 조회가 끝난 뒤 읽기별 기록에 쓸 매핑 표를 만듭니다. 플레이 중 바뀐 파일의 구간은 읽을 때의 배치를 검증할 수 없어 파일에 잇지 않습니다 (FileNumber -1).
+    public IoReadLayout ReadLayout() => new([.. _files], [.. _intervals.Select(interval =>
+        new IoReadLayoutRange(interval.Disk, interval.Start, interval.FileStart, interval.End - interval.Start,
+            interval.File >= 0 && !_files[interval.File].ChangedDuringSession ? interval.File : -1))]);
+
     // 요청 하나를 위치 순으로 걸으며 분류 (바이트·지연 누적) 하고 파일에 닿은 부분은 블록에 더합니다.
     private void Place(IoRequest request, Span<long> bytes, Span<long> latency)
     {

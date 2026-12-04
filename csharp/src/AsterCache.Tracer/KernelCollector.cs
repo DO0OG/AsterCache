@@ -35,6 +35,10 @@ internal sealed class KernelCollector
     private volatile int _active;
     private volatile bool _sawTarget;
     private readonly IoSummaryCollector? _ioSummary;
+    private readonly PerReadBufferLease? _perReadLease; // 서비스 전체 예산에서 받은 버퍼, 예산이 없으면 null (그 경우 빠진 건수만 셈)
+    private readonly PerReadDiskRead[] _perReadRecords;
+    private int _perReadCount;
+    private long _perReadDropped;
     private readonly DiskIoSeries? _diskIo; // 게임 디스크의 쓰기·읽기·플러시 완료 초별 집계 (입출력 요약을 켠 세션에서만, 이벤트는 처리 스레드 하나에서만 옴)
     private readonly DateTimeOffset _originUtc;
     private readonly List<IoSummaryWindow> _rawWindows = [];
@@ -42,8 +46,8 @@ internal sealed class KernelCollector
     private long? _rawWindowStartedUs;
 
     public KernelCollector(KernelTraceEventParser kernel, IReadOnlyCollection<string> exeNames, DevicePaths devices, LiveListener? listener = null,
-        IoSummaryCollector? ioSummary = null, DiskRequestRing? requestRing = null)
-        : this(exeNames, devices, listener, ioSummary, requestRing)
+        IoSummaryCollector? ioSummary = null, DiskRequestRing? requestRing = null, PerReadBufferBudget? perReadBudget = null)
+        : this(exeNames, devices, listener, ioSummary, requestRing, perReadBudget)
     {
         kernel.ProcessStart += d => OnProcessStart(d, alreadyRunning: false);
         kernel.ProcessDCStart += d => OnProcessStart(d, alreadyRunning: true); // 세션 시작 때 이미 떠 있던 프로세스
@@ -57,19 +61,28 @@ internal sealed class KernelCollector
         kernel.FileIOWrite += d => AddWrite(d.TimeStamp, d.ProcessID, d.FileKey, d.FileObject, d.Offset, d.IoSize, unchecked((uint)d.IoFlags));
         if (_ioSummary is not null)
         {
-            kernel.DiskIORead += d => AddDiskRead(d.DiskNumber, d.ByteOffset, d.TransferSize, d.ElapsedTimeMSec, d.TimeStamp, ((int)d.IrpFlags & IrpPagingIo) != 0, d.ProcessID, QpcOf(d));
+            kernel.DiskIORead += d => AddDiskRead(d.DiskNumber, d.ByteOffset, d.TransferSize, d.ElapsedTimeMSec, d.TimeStamp,
+                ((int)d.IrpFlags & IrpPagingIo) != 0, d.ProcessID, QpcOf(d), unchecked((uint)d.IrpFlags));
             kernel.DiskIOWrite += d => AddDiskWrite(d.DiskNumber, d.ProcessID, d.TransferSize, d.ElapsedTimeMSec, d.TimeStamp, QpcOf(d));
             kernel.DiskIOFlushBuffers += d => _diskIo?.AddFlush(d.DiskNumber, SessionTimeUs(d.TimeStamp));
         }
     }
 
     /// 이벤트 파서 없이 만드는 쪽 (시험이 이벤트 처리 메서드를 직접 부름).
-    internal KernelCollector(IReadOnlyCollection<string> exeNames, DevicePaths devices, LiveListener? listener = null, IoSummaryCollector? ioSummary = null, DiskRequestRing? requestRing = null)
+    internal KernelCollector(IReadOnlyCollection<string> exeNames, DevicePaths devices, LiveListener? listener = null, IoSummaryCollector? ioSummary = null,
+        DiskRequestRing? requestRing = null, PerReadBufferBudget? perReadBudget = null, int maxPerReadReads = PerReadDiskReadLogStore.MaxBufferedReads)
     {
-        _tree = new ProcessTree(exeNames);
+        if (maxPerReadReads < 0 || maxPerReadReads > PerReadDiskReadLogStore.MaxBufferedReads)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxPerReadReads));
+        }
+
+        _tree = new ProcessTree(exeNames, trackAttribution: ioSummary is not null);
         _devices = devices;
         _listener = listener;
         _ioSummary = ioSummary;
+        _perReadLease = ioSummary is null ? null : (perReadBudget ?? new PerReadBufferBudget()).TryAcquire(maxPerReadReads);
+        _perReadRecords = _perReadLease?.Records ?? [];
         _originUtc = ioSummary?.ObservedAtUtc ?? DateTimeOffset.UtcNow;
         _diskIo = ioSummary is null ? null : new DiskIoSeries(_originUtc, ioSummary.GameDiskNumbers, Environment.ProcessId, _tree.IsTarget, requestRing);
         _rawWindowStartedUs = _ioSummary is null ? null : 0;
@@ -140,6 +153,20 @@ internal sealed class KernelCollector
             };
         }
     }
+
+    /// 처리 스레드가 끝난 뒤 개별 읽기 완료를 내줍니다. 원시 기록 창과 관계없이 세션 전체에서 모읍니다.
+    public PerReadDiskReadSnapshot? FinishPerReadDiskReads(DateTimeOffset endedAtUtc)
+    {
+        if (_ioSummary is null)
+        {
+            return null;
+        }
+
+        return new PerReadDiskReadSnapshot(_originUtc, endedAtUtc.ToUniversalTime(), new ArraySegment<PerReadDiskRead>(_perReadRecords, 0, _perReadCount), _perReadDropped, _perReadLease);
+    }
+
+    /// 읽기별 기록을 더 쓰지 않게 됐을 때 (스냅샷을 내주기 전에 세션이 정리되는 경우) 버퍼 예산을 돌려줍니다.
+    public void ReleasePerReadBuffer() => _perReadLease?.Release();
 
     /// 지난 호출 뒤 구간이 받은 읽기 집계를 읽고 비웁니다 (EventsLost 는 세션이 채움).
     public WindowStats TakeWindowStats()
@@ -409,12 +436,33 @@ internal sealed class KernelCollector
         }
     }
 
-    /// 디스크 읽기 완료: 잠금 없이 요청 표만 갱신합니다 (이 이벤트는 처리 스레드 하나에서만 오고, 원시 기록 상태와 만나지 않음).
-    internal void AddDiskRead(int diskNumber, long byteOffset, long bytes, double elapsedMilliseconds, DateTime time, bool paging, int pid = -1, long qpc = 0)
+    /// 디스크 읽기 완료: 요청 표와 미리 잡아 둔 버퍼만 갱신합니다 (처리 스레드 하나에서만 오고, 할당·잠금·파일 접근은 하지 않음).
+    internal void AddDiskRead(int diskNumber, long byteOffset, long bytes, double elapsedMilliseconds, DateTime time, bool paging, int pid = -1, long qpc = 0,
+        uint irpFlags = 0)
     {
         long latencyUs = ToMicroseconds(elapsedMilliseconds);
         long timeUs = SessionTimeUs(time);
-        _ioSummary?.AddDiskRead(diskNumber >= 0 ? (uint)diskNumber : uint.MaxValue, byteOffset, bytes, latencyUs, timeUs, paging);
+        uint disk = diskNumber >= 0 ? (uint)diskNumber : uint.MaxValue;
+        if (_ioSummary is { } summary && summary.AddDiskRead(disk, byteOffset, bytes, latencyUs, timeUs, paging))
+        {
+            // TraceEvent 는 길이를 int 로 주므로 0x80000000 이상은 음수로 옴: 부호 없는 값으로 되돌려 적음
+            long length = bytes is < 0 and >= int.MinValue ? bytes + (1L << 32) : bytes;
+            if (_perReadCount < _perReadRecords.Length && length is >= 0 and <= uint.MaxValue)
+            {
+                if (paging)
+                {
+                    irpFlags |= IrpPagingIo;
+                }
+
+                _perReadRecords[_perReadCount++] = new PerReadDiskRead(qpc, byteOffset, disk, (uint)length,
+                    (uint)Math.Clamp(latencyUs, 0, uint.MaxValue), irpFlags, _tree.Attribution(pid));
+            }
+            else if (_perReadDropped < long.MaxValue)
+            {
+                _perReadDropped++;
+            }
+        }
+
         _diskIo?.AddRead(diskNumber, pid, latencyUs, timeUs, bytes, qpc, DiskRequestRing.TicksOf(elapsedMilliseconds, Stopwatch.Frequency)); // 요청 고리에는 반올림한 마이크로초가 아니라 전체 주파수의 틱으로 담음
     }
 

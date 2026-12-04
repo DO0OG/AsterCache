@@ -13,8 +13,21 @@ public static class IoLayoutScan
     /// 한 번에 훑는 파일 수 상한. 넘으면 훑기를 멈추고 품질 수치에 미완료로 남깁니다 (상한 값은 재지 않은 안전 한도).
     public const int MaxFiles = 1_000_000;
 
-    public static IoSummary Build(IoRequestSnapshot snapshot, IEnumerable<string> roots, CancellationToken ct)
+    public sealed record DetailedResult(IoSummary Summary, IoReadLayout Layout);
+
+    public static IoSummary Build(IoRequestSnapshot snapshot, IEnumerable<string> roots, CancellationToken ct) =>
+        BuildCore(snapshot, roots, ct, includeReadLayout: false, out _);
+
+    /// 같은 파일 배치 조회에서 집계와 읽기별 변환에 쓸 구간 표를 돌려줍니다.
+    public static DetailedResult BuildDetailed(IoRequestSnapshot snapshot, IEnumerable<string> roots, CancellationToken ct)
     {
+        IoSummary summary = BuildCore(snapshot, roots, ct, includeReadLayout: true, out IoReadLayout? layout);
+        return new DetailedResult(summary, layout!);
+    }
+
+    private static IoSummary BuildCore(IoRequestSnapshot snapshot, IEnumerable<string> roots, CancellationToken ct, bool includeReadLayout, out IoReadLayout? readLayout)
+    {
+        readLayout = null;
         var clock = Stopwatch.StartNew();
         var mapper = new IoBlockMapper(snapshot);
         var volumes = new Dictionary<char, Volume?>();
@@ -77,7 +90,13 @@ public static class IoLayoutScan
             }
         }
 
-        return mapper.Build(scanned, changed, unreadable, skipped, clock.ElapsedMilliseconds, incomplete);
+        IoSummary summary = mapper.Build(scanned, changed, unreadable, skipped, clock.ElapsedMilliseconds, incomplete);
+        if (includeReadLayout)
+        {
+            readLayout = mapper.ReadLayout();
+        }
+
+        return summary;
     }
 
     private static FileSystemEnumerable<(string Path, FileAttributes Attributes, DateTime WrittenUtc)> Files(string root, EnumerationOptions options) =>

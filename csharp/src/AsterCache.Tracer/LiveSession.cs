@@ -71,6 +71,9 @@ public sealed class LiveSession : IDisposable
     /// 디스크 읽기 요청 표와 총계 (Stop 뒤에 읽음, 집계를 켜지 않았으면 null). 파일·블록으로의 변환은 끝난 뒤 IoLayoutScan 이 합니다.
     public IoRequestSnapshot? IoRequests { get; private set; }
 
+    /// 개별 디스크 읽기 완료 (Stop 뒤에 읽음, 집계를 켜지 않았으면 null).
+    public PerReadDiskReadSnapshot? PerReadDiskReads { get; private set; }
+
     /// 비관리자면 NotAdminException (세션을 만들기 전에 검사).
     public static LiveSession Start(IReadOnlyCollection<string> exeNames, string sessionName = DefaultSessionName, bool restartExisting = false,
         Func<bool>? isAdmin = null, DevicePaths? devices = null, int bufferMB = DefaultBufferMB, LiveListener? listener = null,
@@ -107,7 +110,7 @@ public sealed class LiveSession : IDisposable
             IoSummaryCollector? ioSummary = ioSummaryRoots is { Count: > 0 }
                 ? new IoSummaryCollector(DateTimeOffset.UtcNow, gameDisks, readModeRoots: ioSummaryRoots)
                 : null;
-            var collector = new KernelCollector(session.Source.Kernel, exeNames, devices ?? DevicePaths.FromSystem(), listener, ioSummary, requestRing);
+            var collector = new KernelCollector(session.Source.Kernel, exeNames, devices ?? DevicePaths.FromSystem(), listener, ioSummary, requestRing, PerReadBufferBudget.Shared);
             Task pump = Task.Run(() => session.Source.Process());
             // 실시간 알림을 받는 쪽은 버퍼가 차기를 기다리지 않도록 짧은 간격으로 내려 보냄 (SessionFlush)
             Timer? flusher = flushInterval is { } every ? new Timer(_ => SessionFlush.Flush(sessionName), null, every, every) : null;
@@ -180,7 +183,9 @@ public sealed class LiveSession : IDisposable
         try
         {
             List<TraceRecord> records = FinishAfterPump(_pump, PumpWaitLimit, _collector.Finish, _log);
-            IoRequests = _collector.FinishIoRequests(DateTimeOffset.UtcNow, EventsLost, _stoppedAtUtc);
+            DateTimeOffset endedAtUtc = DateTimeOffset.UtcNow;
+            IoRequests = _collector.FinishIoRequests(endedAtUtc, EventsLost, _stoppedAtUtc);
+            PerReadDiskReads = _collector.FinishPerReadDiskReads(_stoppedAtUtc ?? endedAtUtc);
             return records;
         }
         catch (TraceIncompleteException)
@@ -238,6 +243,11 @@ public sealed class LiveSession : IDisposable
         if (Interlocked.Exchange(ref _disposeRequested, 1) != 0)
         {
             return;
+        }
+
+        if (PerReadDiskReads is null)
+        {
+            _collector.ReleasePerReadBuffer(); // 스냅샷을 내주지 못한 채 정리되면 예산을 바로 돌려줌 (내준 쪽은 쓰기를 마친 뒤 직접 돌려줌)
         }
 
         _requestRing?.Close(System.Diagnostics.Stopwatch.GetTimestamp()); // 정상 종료 (Stop) 에서 이미 닫았으면 그 시각이 남음: 비정상 종료에서도 관찰이 끝났음을 알림

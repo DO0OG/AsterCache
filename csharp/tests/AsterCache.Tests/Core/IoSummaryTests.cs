@@ -45,6 +45,18 @@ public sealed class IoSummaryTests : IDisposable
     }
 
     [Fact]
+    public void TheReadLayoutDoesNotLinkRangesOfFilesThatChangedDuringTheSession()
+    {
+        var mapper = new IoBlockMapper(Snapshot(Request(4, 100_000, 20_000, 1000)));
+        mapper.AddFile(@"D:\Games.bin", false, true, 4, [new IoFileExtent(96_000, 60_000, 10_000)]);
+        mapper.AddFile(@"D:\Games.bin", true, true, 4, [new IoFileExtent(106_000, 0, 14_000)]); // 플레이 중 바뀐 파일
+
+        IoReadLayout layout = mapper.ReadLayout();
+
+        Assert.Equal([0, -1], layout.Ranges.OrderBy(r => r.DiskOffset).Select(r => r.FileNumber));
+    }
+
+    [Fact]
     public void AFragmentedFileMapsEachExtentToItsOwnFileOffsetAndTheGapBetweenThemIsNotAttributed()
     {
         // 디스크 위치 순으로 파일의 뒤쪽 조각이 먼저 놓인 조각난 파일 + 두 조각 사이에 다른 것이 낀 경우

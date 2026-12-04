@@ -96,6 +96,11 @@ var playRecorder = new PlayRecorder(canApply ? Path.Combine(dataDir, "play_sampl
     openSeries: canApply ? graphics => WindowsPlaySeriesProbe.Open(() => backgroundYield?.AppliedTotal ?? 0, log, graphics) : null, seriesDirectory: canApply ? Path.Combine(dataDir, "play_series") : null, seriesEnabled: () => settings.Play.Series, diskRequests: diskRequests,
     isTraceBlocked: g => autoEnv?.TraceBlocker(g) is not null,
     blockedGameRunning: () => settings.Games.Any(g => autoEnv?.TraceBlocker(g) is not null && DispatchEnv.IsGameRunning(g))); // 막는 게임과 같이 실행 중이면 세션을 열지 않음 (게임이 이미 떠 있는 서비스 시작 때도)
+if (autoEnv is not null)
+{
+    autoEnv.PlayOriginOf = playRecorder.SessionOrigin; // 읽기별 기록의 시각 원점을 플레이 기록 세션 시작에 맞춤
+}
+
 LoadBoundaryWatch.OrbitApplied = canApply && !LegacyServiceMode.RecordOnly ? streamer.WasPrewarmReordered : _ => false;
 LoadBoundaryWatch.Recorder = canApply && !LegacyServiceMode.RecordOnly ? new BenchmarkRecorder(Path.Combine(dataDir, MetricsJson.SamplesFile), log) : null; // 로딩 표본 기록 (상태 파일과 같은 이유로 canApply 일 때만)
 if (LoadBoundaryWatch.Recorder is { } recorder)

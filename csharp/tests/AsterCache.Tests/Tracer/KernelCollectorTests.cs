@@ -125,7 +125,7 @@ public sealed class KernelCollectorTests
         c.NameKey(7, File1);
         c.AddRead(T0.AddSeconds(1), 10, 7, 70, 0, 4096);
         c.Pause(new DateTimeOffset(T0.AddSeconds(2)));
-        c.AddDiskRead(3, 8192, 4096, 2.5, T0.AddSeconds(3), paging: true);
+        c.AddDiskRead(3, 8192, 4096, 2.5, T0.AddSeconds(3), paging: true, qpc: 3000);
 
         IoRequestSnapshot requests = Assert.IsType<IoRequestSnapshot>(c.FinishIoRequests(new DateTimeOffset(T0.AddSeconds(4)), eventsLost: 3));
 
@@ -133,6 +133,98 @@ public sealed class KernelCollectorTests
         Assert.Equal(3, requests.EventsLost);
         Assert.Equal([new IoSummaryWindow(0, 2_000_000)], requests.RawWindows);
         Assert.Single(c.Finish(), record => record.Kind == RecordKind.Read);
+        Assert.Equal(3000, Assert.Single(c.FinishPerReadDiskReads(new DateTimeOffset(T0.AddSeconds(4)))!.Reads).CompletionTimestamp);
+    }
+
+    [Fact]
+    public void TwoCompletionsAtTheSameDiskOffsetStayAsTwoPerReadRecords()
+    {
+        KernelCollector c = WithSummary(out _);
+        c.AddDiskRead(3, 8192, 4096, 2.5, T0.AddSeconds(1), paging: true, pid: 10, qpc: 1000, irpFlags: 0x03);
+        c.AddDiskRead(3, 8192, 4096, 1.5, T0.AddSeconds(2), paging: false, pid: 10, qpc: 2000, irpFlags: 0x01);
+
+        IoRequestSnapshot requests = Assert.IsType<IoRequestSnapshot>(c.FinishIoRequests(new DateTimeOffset(T0.AddSeconds(3)), 0));
+        PerReadDiskReadSnapshot reads = Assert.IsType<PerReadDiskReadSnapshot>(c.FinishPerReadDiskReads(new DateTimeOffset(T0.AddSeconds(3))));
+
+        Assert.Equal(2, Assert.Single(requests.Requests).Count);
+        Assert.Equal([1000L, 2000L], reads.Reads.Select(r => r.CompletionTimestamp)); // 완료 시각은 이벤트의 QPC 틱 그대로
+        Assert.All(reads.Reads, r => Assert.Equal((8192L, 4096u), (r.DiskOffset, r.Length)));
+    }
+
+    [Fact]
+    public void PerReadBufferCountsReadsThatReachItsLimit()
+    {
+        var summary = new IoSummaryCollector(new DateTimeOffset(T0));
+        var c = new KernelCollector(["game.exe"], new DevicePaths([]), ioSummary: summary, maxPerReadReads: 1);
+        c.StartProcess(T0, 10, 1, "game.exe");
+        c.AddDiskRead(3, 0, 4096, 1.0, T0.AddSeconds(1), paging: false, pid: 10);
+        c.AddDiskRead(3, 0, 4096, 1.0, T0.AddSeconds(2), paging: false, pid: 10);
+
+        PerReadDiskReadSnapshot reads = Assert.IsType<PerReadDiskReadSnapshot>(c.FinishPerReadDiskReads(new DateTimeOffset(T0.AddSeconds(3))));
+
+        Assert.Single(reads.Reads);
+        Assert.Equal(1, reads.DroppedReads);
+    }
+
+    [Fact]
+    public void WithoutPerReadBudgetTheSummaryStillCollectsAndReadsAreOnlyCounted()
+    {
+        var budget = new PerReadBufferBudget(1);
+        PerReadBufferLease held = Assert.IsType<PerReadBufferLease>(budget.TryAcquire(1));
+        var summary = new IoSummaryCollector(new DateTimeOffset(T0));
+        var c = new KernelCollector(["game.exe"], new DevicePaths([]), ioSummary: summary, perReadBudget: budget);
+        c.AddDiskRead(3, 0, 4096, 1.0, T0.AddSeconds(1), paging: false);
+
+        IoRequestSnapshot requests = Assert.IsType<IoRequestSnapshot>(c.FinishIoRequests(new DateTimeOffset(T0.AddSeconds(2)), 0));
+        PerReadDiskReadSnapshot reads = Assert.IsType<PerReadDiskReadSnapshot>(c.FinishPerReadDiskReads(new DateTimeOffset(T0.AddSeconds(2))));
+
+        Assert.Equal(1, Assert.Single(requests.Requests).Count); // 기존 요약 수집은 그대로
+        Assert.Empty(reads.Reads);
+        Assert.Equal(1, reads.DroppedReads);
+        Assert.Null(reads.Lease);
+        held.Release();
+        Assert.NotNull(budget.TryAcquire(1)); // 돌려주면 다시 받을 수 있음
+    }
+
+    [Fact]
+    public void ReleasingTheBufferReturnsTheBudgetOnceEvenWhenCalledTwice()
+    {
+        var budget = new PerReadBufferBudget(2);
+        var summary = new IoSummaryCollector(new DateTimeOffset(T0));
+        var c = new KernelCollector(["game.exe"], new DevicePaths([]), ioSummary: summary, perReadBudget: budget, maxPerReadReads: 4);
+        PerReadDiskReadSnapshot reads = Assert.IsType<PerReadDiskReadSnapshot>(c.FinishPerReadDiskReads(new DateTimeOffset(T0.AddSeconds(1))));
+        Assert.Equal(1, budget.Held);
+
+        reads.Release();
+        c.ReleasePerReadBuffer();
+
+        Assert.Equal(0, budget.Held);
+    }
+
+    [Fact]
+    public void LengthsAtOrAbove2GiBAreRecordedAsUnsignedValuesNotAsMissingReads()
+    {
+        KernelCollector c = WithSummary(out _);
+        c.AddDiskRead(3, 0, unchecked((int)0x80001000u), 1.0, T0.AddSeconds(1), paging: false, pid: 10);
+
+        PerReadDiskReadSnapshot reads = Assert.IsType<PerReadDiskReadSnapshot>(c.FinishPerReadDiskReads(new DateTimeOffset(T0.AddSeconds(2))));
+
+        Assert.Equal(0x80001000u, Assert.Single(reads.Reads).Length);
+        Assert.Equal(0, reads.DroppedReads);
+    }
+
+    [Fact]
+    public void PerReadRecordsDistinguishGameOtherAndUnknownProcesses()
+    {
+        KernelCollector c = WithSummary(out _);
+        c.StartProcess(T0, 20, 1, "other.exe", alreadyRunning: true);
+        c.AddDiskRead(3, 0, 4096, 1.0, T0.AddSeconds(1), paging: false, pid: 10);
+        c.AddDiskRead(3, 4096, 4096, 1.0, T0.AddSeconds(2), paging: false, pid: 20);
+        c.AddDiskRead(3, 8192, 4096, 1.0, T0.AddSeconds(3), paging: false, pid: 99);
+
+        PerReadDiskReadSnapshot reads = Assert.IsType<PerReadDiskReadSnapshot>(c.FinishPerReadDiskReads(new DateTimeOffset(T0.AddSeconds(4))));
+
+        Assert.Equal([ReadProcessAttribution.GameTree, ReadProcessAttribution.Other, ReadProcessAttribution.Unknown], reads.Reads.Select(r => r.Process));
     }
 
     [Fact]

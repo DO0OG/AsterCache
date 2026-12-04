@@ -53,6 +53,8 @@ internal sealed class FakeTrace : IAutoTrace
 
     public IoRequestSnapshot? IoRequests { get; set; }
 
+    public PerReadDiskReadSnapshot? PerReadDiskReads { get; set; }
+
     public Exception? StopFailure { get; set; }
 
     /// 동결이 이 예외로 실패함 (처리 스레드가 먼저 끝난 세션을 흉내).
@@ -141,6 +143,10 @@ internal sealed class FakeTrace : IAutoTrace
         }
 
         Disposed = true;
+        if (!Stopped)
+        {
+            PerReadDiskReads?.Release(); // 실제 세션과 같이: 멈추지 못한 채 정리되면 버퍼 예산을 돌려줌
+        }
     }
 }
 
@@ -201,6 +207,13 @@ internal sealed class FakeWorld
 
     /// 끝난 뒤 변환 (파일 배치 조회) 의 가짜: 기본은 배치를 모르는 채 요청 표만 총계로 바꿈. 호출 기록은 BuildIoSummaryCalls.
     public Func<IoRequestSnapshot, IReadOnlyCollection<string>, CancellationToken, IoSummary?> BuildIoSummary { get; set; } = (snapshot, _, _) => new IoBlockMapper(snapshot).Build(0, 0, 0, 0, 0, false);
+
+    public Func<IoRequestSnapshot, IReadOnlyCollection<string>, CancellationToken, IoLayoutScan.DetailedResult?>? BuildIoSummaryWithLayout { get; set; }
+
+    public AutoEnv.PerReadLogWriter? WritePerReadDiskLog { get; set; }
+
+    /// 플레이 기록 세션 시작 (기본: 없음 = 추적을 연 시각이 원점).
+    public Func<string, PlayOrigin?>? PlayOriginOf { get; set; }
 
     public int BuildIoSummaryCalls { get; private set; }
 
@@ -472,6 +485,17 @@ internal sealed class FakeWorld
             BuildIoSummaryCalls++;
             return BuildIoSummary(snapshot, roots, ct);
         },
+        // 환경은 시험이 속성을 바꾸기 전에 만들어지므로 두 훅 모두 호출 시점에 읽음 (설정이 없으면 기존 집계 훅과 실제 기록 쓰기로 돌아감)
+        BuildIoSummaryWithLayout = (snapshot, roots, ct) =>
+        {
+            BuildIoSummaryCalls++;
+            return BuildIoSummaryWithLayout is { } detailed
+                ? detailed(snapshot, roots, ct)
+                : BuildIoSummary(snapshot, roots, ct) is { } summary ? new IoLayoutScan.DetailedResult(summary, new IoReadLayout([], [])) : null;
+        },
+        WritePerReadDiskLog = (runPath, reads, session, origin, roots, layout, mayPublish) =>
+            (WritePerReadDiskLog ?? PerReadDiskReadLogStore.WriteForRun)(runPath, reads, session, origin, roots, layout, mayPublish),
+        PlayOriginOf = game => PlayOriginOf?.Invoke(game),
         TraceFingerprint = p => TraceFingerprint(p),
         GameProcesses = _ => ProcessCountersAvailable ? Procs : null,
         ProcessNamesChecked = () => ProcessListIncomplete ? ((IReadOnlySet<string> Names, bool Complete)?)(new HashSet<string>(RunningExes, StringComparer.OrdinalIgnoreCase), false) : null,

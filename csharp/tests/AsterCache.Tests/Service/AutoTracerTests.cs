@@ -6,6 +6,7 @@ using AsterCache.Core.Settings;
 using AsterCache.Core.Trace;
 using AsterCache.Service;
 using AsterCache.Tracer;
+using AsterCache.Windows;
 using Xunit;
 
 namespace AsterCache.Tests.Service;
@@ -2678,6 +2679,282 @@ public sealed class AutoTracerTests : IDisposable
         Assert.Equal(1, _rig.World.BuildIoSummaryCalls);
         Assert.False(File.Exists(IoSummaryStore.RunPath(TraceWriter.RunPath(Raw, 1))));
         Assert.Contains(_rig.Log.Lines, line => line.Contains("I/O summary not built (IOException)", StringComparison.Ordinal));
+    }
+
+    private string PerReadPath(int run = 1) => PerReadDiskReadLogStore.RunPath(TraceWriter.RunPath(Raw, run));
+
+    private static bool WaitFor(Func<bool> condition) => SpinWait.SpinUntil(condition, TimeSpan.FromSeconds(20));
+
+    private bool HasLogLine(string text) => _rig.Log.Lines.Any(line => line.Contains(text, StringComparison.Ordinal));
+
+    // 읽기별 기록 한 건 (원점에서 us 마이크로초 뒤에 끝난 디스크 0 의 읽기)
+    private PerReadDiskReadSnapshot PerReadSnapshot(PerReadBufferLease? lease = null, long originTick = 0, long us = 0) =>
+        new(_rig.World.Now, _rig.World.Now.AddSeconds(1),
+            [new PerReadDiskRead(originTick + (long)((Int128)us * System.Diagnostics.Stopwatch.Frequency / 1_000_000), 0, 1, 4096, 100, 0, ReadProcessAttribution.GameTree)], 0, lease);
+
+    [Fact]
+    public void DetailedLayoutIsReusedAndPerReadTimesUseThePlayRecorderSessionStart()
+    {
+        EnableIoSummary();
+        Reads((0, 65536));
+        _trace.IoRequests = IoRequests();
+        DateTimeOffset playStartedAt = _rig.World.Now.AddSeconds(-5);
+        const long playTick = 7_000_000_000;
+        _rig.World.PlayOriginOf = _ => new PlayOrigin(playStartedAt, playTick); // 런처가 먼저 떠서 플레이 세션은 추적보다 앞서 시작함
+        _trace.PerReadDiskReads = PerReadSnapshot(originTick: playTick, us: 6_000_000);
+        _rig.World.BuildIoSummaryWithLayout = (snapshot, _, _) => new IoLayoutScan.DetailedResult(
+            new IoBlockMapper(snapshot).Build(1, 0, 0, 0, 1, false),
+            new IoReadLayout([new IoSummaryFile(@"D:\Games\Foo\a.bin")], [new IoReadLayoutRange(1, 0, 0, 65536, 0)]));
+
+        _tracer.Start(_game);
+        EndAfterExitGrace();
+
+        Assert.True(WaitFor(() => File.Exists(PerReadPath())));
+        PerReadDiskReadLog log = PerReadDiskReadLogStore.Read(PerReadPath());
+        Assert.Equal(playStartedAt, log.PlayStartedAtUtc);
+        Assert.Equal([@"D:\Games\Foo\a.bin"], log.Files);
+        Assert.Equal((6_000_000L, 1u), (Assert.Single(log.Records).CompletionUs, log.Records[0].FileNumber));
+    }
+
+    [Fact]
+    public void AForbiddenJudgmentDoesNotWriteThePerReadLogAndReturnsTheBufferBudget()
+    {
+        EnableIoSummary();
+        Reads((0, 65536));
+        _trace.IoRequests = IoRequests();
+        PerReadBufferLease lease = Assert.IsType<PerReadBufferLease>(new PerReadBufferBudget(2).TryAcquire(1));
+        _trace.PerReadDiskReads = PerReadSnapshot(lease);
+        int writes = 0;
+        _rig.World.WritePerReadDiskLog = (_, _, _, _, _, _, _) => ++writes > 0;
+        _tracer.Start(_game);
+        _rig.Settings = _rig.Settings with { Games = [_game with { AntiCheat = "vanguard" }] };
+
+        EndAfterExitGrace();
+
+        Assert.Equal(0, writes);
+        Assert.False(File.Exists(PerReadPath()));
+        Assert.False(File.Exists(Raw));
+        Assert.True(lease.Released);
+    }
+
+    [Fact]
+    public void ThePolicyIsCheckedAgainRightBeforeThePerReadLogReplacesTheFile()
+    {
+        EnableIoSummary();
+        Reads((0, 65536));
+        _trace.IoRequests = IoRequests();
+        _trace.PerReadDiskReads = PerReadSnapshot();
+        bool? stillAllowed = null;
+        IReadOnlyCollection<string>? seenRoots = null;
+        _rig.World.WritePerReadDiskLog = (_, _, _, _, roots, _, mayPublish) =>
+        {
+            seenRoots = roots;
+            _rig.Settings = _rig.Settings with { Games = [_game with { AntiCheat = "vanguard" }] }; // 저장 도중 금지로 바뀜
+            stillAllowed = mayPublish();
+            return stillAllowed == true;
+        };
+        _tracer.Start(_game);
+        _rig.Settings = _rig.Settings with { Games = [_game with { AllowedRoots = [@"D:\Games\Foo2"] }] }; // 게시 시점의 허용 뿌리를 씀
+
+        EndAfterExitGrace();
+
+        Assert.True(WaitFor(() => stillAllowed is not null));
+        Assert.False(stillAllowed);
+        Assert.Equal([@"D:\Games\Foo2"], seenRoots);
+        Assert.True(WaitFor(() => HasLogLine("per-read disk log discarded, tracing is no longer allowed")));
+    }
+
+    [Fact]
+    public void APerReadLogWriteFailureDoesNotStopTheTraceOrIoSummarySave()
+    {
+        EnableIoSummary();
+        Reads((0, 65536));
+        _trace.IoRequests = IoRequests();
+        PerReadBufferLease lease = Assert.IsType<PerReadBufferLease>(new PerReadBufferBudget(2).TryAcquire(1));
+        _trace.PerReadDiskReads = PerReadSnapshot(lease);
+        _rig.World.WritePerReadDiskLog = (_, _, _, _, _, _, _) => throw new IOException("disk full");
+        _tracer.Start(_game);
+
+        EndAfterExitGrace();
+
+        Assert.True(File.Exists(Raw));
+        Assert.True(File.Exists(IoSummaryStore.RunPath(TraceWriter.RunPath(Raw, 1))));
+        Assert.True(WaitFor(() => HasLogLine("per-read disk log not saved (IOException)")));
+        Assert.True(WaitFor(() => lease.Released)); // 실패해도 버퍼 예산은 돌려줌
+    }
+
+    [Fact]
+    public void ThePerReadLogIsWrittenOnAnotherLowPriorityThreadAfterTheRunSaveHasFinished()
+    {
+        EnableIoSummary();
+        Reads((0, 65536));
+        _trace.IoRequests = IoRequests();
+        _trace.PerReadDiskReads = PerReadSnapshot();
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        int testThread = Environment.CurrentManagedThreadId;
+        (int Thread, ThreadPriority Priority)? writer = null;
+        _rig.World.WritePerReadDiskLog = (_, _, _, _, _, _, _) =>
+        {
+            writer = (Environment.CurrentManagedThreadId, Thread.CurrentThread.Priority);
+            entered.Set();
+            release.Wait(TimeSpan.FromSeconds(20));
+            return true;
+        };
+        _tracer.Start(_game);
+
+        EndAfterExitGrace(); // 쓰기가 붙들려 있어도 이 호출은 끝나야 함 (기존 저장의 완료를 늦추지 않음)
+
+        Assert.True(File.Exists(Raw));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(20)));
+        Assert.NotEqual(testThread, writer!.Value.Thread);
+        Assert.Equal(ThreadPriority.BelowNormal, writer.Value.Priority);
+        Assert.False(_tracer.Active);
+        release.Set();
+    }
+
+    [Fact]
+    public void ARegisteredGameRunningAtWriteTimeDropsThePerReadLogWithALogLine()
+    {
+        EnableIoSummary();
+        Reads((0, 65536));
+        _trace.IoRequests = IoRequests();
+        PerReadBufferLease lease = Assert.IsType<PerReadBufferLease>(new PerReadBufferBudget(2).TryAcquire(1));
+        _trace.PerReadDiskReads = PerReadSnapshot(lease);
+        int writes = 0;
+        _rig.World.WritePerReadDiskLog = (_, _, _, _, _, _, _) => ++writes > 0;
+        var other = new GameSettings("other", ["other.exe"], Path.Combine(_rig.Dir, "plans", "other.plan.json.prefetch.json"), Path.Combine(_rig.Dir, "plans", "other.plan.json"), @"E:\Games\Other", [@"E:\Games\Other"], "GAMES", 1440) { Source = "auto" };
+        _tracer.Start(_game);
+        _rig.Settings = _rig.Settings with { Games = [_game, other] };
+        _rig.World.RunningExes.Add("other.exe");
+
+        EndAfterExitGrace();
+
+        Assert.True(WaitFor(() => HasLogLine("per-read disk log dropped (a registered game is running)")));
+        Assert.Equal(0, writes);
+        Assert.True(WaitFor(() => lease.Released));
+    }
+
+    [Fact]
+    public void ACustomDataFolderOnTheGameDiskDoesNotGetThePerReadLog()
+    {
+        EnableIoSummary();
+        Reads((0, 65536));
+        _trace.IoRequests = IoRequests();
+        _trace.PerReadDiskReads = PerReadSnapshot();
+        int writes = 0;
+        _rig.World.WritePerReadDiskLog = (_, _, _, _, _, _, _) => ++writes > 0;
+        _rig.World.SameDisk = (_, _) => true; // 임시 폴더는 기본 데이터 폴더가 아니므로 사용자 지정 폴더로 봄
+        _tracer.Start(_game);
+
+        EndAfterExitGrace();
+
+        Assert.True(WaitFor(() => HasLogLine("per-read disk log not written (the data folder is on the game's disk)")));
+        Assert.Equal(0, writes);
+        Assert.True(File.Exists(Raw)); // 기존 저장은 그대로
+    }
+
+    [Fact]
+    public void ADeferredLayoutDelaysThePerReadLogUntilTheLayoutIsBuilt()
+    {
+        EnableIoSummary();
+        Reads((0, 65536));
+        _trace.IoRequests = IoRequests();
+        _trace.PerReadDiskReads = PerReadSnapshot();
+        bool neighbour = true;
+        IoReadLayout? written = null;
+        int writes = 0;
+        _rig.World.WritePerReadDiskLog = (_, _, _, _, _, layout, _) =>
+        {
+            written = layout;
+            return ++writes > 0;
+        };
+        _rig.World.BuildIoSummaryWithLayout = (snapshot, _, _) => new IoLayoutScan.DetailedResult(
+            new IoBlockMapper(snapshot).Build(1, 0, 0, 0, 1, false),
+            new IoReadLayout([new IoSummaryFile(@"D:\Games\Foo\a.bin")], [new IoReadLayoutRange(1, 0, 0, 65536, 0)]));
+        AutoEnv env = _rig.World.Env();
+        env.GameRunningOnDisk = _ => neighbour;
+        var tracer = new AutoTracer(env, _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0 };
+        tracer.Start(_game);
+        EndAfterExitGrace(tracer);
+
+        Thread.Sleep(200); // 비동기 쓰기가 잘못 시작됐다면 그 시간 안에 보임
+        Assert.Equal(0, writes);
+
+        neighbour = false;
+        tracer.Step();
+
+        Assert.True(WaitFor(() => writes == 1));
+        Assert.Equal(@"D:\Games\Foo\a.bin", Assert.Single(written!.Files).Path); // 풀린 배치로 씀
+    }
+
+    [Fact]
+    public void ADeferredLayoutThatNeverResolvesStillWritesTheDiskOffsetsOnly()
+    {
+        EnableIoSummary();
+        Reads((0, 65536));
+        _trace.IoRequests = IoRequests();
+        _trace.PerReadDiskReads = PerReadSnapshot();
+        bool neighbour = true;
+        bool wrote = false;
+        IoReadLayout? written = new([], []);
+        _rig.World.WritePerReadDiskLog = (_, _, _, _, _, layout, _) =>
+        {
+            written = layout;
+            wrote = true;
+            return true;
+        };
+        _rig.World.BuildIoSummaryWithLayout = (_, _, _) => null; // 배치 조회가 끝내 결과를 못 냄
+        AutoEnv env = _rig.World.Env();
+        env.GameRunningOnDisk = _ => neighbour;
+        var tracer = new AutoTracer(env, _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0 };
+        tracer.Start(_game);
+        EndAfterExitGrace(tracer);
+        neighbour = false;
+
+        tracer.Step();
+
+        Assert.True(WaitFor(() => wrote));
+        Assert.Null(written);
+    }
+
+    [Fact]
+    public void APlayThatIsNotSavedAsARunReleasesThePerReadBufferWithoutWriting()
+    {
+        EnableIoSummary();
+        _trace.IoRequests = IoRequests(); // 원시 읽기가 없어 회차로 저장되지 않음
+        PerReadBufferLease lease = Assert.IsType<PerReadBufferLease>(new PerReadBufferBudget(2).TryAcquire(1));
+        _trace.PerReadDiskReads = PerReadSnapshot(lease);
+        int writes = 0;
+        _rig.World.WritePerReadDiskLog = (_, _, _, _, _, _, _) => ++writes > 0;
+        _tracer.Start(_game);
+
+        EndAfterExitGrace();
+
+        Assert.Equal(0, writes);
+        Assert.True(lease.Released);
+    }
+
+    [Fact]
+    public void SavingANewRunKeepsOnlyTheEightNewestPerReadLogs()
+    {
+        EnableIoSummary();
+        _rig.Settings = _rig.Settings with { Auto = _rig.Settings.Auto with { TraceRuns = 11 } };
+        SeedRuns(10);
+        for (int run = 1; run <= 10; run++)
+        {
+            File.WriteAllBytes(PerReadPath(run), [0]);
+        }
+
+        Reads((20 * MiB, 65536));
+        _trace.IoRequests = IoRequests();
+        _trace.PerReadDiskReads = PerReadSnapshot();
+        _tracer.Start(_game);
+        EndAfterExitGrace();
+
+        Assert.True(WaitFor(() => File.Exists(PerReadPath(11)) && !File.Exists(PerReadPath(3))));
+        Assert.All(Enumerable.Range(1, 3), run => Assert.False(File.Exists(PerReadPath(run))));
+        Assert.All(Enumerable.Range(4, 8), run => Assert.True(File.Exists(PerReadPath(run))));
     }
 
     [Fact]

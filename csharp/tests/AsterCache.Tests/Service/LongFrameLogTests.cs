@@ -196,9 +196,9 @@ public sealed class LongFrameLogTests : IDisposable
     }
 
     [Fact]
-    public void APlayWithoutLongFramesLeavesNoFileNoLogLineAndReleasesTheRing()
+    public void APlayWithoutLongFramesLeavesNoFileNoLogLineAndLeavesTheRingToItsOwner()
     {
-        _ = Ring();
+        DiskRequestRing ring = Ring();
         LongFrameLog log = Log();
 
         _now = T(60);
@@ -207,7 +207,48 @@ public sealed class LongFrameLogTests : IDisposable
 
         Assert.False(Directory.Exists(_dir));
         Assert.Empty(_log.Lines);
-        Assert.Null(_registry.TryGet("Game X")); // 긴 프레임이 없었던 플레이도 고리를 남기지 않음
+        Assert.Same(ring, _registry.TryGet("Game X")); // 고리는 ETW 세션 소유자가 닫고 뺍니다.
+    }
+
+    [Fact]
+    public void ADiagnosticPlayWritesAHeaderWhenMeasuredButHasNoLongFrames()
+    {
+        DiskRequestRing ring = _registry.Open("Game X", diskReadLogOnly: true);
+        ring.Begin(Base);
+        LongFrameLog log = Log();
+
+        log.Close("measured");
+
+        Assert.Equal([LongFrameLog.Header], Rows());
+    }
+
+    [Theory]
+    [InlineData("partial")]
+    [InlineData("not_measured")]
+    public void ADiagnosticPlayMarksPartialOrUnmeasuredFrames(string status)
+    {
+        DiskRequestRing ring = _registry.Open("Game X", diskReadLogOnly: true);
+        ring.Begin(Base);
+        LongFrameLog log = Log();
+
+        log.Close(status);
+
+        string[] rows = Rows();
+        Assert.Equal(2, rows.Length);
+        Assert.Equal(status, rows[1].Split(',')[4]);
+        Assert.Equal(18, rows[1].Split(',').Length);
+    }
+
+    [Fact]
+    public void ADiscardedDiagnosticRingDoesNotPublishALongFrameFile()
+    {
+        DiskRequestRing ring = _registry.Open("Game X", diskReadLogOnly: true);
+        ring.Begin(Base);
+        ring.MarkDiscarded();
+
+        Log().Close("not_measured");
+
+        Assert.False(Directory.Exists(_dir));
     }
 
     [Fact]

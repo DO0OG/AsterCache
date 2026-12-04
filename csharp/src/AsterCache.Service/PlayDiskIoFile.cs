@@ -18,7 +18,7 @@ internal static class PlayDiskIoFile
         + "write_n,write_mean_ms,write_max_ms,game_read_n,game_read_mean_ms,game_read_max_ms,flush_n";
 
     /// 파일 이름 (게임 키와 시작 시각은 초 단위 기록 파일과 같은 규칙).
-    public static string FileName(string gameName, DateTimeOffset startedAt) => $"{PlaySeriesFile.Key(gameName)}_{PlaySeriesFile.Stamp(startedAt)}{Suffix}";
+    public static string FileName(string gameName, DateTimeOffset startedAt) => $"{PlaySeriesFile.FileStem(gameName, startedAt)}{Suffix}";
 
     /// 한 번에 써서 (임시 파일 뒤 이동) 같은 게임의 오래된 파일을 지웁니다 (초 단위 기록과 같은 보존 개수). 쓰지 못하면 예외 (호출 쪽이 알림).
     public static void Save(string directory, string gameName, DateTimeOffset startedAt, DiskIoSeriesSnapshot series, ILog log)

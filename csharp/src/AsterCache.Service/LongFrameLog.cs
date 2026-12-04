@@ -14,7 +14,8 @@ namespace AsterCache.Service;
 /// 디스크 쪽 틱이 받은 순간의 Stopwatch 틱과 같은 시계가 아니면 (DiskRequestRing.ClockErrorMs) 그 어긋남을 `align_err_ms` 에 적고 줄의 obs 를 clock_off 로 표시합니다. 이 확인은 시계의 종류가 같은지만 가리며, 틱 변환 오차나 두 세션이 시각을 찍는 지점의 몇 ms 이하 차이는 잡지 못합니다.
 /// 한계: 이 기록은 게임이 낸 디스크 요청이 프레임 구간과 겹쳤는지만 보입니다. 게임 스레드가 그 요청을 기다렸는지는 알 수 없습니다. 게임이 설치된 물리 디스크의 요청만 셉니다. 요청이 어떤 파일의 것인지, 파일 끝에 덧붙이는 쓰기인지는 지금 세션이 디스크 완료 이벤트를 파일에 잇지 않아 담지 않습니다.
 /// 디스크 기록이 없는 게임 (고리를 못 찾음) 은 줄도 로그도 만들지 않습니다. 플레이가 끝날 때 한 번 저장하고 한 줄 요약을 로그에 남깁니다.
-internal sealed class LongFrameLog(string directory, string gameName, DateTimeOffset startedAt, long originTick, DiskRequestRegistry registry, ILog log, Func<long>? clock = null)
+internal sealed class LongFrameLog(string directory, string gameName, DateTimeOffset startedAt, long originTick, DiskRequestRegistry registry, ILog log,
+    Func<long>? clock = null, bool enabled = true)
 {
     /// 줄 수 상한: 넘는 긴 프레임은 줄 없이 세기만 하고 (대조는 계속함) 마지막에 cap 표지 줄을 하나 둡니다.
     public const int MaxRows = 3000;
@@ -32,6 +33,7 @@ internal sealed class LongFrameLog(string directory, string gameName, DateTimeOf
         + "write_longest_start_ms,write_longest_end_ms,write_longest_bytes,prior_write_n,prior_write_longest_ms,align_err_ms";
 
     private readonly Func<long> _clock = clock ?? Stopwatch.GetTimestamp;
+    private readonly bool _enabled = enabled;
     private readonly StringBuilder _rows = new();
     private readonly Queue<Pending> _pending = new();
     private int _rowCount;
@@ -48,10 +50,11 @@ internal sealed class LongFrameLog(string directory, string gameName, DateTimeOf
     private int _unverifiedNone;
     private double _clockErrorMs;
     private bool _closed;
+    private bool _diskReadLogOnly;
 
     private readonly record struct Pending(LongFrame Frame, LoadState Load, DiskRequestRing Ring);
 
-    public static string FileName(string gameName, DateTimeOffset startedAt) => $"{PlaySeriesFile.Key(gameName)}_{PlaySeriesFile.Stamp(startedAt)}{Suffix}";
+    public static string FileName(string gameName, DateTimeOffset startedAt) => $"{PlaySeriesFile.FileStem(gameName, startedAt)}{Suffix}";
 
     private static long DeferTicks => (long)(DeferSeconds * Stopwatch.Frequency);
 
@@ -63,20 +66,30 @@ internal sealed class LongFrameLog(string directory, string gameName, DateTimeOf
             return;
         }
 
+        DiskRequestRing? current = registry.TryGet(gameName) ?? _ring;
+        if (current is not null && current.ClosedBefore(originTick))
+        {
+            current = null;
+        }
+
+        if (!_enabled && current?.DiskReadLogOnly != true)
+        {
+            return;
+        }
+
+        if (current is not null && (current.DiskReadLogOnly || frame.LongFrames is { Count: > 0 }))
+        {
+            _ring = current;
+            _diskReadLogOnly |= current.DiskReadLogOnly;
+        }
+
         if (frame.LongFrames is { Count: > 0 } longs)
         {
-            DiskRequestRing? ring = registry.TryGet(gameName) ?? _ring;
-            if (ring is not null && ring.ClosedBefore(originTick))
-            {
-                ring = null; // 이 플레이가 시작하기 전에 닫힌 고리: 앞 플레이의 것
-            }
-
-            if (ring is null)
+            if (current is null)
             {
                 return; // 디스크 기록이 없는 게임에서는 아무것도 만들지 않음
             }
 
-            _ring = ring;
             foreach (LongFrame f in longs)
             {
                 switch (load)
@@ -92,7 +105,7 @@ internal sealed class LongFrameLog(string directory, string gameName, DateTimeOf
                         break;
                 }
 
-                _pending.Enqueue(new Pending(f, load, ring));
+                _pending.Enqueue(new Pending(f, load, current));
             }
         }
 
@@ -160,7 +173,7 @@ internal sealed class LongFrameLog(string directory, string gameName, DateTimeOf
     }
 
     /// 남은 긴 프레임을 대조하고 (시간이 안 된 것은 불완전) 한 번 저장하며 로그 한 줄을 남깁니다 (디스크 기록이 한 번도 없었으면 둘 다 하지 않음). 쓰지 못해도 예외를 내지 않고 알립니다.
-    public void Close()
+    public void Close(string measureStatus = "measured")
     {
         if (_closed)
         {
@@ -169,44 +182,57 @@ internal sealed class LongFrameLog(string directory, string gameName, DateTimeOf
 
         Drain(final: true);
         _closed = true;
-        if (registry.TryGet(gameName) is { } current && !current.ClosedBefore(originTick))
+        DiskRequestRing? current = registry.TryGet(gameName) ?? _ring;
+        if (_ring?.Discarded == true)
         {
-            registry.Release(gameName, current); // 플레이가 끝났으므로 이 게임의 요청 고리도 놓음 (긴 프레임이 없었던 플레이도 고리를 남기지 않음)
+            current = _ring;
         }
 
-        if (_ring is not { } ring)
+        if (current is { DiskReadLogOnly: true } && !current.ClosedBefore(originTick))
+        {
+            _ring = current;
+            _diskReadLogOnly |= current.DiskReadLogOnly;
+        }
+
+        DiskRequestRing? ring = _ring;
+        if (ring is null && !_diskReadLogOnly)
         {
             return;
         }
 
         int total = _outsideLoading + _loading + _loadUnknown;
         string saved = string.Empty;
-        if (_rowCount > 0)
+        if (!_diskReadLogOnly || ring?.Discarded != true)
         {
-            try
+            if (_diskReadLogOnly || _enabled && _rowCount > 0)
             {
-                saved = Save();
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                log.Warn($"{gameName}: long frame disk requests not written ({e.GetType().Name})");
+                try
+                {
+                    saved = Save(_diskReadLogOnly && measureStatus is ("partial" or "not_measured") ? measureStatus : null);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    log.Warn($"{gameName}: long frame disk requests not written ({e.GetType().Name})");
+                }
             }
         }
 
         log.Info($"{gameName}: long frames (100 ms or more): {total} (outside loading {_outsideLoading}, loading {_loading}, load unknown {_loadUnknown}); "
             + $"with a disk record {total - _noDisk}: write overlapped {_withWrite}, read overlapped {_withRead}, neither {_neither} (verified), unverified without overlap {_unverifiedNone} (incomplete {_incomplete}, ring partial {_partial}); no disk record {_noDisk}; "
-            + $"disk requests arriving late {ring.LateRequests}; clock alignment error {_clockErrorMs.ToString("F1", CultureInfo.InvariantCulture)} ms{(_clockErrorMs > ClockWarnMs ? " (large against 100 ms)" : string.Empty)}"
+            + $"disk requests arriving late {ring?.LateRequests ?? 0}; clock alignment error {_clockErrorMs.ToString("F1", CultureInfo.InvariantCulture)} ms{(_clockErrorMs > ClockWarnMs ? " (large against 100 ms)" : string.Empty)}"
             + (saved.Length == 0 ? string.Empty : $"; {_rowCount} rows{(total > _rowCount ? " (capped)" : string.Empty)}: {saved}"));
     }
 
     // 한 번에 써서 (임시 파일 뒤 이동) 같은 게임의 오래된 파일을 지웁니다 (초 단위 기록과 같은 보존 개수)
-    private string Save()
+    private string Save(string? measureMarker)
     {
         _ = Directory.CreateDirectory(directory);
         string name = FileName(gameName, startedAt);
         string path = Path.Combine(directory, name);
         string temp = path + ".tmp";
-        string text = Header + "\n" + _rows + (_rowCount < _outsideLoading + _loading + _loadUnknown ? ",,,,cap" + new string(',', 13) + "\n" : string.Empty);
+        string text = Header + "\n" + _rows
+            + (_rowCount < _outsideLoading + _loading + _loadUnknown ? ",,,,cap" + new string(',', 13) + "\n" : string.Empty)
+            + (measureMarker is null ? string.Empty : ",,,," + measureMarker + new string(',', 13) + "\n");
         try
         {
             File.WriteAllBytes(temp, new UTF8Encoding(false).GetBytes(text));

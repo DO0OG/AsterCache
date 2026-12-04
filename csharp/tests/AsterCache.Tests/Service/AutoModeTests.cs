@@ -299,6 +299,50 @@ public sealed class AutoModeTests : IDisposable
     }
 
     [Fact]
+    public async Task GameStartWithNoRawRunDueStartsTheDiskReadLogSession()
+    {
+        AddGame("foo", "manual");
+        _rig.Settings = _rig.Settings with { Auto = _rig.Settings.Auto with { TraceRuns = 1, IoSummaryEnabled = true } };
+        string raw = AutoTracer.RawTracePath(Game());
+        _rig.World.Files.UnionWith([raw, TraceStageIndex.IndexPath(raw)]);
+        _rig.World.IoSummaryAttempts = _ => AutoTracer.MaxIoSummaryTries; // 읽기 방식 보강 차례가 끝나 원시 추적이 필요 없는 플레이
+        _rig.World.Session = new FakeTrace();
+
+        await Mode().OnGameStart(Game());
+
+        Assert.Equal(1, _rig.World.TraceStarts);
+        Assert.Equal([true], _rig.World.DiskReadLogOnlyStarts);
+        Assert.Null(_rig.World.Listener);
+        Assert.NotNull(_rig.World.DiskRequests.TryGet("foo"));
+        Assert.False(File.Exists(raw)); // fake 의 기존 원시 경로 외에는 원시 기록을 만들지 않음
+    }
+
+    [Fact]
+    public async Task AQuickRestartOfTheSameGameGetsANewDiskReadSessionForItsPlay()
+    {
+        AddGame("foo", "manual");
+        _rig.Settings = _rig.Settings with { Auto = _rig.Settings.Auto with { TraceRuns = 1, IoSummaryEnabled = true } };
+        string raw = AutoTracer.RawTracePath(Game());
+        _rig.World.Files.UnionWith([raw, TraceStageIndex.IndexPath(raw)]);
+        _rig.World.IoSummaryAttempts = _ => AutoTracer.MaxIoSummaryTries; // 읽기 방식 보강 차례가 끝나 원시 추적이 필요 없는 플레이
+        _rig.World.StartTraceFactory = _ => new FakeTrace();
+        AutoMode mode = Mode();
+
+        await mode.OnGameStart(Game());
+        DiskRequestRing firstRing = Assert.IsType<DiskRequestRing>(_rig.World.DiskRequests.TryGet("foo"));
+        _rig.World.Now += TimeSpan.FromSeconds(5);
+        mode.NoteGameExit(Game(), _rig.World.Now);
+        mode.Tracer.Step();
+        await mode.OnGameStart(Game(), startedAt: _rig.World.Now);
+
+        DiskRequestRing secondRing = Assert.IsType<DiskRequestRing>(_rig.World.DiskRequests.TryGet("foo"));
+        Assert.Equal(2, _rig.World.TraceStarts);
+        Assert.Equal([true, true], _rig.World.DiskReadLogOnlyStarts);
+        Assert.NotSame(firstRing, secondRing);
+        Assert.True(firstRing.ClosedBefore(long.MaxValue));
+    }
+
+    [Fact]
     public async Task GameStartLogsWhyNoTraceIsNeededOnlyOnceForTheSameReason()
     {
         AddGame("foo", "manual");

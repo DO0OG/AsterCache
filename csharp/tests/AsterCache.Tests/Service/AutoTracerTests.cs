@@ -1179,6 +1179,123 @@ public sealed class AutoTracerTests : IDisposable
     }
 
     [Fact]
+    public void DiskReadLogOnlyPlayWritesPerReadAndDiskIoFilesWithThePlayStemWithoutSavingRawOrLearningData()
+    {
+        EnableIoSummary();
+        string directory = Path.Combine(_rig.Dir, "play_series");
+        _rig.World.SeriesDirectory = directory;
+        DateTimeOffset playStartedAt = _rig.World.Now.AddMinutes(-5);
+        const long playTick = 7_000_000_000;
+        _rig.World.PlayOriginOf = _ => new PlayOrigin(playStartedAt, playTick);
+        _rig.World.BuildIoSummaryWithLayout = (_, _, _) => null; // 파일 이름을 찾지 못하면 물리 디스크 오프셋을 그대로 씁니다.
+        _rig.World.ProcessCountersAvailable = false;
+        _trace.IoRequests = IoRequests() with
+        {
+            DiskIo = new DiskIoSeriesSnapshot(_rig.World.Now, true, false, 0,
+                [new DiskIoSecond(0, 1, 2, 3, 4, 5, "other.exe", 4, 1, 1000, 1000, 0, 0, 0, 0)]),
+        };
+        _trace.PerReadDiskReads = PerReadSnapshot(originTick: playTick, us: 1_000_000);
+        int ioSummaryTryWrites = 0;
+        _rig.World.WriteIoSummaryTries = (_, _) => ioSummaryTryWrites++;
+        var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0 };
+
+        Assert.True(tracer.StartDiskReadLog(_game, out _));
+        DiskRequestRing ring = Assert.IsType<DiskRequestRing>(Assert.Single(_rig.World.Rings));
+        Assert.True(ring.DiskReadLogOnly);
+        Assert.Null(_rig.World.Listener);
+        Assert.Equal([true], _rig.World.DiskReadLogOnlyStarts);
+
+        EndAfterExitGrace(tracer);
+        WaitForPerReadLogs(tracer);
+
+        string stem = PlaySeriesFile.FileStem(_game.Name, playStartedAt);
+        string readPath = Path.Combine(directory, stem + ".reads.bin");
+        string diskIoPath = Path.Combine(directory, stem + ".diskio.csv");
+        Assert.True(File.Exists(readPath));
+        Assert.True(File.Exists(diskIoPath));
+        PerReadDiskReadLog readLog = PerReadDiskReadLogStore.Read(readPath);
+        Assert.Empty(readLog.Files);
+        Assert.Equal((0L, 4096u, 0u), (Assert.Single(readLog.Records).Offset, readLog.Records[0].Length, readLog.Records[0].FileNumber)); // 파일을 못 찾아 디스크 오프셋 그대로
+        Assert.False(File.Exists(Raw));
+        Assert.Equal(1, _rig.World.BuildIoSummaryCalls);
+        Assert.Equal(0, ioSummaryTryWrites);
+        Assert.False(File.Exists(IoSummaryStore.RunPath(Raw)));
+        Assert.False(File.Exists(LoadRefillStore.PathFor(Raw)));
+        Assert.False(File.Exists(LoadRefillStore.RankedPathFor(Raw)));
+        Assert.False(File.Exists(LoadRefillStore.TriedPath(Raw)));
+        Assert.False(File.Exists(UnbufferedFileStore.PathFor(Raw)));
+        Assert.False(File.Exists(LoadPhaseSetStore.PathFor(Raw)));
+        Assert.Null(_rig.World.DiskRequests.TryGet(_game.Name));
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("disk read log saved", StringComparison.Ordinal)
+            && line.Contains(stem + ".reads.bin=", StringComparison.Ordinal)
+            && line.Contains(stem + PlayDiskIoFile.Suffix + "=", StringComparison.Ordinal)
+            && line.Contains(stem + LongFrameLog.Suffix + "=", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ANewAntiCheatBanDiscardsAnActiveDiskReadLogAndReleasesItsBuffer()
+    {
+        EnableIoSummary();
+        string directory = Path.Combine(_rig.Dir, "play_series");
+        _rig.World.SeriesDirectory = directory;
+        PerReadBufferLease lease = Assert.IsType<PerReadBufferLease>(new PerReadBufferBudget(2).TryAcquire(1));
+        _trace.PerReadDiskReads = PerReadSnapshot(lease);
+        var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0 };
+        Assert.True(tracer.StartDiskReadLog(_game, out _));
+
+        _rig.Settings = _rig.Settings with { Games = [_game with { AntiCheat = "vanguard" }] };
+        tracer.Step();
+
+        Assert.False(tracer.Active);
+        Assert.Null(_rig.World.DiskRequests.TryGet(_game.Name));
+        Assert.True(lease.Released);
+        Assert.False(Directory.Exists(directory));
+        Assert.False(File.Exists(Raw));
+    }
+
+    [Fact]
+    public void AForbiddenConcurrentGameDiscardsAnActiveDiskReadLog()
+    {
+        EnableIoSummary();
+        GameSettings blocked = _game with { Name = "blocked", ExeNames = ["blocked.exe"], AntiCheat = "vanguard" };
+        _rig.Settings = _rig.Settings with { Games = [_game, blocked] };
+        _rig.World.RunningExes.Add(_game.ExeNames[0]);
+        var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0 };
+        Assert.True(tracer.StartDiskReadLog(_game, out _));
+        Assert.True(tracer.Active);
+
+        _rig.World.RunningExes.Add(blocked.ExeNames[0]);
+        tracer.Step();
+
+        Assert.False(tracer.Active);
+        Assert.Null(_rig.World.DiskRequests.TryGet(_game.Name));
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("disk read log discarded (a blocked game is running: blocked (vanguard))", StringComparison.Ordinal));
+        Assert.False(File.Exists(Raw));
+    }
+
+    [Fact]
+    public void ARequestedRawTraceTakesTheDiskReadLogEtwSlotAndCanStartAfterTheHandoff()
+    {
+        EnableIoSummary();
+        _rig.World.Running = true;
+        _rig.World.StartTraceFactory = _ => new FakeTrace();
+        var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0 };
+        Assert.True(tracer.StartDiskReadLog(_game, out _));
+
+        Assert.False(tracer.Start(_game, out Task? slotReleased));
+        Assert.NotNull(slotReleased);
+        tracer.Step(); // 진단 세션을 멈추고 보류한 뒤 슬롯 해제를 알립니다.
+
+        Assert.True(slotReleased!.IsCompleted);
+        Assert.True(tracer.Start(_game, out _));
+        Assert.Equal([true, false], _rig.World.DiskReadLogOnlyStarts);
+        tracer.EndDiskReadLogForPlay(_game, _rig.World.Now.AddSeconds(1));
+        tracer.Step(); // 플레이가 끝난 뒤 넘겨받은 진단 파일도 마무리
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("disk read log handed off to a raw trace", StringComparison.Ordinal));
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("partial, handed off to raw trace", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void NoRingIsOpenedWhenTheIoSummaryIsOff()
     {
         _tracer.Start(_game); // 입출력 요약이 꺼진 설정: 요청 고리를 열지 않음
@@ -3393,7 +3510,7 @@ public sealed class AutoTracerTests : IDisposable
         WrittenFile file = Assert.Single(WrittenFileHistory.Read(WrittenFileHistory.PathFor(Raw)).Files);
         Assert.Equal(WrittenPath, file.Path);
         Assert.Equal(["play1"], file.Sessions.Select(x => x.Session));
-        Assert.Contains(_rig.Log.Lines, l => l.Contains("(1 files, no trace in this play)", StringComparison.Ordinal));
+        Assert.Contains(_rig.Log.Lines, l => l.Contains("(1 files, no raw trace in this play)", StringComparison.Ordinal));
     }
 
     private int SessionsOfTheWrittenFile() => Assert.Single(WrittenFileHistory.Read(WrittenFileHistory.PathFor(Raw)).Files).Sessions.Count;

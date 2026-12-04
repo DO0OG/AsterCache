@@ -6,7 +6,7 @@ using Microsoft.Diagnostics.Tracing.Session;
 
 namespace AsterCache.Tracer;
 
-/// 관리자 전용 실시간 커널 ETW 세션 (Process + FileIO + FileIOInit 키워드). 읽기 이벤트는 FileIOInit, 파일 이름은 FileIO 키워드가 켭니다.
+/// 관리자 전용 실시간 커널 ETW 세션. 원시 모드는 Process + FileIO + FileIOInit, 디스크 진단 모드는 Process + DiskIO 만 요청합니다.
 ///
 /// 세션 이름: TraceEvent 문서 (TraceEventSession.EnableKernelProvider) 는 "Windows 8 전에는 세션 이름이 NT Kernel Logger 여야 한다" 고 적습니다.
 /// NT Kernel Logger 는 시스템에 하나뿐이라 wpr·xperf·Procmon 등과 겹치면 서로를 끕니다. Windows 8 이상에서는 다른 이름의 세션에서도
@@ -32,6 +32,9 @@ public sealed class LiveSession : IDisposable
 
     /// DefaultBufferMB 로 세션을 열지 못할 때 쓰는 TraceEvent 기본 크기.
     public const int FallbackBufferMB = 64;
+
+    /// 원시 트레이스 없이 디스크 완료만 모을 때 요청하는 버퍼 크기.
+    public const int DiskReadLogBufferMB = 16;
 
     private readonly TraceEventSession _session;
     private readonly KernelCollector _collector;
@@ -77,22 +80,23 @@ public sealed class LiveSession : IDisposable
     /// 비관리자면 NotAdminException (세션을 만들기 전에 검사).
     public static LiveSession Start(IReadOnlyCollection<string> exeNames, string sessionName = DefaultSessionName, bool restartExisting = false,
         Func<bool>? isAdmin = null, DevicePaths? devices = null, int bufferMB = DefaultBufferMB, LiveListener? listener = null,
-        TimeSpan? flushInterval = null, ILog? log = null, IReadOnlyCollection<string>? ioSummaryRoots = null, DiskRequestRing? requestRing = null)
+        TimeSpan? flushInterval = null, ILog? log = null, IReadOnlyCollection<string>? ioSummaryRoots = null, DiskRequestRing? requestRing = null,
+        bool diskReadLogOnly = false)
     {
         Elevation.RequireAdmin(isAdmin);
         try
         {
-            return Open(exeNames, sessionName, restartExisting, devices, bufferMB, listener, flushInterval, log, ioSummaryRoots, requestRing);
+            return Open(exeNames, sessionName, restartExisting, devices, bufferMB, listener, flushInterval, log, ioSummaryRoots, requestRing, diskReadLogOnly);
         }
         catch (Exception) when (bufferMB > FallbackBufferMB)
         {
-            return Open(exeNames, sessionName, restartExisting, devices, FallbackBufferMB, listener, flushInterval, log, ioSummaryRoots, requestRing);
+            return Open(exeNames, sessionName, restartExisting, devices, FallbackBufferMB, listener, flushInterval, log, ioSummaryRoots, requestRing, diskReadLogOnly);
         }
     }
 
     private static LiveSession Open(
         IReadOnlyCollection<string> exeNames, string sessionName, bool restartExisting, DevicePaths? devices, int bufferMB, LiveListener? listener,
-        TimeSpan? flushInterval, ILog? log, IReadOnlyCollection<string>? ioSummaryRoots, DiskRequestRing? requestRing)
+        TimeSpan? flushInterval, ILog? log, IReadOnlyCollection<string>? ioSummaryRoots, DiskRequestRing? requestRing, bool diskReadLogOnly)
     {
         IReadOnlySet<uint>? gameDisks = ioSummaryRoots is { Count: > 0 } ? GameDiskNumbers(ioSummaryRoots) : null; // 세션을 열기 전에 한 번만 조회
         var session = new TraceEventSession(sessionName,
@@ -100,17 +104,20 @@ public sealed class LiveSession : IDisposable
         try
         {
             session.BufferSizeMB = bufferMB; // 제공자를 켜기 전에만 설정 가능
-            KernelTraceEventParser.Keywords keywords = KernelTraceEventParser.Keywords.Process | KernelTraceEventParser.Keywords.FileIO | KernelTraceEventParser.Keywords.FileIOInit;
-            if (ioSummaryRoots is { Count: > 0 })
+            KernelTraceEventParser.Keywords keywords = diskReadLogOnly
+                ? KernelTraceEventParser.Keywords.Process | KernelTraceEventParser.Keywords.DiskIO
+                : KernelTraceEventParser.Keywords.Process | KernelTraceEventParser.Keywords.FileIO | KernelTraceEventParser.Keywords.FileIOInit;
+            if (!diskReadLogOnly && ioSummaryRoots is { Count: > 0 })
             {
                 keywords |= KernelTraceEventParser.Keywords.DiskIO; // 디스크 읽기 완료만: 위치·크기·지연이 오고, 파일은 끝난 뒤 배치로 정함
             }
 
             session.EnableKernelProvider(keywords);
             IoSummaryCollector? ioSummary = ioSummaryRoots is { Count: > 0 }
-                ? new IoSummaryCollector(DateTimeOffset.UtcNow, gameDisks, readModeRoots: ioSummaryRoots)
+                ? new IoSummaryCollector(DateTimeOffset.UtcNow, gameDisks, readModeRoots: diskReadLogOnly ? null : ioSummaryRoots)
                 : null;
-            var collector = new KernelCollector(session.Source.Kernel, exeNames, devices ?? DevicePaths.FromSystem(), listener, ioSummary, requestRing, PerReadBufferBudget.Shared);
+            var collector = new KernelCollector(session.Source.Kernel, exeNames, devices ?? DevicePaths.FromSystem(), listener, ioSummary, requestRing,
+                PerReadBufferBudget.Shared, recordRaw: !diskReadLogOnly, trackFiles: !diskReadLogOnly);
             Task pump = Task.Run(() => session.Source.Process());
             // 실시간 알림을 받는 쪽은 버퍼가 차기를 기다리지 않도록 짧은 간격으로 내려 보냄 (SessionFlush)
             Timer? flusher = flushInterval is { } every ? new Timer(_ => SessionFlush.Flush(sessionName), null, every, every) : null;

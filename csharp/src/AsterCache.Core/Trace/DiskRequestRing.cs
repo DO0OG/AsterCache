@@ -28,6 +28,10 @@ public sealed class DiskRequestRing
     public const double ClockFutureToleranceMs = 1;
     public const double ClockPastLimitMs = 60_000;
 
+    /// This ring belongs to an every-play diagnostic collection instead of a raw trace.
+    public bool DiskReadLogOnly { get; init; }
+    public bool Discarded => Volatile.Read(ref _discarded) != 0;
+
     private readonly object _gate = new();
     private Slot[]? _slots;
     private int _next;
@@ -43,6 +47,9 @@ public sealed class DiskRequestRing
     private long _maxDisorder;
     private long _overwrittenMaxEnd = long.MinValue;
     private long _watermark = long.MinValue;
+    private int _discarded;
+
+    public void MarkDiscarded() => Interlocked.Exchange(ref _discarded, 1);
 
     private struct Slot
     {
@@ -259,9 +266,9 @@ public sealed class DiskRequestRegistry
     private readonly ConcurrentDictionary<string, DiskRequestRing> _rings = new(StringComparer.OrdinalIgnoreCase);
 
     /// 새 고리를 만들어 같은 게임의 앞 고리를 대신합니다 (트레이스 세션이 열릴 때).
-    public DiskRequestRing Open(string game)
+    public DiskRequestRing Open(string game, bool diskReadLogOnly = false)
     {
-        var ring = new DiskRequestRing();
+        var ring = new DiskRequestRing { DiskReadLogOnly = diskReadLogOnly };
         _rings[game] = ring;
         return ring;
     }

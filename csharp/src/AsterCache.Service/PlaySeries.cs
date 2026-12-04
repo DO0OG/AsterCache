@@ -498,6 +498,8 @@ internal sealed class PlaySeriesFile(string directory, string gameName, DateTime
 
     public static string Stamp(DateTimeOffset at) => at.ToLocalTime().ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
 
+    public static string FileStem(string gameName, DateTimeOffset startedAt) => $"{Key(gameName)}_{Stamp(startedAt)}";
+
     private void Add(StringBuilder buffer, string line)
     {
         lock (_gate)
@@ -604,7 +606,7 @@ internal sealed class PlaySeriesFile(string directory, string gameName, DateTime
 
 /// 한 플레이의 초 단위 기록: 시스템 값을 읽고 (Read), 앞뒤 차이로 초 단위 값을 만들고 (Point), 프레임 값과 합쳐 줄을 파일에 더하고 (AddSecond), 30 초마다 우선순위별 대기 목록을 남깁니다 (SampleLists).
 /// 서비스의 동작에는 쓰지 않고 파일에만 남깁니다.
-internal sealed class PlaySeriesRecorder(IPlaySeriesProbe probe, PlaySeriesFile file, LongFrameLog? longFrames = null) : IDisposable
+internal sealed class PlaySeriesRecorder(IPlaySeriesProbe probe, PlaySeriesFile file) : IDisposable
 {
     /// 우선순위별 대기 목록을 남기는 간격 (초).
     public const int ListsEverySeconds = 30;
@@ -650,10 +652,6 @@ internal sealed class PlaySeriesRecorder(IPlaySeriesProbe probe, PlaySeriesFile 
     public void AddSecond(long second, FrameSecond frame, PlaySeriesPoint? point, bool withFrames = true)
     {
         file.AddRow(PlaySeriesFormat.Line(second, frame, point, withFrames));
-        if (withFrames)
-        {
-            longFrames?.Add(frame, point?.Load ?? LoadState.Unknown); // 이 초에 끝난 긴 프레임이 걸친 디스크 요청 (줄이 못 만들어져도 초 단위 기록은 이미 적힘)
-        }
     }
 
     /// 시작 뒤 elapsedSeconds 초에 부르면 ListsEverySeconds 마다 한 줄 (처음 부를 때 한 줄) 남깁니다.
@@ -681,7 +679,6 @@ internal sealed class PlaySeriesRecorder(IPlaySeriesProbe probe, PlaySeriesFile 
             file.Note(summary);
         }
 
-        longFrames?.Close();
         file.Close();
         probe.Dispose();
     }

@@ -46,19 +46,23 @@ internal sealed class KernelCollector
     private long? _rawWindowStartedUs;
 
     public KernelCollector(KernelTraceEventParser kernel, IReadOnlyCollection<string> exeNames, DevicePaths devices, LiveListener? listener = null,
-        IoSummaryCollector? ioSummary = null, DiskRequestRing? requestRing = null, PerReadBufferBudget? perReadBudget = null)
-        : this(exeNames, devices, listener, ioSummary, requestRing, perReadBudget)
+        IoSummaryCollector? ioSummary = null, DiskRequestRing? requestRing = null, PerReadBufferBudget? perReadBudget = null,
+        bool recordRaw = true, bool trackFiles = true)
+        : this(exeNames, devices, listener, ioSummary, requestRing, perReadBudget, recordRaw: recordRaw)
     {
         kernel.ProcessStart += d => OnProcessStart(d, alreadyRunning: false);
         kernel.ProcessDCStart += d => OnProcessStart(d, alreadyRunning: true); // 세션 시작 때 이미 떠 있던 프로세스
         kernel.ProcessStop += d => StopProcess(d.TimeStamp, d.ProcessID);
-        kernel.FileIOName += d => NameKey(d.FileKey, d.FileName);
-        kernel.FileIOFileCreate += d => NameKey(d.FileKey, d.FileName);
-        kernel.FileIOFileRundown += d => NameKey(d.FileKey, d.FileName);
-        kernel.FileIOCreate += d => OpenFile(d.ProcessID, d.FileObject, d.FileName, unchecked((uint)d.CreateOptions));
-        kernel.FileIOClose += d => CloseObject(d.FileObject);
-        kernel.FileIORead += d => AddRead(d.TimeStamp, d.ProcessID, d.FileKey, d.FileObject, d.Offset, d.IoSize, unchecked((uint)d.IoFlags));
-        kernel.FileIOWrite += d => AddWrite(d.TimeStamp, d.ProcessID, d.FileKey, d.FileObject, d.Offset, d.IoSize, unchecked((uint)d.IoFlags));
+        if (trackFiles)
+        {
+            kernel.FileIOName += d => NameKey(d.FileKey, d.FileName);
+            kernel.FileIOFileCreate += d => NameKey(d.FileKey, d.FileName);
+            kernel.FileIOFileRundown += d => NameKey(d.FileKey, d.FileName);
+            kernel.FileIOCreate += d => OpenFile(d.ProcessID, d.FileObject, d.FileName, unchecked((uint)d.CreateOptions));
+            kernel.FileIOClose += d => CloseObject(d.FileObject);
+            kernel.FileIORead += d => AddRead(d.TimeStamp, d.ProcessID, d.FileKey, d.FileObject, d.Offset, d.IoSize, unchecked((uint)d.IoFlags));
+            kernel.FileIOWrite += d => AddWrite(d.TimeStamp, d.ProcessID, d.FileKey, d.FileObject, d.Offset, d.IoSize, unchecked((uint)d.IoFlags));
+        }
         if (_ioSummary is not null)
         {
             kernel.DiskIORead += d => AddDiskRead(d.DiskNumber, d.ByteOffset, d.TransferSize, d.ElapsedTimeMSec, d.TimeStamp,
@@ -70,7 +74,8 @@ internal sealed class KernelCollector
 
     /// 이벤트 파서 없이 만드는 쪽 (시험이 이벤트 처리 메서드를 직접 부름).
     internal KernelCollector(IReadOnlyCollection<string> exeNames, DevicePaths devices, LiveListener? listener = null, IoSummaryCollector? ioSummary = null,
-        DiskRequestRing? requestRing = null, PerReadBufferBudget? perReadBudget = null, int maxPerReadReads = PerReadDiskReadLogStore.MaxBufferedReads)
+        DiskRequestRing? requestRing = null, PerReadBufferBudget? perReadBudget = null, int maxPerReadReads = PerReadDiskReadLogStore.MaxBufferedReads,
+        bool recordRaw = true)
     {
         if (maxPerReadReads < 0 || maxPerReadReads > PerReadDiskReadLogStore.MaxBufferedReads)
         {
@@ -78,6 +83,7 @@ internal sealed class KernelCollector
         }
 
         _tree = new ProcessTree(exeNames, trackAttribution: ioSummary is not null);
+        _rawFrozen = !recordRaw;
         _devices = devices;
         _listener = listener;
         _ioSummary = ioSummary;

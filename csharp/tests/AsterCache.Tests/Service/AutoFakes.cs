@@ -274,6 +274,8 @@ internal sealed class FakeWorld
 
     public List<DiskRequestRing?> Rings { get; } = [];
 
+    public List<bool> DiskReadLogOnlyStarts { get; } = [];
+
     public Exception? StartTraceThrows { get; set; }
 
     public int TraceStarts { get; private set; }
@@ -427,6 +429,14 @@ internal sealed class FakeWorld
     /// 트레이스 금지 게임의 엔진 프로필 구간 (게임, 예산 -> 우선순위 순 이벤트). 기본은 없음.
     public Func<GameSettings, long, IReadOnlyList<TraceEvent>> ProfileEvents { get; set; } = (_, _) => [];
 
+    public Func<string, int> StageIndexAttempts { get; set; } = TraceStageIndex.ReadTried;
+
+    public Func<string, int?> IoSummaryAttempts { get; set; } = IoSummaryStore.ReadTriedOrNull;
+
+    public Func<string, int> LoadListAttempts { get; set; } = LoadRefillStore.ReadTried;
+
+    public Func<string, string, bool, IoSummary?>? ReadIoSummaryOverride { get; set; }
+
     public Func<IReadOnlyList<IReadOnlyList<TraceEvent>>> LoadSessions { get; set; } = () => [[new TraceEvent(@"D:\g\a.bin", 0, 65536)]];
 
     public Func<string, string, bool> SameDisk { get; set; } = AutoEnv.SameLetter;
@@ -470,15 +480,15 @@ internal sealed class FakeWorld
         FileReference = p => FileReference(p),
         PlaySessions = _ => PlayRecords,
         RunReadBytes = p => RunReadBytes(p),
-        StageIndexTries = AsterCache.Core.Trace.TraceStageIndex.ReadTried,
-        IoSummaryTries = IoSummaryStore.ReadTriedOrNull,
-        LoadListTries = LoadRefillStore.ReadTried,
+        StageIndexTries = StageIndexAttempts,
+        IoSummaryTries = IoSummaryAttempts,
+        LoadListTries = LoadListAttempts,
         LoadListTimedPlays = p => LoadListTimedPlays(p),
-        ReadIoSummary = (sidecar, raw, standalone) => File.Exists(sidecar)
+        ReadIoSummary = (sidecar, raw, standalone) => ReadIoSummaryOverride?.Invoke(sidecar, raw, standalone) ?? (File.Exists(sidecar)
             ? !File.Exists(raw) ? null : (standalone ? IoSummaryStore.ReadStandaloneForRaw(sidecar, raw) : IoSummaryStore.ReadForRun(raw))
             : Files.Contains(sidecar) && !Files.Contains(IoSummaryStore.InvalidPath(sidecar)) && (Files.Contains(raw) || File.Exists(raw))
                 ? IoSummaries.WithReadModes(Now, FakeSummarySession(sidecar), @"D:\Games\Foo\a.bin")
-                : null,
+                : null),
         WriteIoSummaryTries = WriteIoSummaryTries,
         BuildIoSummary = (snapshot, roots, ct) =>
         {
@@ -513,12 +523,13 @@ internal sealed class FakeWorld
         },
         ExeFiles = p => ExeFiles.TryGetValue(p, out List<(string Path, long Size)>? list) ? list : [],
         ReadText = p => Texts.GetValueOrDefault(p),
-        StartTrace = (_, listener, roots, ring) =>
+        StartTrace = (_, listener, roots, ring, diskReadLogOnly) =>
         {
             TraceStarts++;
             Listener = listener;
             IoSummaryRoots.Add(roots);
             Rings.Add(ring);
+            DiskReadLogOnlyStarts.Add(diskReadLogOnly);
             return StartTraceThrows is null ? StartTraceFactory?.Invoke(TraceStarts) ?? Session ?? throw new InvalidOperationException("Session") : throw StartTraceThrows;
         },
         Canonicalize = e =>

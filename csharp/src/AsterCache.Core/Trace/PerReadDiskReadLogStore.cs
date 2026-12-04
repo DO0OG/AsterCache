@@ -303,6 +303,34 @@ public static class PerReadDiskReadLogStore
         }
     }
 
+    /// 같은 플레이 파일 이름을 쓰는 읽기별 진단 파일 가운데 게임별 최근 8개만 남깁니다.
+    public static void KeepRecentPlayFiles(string directory, string gameKey)
+    {
+        var pattern = new System.Text.RegularExpressions.Regex($@"^{System.Text.RegularExpressions.Regex.Escape(gameKey)}_(\d{{8}}-\d{{6}}){System.Text.RegularExpressions.Regex.Escape(Suffix)}$",
+            System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+        List<(string Path, string Stamp)> files = [];
+        foreach (string path in Directory.EnumerateFiles(directory, gameKey + "_*" + Suffix))
+        {
+            System.Text.RegularExpressions.Match match = pattern.Match(Path.GetFileName(path));
+            if (match.Success)
+            {
+                files.Add((path, match.Groups[1].Value));
+            }
+        }
+
+        foreach ((string path, _) in files.OrderByDescending(file => file.Stamp, StringComparer.Ordinal).Skip(RetainedRunFiles))
+        {
+            try
+            {
+                File.Delete(path);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // 지우지 못한 옛 파일은 다음 플레이에서 다시 지웁니다.
+            }
+        }
+    }
+
     public static ReadProcessAttribution ProcessOf(uint flags) => ((flags >> 30) & 0x3) switch
     {
         1 => ReadProcessAttribution.GameTree,

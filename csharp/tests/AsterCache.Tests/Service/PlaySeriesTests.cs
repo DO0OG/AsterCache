@@ -745,7 +745,7 @@ public sealed class PlaySeriesTests
     }
 
     [Fact]
-    public async Task ALongFrameOfAPlayWithADiskRecordGetsOneIncompleteRowWhenThePlayEndsBeforeTheDeferralAndTheRingIsReleased()
+    public async Task ALongFrameOfAPlayWithADiskRecordGetsOneIncompleteRowWhenThePlayEndsBeforeTheDeferralAndLeavesTheRingToItsOwner()
     {
         using var dir = new TempDir();
         var log = new ListLog();
@@ -768,7 +768,27 @@ public sealed class PlaySeriesTests
         Assert.Equal("4096", lines[1].Split(',')[8]); // write_bytes
         Assert.Equal("incomplete", lines[1].Split(',')[4]); // 플레이가 미룬 시간 (10 초) 안에 끝나서 확인을 마치지 못함
         Assert.Single(log.Lines, l => l.Contains("long frames (100 ms or more): 1", StringComparison.Ordinal) && l.Contains("write overlapped 1", StringComparison.Ordinal));
-        Assert.Null(registry.TryGet("Long Frame Game"));
+        Assert.Same(ring, registry.TryGet("Long Frame Game")); // ETW 세션 소유자가 닫고 뺍니다.
+    }
+
+    [Fact]
+    public async Task DiagnosticLongFrameFileIsWrittenEvenWhenPlaySeriesIsDisabled()
+    {
+        using var dir = new TempDir();
+        using var counter = new DiskCounter();
+        var frames = new FakeFrames();
+        long now = Stopwatch.GetTimestamp();
+        frames.Seconds.Add(new FrameSecond(0, 100, 300, 1, 1, LongFrames: [new LongFrame(now - Stopwatch.Frequency, now - (Stopwatch.Frequency * 7 / 10))]));
+        var registry = new DiskRequestRegistry();
+        _ = registry.Open("Diagnostic Game", diskReadLogOnly: true);
+        PlayRecorder recorder = Recorder(dir, new ListLog(), counter, frames, () => new FakeSeries(), enabled: () => false, diskRequests: registry);
+
+        _ = await Play(recorder, counter, "Diagnostic Game", 43);
+
+        string file = Assert.Single(SeriesFiles(dir, ".longframes.csv"));
+        Assert.Equal(LongFrameLog.Header, Lines(file)[0]);
+        Assert.DoesNotContain(Directory.GetFiles(dir.Combine("play_series"), "*.csv"),
+            f => !f.EndsWith(LongFrameLog.Suffix, StringComparison.Ordinal) && !f.EndsWith(".lists.csv", StringComparison.Ordinal));
     }
 
     [Fact]

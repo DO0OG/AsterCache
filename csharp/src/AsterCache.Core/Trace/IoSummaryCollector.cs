@@ -101,12 +101,12 @@ public sealed class IoSummaryCollector
     private long _readModeReadsUnnamed;
     private long _readModeFlagsOther;
     private bool _readModeFilesDroppedExact = true;
-    private readonly SelfReadObservation _selfReads = SelfReadLog.Begin(); // 관찰 동안 서비스가 읽은 구간 (Snapshot 이 끝냄)
+    private readonly SelfReadObservation? _selfReads; // 진단 모드는 점수에 쓰지 않는 서비스 읽기 관찰을 열지 않음
 
     /// gameDiskNumbers: 집계 루트가 놓인 볼륨의 디스크 번호들. 모르면 (null) 모든 디스크의 완료를 요청 표에 담습니다.
     public IoSummaryCollector(DateTimeOffset observedAtUtc, IReadOnlySet<uint>? gameDiskNumbers = null, int maxRequests = MaxRequests,
         IReadOnlyCollection<string>? readModeRoots = null, int maxReadModeFiles = MaxReadModeFiles,
-        int maxDroppedReadModePaths = MaxDroppedReadModePaths)
+        int maxDroppedReadModePaths = MaxDroppedReadModePaths, bool observeSelfReads = true)
     {
         ObservedAtUtc = observedAtUtc.ToUniversalTime();
         _gameDisks = gameDiskNumbers;
@@ -114,6 +114,7 @@ public sealed class IoSummaryCollector
         _readModeRoots = readModeRoots?.Where(root => !string.IsNullOrWhiteSpace(root)).Select(ReadModeRootPrefix).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         _maxReadModeFiles = maxReadModeFiles;
         _maxDroppedReadModePaths = Math.Max(0, maxDroppedReadModePaths);
+        _selfReads = observeSelfReads ? SelfReadLog.Begin() : null;
     }
 
     public DateTimeOffset ObservedAtUtc { get; }
@@ -299,7 +300,7 @@ public sealed class IoSummaryCollector
             .Select(pair => new IoSummaryReadMode(pair.Key, pair.Value.CacheRequests, pair.Value.CacheBytes, pair.Value.NoCacheRequests, pair.Value.NoCacheBytes,
                 pair.Value.PagingRequests, pair.Value.PagingBytes, _openOptions.GetValueOrDefault(pair.Key))).ToArray();
         IoFlagCount[] flags = _readModeFlags.OrderBy(pair => pair.Key).Select(pair => new IoFlagCount(pair.Key, pair.Value)).ToArray();
-        (IReadOnlyList<SelfReadBatch> selfBatches, long selfDropped) = _selfReads.End();
+        (IReadOnlyList<SelfReadBatch> selfBatches, long selfDropped) = _selfReads?.End() ?? ([], 0);
         IoSummaryWriteFile[] writes = [.. _writes.OrderByDescending(pair => pair.Value.Bytes).ThenBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase).Take(MaxWriteFilesSaved)
             .Select(pair => pair.Value.ToFile(pair.Key))];
         return new IoRequestSnapshot(ObservedAtUtc, endedAtUtc.ToUniversalTime(), rawWindows.ToArray(), rawTraceZeroUs, Math.Max(0, eventsLost),

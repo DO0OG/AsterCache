@@ -36,6 +36,9 @@ public sealed class LiveSession : IDisposable
     /// 원시 트레이스 없이 디스크 완료만 모을 때 요청하는 버퍼 크기.
     public const int DiskReadLogBufferMB = 16;
 
+    /// 디스크 진단 모드는 게임 중 플러시 비용을 낮추기 위해 1초마다 내립니다.
+    public static readonly TimeSpan DiskReadLogFlushInterval = TimeSpan.FromSeconds(1);
+
     private readonly TraceEventSession _session;
     private readonly KernelCollector _collector;
     private readonly Task _pump;
@@ -99,6 +102,10 @@ public sealed class LiveSession : IDisposable
         TimeSpan? flushInterval, ILog? log, IReadOnlyCollection<string>? ioSummaryRoots, DiskRequestRing? requestRing, bool diskReadLogOnly)
     {
         IReadOnlySet<uint>? gameDisks = ioSummaryRoots is { Count: > 0 } ? GameDiskNumbers(ioSummaryRoots) : null; // 세션을 열기 전에 한 번만 조회
+        if (diskReadLogOnly && gameDisks is null)
+        {
+            throw new InvalidOperationException("the game's physical disk could not be resolved");
+        }
         var session = new TraceEventSession(sessionName,
             restartExisting ? TraceEventSessionOptions.Create : TraceEventSessionOptions.NoRestartOnCreate);
         try
@@ -114,7 +121,8 @@ public sealed class LiveSession : IDisposable
 
             session.EnableKernelProvider(keywords);
             IoSummaryCollector? ioSummary = ioSummaryRoots is { Count: > 0 }
-                ? new IoSummaryCollector(DateTimeOffset.UtcNow, gameDisks, readModeRoots: diskReadLogOnly ? null : ioSummaryRoots)
+                ? new IoSummaryCollector(DateTimeOffset.UtcNow, gameDisks, maxRequests: diskReadLogOnly ? 0 : IoSummaryCollector.MaxRequests,
+                    readModeRoots: diskReadLogOnly ? null : ioSummaryRoots, observeSelfReads: !diskReadLogOnly)
                 : null;
             var collector = new KernelCollector(session.Source.Kernel, exeNames, devices ?? DevicePaths.FromSystem(), listener, ioSummary, requestRing,
                 PerReadBufferBudget.Shared, recordRaw: !diskReadLogOnly, trackFiles: !diskReadLogOnly);
@@ -165,6 +173,9 @@ public sealed class LiveSession : IDisposable
     }
 
     public void NoteTriggerStart() => _collector.NoteTriggerStart();
+
+    public void StopObservationAt(DateTimeOffset endedAtUtc, long endedAtTick, string reason) =>
+        _collector.StopObservationAt(endedAtUtc, endedAtTick, reason);
 
     public void FreezeRawRecords()
     {

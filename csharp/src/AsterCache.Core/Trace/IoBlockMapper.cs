@@ -20,6 +20,7 @@ public sealed class IoBlockMapper
 
     private readonly IoRequestSnapshot _snapshot;
     private readonly int _maxBlocks;
+    private readonly CancellationToken _cancellationToken;
     private readonly Dictionary<uint, DiskRequests> _byDisk = [];
     private readonly HashSet<uint> _skippedDisks = [];
     private readonly List<IoSummaryFile> _files = [];
@@ -27,13 +28,38 @@ public sealed class IoBlockMapper
     private readonly Dictionary<(int File, long Block), BlockTotals> _blocks = [];
     private long _blockTableDropped;
 
-    public IoBlockMapper(IoRequestSnapshot snapshot, int maxBlocks = MaxBlocks)
+    public IoBlockMapper(IoRequestSnapshot snapshot, int maxBlocks = MaxBlocks, CancellationToken cancellationToken = default)
     {
         _snapshot = snapshot;
         _maxBlocks = maxBlocks;
-        foreach (IGrouping<uint, IoRequest> group in snapshot.Requests.Where(r => r.Bytes > 0 && r.Count > 0).GroupBy(r => r.Disk))
+        _cancellationToken = cancellationToken;
+        var requestsByDisk = new Dictionary<uint, List<IoRequest>>();
+        foreach (IoRequest request in snapshot.Requests)
         {
-            _byDisk[group.Key] = new DiskRequests([.. group.OrderBy(r => r.Offset)]);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (request.Bytes <= 0 || request.Count <= 0)
+            {
+                continue;
+            }
+
+            if (!requestsByDisk.TryGetValue(request.Disk, out List<IoRequest>? requests))
+            {
+                requestsByDisk.Add(request.Disk, requests = []);
+            }
+
+            requests.Add(request);
+        }
+
+        foreach ((uint disk, List<IoRequest> requests) in requestsByDisk)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            IoRequest[] sorted = [.. requests];
+            Array.Sort(sorted, (left, right) =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return left.Offset.CompareTo(right.Offset);
+            });
+            _byDisk[disk] = new DiskRequests(sorted);
         }
     }
 
@@ -52,6 +78,7 @@ public sealed class IoBlockMapper
         int file = -1;
         foreach (IoFileExtent extent in extents)
         {
+            _cancellationToken.ThrowIfCancellationRequested();
             if (extent.Length <= 0 || extent.DiskOffset < 0 || extent.FileOffset < 0 || extent.DiskOffset > long.MaxValue - extent.Length
                 || !requests.Overlaps(extent.DiskOffset, extent.DiskOffset + extent.Length))
             {
@@ -68,9 +95,15 @@ public sealed class IoBlockMapper
         }
     }
 
-    public IoSummary Build(long filesScanned, long filesChanged, long filesUnreadable, long volumesSkipped, long scanMs, bool scanIncomplete)
+    public IoSummary Build(long filesScanned, long filesChanged, long filesUnreadable, long volumesSkipped, long scanMs, bool scanIncomplete,
+        CancellationToken cancellationToken = default)
     {
-        _intervals.Sort((a, b) => a.Disk != b.Disk ? a.Disk.CompareTo(b.Disk) : a.Start.CompareTo(b.Start));
+        CancellationToken ct = cancellationToken.CanBeCanceled ? cancellationToken : _cancellationToken;
+        _intervals.Sort((a, b) =>
+        {
+            ct.ThrowIfCancellationRequested();
+            return a.Disk != b.Disk ? a.Disk.CompareTo(b.Disk) : a.Start.CompareTo(b.Start);
+        });
         IoClassTotals linked = default;
         IoClassTotals noFile = _snapshot.NoFile;
         IoClassTotals notConverted = default;
@@ -79,6 +112,7 @@ public sealed class IoBlockMapper
         Span<long> latency = stackalloc long[4];
         foreach (IoRequest request in _snapshot.Requests)
         {
+            ct.ThrowIfCancellationRequested();
             if (request.Bytes <= 0 || request.Count <= 0)
             {
                 continue;
@@ -86,7 +120,7 @@ public sealed class IoBlockMapper
 
             bytes.Clear();
             latency.Clear();
-            Place(request, bytes, latency);
+            Place(request, bytes, latency, ct);
             int dominant = Linked;
             for (int kind = NoFile; kind <= SelfRead; kind++)
             {
@@ -102,10 +136,16 @@ public sealed class IoBlockMapper
         var rows = new List<IoSummaryRow>(_blocks.Count);
         foreach (((int file, long block), BlockTotals totals) in _blocks)
         {
+            ct.ThrowIfCancellationRequested();
             rows.Add(new IoSummaryRow(file, block, totals.Requests, totals.Bytes, totals.LatencySumUs, totals.LatencyMaxUs, totals.FirstSessionUs, totals.PagingRequests));
         }
 
-        rows.Sort((a, b) => a.FileNumber != b.FileNumber ? a.FileNumber.CompareTo(b.FileNumber) : a.BlockNumber.CompareTo(b.BlockNumber));
+        rows.Sort((a, b) =>
+        {
+            ct.ThrowIfCancellationRequested();
+            return a.FileNumber != b.FileNumber ? a.FileNumber.CompareTo(b.FileNumber) : a.BlockNumber.CompareTo(b.BlockNumber);
+        });
+        ct.ThrowIfCancellationRequested();
         var quality = new IoSummaryQuality(
             _snapshot.Total, _snapshot.LatencyMaxUs, linked, _snapshot.OtherDisk, noFile, notConverted, _snapshot.Dropped,
             _snapshot.PagingReads, _snapshot.PagingBytes, _snapshot.EventsLost, _blockTableDropped,
@@ -118,18 +158,28 @@ public sealed class IoBlockMapper
     }
 
     /// 파일 배치 조회가 끝난 뒤 읽기별 기록에 쓸 매핑 표를 만듭니다. 플레이 중 바뀐 파일의 구간은 읽을 때의 배치를 검증할 수 없어 파일에 잇지 않습니다 (FileNumber -1).
-    public IoReadLayout ReadLayout() => new([.. _files], [.. _intervals.Select(interval =>
-        new IoReadLayoutRange(interval.Disk, interval.Start, interval.FileStart, interval.End - interval.Start,
-            interval.File >= 0 && !_files[interval.File].ChangedDuringSession ? interval.File : -1))]);
+    public IoReadLayout ReadLayout(CancellationToken cancellationToken = default)
+    {
+        var ranges = new List<IoReadLayoutRange>(_intervals.Count);
+        foreach (Interval interval in _intervals)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ranges.Add(new IoReadLayoutRange(interval.Disk, interval.Start, interval.FileStart, interval.End - interval.Start,
+                interval.File >= 0 && !_files[interval.File].ChangedDuringSession ? interval.File : -1));
+        }
+
+        return new IoReadLayout([.. _files], ranges);
+    }
 
     // 요청 하나를 위치 순으로 걸으며 분류 (바이트·지연 누적) 하고 파일에 닿은 부분은 블록에 더합니다.
-    private void Place(IoRequest request, Span<long> bytes, Span<long> latency)
+    private void Place(IoRequest request, Span<long> bytes, Span<long> latency, CancellationToken cancellationToken)
     {
         long position = request.Offset;
         long end = request.Offset + request.Bytes;
         long consumed = 0;
         while (position < end)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             int index = LastAtOrBefore(request.Disk, position);
             int kind;
             long part;
@@ -147,7 +197,7 @@ public sealed class IoBlockMapper
                     }
                     else
                     {
-                        AddBlocks(interval.File, fileOffset, part, request, consumed);
+                        AddBlocks(interval.File, fileOffset, part, request, consumed, cancellationToken);
                     }
                 }
             }
@@ -174,12 +224,13 @@ public sealed class IoBlockMapper
 
     private bool InRawWindow(long sessionUs) => _snapshot.RawWindows.Any(w => sessionUs >= w.StartedUs && sessionUs <= w.EndedUs);
 
-    private void AddBlocks(int file, long fileOffset, long length, IoRequest request, long consumed)
+    private void AddBlocks(int file, long fileOffset, long length, IoRequest request, long consumed, CancellationToken cancellationToken)
     {
         long position = fileOffset;
         long remaining = length;
         while (remaining > 0)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             long block = position / BlockSizeBytes;
             long piece = Math.Min(remaining, (block + 1) * BlockSizeBytes - position);
             long latency = LatencyUpTo(request, consumed + piece) - LatencyUpTo(request, consumed);

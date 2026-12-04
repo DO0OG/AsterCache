@@ -313,7 +313,7 @@ public sealed class AutoModeTests : IDisposable
         Assert.Equal(1, _rig.World.TraceStarts);
         Assert.Equal([true], _rig.World.DiskReadLogOnlyStarts);
         Assert.Null(_rig.World.Listener);
-        Assert.NotNull(_rig.World.DiskRequests.TryGet("foo"));
+        Assert.NotNull(_rig.World.DiskRequests.TryGet(_rig.World.PlayIdentities.Last().SessionId));
         Assert.False(File.Exists(raw)); // fake 의 기존 원시 경로 외에는 원시 기록을 만들지 않음
     }
 
@@ -329,13 +329,13 @@ public sealed class AutoModeTests : IDisposable
         AutoMode mode = Mode();
 
         await mode.OnGameStart(Game());
-        DiskRequestRing firstRing = Assert.IsType<DiskRequestRing>(_rig.World.DiskRequests.TryGet("foo"));
+        DiskRequestRing firstRing = Assert.IsType<DiskRequestRing>(_rig.World.DiskRequests.TryGet(_rig.World.PlayIdentities.Last().SessionId));
         _rig.World.Now += TimeSpan.FromSeconds(5);
         mode.NoteGameExit(Game(), _rig.World.Now);
         mode.Tracer.Step();
         await mode.OnGameStart(Game(), startedAt: _rig.World.Now);
 
-        DiskRequestRing secondRing = Assert.IsType<DiskRequestRing>(_rig.World.DiskRequests.TryGet("foo"));
+        DiskRequestRing secondRing = Assert.IsType<DiskRequestRing>(_rig.World.DiskRequests.TryGet(_rig.World.PlayIdentities.Last().SessionId));
         Assert.Equal(2, _rig.World.TraceStarts);
         Assert.Equal([true, true], _rig.World.DiskReadLogOnlyStarts);
         Assert.NotSame(firstRing, secondRing);

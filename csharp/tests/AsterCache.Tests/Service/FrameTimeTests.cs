@@ -42,6 +42,20 @@ public sealed class FrameTimeTests
     }
 
     [Fact]
+    public void OneAcceptedPresentDoesNotCountAsAConfirmedFrameInterval()
+    {
+        var buckets = new FrameBuckets(0, Freq);
+        buckets.AddProcess(7);
+
+        Assert.True(buckets.Add(7, 1000 * Ms));
+        Assert.Equal(1, buckets.Accepted);
+        Assert.Equal(0, buckets.ConfirmedIntervals);
+        FrameSecond single = Assert.Single(buckets.Take(5));
+        Assert.Equal(1, single.Frames);
+        Assert.Null(single.LongFrames);
+    }
+
+    [Fact]
     public void AReusedProcessNumberIsCountedOnlyInsideTheLifeOfTheProcessWeWereTold()
     {
         var buckets = new FrameBuckets(0, Freq);

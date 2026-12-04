@@ -1067,15 +1067,20 @@ public sealed class Worker : BackgroundService
         reason ??= EndQuickExitSession(game, exitedAt);
         if (_playRecorder is { } recorder)
         {
-            TryPlayRecording("end", () => recorder.EndSession(game.Name, reason, exitedAt));
+            PlayIdentity? identity = recorder.SessionIdentity(game.Name, exitedAt);
+            _auto?.NoteDiskPlayEnding(game, identity, exitedAt);
+            TryPlayRecording("end", () => identity = recorder.EndSession(game.Name, reason, exitedAt) ?? identity);
+            _auto?.NoteGameExit(game, exitedAt, identity);
+        }
+        else
+        {
+            _auto?.NoteGameExit(game, exitedAt);
         }
 
         if (!restarted)
         {
             _prewarm?.NoteGameExit(_exits.HeavyWorkNotBefore(game.Name, _settings.Auto.RewarmAfterExitMin));
         }
-
-        _auto?.NoteGameExit(game, exitedAt);
         NoteCoverage(game);
         bool others = _exits.RunningNames.Any(name => !string.Equals(name, game.Name, StringComparison.OrdinalIgnoreCase));
         if (restarted)
@@ -1115,10 +1120,15 @@ public sealed class Worker : BackgroundService
         string reason = EndQuickExitSession(game, exitedAt);
         if (_playRecorder is { } recorder)
         {
-            TryPlayRecording("end", () => recorder.EndSession(game.Name, reason, exitedAt));
+            PlayIdentity? identity = recorder.SessionIdentity(game.Name, exitedAt);
+            _auto?.NoteDiskPlayEnding(game, identity, exitedAt);
+            TryPlayRecording("end", () => identity = recorder.EndSession(game.Name, reason, exitedAt) ?? identity);
+            _auto?.NoteGameExit(game, exitedAt, identity); // 보이지 않은 짧은 실행: 나머지 종료 처리는 받지 않습니다.
         }
-
-        _auto?.NoteGameExit(game, exitedAt); // 보이지 않은 짧은 실행: 나머지 종료 처리는 받지 않습니다.
+        else
+        {
+            _auto?.NoteGameExit(game, exitedAt); // 보이지 않은 짧은 실행: 나머지 종료 처리는 받지 않습니다.
+        }
     }
 
     // 확정된 종료를 잠금 안에서 확인하며 가져갑니다: 이미 시작 쪽이나 다른 처리가 가져갔으면 false.

@@ -75,15 +75,26 @@ public static class PerReadDiskReadLogStore
     private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
     private const string Suffix = ".reads.bin";
 
+    public static string StagePath(string directory, string sessionId) => Path.Combine(directory, $".{sessionId}.reads.tmp");
+
     public static string RunPath(string runPath) => runPath + Suffix;
 
     /// 임시 파일에 쓴 뒤 바꿔 끼웁니다. mayPublish 는 바꿔 끼우기 직전에 다시 확인하고, 거짓이면 임시 파일을 지우고 게시하지 않습니다 (false 반환).
     public static bool WriteForRun(string runPath, PerReadDiskReadSnapshot snapshot, string sessionId, PlayOrigin origin,
         IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, Func<bool>? mayPublish = null) =>
-        WriteForRun(runPath, snapshot, sessionId, origin, allowedRoots, layout, mayPublish, MaxFileBytes);
+        WriteForRun(runPath, snapshot, sessionId, origin, allowedRoots, layout, mayPublish, MaxFileBytes, default, null);
 
     internal static bool WriteForRun(string runPath, PerReadDiskReadSnapshot snapshot, string sessionId, PlayOrigin origin,
-        IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, Func<bool>? mayPublish, int maxFileBytes)
+        IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, Func<bool>? mayPublish, int maxFileBytes) =>
+        WriteForRun(runPath, snapshot, sessionId, origin, allowedRoots, layout, mayPublish, maxFileBytes, default, null);
+
+    /// Diagnostic files are prepared under a play-specific temporary name. The caller publishes all three artifacts together.
+    public static bool StageForPlay(string path, PerReadDiskReadSnapshot snapshot, string sessionId, PlayOrigin origin,
+        IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, CancellationToken cancellationToken) =>
+        WriteForRun(path, snapshot, sessionId, origin, allowedRoots, layout, null, MaxFileBytes, cancellationToken, path);
+
+    private static bool WriteForRun(string runPath, PerReadDiskReadSnapshot snapshot, string sessionId, PlayOrigin origin,
+        IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, Func<bool>? mayPublish, int maxFileBytes, CancellationToken cancellationToken, string? stagedPath)
     {
         DateTimeOffset playStartedAtUtc = origin.StartedAtUtc;
         ArgumentNullException.ThrowIfNull(snapshot);
@@ -98,12 +109,12 @@ public static class PerReadDiskReadLogStore
             throw new ArgumentOutOfRangeException(nameof(maxFileBytes));
         }
 
-        string path = RunPath(runPath);
+        string path = stagedPath ?? RunPath(runPath);
         string directory = Path.GetDirectoryName(Path.GetFullPath(path))!;
         Directory.CreateDirectory(directory);
         string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         long tableBytes = HeaderSize;
-        int[] fileNumbers = layout is null ? [] : FileNumbers(layout, allowedRoots, maxFileBytes, out tableBytes);
+        int[] fileNumbers = layout is null ? [] : FileNumbers(layout, allowedRoots, maxFileBytes, cancellationToken, out tableBytes);
         int fileCount = 0;
         if (layout is not null)
         {
@@ -124,6 +135,7 @@ public static class PerReadDiskReadLogStore
                 {
                     for (int i = 0; i < fileNumbers.Length; i++)
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         if (fileNumbers[i] == 0)
                         {
                             continue;
@@ -143,15 +155,16 @@ public static class PerReadDiskReadLogStore
                 long maxRows = Math.Max(0, (maxFileBytes - stream.Position) / RecordSize);
                 uint writtenRows = 0;
                 ulong truncatedRows = 0;
-                Dictionary<uint, IoReadLayoutRange[]> rangesByDisk = RangesByDisk(layout);
+                Dictionary<uint, IoReadLayoutRange[]> rangesByDisk = RangesByDisk(layout, cancellationToken);
                 var rows = new List<PerReadDiskReadRow>();
                 uint requestNumber = 0;
                 for (int i = 0; i < snapshot.Reads.Count; i++)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     requestNumber++;
                     PerReadDiskRead read = snapshot.Reads[i];
                     rows.Clear();
-                    RowsOf(rows, read, requestNumber, RelativeUs(read.CompletionTimestamp, origin.StartedTick), rangesByDisk, fileNumbers);
+                    RowsOf(rows, read, requestNumber, RelativeUs(read.CompletionTimestamp, origin.StartedTick), rangesByDisk, fileNumbers, cancellationToken);
                     if (writtenRows + (long)rows.Count > maxRows)
                     {
                         // 한 요청의 일부 행만 남지 않게 요청 단위로 적고, 못 들어간 행은 머리의 잘린 수에 더함
@@ -161,6 +174,7 @@ public static class PerReadDiskReadLogStore
 
                     foreach (PerReadDiskReadRow row in rows)
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         WriteRow(writer, row);
                         writtenRows++;
                     }
@@ -169,11 +183,20 @@ public static class PerReadDiskReadLogStore
                 stream.Position = 0;
                 WriteHeader(writer, sessionGuid.ToString("N"), playStartedAtUtc, RelativeUs(snapshot.ObservedAtUtc, playStartedAtUtc),
                     RelativeUs(snapshot.EndedAtUtc, playStartedAtUtc), (ulong)Math.Max(0, snapshot.DroppedReads), truncatedRows, (uint)fileCount, writtenRows);
+                cancellationToken.ThrowIfCancellationRequested();
                 stream.Flush(flushToDisk: true);
+                cancellationToken.ThrowIfCancellationRequested();
                 if (stream.Length > maxFileBytes || stream.Length != tableBytes + (long)writtenRows * RecordSize)
                 {
                     throw new InvalidDataException("The per-read log exceeded its size limit.");
                 }
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (stagedPath is not null)
+            {
+                File.Move(temp, stagedPath, overwrite: true);
+                return true;
             }
 
             if (mayPublish is not null && !mayPublish())
@@ -340,7 +363,7 @@ public static class PerReadDiskReadLogStore
 
     public static uint IrpFlagsOf(uint flags) => flags & IrpFlagsMask;
 
-    private static int[] FileNumbers(IoReadLayout layout, IReadOnlyCollection<string> roots, int maxFileBytes, out long tableBytes)
+    private static int[] FileNumbers(IoReadLayout layout, IReadOnlyCollection<string> roots, int maxFileBytes, CancellationToken cancellationToken, out long tableBytes)
     {
         var fileNumbers = new int[layout.Files.Count];
         string[] normalizedRoots = roots.Select(FullPathOrNull).Where(root => root is not null).Select(root => root!).ToArray();
@@ -348,6 +371,7 @@ public static class PerReadDiskReadLogStore
         int nextNumber = 1;
         for (int i = 0; i < layout.Files.Count; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             string path = layout.Files[i].Path;
             string? fullPath = FullPathOrNull(path);
             if (fullPath is null || !UnderRoots(fullPath, normalizedRoots))
@@ -409,16 +433,49 @@ public static class PerReadDiskReadLogStore
         return false;
     }
 
-    private static Dictionary<uint, IoReadLayoutRange[]> RangesByDisk(IoReadLayout? layout) => layout is null
-        ? []
-        : layout.Ranges.Where(r => r.Length > 0 && r.DiskOffset >= 0 && r.DiskOffset <= long.MaxValue - r.Length
-                && r.FileOffset >= 0 && r.FileOffset <= long.MaxValue - r.Length)
-            .GroupBy(r => r.DiskNumber)
-            .ToDictionary(g => g.Key, g => g.OrderBy(r => r.DiskOffset).ToArray());
+    private static Dictionary<uint, IoReadLayoutRange[]> RangesByDisk(IoReadLayout? layout, CancellationToken cancellationToken)
+    {
+        if (layout is null)
+        {
+            return [];
+        }
+
+        var byDisk = new Dictionary<uint, List<IoReadLayoutRange>>();
+        foreach (IoReadLayoutRange range in layout.Ranges)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (range.Length <= 0 || range.DiskOffset < 0 || range.DiskOffset > long.MaxValue - range.Length
+                || range.FileOffset < 0 || range.FileOffset > long.MaxValue - range.Length)
+            {
+                continue;
+            }
+
+            if (!byDisk.TryGetValue(range.DiskNumber, out List<IoReadLayoutRange>? ranges))
+            {
+                byDisk.Add(range.DiskNumber, ranges = []);
+            }
+
+            ranges.Add(range);
+        }
+
+        var result = new Dictionary<uint, IoReadLayoutRange[]>(byDisk.Count);
+        foreach ((uint disk, List<IoReadLayoutRange> ranges) in byDisk)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ranges.Sort((left, right) =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return left.DiskOffset.CompareTo(right.DiskOffset);
+            });
+            result.Add(disk, [.. ranges]);
+        }
+
+        return result;
+    }
 
     // 요청 하나를 파일 구간별 행으로 나눠 rows 에 더합니다 (나뉜 행은 같은 요청 순번, 길이·지연의 합은 보존).
     private static void RowsOf(List<PerReadDiskReadRow> rows, PerReadDiskRead read, uint requestNumber, long completionUs,
-        IReadOnlyDictionary<uint, IoReadLayoutRange[]> rangesByDisk, IReadOnlyList<int> fileNumbers)
+        IReadOnlyDictionary<uint, IoReadLayoutRange[]> rangesByDisk, IReadOnlyList<int> fileNumbers, CancellationToken cancellationToken)
     {
         uint flags = EncodeFlags(read);
         if (read.Length == 0 || read.DiskOffset < 0 || read.DiskOffset > long.MaxValue - read.Length
@@ -433,6 +490,7 @@ public static class PerReadDiskReadLogStore
         uint consumed = 0;
         while (position < end)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             int index = LastAtOrBefore(ranges, position);
             bool inRange = index >= 0 && ranges[index].DiskOffset + ranges[index].Length > position;
             long next = index + 1 < ranges.Length ? ranges[index + 1].DiskOffset : long.MaxValue;

@@ -99,6 +99,7 @@ var playRecorder = new PlayRecorder(canApply ? Path.Combine(dataDir, "play_sampl
 if (autoEnv is not null)
 {
     autoEnv.PlayOriginOf = playRecorder.SessionOrigin; // 읽기별 기록의 시각 원점을 플레이 기록 세션 시작에 맞춤
+    autoEnv.PlayIdentityOf = game => playRecorder.SessionIdentity(game);
 }
 
 LoadBoundaryWatch.OrbitApplied = canApply && !LegacyServiceMode.RecordOnly ? streamer.WasPrewarmReordered : _ => false;

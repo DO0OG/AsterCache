@@ -424,6 +424,8 @@ public sealed class PlaySeriesTests
 
         Assert.Equal(["t_s,frames", "1,2"], Lines(oldPath)); // 예전 파일은 그대로
         Assert.NotEqual(probe.FileName, file.FileName);
+        Assert.NotEqual(probe.FileStem, file.FileStem);
+        Assert.Equal(Path.GetFileNameWithoutExtension(file.FileName), file.FileStem);
         Assert.Equal([PlaySeriesFormat.Header, "5,x"], Lines(Path.Combine(folder, file.FileName)));
 
         var same = new PlaySeriesFile(folder, "Game", Start.AddSeconds(30), new ListLog(), () => Start); // 머리줄이 같은 파일은 이어 씀
@@ -431,6 +433,40 @@ public sealed class PlaySeriesTests
         same.AddRow("2,b");
         same.Close();
         Assert.Equal([PlaySeriesFormat.Header, "1,a", "2,b"], Lines(Path.Combine(folder, same.FileName)));
+    }
+
+    [Fact]
+    public void DiagnosticRetentionUsesEscapedGameKeysAndKeepsEightCompletePlayStems()
+    {
+        using var dir = new TempDir();
+        string folder = dir.Combine("play_series");
+        _ = Directory.CreateDirectory(folder);
+        Assert.NotEqual(PlaySeriesFile.Key("Game X"), PlaySeriesFile.Key("Game_X"));
+        string[] suffixes = [".reads.bin", PlayDiskIoFile.Suffix, LongFrameLog.Suffix];
+
+        for (int i = 0; i < 9; i++)
+        {
+            string stem = PlaySeriesFile.StemFor("Game X", Start.AddDays(i));
+            foreach (string suffix in suffixes)
+            {
+                File.WriteAllText(Path.Combine(folder, stem + suffix), i.ToString(CultureInfo.InvariantCulture));
+            }
+        }
+
+        string other = PlaySeriesFile.StemFor("Game_X", Start) + PlayDiskIoFile.Suffix;
+        File.WriteAllText(Path.Combine(folder, other), "other game");
+        PlaySeriesFile.PruneDiagnosticFiles(folder, "Game X");
+
+        for (int i = 0; i < 9; i++)
+        {
+            string stem = PlaySeriesFile.StemFor("Game X", Start.AddDays(i));
+            foreach (string suffix in suffixes)
+            {
+                Assert.Equal(i > 0, File.Exists(Path.Combine(folder, stem + suffix)));
+            }
+        }
+
+        Assert.Equal("other game", File.ReadAllText(Path.Combine(folder, other)));
     }
 
     [Fact]
@@ -691,11 +727,7 @@ public sealed class PlaySeriesTests
     {
         GameSettings game = Games.Make(name, name + ".exe") with { Paused = paused };
         Assert.True(recorder.ObserveStart(game, new ProcessStart(pid, game.ExeNames[0], Stopwatch.GetTimestamp()), null));
-        for (int i = 0; i < 1000 && counter.Reads <= reads; i++)
-        {
-            await Task.Delay(5);
-        }
-
+        await counter.WaitForReadsGreaterThanAsync(reads);
         Assert.True(counter.Reads > reads, "the sampling loop did not run");
         recorder.EndSession(game.Name);
         return game;
@@ -753,13 +785,17 @@ public sealed class PlaySeriesTests
         var frames = new FakeFrames();
         long now = Stopwatch.GetTimestamp();
         var registry = new DiskRequestRegistry();
-        DiskRequestRing ring = registry.Open("Long Frame Game");
+        PlayRecorder recorder = Recorder(dir, log, counter, frames, () => new FakeSeries(), diskRequests: registry);
+        GameSettings game = Games.Make("Long Frame Game", "Long Frame Game.exe");
+        Assert.True(recorder.ObserveStart(game, new ProcessStart(41, game.ExeNames[0], now), null));
+        PlayIdentity identity = Assert.IsType<PlayIdentity>(recorder.SessionIdentity(game.Name)); // 고리는 게임 이름이 아니라 플레이 식별자로 연결됨
+        DiskRequestRing ring = registry.Open(identity.SessionId);
         ring.Begin(now - (2 * Stopwatch.Frequency));
         ring.Add(true, now - (Stopwatch.Frequency * 65 / 100), Stopwatch.Frequency / 10, 4096); // 긴 프레임 (1 초 전부터 0.3 초) 에 걸친 쓰기
         frames.Seconds.Add(new FrameSecond(0, 100, 300, 1, 1, LongFrames: [new LongFrame(now - Stopwatch.Frequency, now - (Stopwatch.Frequency * 7 / 10))]));
-        PlayRecorder recorder = Recorder(dir, log, counter, frames, () => new FakeSeries(), diskRequests: registry);
-
-        _ = await Play(recorder, counter, "Long Frame Game", 41);
+        await counter.WaitForReadsGreaterThanAsync(4);
+        Assert.True(counter.Reads > 4, "the sampling loop did not run");
+        _ = recorder.EndSession(game.Name);
 
         string file = Assert.Single(SeriesFiles(dir, ".longframes.csv"));
         string[] lines = Lines(file);
@@ -768,25 +804,35 @@ public sealed class PlaySeriesTests
         Assert.Equal("4096", lines[1].Split(',')[8]); // write_bytes
         Assert.Equal("incomplete", lines[1].Split(',')[4]); // 플레이가 미룬 시간 (10 초) 안에 끝나서 확인을 마치지 못함
         Assert.Single(log.Lines, l => l.Contains("long frames (100 ms or more): 1", StringComparison.Ordinal) && l.Contains("write overlapped 1", StringComparison.Ordinal));
-        Assert.Same(ring, registry.TryGet("Long Frame Game")); // ETW 세션 소유자가 닫고 뺍니다.
+        Assert.Same(ring, registry.TryGet(identity.SessionId)); // ETW 세션 소유자가 닫고 뺍니다.
     }
 
     [Fact]
-    public async Task DiagnosticLongFrameFileIsWrittenEvenWhenPlaySeriesIsDisabled()
+    public async Task OnePresentWithoutAConfirmedIntervalIsMarkedNotMeasuredWhenPlaySeriesIsDisabled()
     {
         using var dir = new TempDir();
         using var counter = new DiskCounter();
         var frames = new FakeFrames();
-        long now = Stopwatch.GetTimestamp();
-        frames.Seconds.Add(new FrameSecond(0, 100, 300, 1, 1, LongFrames: [new LongFrame(now - Stopwatch.Frequency, now - (Stopwatch.Frequency * 7 / 10))]));
+        frames.Seconds.Add(new FrameSecond(0, 1, 16.7, 0, 0));
         var registry = new DiskRequestRegistry();
-        _ = registry.Open("Diagnostic Game", diskReadLogOnly: true);
         PlayRecorder recorder = Recorder(dir, new ListLog(), counter, frames, () => new FakeSeries(), enabled: () => false, diskRequests: registry);
+        GameSettings game = Games.Make("Diagnostic Game", "Diagnostic Game.exe");
+        Assert.True(recorder.ObserveStart(game, new ProcessStart(43, game.ExeNames[0], Stopwatch.GetTimestamp()), null));
+        PlayIdentity identity = Assert.IsType<PlayIdentity>(recorder.SessionIdentity(game.Name));
+        DiskRequestRing ring = registry.Open(identity.SessionId, diskReadLogOnly: true);
+        ring.Begin(identity.Origin.StartedTick);
+        await counter.WaitForReadsGreaterThanAsync(4);
+        Assert.True(counter.Reads > 4, "the sampling loop did not run");
+        _ = recorder.EndSession(game.Name);
 
-        _ = await Play(recorder, counter, "Diagnostic Game", 43);
-
-        string file = Assert.Single(SeriesFiles(dir, ".longframes.csv"));
-        Assert.Equal(LongFrameLog.Header, Lines(file)[0]);
+        Assert.True(LongFrameLog.StagePending(dir.Combine("play_series"), identity.SessionId, ring, CancellationToken.None, "game exit"));
+        string staged = LongFrameLog.StagePath(dir.Combine("play_series"), identity.SessionId);
+        string[] rows = Lines(staged);
+        Assert.Equal(LongFrameLog.Header, rows[0]);
+        Assert.Contains(rows, row => row.Split(',')[4] == "not_measured");
+        string[] marker = Assert.Single(rows, row => row.Split(',')[4] == "not_measured").Split(',');
+        Assert.Equal("0", marker[18]);
+        Assert.Equal("game exit", marker[19]);
         Assert.DoesNotContain(Directory.GetFiles(dir.Combine("play_series"), "*.csv"),
             f => !f.EndsWith(LongFrameLog.Suffix, StringComparison.Ordinal) && !f.EndsWith(".lists.csv", StringComparison.Ordinal));
     }
@@ -802,10 +848,7 @@ public sealed class PlaySeriesTests
         long first = Stopwatch.GetTimestamp();
 
         Assert.True(recorder.ObserveStart(game, new ProcessStart(41, game.ExeNames[0], first), null));
-        for (int i = 0; i < 1000 && frames.Added.Count == 0; i++)
-        {
-            await Task.Delay(5);
-        }
+        await frames.ProcessAdded.WaitAsync(TimeSpan.FromSeconds(30));
 
         Assert.Contains((41, first), frames.Added); // 프레임 세션이 열릴 때 알려진 시작 시각을 함께 넘김
         _ = recorder.ObserveExisting(game, [42]); // 지금 실행 중인 번호는 42 뿐: 41 은 끝남
@@ -1220,6 +1263,7 @@ public sealed class PlaySeriesTests
     private sealed class FakeFrames : IFrameSource
     {
         private readonly object _gate = new();
+        private readonly TaskCompletionSource<bool> _processAdded = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public List<FrameSecond> Seconds { get; } = [];
 
@@ -1229,6 +1273,8 @@ public sealed class PlaySeriesTests
         public long EventsOutOfOrder => 0;
 
         public List<(int Pid, long StartTick)> Added { get; } = [];
+
+        public Task ProcessAdded => _processAdded.Task;
 
         public List<(int Pid, long EndTick)> Ended { get; } = [];
 
@@ -1242,6 +1288,8 @@ public sealed class PlaySeriesTests
             {
                 Added.Add((pid, startTick));
             }
+
+            _processAdded.TrySetResult(true);
         }
 
         public void EndProcess(int pid, long endTick)
@@ -1269,15 +1317,48 @@ public sealed class PlaySeriesTests
 
     private sealed class DiskCounter : IPlayDiskCounter
     {
+        private readonly object _gate = new();
+        private readonly List<(int Threshold, TaskCompletionSource<bool> Signal)> _waiters = [];
+        private int _reads;
+
         public string? PhysicalDisk => "disk1";
         public IReadOnlyList<PlayDiskCounters> Initial { get; } = [new(1, 0, 0, 0, 0, 0)];
-        public int Reads { get; private set; }
+        public int Reads => Volatile.Read(ref _reads);
+
+        public Task WaitForReadsGreaterThanAsync(int threshold)
+        {
+            TaskCompletionSource<bool> signal;
+            lock (_gate)
+            {
+                if (_reads > threshold)
+                {
+                    return Task.CompletedTask;
+                }
+
+                signal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _waiters.Add((threshold, signal));
+            }
+
+            return signal.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        }
 
         // 표본마다 읽기 5 건 (0.1 ms), 1024 바이트, 쓰기 3 건 (0.1 ms), 2048 바이트
         public IReadOnlyList<PlayDiskCounters>? Read()
         {
-            Reads++;
-            return [new PlayDiskCounters(1, Reads * 1024, (uint)(Reads * 5), Reads * 5_000L, 0, 0, Reads * 2048L, (uint)(Reads * 3), Reads * 3_000L)];
+            int reads = Interlocked.Increment(ref _reads);
+            TaskCompletionSource<bool>[] ready;
+            lock (_gate)
+            {
+                ready = [.. _waiters.Where(waiter => reads > waiter.Threshold).Select(waiter => waiter.Signal)];
+                _waiters.RemoveAll(waiter => reads > waiter.Threshold);
+            }
+
+            foreach (TaskCompletionSource<bool> waiter in ready)
+            {
+                waiter.TrySetResult(true);
+            }
+
+            return [new PlayDiskCounters(1, reads * 1024, (uint)(reads * 5), reads * 5_000L, 0, 0, reads * 2048L, (uint)(reads * 3), reads * 3_000L)];
         }
 
         public void Dispose()

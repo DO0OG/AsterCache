@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Text;
-using System.Text.RegularExpressions;
 using AsterCache.Core.Logging;
 using AsterCache.Core.Trace;
 
@@ -15,10 +14,12 @@ internal static class PlayDiskIoFile
     public const string Suffix = ".diskio.csv";
 
     public const string Header = "t_s,at_unix_ms,obs,observed_ms,game_write_bytes,service_write_bytes,system_write_bytes,other_write_bytes,unknown_write_bytes,other_top_name,other_top_bytes,"
-        + "write_n,write_mean_ms,write_max_ms,game_read_n,game_read_mean_ms,game_read_max_ms,flush_n";
+        + "write_n,write_mean_ms,write_max_ms,game_read_n,game_read_mean_ms,game_read_max_ms,flush_n,stop_reason";
 
     /// 파일 이름 (게임 키와 시작 시각은 초 단위 기록 파일과 같은 규칙).
-    public static string FileName(string gameName, DateTimeOffset startedAt) => $"{PlaySeriesFile.FileStem(gameName, startedAt)}{Suffix}";
+    public static string FileName(string gameName, DateTimeOffset startedAt) => $"{PlaySeriesFile.StemFor(gameName, startedAt)}{Suffix}";
+
+    internal static string StagePath(string directory, string playId) => Path.Combine(directory, $".{playId}.diskio.tmp");
 
     /// 한 번에 써서 (임시 파일 뒤 이동) 같은 게임의 오래된 파일을 지웁니다 (초 단위 기록과 같은 보존 개수). 쓰지 못하면 예외 (호출 쪽이 알림).
     public static void Save(string directory, string gameName, DateTimeOffset startedAt, DiskIoSeriesSnapshot series, ILog log)
@@ -46,68 +47,97 @@ internal static class PlayDiskIoFile
         }
 
         log.Info($"{gameName}: disk write series: {Path.GetFileName(path)} ({series.Rows.Count} s{(series.Capped ? ", capped" : string.Empty)}{(series.Mapped ? string.Empty : ", game disk unknown")})");
-        Prune(directory, gameName, Suffix);
+        PlaySeriesFile.PruneDiagnosticFiles(directory, gameName);
+    }
+
+    /// 진단 회차의 CSV를 플레이 ID 임시 파일에 기록합니다. 최종 경로 이동과 보존은 AutoTracer 의 단일 게시 경로가 맡습니다.
+    internal static string Stage(string directory, string playId, DiskIoSeriesSnapshot series, CancellationToken cancellationToken)
+    {
+        _ = Directory.CreateDirectory(directory);
+        string path = StagePath(directory, playId);
+        WriteStage(path, Format(series, cancellationToken), cancellationToken);
+        return path;
     }
 
     public static string Format(DiskIoSeriesSnapshot series)
+        => Format(series, default);
+
+    private static string Format(DiskIoSeriesSnapshot series, CancellationToken cancellationToken)
     {
         var sb = new StringBuilder(128 + (series.Rows.Count * 120)).Append(Header).Append('\n');
         long originMs = series.OriginUtc.ToUnixTimeMilliseconds();
         string obs = series.EventsLost > 0 ? "lost" : "ok";
         if (!series.Mapped)
         {
-            AppendMarker(sb, 0, originMs, "no_disk");
+            AppendMarker(sb, 0, originMs, "no_disk", series.StopReason);
         }
 
         foreach (DiskIoSecond r in series.Rows)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             sb.Append(Int(r.T)).Append(',').Append(Int(originMs + (r.T * 1000))).Append(',').Append(obs).Append(',').Append(Int(r.ObservedMs))
                 .Append(',').Append(Int(r.GameWriteBytes)).Append(',').Append(Int(r.ServiceWriteBytes)).Append(',').Append(Int(r.SystemWriteBytes))
                 .Append(',').Append(Int(r.OtherWriteBytes)).Append(',').Append(Int(r.UnknownWriteBytes))
                 .Append(',').Append(Name(r.OtherTopName)).Append(',').Append(r.OtherTopName is null ? string.Empty : Int(r.OtherTopBytes))
                 .Append(',').Append(Int(r.WriteCount)).Append(',').Append(Mean(r.WriteLatencySumUs, r.WriteCount)).Append(',').Append(r.WriteCount == 0 ? string.Empty : Ms(r.WriteLatencyMaxUs))
                 .Append(',').Append(Int(r.GameReadCount)).Append(',').Append(Mean(r.GameReadLatencySumUs, r.GameReadCount)).Append(',').Append(r.GameReadCount == 0 ? string.Empty : Ms(r.GameReadLatencyMaxUs))
-                .Append(',').Append(Int(r.FlushCount)).Append('\n');
+                .Append(',').Append(Int(r.FlushCount)).Append(',').Append(Name(series.StopReason)).Append('\n');
         }
 
         if (series.Capped)
         {
-            AppendMarker(sb, series.Rows.Count, originMs, "cap");
+            AppendMarker(sb, series.Rows.Count, originMs, "cap", series.StopReason);
         }
 
         return sb.ToString();
     }
 
+    private static void WriteStage(string path, string text, CancellationToken cancellationToken)
+    {
+        string temp = path + ".tmp";
+        byte[] bytes = new UTF8Encoding(false).GetBytes(text);
+        try
+        {
+            using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.SequentialScan))
+            {
+                for (int offset = 0; offset < bytes.Length; offset += 64 * 1024)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int count = Math.Min(64 * 1024, bytes.Length - offset);
+                    stream.Write(bytes, offset, count);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                stream.Flush(flushToDisk: true);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            File.Move(temp, path, overwrite: true);
+        }
+        catch
+        {
+            try
+            {
+                File.Delete(temp);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // 취소된 임시 파일은 다음 정리에서 제거합니다.
+            }
+
+            throw;
+        }
+    }
+
     // 값 칸을 모두 비운 표지 행 (집계하지 않았거나 담지 않은 구간의 시작)
-    private static void AppendMarker(StringBuilder sb, long t, long originMs, string obs) =>
-        sb.Append(Int(t)).Append(',').Append(Int(originMs + (t * 1000))).Append(',').Append(obs).Append(',', 15).Append('\n');
+    private static void AppendMarker(StringBuilder sb, long t, long originMs, string obs, string? stopReason) =>
+        sb.Append(Int(t)).Append(',').Append(Int(originMs + (t * 1000))).Append(',').Append(obs).Append(',', 16).Append(Name(stopReason)).Append('\n');
 
     // 같은 게임 키의 suffix (.diskio.csv, 긴 프레임 파일은 .longframes.csv) 파일 가운데 시작 시각이 가장 늦은 KeepPerGame 개만 남깁니다. 지우지 못해도 다음 플레이에서 다시 시도합니다.
     internal static void Prune(string directory, string gameName, string suffix)
     {
-        string key = PlaySeriesFile.Key(gameName);
-        var pattern = new Regex($@"^{Regex.Escape(key)}_(\d{{8}}-\d{{6}}){Regex.Escape(suffix)}$", RegexOptions.CultureInvariant);
-        List<(string Path, string Stamp)> files = [];
-        foreach (string path in Directory.EnumerateFiles(directory, key + "_*" + suffix))
-        {
-            Match m = pattern.Match(Path.GetFileName(path));
-            if (m.Success)
-            {
-                files.Add((path, m.Groups[1].Value));
-            }
-        }
-
-        foreach ((string path, _) in files.OrderByDescending(f => f.Stamp, StringComparer.Ordinal).Skip(PlaySeriesFile.KeepPerGame))
-        {
-            try
-            {
-                File.Delete(path);
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                // 지우지 못한 옛 파일은 다음 플레이에서 다시 지움
-            }
-        }
+        _ = suffix;
+        PlaySeriesFile.PruneDiagnosticFiles(directory, gameName);
     }
 
     private static string Int(long value) => value.ToString(CultureInfo.InvariantCulture);

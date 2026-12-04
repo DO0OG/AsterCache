@@ -23,7 +23,7 @@ public readonly record struct DiskIoSecond(
     long ObservedMs = 1000);
 
 /// 관찰이 끝난 뒤의 초별 모음. Mapped 가 거짓이면 게임의 물리 디스크를 몰라 집계하지 않았고 (Rows 는 비어 있음), Capped 가 참이면 행 상한 뒤의 초는 담지 못했습니다.
-public sealed record DiskIoSeriesSnapshot(DateTimeOffset OriginUtc, bool Mapped, bool Capped, long EventsLost, IReadOnlyList<DiskIoSecond> Rows);
+public sealed record DiskIoSeriesSnapshot(DateTimeOffset OriginUtc, bool Mapped, bool Capped, long EventsLost, IReadOnlyList<DiskIoSecond> Rows, string? StopReason = null);
 
 /// 게임이 설치된 물리 디스크의 쓰기·읽기·플러시 완료를 초별로 모읍니다 (프로세스 종류별 쓰기 바이트, 쓰기 지연, 게임 읽기 지연).
 /// 이벤트 콜백 안에서 부르므로 정수 집계만 합니다 (이름 문자열은 프로세스 시작 때 한 번, 이벤트마다 할당 없음). 처리 스레드 하나에서만 부르고 (잠금 없음), Snapshot 은 처리 스레드가 끝난 뒤에 부릅니다.
@@ -222,7 +222,7 @@ public sealed class DiskIoSeries
         _ring?.Close(Stopwatch.GetTimestamp() - (long)((DateTimeOffset.UtcNow - observedUntilUtc.ToUniversalTime()).TotalSeconds * Stopwatch.Frequency)); // 관찰을 멈춘 시각의 QPC 틱
         if (_gameDisks is null)
         {
-            return new DiskIoSeriesSnapshot(OriginUtc, false, false, eventsLost, []);
+            return new DiskIoSeriesSnapshot(OriginUtc, false, false, eventsLost, [], _ring?.StopReason);
         }
 
         long endUs = Math.Max(0, (long)(observedUntilUtc.ToUniversalTime() - OriginUtc).TotalMicroseconds);
@@ -235,7 +235,7 @@ public sealed class DiskIoSeries
             CloseSecond(_second == endUs / UsPerSecond ? Math.Max(1, (partialUs + 999) / 1000) : 1000);
         }
 
-        return new DiskIoSeriesSnapshot(OriginUtc, true, _capped, eventsLost, [.. _rows]);
+        return new DiskIoSeriesSnapshot(OriginUtc, true, _capped, eventsLost, [.. _rows], _ring?.StopReason);
     }
 
     // 게임이 설치된 물리 디스크의 이벤트인가 (관찰 시작 전의 이벤트는 아님)

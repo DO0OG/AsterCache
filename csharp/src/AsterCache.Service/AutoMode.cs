@@ -280,9 +280,14 @@ public sealed class AutoMode
     }
 
     /// 게임 종료 때 (Worker 의 종료 감지에서 부름): 그 게임의 로딩 경계 감시를 멈춥니다.
-    public void NoteGameExit(GameSettings g, DateTimeOffset? exitedAt = null)
+    /// 플레이 CSV 를 닫기 전에 진단 수집의 종료 경계와 파일 이름 줄기를 전달합니다.
+    public void NoteDiskPlayEnding(GameSettings g, PlayIdentity? identity, DateTimeOffset? exitedAt = null) =>
+        _tracer.EndDiskReadLogForPlay(g, identity, exitedAt, finalized: false);
+
+    public void NoteGameExit(GameSettings g, DateTimeOffset? exitedAt = null, PlayIdentity? identity = null)
     {
-        _tracer.EndDiskReadLogForPlay(g, exitedAt);
+        _tracer.EndDiskReadLogForPlay(g, identity, exitedAt);
+        _tracer.ReleaseRawStartReservation(g.Name);
         RefreshAutoTraceVerdicts([g]); // 게임이 끝난 뒤 안티치트 탐지를 다시 함 (같은 경로에 새로 설치됐을 수 있음)
         _tracer.RecordWrittenSizesAtPlayEnd(g); // 트레이스를 뜨지 않은 플레이도 크기 이력을 남김 (플레이 기록은 이 호출 앞에서 이미 저장됨)
         if (_boundaryWatch.TryGetValue(g.Name, out BoundaryWatch? watch)

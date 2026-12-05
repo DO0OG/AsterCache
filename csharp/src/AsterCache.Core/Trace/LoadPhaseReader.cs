@@ -471,17 +471,24 @@ public static class LoadPhaseReader
             return all;
         }
 
-        string key = new(game.Select(c => char.IsLetterOrDigit(c) || c is '-' or '.' ? c : '_').ToArray());
-        var pattern = new Regex($@"^{Regex.Escape(key)}_(\d{{8}}-\d{{6}})\.csv$", RegexOptions.CultureInvariant);
-        foreach (string path in Directory.EnumerateFiles(directory, key + "_*.csv"))
+        // 새 키 파일과 옛 키 파일을 함께 찾고, 같은 시작 시각이 두 키로 다 있으면 먼저 오는 새 키 파일만 씀
+        var byStamp = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (string key in PlaySeriesKeys.KeysFor(game))
         {
-            Match m = pattern.Match(Path.GetFileName(path));
-            if (!m.Success)
+            var pattern = new Regex($@"^{Regex.Escape(key)}_(\d{{8}}-\d{{6}})\.csv$", RegexOptions.CultureInvariant);
+            foreach (string file in Directory.EnumerateFiles(directory, key + "_*.csv"))
             {
-                continue;
+                Match m = pattern.Match(Path.GetFileName(file));
+                if (m.Success)
+                {
+                    _ = byStamp.TryAdd(m.Groups[1].Value, file);
+                }
             }
+        }
 
-            DateTime local = DateTime.ParseExact(m.Groups[1].Value, "yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+        foreach ((string stamp, string path) in byStamp)
+        {
+            DateTime local = DateTime.ParseExact(stamp, "yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
             string[] lines;
             try
             {

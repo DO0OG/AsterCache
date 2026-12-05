@@ -158,6 +158,92 @@ public sealed class AutoTracerTests : IDisposable
     }
 
     [Fact]
+    public void ANormalTickLooksUpTheProcessListOnceForTheBlockedGameCheckTheReadTotalAndTheExitCheck()
+    {
+        Reads((0, 65536));
+        _rig.World.SampledProcesses = [new ProcessUsage(100, "foo.exe", 0, 0, ReadBytes: 1L << 20)];
+        _tracer.Start(_game);
+        Assert.True(_tracer.Active);
+
+        for (int i = 0; i < 3; i++)
+        {
+            int before = _rig.World.ProcessLookups;
+            _rig.World.Now += TimeSpan.FromSeconds(1);
+            _tracer.Step();
+
+            Assert.Equal(1, _rig.World.ProcessLookups - before); // 전에는 이름 목록·읽기 누계·실행 여부·등록 게임 확인에 따로 조회했음
+        }
+
+        Assert.Equal(3, _rig.World.ProcessSampleCalls);
+        Assert.True(_tracer.Active);
+        _tracer.Shutdown();
+    }
+
+    [Fact]
+    public void OpeningTheSessionAndAForbiddenGameInTheTickSampleStillLookTheProcessListUpAgain()
+    {
+        GameSettings target = _game with { AntiCheat = "eac" };
+        GameSettings blocked = _game with { Name = "blocked", ExeNames = ["blocked.exe"], AntiCheat = "vanguard" };
+        _rig.Settings = _rig.Settings with { Games = [target, blocked] };
+        _rig.World.SampledProcesses = [new ProcessUsage(100, "foo.exe", 0, 0, ReadBytes: 1L << 20)];
+        _rig.World.RunningExes.Add("foo.exe");
+
+        _tracer.Start(target);
+
+        Assert.True(_tracer.Active);
+        Assert.Equal(0, _rig.World.ProcessSampleCalls); // 세션을 여는 판정은 틱 표본을 쓰지 않고 새로 조회함
+        Assert.True(_rig.World.ProcessLookups > 0);
+
+        _rig.World.SampledProcesses = [new ProcessUsage(100, "foo.exe", 0, 0, ReadBytes: 1L << 20), new ProcessUsage(200, "blocked.exe", 0, 0)];
+        _tracer.Step();
+
+        Assert.False(_tracer.Active); // 틱 표본에 든 금지 게임도 그 틱에 바로 막음
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("trace stopped and discarded (a blocked game is running: blocked (vanguard))", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void TheExitCheckOfATickUsesTheTickSampleAndEndsTheTraceWhenTheGameIsNotInIt()
+    {
+        Reads((0, 65536));
+        _rig.World.SampledProcesses = [new ProcessUsage(100, "foo.exe", 0, 0, ReadBytes: 1L << 20)];
+        _tracer.Start(_game);
+        _rig.World.Running = true; // 개별 조회로 보면 아직 실행 중
+        _rig.World.SampledProcesses = [];
+
+        _tracer.Step();
+        _rig.World.Now += GameExitTracker.Grace;
+        _tracer.Step();
+
+        Assert.False(_tracer.Active);
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("auto trace ended (game exited)", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ARunWhosePostSaveStepsAreDeferredSkipsTheShadowPlanInsteadOfHoldingTheReadList()
+    {
+        Reads((0, 65536), (65536, 65536));
+        var other = new GameSettings("other", ["other.exe"], Path.Combine(_rig.Dir, "plans", "other.plan.json.prefetch.json"), Path.Combine(_rig.Dir, "plans", "other.plan.json"), @"E:\Games\Other", [@"E:\Games\Other"], "GAMES", 1440) { Source = "auto" };
+        _tracer.Start(_game);
+        _rig.Settings = _rig.Settings with { Games = [_game, other] };
+        _rig.World.RunningExes.Add("other.exe");
+
+        EndAfterExitGrace();
+
+        Assert.True(HasLogLine("post-save lists and schedules paused"));
+        Assert.Single(_rig.Log.Lines, line => line.Contains("shadow plan skipped for this run", StringComparison.Ordinal));
+
+        _rig.World.RunningExes.Clear();
+        for (int i = 0; i < 20; i++)
+        {
+            Thread.Sleep(10);
+            _tracer.Step(); // 미룬 단계가 이어져도 그림자 계획은 예약되지 않음
+        }
+
+        Assert.Null(_rig.Status.Get("foo")?.OrbitShadow);
+        Assert.Single(_rig.Log.Lines, line => line.Contains("shadow plan skipped for this run", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void AFailedSystemProcessSnapshotKeepsTheLastTotalsAndOnlyEndsTheRecordingAfterRepeatedFailures()
     {
         _rig.World.RunningExes.Add("foo.exe");

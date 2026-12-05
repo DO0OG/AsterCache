@@ -356,6 +356,9 @@ public sealed class AutoEnv
 
     public required Func<IReadOnlyCollection<string>, bool> AnyRunning { get; init; }
 
+    /// 프로세스별 시스템 I/O 표본 한 번 (프로세스를 열지 않음). 한 틱의 금지 게임 확인·읽기 누계·종료 여부가 이 표본 하나를 나눠 씁니다. 못 읽거나 위임이 없으면 (시험 기본값) 각 판정이 위의 조회로 대신함.
+    public Func<IReadOnlyList<ProcessUsage>?>? SampleProcesses { get; init; }
+
     /// 실행 중인 프로세스 이름 전체와 목록이 끝까지 열거됐는지 (한 번의 스냅샷). 없으면 AnyRunning 으로 대신합니다. 동시 실행 검사가 씁니다.
     public Func<(IReadOnlySet<string> Names, bool Complete)?>? ProcessNamesChecked { get; init; }
 
@@ -636,6 +639,7 @@ public sealed class AutoEnv
             ChangeTime = AsterCache.Windows.FileTimes.ChangeTimeOf,
             GameProcesses = ProcessSnapshot.ReadCountersWithoutOpeningProcesses,
             AnyRunning = exes => ProcessSnapshot.IsRunning(exes),
+            SampleProcesses = ProcessSnapshot.UsageWithoutOpeningProcesses,
             ProcessNamesChecked = () => ProcessSnapshot.NamesChecked(),
             StartTrace = (exes, listener, roots, ring, diskReadLogOnly) => new LiveAutoTrace(LiveSession.Start(
                 exes, TraceSessionName, restartExisting: true, listener: listener,

@@ -483,6 +483,7 @@ public sealed class PlayRecorder : IDisposable
         long previousTick = 0;
         bool hasBaseline = false;
         var loadFeed = new LoadFeed(session.Game.Name, session.Game.OriginRoot, LoadPhases);
+        var stages = new PlayTickStages();
         LoadState load = LoadState.Unknown;
         try
         {
@@ -506,6 +507,7 @@ public sealed class PlayRecorder : IDisposable
             {
                 await Task.Delay(Stopwatch.GetElapsedTime(0, NextWaitTicks(ref due, _timestamp(), intervalTicks)), session.Stop.Token).ConfigureAwait(false);
                 long tick = _timestamp();
+                long stageAt = Stopwatch.GetTimestamp();
                 IReadOnlyList<PlayDiskCounters>? current = counter.Read();
                 if (current is null)
                 {
@@ -521,8 +523,13 @@ public sealed class PlayRecorder : IDisposable
                 }
 
                 PlaySeriesRaw? raw = session.SeriesAllowed && session.HasSeries ? ReadSeries(series, session) : null;
+                PlaySystemSample system = session.ReadSystemSample();
+                stageAt = stages.Mark(PlayTickStage.Lookup, stageAt);
                 load = NoteLoad(loadFeed, session, previous, current, tick, raw);
-                foreach (PlayWindowSummary checkpoint in session.AddSample(previous, current, previousTick, tick, session.ReadSystemSample(), raw, load, loadFeed.Last))
+                stageAt = stages.Mark(PlayTickStage.Decide, stageAt);
+                IReadOnlyList<PlayWindowSummary> checkpoints = session.AddSample(previous, current, previousTick, tick, system, raw, load, loadFeed.Last);
+                stageAt = stages.Mark(PlayTickStage.Sample, stageAt);
+                foreach (PlayWindowSummary checkpoint in checkpoints)
                 {
                     PlaySampleRecord record = session.Snapshot(tick);
                     _store.Upsert(record);
@@ -538,6 +545,8 @@ public sealed class PlayRecorder : IDisposable
                     TickSeries(series, Stopwatch.GetElapsedTime(session.StartedTick, tick).TotalSeconds);
                 }
 
+                _ = stages.Mark(PlayTickStage.Record, stageAt);
+                stages.EndSample();
                 previous = current;
                 previousTick = tick;
             }
@@ -556,6 +565,10 @@ public sealed class PlayRecorder : IDisposable
             if (hasBaseline)
             {
                 _log.Info(loadFeed.Summary()); // 이 플레이에서 서비스가 게임 드라이브에서 읽은 양의 경로별 합계 (이미 모은 값을 적을 뿐)
+                if (stages.Summary(session.Game.Name) is { } stageTimes)
+                {
+                    _log.Info(stageTimes); // 초 단위 표본의 단계별 시간 (메모리에 모은 값을 플레이가 끝날 때 한 줄로)
+                }
             }
 
             if (counter is not null && hasBaseline && !session.IsUnavailable)

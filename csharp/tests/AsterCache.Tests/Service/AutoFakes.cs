@@ -243,6 +243,14 @@ internal sealed class FakeWorld
     /// 참이면 프로세스 목록이 끝까지 열거되지 않은 것으로 흉내 냄 (이름은 RunningExes 만 보임).
     public bool ProcessListIncomplete { get; set; }
 
+    /// 프로세스 조회 (표본·이름 목록·읽기 누계·실행 여부) 를 부른 횟수와 그 가운데 표본을 부른 횟수.
+    public int ProcessLookups { get; private set; }
+
+    public int ProcessSampleCalls { get; private set; }
+
+    /// 프로세스 표본의 내용. null 이면 표본을 못 읽은 것으로 보고 각 판정이 개별 조회로 대신함 (기본).
+    public List<ProcessUsage>? SampledProcesses { get; set; }
+
     /// 변경 저널·파일 참조 번호·플레이 기록의 가짜 (기본은 모름).
     public Func<string, IReadOnlySet<ulong>, CancellationToken, UsnRead?> ReadUsn { get; set; } = (_, _, _) => null;
 
@@ -526,10 +534,25 @@ internal sealed class FakeWorld
         StagePerReadDiskLog = (path, reads, session, origin, roots, layout, cancellationToken) =>
             (StagePerReadDiskLog ?? PerReadDiskReadLogStore.StageForPlay)(path, reads, session, origin, roots, layout, cancellationToken),
         TraceFingerprint = p => TraceFingerprint(p),
-        GameProcesses = _ => ProcessCountersAvailable ? Procs : null,
-        ProcessNamesChecked = () => ProcessListIncomplete ? ((IReadOnlySet<string> Names, bool Complete)?)(new HashSet<string>(RunningExes, StringComparer.OrdinalIgnoreCase), false) : null,
+        GameProcesses = _ =>
+        {
+            ProcessLookups++;
+            return ProcessCountersAvailable ? Procs : null;
+        },
+        ProcessNamesChecked = () =>
+        {
+            ProcessLookups++;
+            return ProcessListIncomplete ? ((IReadOnlySet<string> Names, bool Complete)?)(new HashSet<string>(RunningExes, StringComparer.OrdinalIgnoreCase), false) : null;
+        },
+        SampleProcesses = () =>
+        {
+            ProcessLookups++;
+            ProcessSampleCalls++;
+            return SampledProcesses;
+        },
         AnyRunning = exes =>
         {
+            ProcessLookups++;
             OnAnyRunning?.Invoke(exes);
             return Running || exes.Any(RunningExes.Contains);
         },

@@ -862,7 +862,8 @@ public sealed class AutoTracer
 
     // ETW 는 시스템 전체 세션이므로, 허용되지 않은 등록 게임이 하나라도 실행 중이면 열지 않습니다. 프로세스 목록이 끝까지 열거되지 않아 없다고 확인하지 못해도 실행 중으로 봅니다.
     // includeStartNotices: 세션을 연 뒤에는 감시기가 알린 시작도 함께 봐서, 점검 사이에 떴다가 사라진 게임도 놓치지 않음.
-    private string? BlockingConcurrentGame(bool includeStartNotices = false)
+    // tick: 같은 틱에 이미 찍은 프로세스 표본 (끝까지 읽은 목록이라 완전함). 없으면 새로 조회함: 세션을 열 때와 게시 직전의 판정은 항상 새로 봄.
+    private string? BlockingConcurrentGame(bool includeStartNotices = false, ProcessSample? tick = null)
     {
         try
         {
@@ -872,7 +873,7 @@ public sealed class AutoTracer
                 noticed = includeStartNotices ? new HashSet<string>(_startedSinceOpen, StringComparer.OrdinalIgnoreCase) : [];
             }
 
-            (IReadOnlySet<string> Names, bool Complete)? snapshot = _env.ProcessNamesChecked?.Invoke();
+            (IReadOnlySet<string> Names, bool Complete)? snapshot = tick is null ? _env.ProcessNamesChecked?.Invoke() : (tick.Names, true);
             foreach (GameSettings game in _settings().Games)
             {
                 bool? running = snapshot is { } taken
@@ -899,7 +900,7 @@ public sealed class AutoTracer
     }
 
     /// 디스크 진단 세션의 시작·수집·게시 때 쓰는 기존 자동 추적 관문.
-    private string? DiskReadLogRefusal(GameSettings game, bool includeStartNotices = false, bool collecting = true)
+    private string? DiskReadLogRefusal(GameSettings game, bool includeStartNotices = false, bool collecting = true, ProcessSample? tick = null)
     {
         AsterSettings all = _settings();
         GameSettings? registered = all.Games.FirstOrDefault(x => string.Equals(x.Name, game.Name, StringComparison.OrdinalIgnoreCase));
@@ -924,7 +925,7 @@ public sealed class AutoTracer
             return $"anti-cheat: {cheat}";
         }
 
-        if (collecting && BlockingConcurrentGame(includeStartNotices) is { } blockedGame) // 수집이 멈춘 뒤에 뜬 게임은 이미 끝난 기록을 버릴 사유가 아님
+        if (collecting && BlockingConcurrentGame(includeStartNotices, tick) is { } blockedGame) // 수집이 멈춘 뒤에 뜬 게임은 이미 끝난 기록을 버릴 사유가 아님
         {
             return $"a blocked game is running: {blockedGame}";
         }
@@ -932,14 +933,14 @@ public sealed class AutoTracer
         return _env.Capabilities(latest.OriginRoot).PrewarmRefusal;
     }
 
-    private string? CurrentDiagnosticBlocker(Run run)
+    private string? CurrentDiagnosticBlocker(Run run, ProcessSample? tick = null)
     {
         if (run.StickyDiscardReason is not null)
         {
             return run.StickyDiscardReason;
         }
 
-        string? refusal = DiskReadLogRefusal(run.Game, collecting: run.Session is not null);
+        string? refusal = DiskReadLogRefusal(run.Game, collecting: run.Session is not null, tick: tick);
         if (refusal is not null)
         {
             run.StickyDiscardReason ??= refusal;
@@ -949,10 +950,26 @@ public sealed class AutoTracer
         return run.StickyDiscardReason;
     }
 
-    private bool AnyRegisteredGameRunning()
+    private bool AnyRegisteredGameRunning(ProcessSample? tick = null)
     {
         string[] exes = [.. _settings().Games.SelectMany(game => game.ExeNames).Distinct(StringComparer.OrdinalIgnoreCase)];
-        return _env.AnyRunning(exes);
+        return AnyRunning(exes, tick);
+    }
+
+    // 같은 틱의 프로세스 표본이 있으면 그것으로, 없으면 새로 조회해 실행 중인지 봅니다.
+    private bool AnyRunning(IReadOnlyCollection<string> exes, ProcessSample? tick) => tick?.AnyRunning(exes) ?? _env.AnyRunning(exes);
+
+    // 틱 한 번의 프로세스 표본 (프로세스를 열지 않는 시스템 조회 한 번). 못 읽으면 null 이고 각 판정이 개별 조회로 대신함.
+    private ProcessSample? TakeProcessSample()
+    {
+        try
+        {
+            return _env.SampleProcesses?.Invoke() is { } processes ? new ProcessSample(processes) : null;
+        }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+        {
+            return null;
+        }
     }
 
     private void CancelIoScanForGameStart()
@@ -1538,14 +1555,16 @@ public sealed class AutoTracer
         BuildDeferredPerReadLogs();
         TryStartWrittenSizeWorker();
         BuildDeferredJournalFills();
-        if (!AnyRegisteredGameRunning())
-        {
-            _shadow.Flush();
-        }
         Run? run;
         lock (_lock)
         {
             run = _run;
+        }
+
+        ProcessSample? tick = run is null ? null : TakeProcessSample(); // 열린 기록이 있는 틱은 금지 게임 확인·읽기 누계·종료 여부가 표본 하나를 나눠 씀
+        if (!AnyRegisteredGameRunning(tick))
+        {
+            _shadow.Flush();
         }
 
         if (run is null)
@@ -1553,7 +1572,7 @@ public sealed class AutoTracer
             return;
         }
 
-        if (BlockingConcurrentGame(includeStartNotices: true) is { } blockedGame)
+        if (BlockingConcurrentGame(includeStartNotices: true, tick) is { } blockedGame)
         {
             if (run.DiskReadLogOnly)
             {
@@ -1609,13 +1628,13 @@ public sealed class AutoTracer
 
         if (run.DiskReadLogOnly)
         {
-            if (CurrentDiagnosticBlocker(run) is { } refusal)
+            if (CurrentDiagnosticBlocker(run, tick) is { } refusal)
             {
                 CloseAndDiscard(run, refusal);
                 return;
             }
 
-            if (ExitGraceElapsed(run, _env.AnyRunning(run.Game.ExeNames)))
+            if (ExitGraceElapsed(run, AnyRunning(run.Game.ExeNames, tick)))
             {
                 Finish(run, GameExited, defer: !run.PlayIdentityFinalized);
             }
@@ -1630,7 +1649,7 @@ public sealed class AutoTracer
             IReadOnlyList<(int Pid, long ReadBytes)>? procs;
             try
             {
-                procs = _env.GameProcesses(run.Game.ExeNames);
+                procs = tick is null ? _env.GameProcesses(run.Game.ExeNames) : tick.ReadCounters(run.Game.ExeNames);
             }
             catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
             {
@@ -1682,7 +1701,7 @@ public sealed class AutoTracer
         }
 
         DateTimeOffset now = _env.Now();
-        bool named = _env.AnyRunning(run.Game.ExeNames);
+        bool named = AnyRunning(run.Game.ExeNames, tick);
         bool exited = ExitGraceElapsed(run, named);
         TimeSpan elapsed = now - run.StartedAt;
         if (exited)
@@ -3666,6 +3685,13 @@ public sealed class AutoTracer
         {
             run.Canonical = null;
             return;
+        }
+
+        run.Canonical = null; // 미룬 동안 읽기 목록을 쥐면 게임이 끝날 때까지 메모리가 남으므로 놓고, 진단용인 이 회차의 그림자 계획은 건너뜀
+        if (run.ReplanGeneration is not null && !run.ShadowScheduled)
+        {
+            run.ShadowScheduled = true;
+            _log.Info($"{g.Name}: shadow plan skipped for this run (post-save steps were deferred, the read list is not kept)");
         }
 
         lock (_lock)

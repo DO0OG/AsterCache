@@ -152,7 +152,16 @@ internal static unsafe partial class NativeMethods
 
     [LibraryImport(Kernel32, EntryPoint = "K32EmptyWorkingSet", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    internal static partial bool EmptyWorkingSet(SafeProcessHandle process);
+    private static partial bool EmptyWorkingSetNative(SafeProcessHandle process);
+
+    internal static bool EmptyWorkingSet(SafeProcessHandle process, out int lastError)
+    {
+        bool succeeded = EmptyWorkingSetNative(process);
+        lastError = succeeded ? 0 : Marshal.GetLastPInvokeError();
+        return succeeded;
+    }
+
+    internal static bool EmptyWorkingSet(SafeProcessHandle process) => EmptyWorkingSet(process, out _);
 
     [LibraryImport(Kernel32, EntryPoint = "K32EnumDeviceDrivers", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -170,7 +179,16 @@ internal static unsafe partial class NativeMethods
 
     [LibraryImport(Kernel32, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    internal static partial bool SetProcessInformation(SafeProcessHandle process, int infoClass, byte* info, uint size);
+    private static partial bool SetProcessInformationNative(SafeProcessHandle process, int infoClass, byte* info, uint size);
+
+    internal static bool SetProcessInformation(SafeProcessHandle process, int infoClass, byte* info, uint size, out int lastError)
+    {
+        bool succeeded = SetProcessInformationNative(process, infoClass, info, size);
+        lastError = succeeded ? 0 : Marshal.GetLastPInvokeError();
+        return succeeded;
+    }
+
+    internal static bool SetProcessInformation(SafeProcessHandle process, int infoClass, byte* info, uint size) => SetProcessInformation(process, infoClass, info, size, out _);
 
     // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getpriorityclass (조회 권한 0x1000 으로 읽음, 실패하면 0)
     [LibraryImport(Kernel32, SetLastError = true)]
@@ -179,7 +197,16 @@ internal static unsafe partial class NativeMethods
     // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setpriorityclass (PROCESS_SET_INFORMATION 0x0200 필요)
     [LibraryImport(Kernel32, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    internal static partial bool SetPriorityClass(SafeProcessHandle process, uint priorityClass);
+    private static partial bool SetPriorityClassNative(SafeProcessHandle process, uint priorityClass);
+
+    internal static bool SetPriorityClass(SafeProcessHandle process, uint priorityClass, out int lastError)
+    {
+        bool succeeded = SetPriorityClassNative(process, priorityClass);
+        lastError = succeeded ? 0 : Marshal.GetLastPInvokeError();
+        return succeeded;
+    }
+
+    internal static bool SetPriorityClass(SafeProcessHandle process, uint priorityClass) => SetPriorityClass(process, priorityClass, out _);
 
     // https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryinformationprocess
     [LibraryImport("ntdll.dll")]

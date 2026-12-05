@@ -137,17 +137,20 @@ public sealed partial class BackgroundYield
         bool failed = false;
         foreach (LoweredProcess p in plan)
         {
-            WriteResult memory = p.Priority == NotLowered ? WriteResult.Done : env.SetMemoryPriority(p.Pid, p.Created, p.Applied);
-            WriteResult io = p.Io == NotLowered ? WriteResult.Done : env.SetIoPriority(p.Pid, p.Created, ProcessMemory.IoPriorityLow);
-            WriteResult cpu = p.Cpu == NotLowered ? WriteResult.Done : env.SetCpuClass(p.Pid, p.Created, ProcessMemory.CpuClassBelowNormal);
+            ProcessWriteOutcome memoryOutcome = p.Priority == NotLowered ? new ProcessWriteOutcome(WriteResult.Done) : SetMemory(p.Pid, p.Created, p.Applied);
+            ProcessWriteOutcome ioOutcome = p.Io == NotLowered ? new ProcessWriteOutcome(WriteResult.Done) : SetIo(p.Pid, p.Created, ProcessMemory.IoPriorityLow);
+            ProcessWriteOutcome cpuOutcome = p.Cpu == NotLowered ? new ProcessWriteOutcome(WriteResult.Done) : SetCpu(p.Pid, p.Created, ProcessMemory.CpuClassBelowNormal);
+            WriteResult memory = memoryOutcome.Result;
+            WriteResult io = ioOutcome.Result;
+            WriteResult cpu = cpuOutcome.Result;
             bool memoryDone = p.Priority != NotLowered && memory == WriteResult.Done;
             lowered += memoryDone && p.Applied == ProcessMemory.PriorityVeryLow ? 1 : 0;
             tally.InUse += memoryDone && p.Applied != ProcessMemory.PriorityVeryLow ? 1 : 0;
             ioLowered += p.Io != NotLowered && io == WriteResult.Done ? 1 : 0;
             cpuLowered += p.Cpu != NotLowered && cpu == WriteResult.Done ? 1 : 0;
-            tally.Count(memory);
-            tally.Count(io);
-            tally.Count(cpu);
+            tally.Count(memoryOutcome);
+            tally.Count(ioOutcome);
+            tally.Count(cpuOutcome);
             if (memoryDone || (p.Io != NotLowered && io == WriteResult.Done) || (p.Cpu != NotLowered && cpu == WriteResult.Done))
             {
                 _ = Interlocked.Increment(ref _appliedTotal); // 초 단위 기록의 "그 초에 새로 적용한 수"

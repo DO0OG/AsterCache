@@ -63,9 +63,9 @@ public sealed partial class BackgroundYield
             bool memoryKeep = false;
             bool ioKeep = false;
             bool cpuKeep = false;
-            bool memoryDone = memory && RestorePart(env.RestoreMemoryPriority(p.Pid, p.Created, p.Priority), tally, out memoryKeep);
-            bool ioDone = io && RestorePart(env.RestoreIoPriority(p.Pid, p.Created, p.Io), tally, out ioKeep);
-            bool cpuDone = cpu && RestorePart(env.RestoreCpuClass(p.Pid, p.Created, p.Cpu), tally, out cpuKeep);
+            bool memoryDone = memory && RestorePart(RestoreMemory(p.Pid, p.Created, p.Priority), tally, out memoryKeep);
+            bool ioDone = io && RestorePart(RestoreIo(p.Pid, p.Created, p.Io), tally, out ioKeep);
+            bool cpuDone = cpu && RestorePart(RestoreCpu(p.Pid, p.Created, p.Cpu), tally, out cpuKeep);
             restored += memoryDone ? 1 : 0;
             inherited += memoryDone && p.Inherited ? 1 : 0;
             ioRestored += ioDone ? 1 : 0;
@@ -82,9 +82,10 @@ public sealed partial class BackgroundYield
 
     // 한 쪽 (메모리·I/O·CPU) 의 되돌리기 결과를 셉니다. 값 확인과 쓰기는 같은 핸들에서 한 번에 이뤄집니다 (env.RestoreXxx): 현재 값이 서비스가 설정한 값이 아니면 그 사이 프로그램이나 사용자가 바꾼 것이라 덮지 않고 기록만 지웁니다 (Changed).
     // 그 사이 끝났거나 번호를 이어받았으면 (Ended) 기록을 지우고, 현재 값을 읽지 못했거나 접근 거부·그 밖의 실패면 남겨 다시 시도합니다. 되돌렸으면 true, keep 이 참이면 기록에 남깁니다.
-    private static bool RestorePart(WriteResult result, YieldTally tally, out bool keep)
+    private static bool RestorePart(ProcessWriteOutcome outcome, YieldTally tally, out bool keep)
     {
-        tally.Count(result);
+        WriteResult result = outcome.Result;
+        tally.Count(outcome);
         keep = result is WriteResult.Denied or WriteResult.Failed or WriteResult.Unreadable;
         return result == WriteResult.Done;
     }

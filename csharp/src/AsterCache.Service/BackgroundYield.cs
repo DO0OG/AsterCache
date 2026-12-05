@@ -31,22 +31,34 @@ public sealed class BackgroundYieldEnv
 
     public required Func<int, long, int, WriteResult> SetMemoryPriority { get; init; }
 
+    public Func<int, long, int, ProcessWriteOutcome>? SetMemoryPriorityDetailed { get; init; }
+
     /// 프로세스 I/O 우선순위 (읽지 못하면 null). 기본값은 읽을 수 없음이라 I/O 쪽은 아무것도 하지 않습니다.
     public Func<int, int?> IoPriority { get; init; } = _ => null;
 
     public Func<int, long, int, WriteResult> SetIoPriority { get; init; } = (_, _, _) => WriteResult.Failed;
+
+    public Func<int, long, int, ProcessWriteOutcome>? SetIoPriorityDetailed { get; init; }
 
     /// 프로세스 CPU 우선순위 등급 (GetPriorityClass 값, 읽지 못하면 null). 기본값은 읽을 수 없음이라 CPU 쪽은 아무것도 하지 않습니다.
     public Func<int, int?> CpuClass { get; init; } = _ => null;
 
     public Func<int, long, int, WriteResult> SetCpuClass { get; init; } = (_, _, _) => WriteResult.Failed;
 
+    public Func<int, long, int, ProcessWriteOutcome>? SetCpuClassDetailed { get; init; }
+
     /// 되돌리기: 쓰는 핸들에서 현재 값을 다시 읽어 서비스가 설정한 값일 때만 원래 값을 씁니다 (그 밖에는 Changed·Unreadable 로 쓰지 않음).
     public required Func<int, long, int, WriteResult> RestoreMemoryPriority { get; init; }
 
+    public Func<int, long, int, ProcessWriteOutcome>? RestoreMemoryPriorityDetailed { get; init; }
+
     public Func<int, long, int, WriteResult> RestoreIoPriority { get; init; } = (_, _, _) => WriteResult.Failed;
 
+    public Func<int, long, int, ProcessWriteOutcome>? RestoreIoPriorityDetailed { get; init; }
+
     public Func<int, long, int, WriteResult> RestoreCpuClass { get; init; } = (_, _, _) => WriteResult.Failed;
+
+    public Func<int, long, int, ProcessWriteOutcome>? RestoreCpuClassDetailed { get; init; }
 
     public required Func<long> AvailableMib { get; init; }
 
@@ -116,13 +128,43 @@ public sealed class BackgroundYieldEnv
         Trim = ProcessMemory.Trim,
         MemoryPriority = ProcessMemory.MemoryPriority,
         SetMemoryPriority = ProcessMemory.SetMemoryPriority,
+        SetMemoryPriorityDetailed = (pid, created, priority) =>
+        {
+            WriteResult result = ProcessMemory.SetMemoryPriority(pid, created, priority, out ProcessWriteError error);
+            return new ProcessWriteOutcome(result, error);
+        },
         IoPriority = ProcessMemory.IoPriority,
         SetIoPriority = ProcessMemory.SetIoPriority,
+        SetIoPriorityDetailed = (pid, created, priority) =>
+        {
+            WriteResult result = ProcessMemory.SetIoPriority(pid, created, priority, out ProcessWriteError error);
+            return new ProcessWriteOutcome(result, error);
+        },
         CpuClass = ProcessMemory.CpuPriorityClass,
         SetCpuClass = ProcessMemory.SetCpuPriorityClass,
+        SetCpuClassDetailed = (pid, created, priority) =>
+        {
+            WriteResult result = ProcessMemory.SetCpuPriorityClass(pid, created, priority, out ProcessWriteError error);
+            return new ProcessWriteOutcome(result, error);
+        },
         RestoreMemoryPriority = ProcessMemory.RestoreMemoryPriority,
+        RestoreMemoryPriorityDetailed = (pid, created, original) =>
+        {
+            WriteResult result = ProcessMemory.RestoreMemoryPriority(pid, created, original, out ProcessWriteError error);
+            return new ProcessWriteOutcome(result, error);
+        },
         RestoreIoPriority = ProcessMemory.RestoreIoPriority,
+        RestoreIoPriorityDetailed = (pid, created, original) =>
+        {
+            WriteResult result = ProcessMemory.RestoreIoPriority(pid, created, original, out ProcessWriteError error);
+            return new ProcessWriteOutcome(result, error);
+        },
         RestoreCpuClass = ProcessMemory.RestoreCpuPriorityClass,
+        RestoreCpuClassDetailed = (pid, created, original) =>
+        {
+            WriteResult result = ProcessMemory.RestoreCpuPriorityClass(pid, created, original, out ProcessWriteError error);
+            return new ProcessWriteOutcome(result, error);
+        },
         AvailableMib = SystemMemory.AvailableMib,
         Lists = MemoryListInfo.Query,
         PhysicalBytes = SystemMemory.TotalBytes,
@@ -178,6 +220,18 @@ public sealed partial class BackgroundYield(Func<AsterSettings> settings, Backgr
     public const long TrimSessionLimitDivisor = 2; // 한 세션에서 비운 대상의 비우기 전 작업 집합 합계가 물리 메모리의 이 몫 (1/2) 에 닿으면 그 세션에서는 더 비우지 않음 (설정 아님)
     public const int TrimMaxPerTarget = 3; // 한 대상은 한 세션 (플레이) 에 이만큼까지만 비움 (되풀이 페이지 폴트와 페이지 파일 쓰기의 상한)
     internal const int NotLowered = -1; // 그쪽 우선순위는 낮추지 않았음 (되돌릴 것 없음)
+
+    private ProcessWriteOutcome SetMemory(int pid, long created, int value) => env.SetMemoryPriorityDetailed?.Invoke(pid, created, value) ?? new ProcessWriteOutcome(env.SetMemoryPriority(pid, created, value));
+
+    private ProcessWriteOutcome SetIo(int pid, long created, int value) => env.SetIoPriorityDetailed?.Invoke(pid, created, value) ?? new ProcessWriteOutcome(env.SetIoPriority(pid, created, value));
+
+    private ProcessWriteOutcome SetCpu(int pid, long created, int value) => env.SetCpuClassDetailed?.Invoke(pid, created, value) ?? new ProcessWriteOutcome(env.SetCpuClass(pid, created, value));
+
+    private ProcessWriteOutcome RestoreMemory(int pid, long created, int value) => env.RestoreMemoryPriorityDetailed?.Invoke(pid, created, value) ?? new ProcessWriteOutcome(env.RestoreMemoryPriority(pid, created, value));
+
+    private ProcessWriteOutcome RestoreIo(int pid, long created, int value) => env.RestoreIoPriorityDetailed?.Invoke(pid, created, value) ?? new ProcessWriteOutcome(env.RestoreIoPriority(pid, created, value));
+
+    private ProcessWriteOutcome RestoreCpu(int pid, long created, int value) => env.RestoreCpuClassDetailed?.Invoke(pid, created, value) ?? new ProcessWriteOutcome(env.RestoreCpuClass(pid, created, value));
 
     private readonly object _lock = new(); // 상태는 모두 이 락 아래 (Begin 의 가용 메모리 대기만 락 밖)
     private readonly Dictionary<int, YieldTarget> _targets = []; // 이번 세션의 대상 (경로 검사까지 통과한 프로세스)

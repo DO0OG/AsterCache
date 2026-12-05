@@ -24,10 +24,21 @@ internal sealed class YieldTally
 
     public bool Any => Seen + Excluded + Memory + InUse + Io + Cpu + Switched + CpuKept + Failed + Pending + Changed > 0;
 
-    public string FailureText => $"{Failed} failed ({Denied} access denied, {Ended} ended, {Other} other)";
+    private readonly SortedSet<string> _otherCodes = []; // "그 밖" 실패의 오류 번호 (같은 번호는 한 번만)
+
+    public string FailureText => $"{Failed} failed ({Denied} access denied, {Ended} ended, {Other} other{(_otherCodes.Count == 0 ? string.Empty : ": " + string.Join(", ", _otherCodes))})";
 
     /// 되돌리기 한 줄에 덧붙일 말 (할 말이 없으면 빈 문자열).
     public string RestoreText => Failed + Pending + Changed == 0 ? string.Empty : $", {Pending} left pending for a retry, {Changed} left alone because the program changed them, {FailureText}";
+
+    public void Count(ProcessWriteOutcome outcome)
+    {
+        Count(outcome.Result);
+        if (outcome.Result == WriteResult.Failed && outcome.Error.CodeText.Length > 0)
+        {
+            _ = _otherCodes.Add(outcome.Error.CodeText);
+        }
+    }
 
     public void Count(WriteResult result)
     {
@@ -63,9 +74,14 @@ internal sealed class YieldTally
         Other += other.Other;
         Pending += other.Pending;
         Changed += other.Changed;
+        _otherCodes.UnionWith(other._otherCodes);
     }
 
-    public void Clear() => (Seen, Excluded, Memory, InUse, Io, Cpu, CpuKept, Switched, Denied, Ended, Other, Pending, Changed) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    public void Clear()
+    {
+        (Seen, Excluded, Memory, InUse, Io, Cpu, CpuKept, Switched, Denied, Ended, Other, Pending, Changed) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        _otherCodes.Clear();
+    }
 }
 
 /// BackgroundYield 의 빠른 경로: 등록 게임이 도는 동안 새로 뜬 프로세스를 약 3 초 안에 알아채 기존 Select·Lower 를 그 프로세스들에만 돌립니다 (설정 memory.background_yield_fast).

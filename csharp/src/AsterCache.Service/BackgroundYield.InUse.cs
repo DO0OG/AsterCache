@@ -67,8 +67,9 @@ public sealed partial class BackgroundYield
                 continue;
             }
 
-            WriteResult result = env.SetMemoryPriority(p.Pid, p.Created, goal);
-            tally.Count(result);
+            ProcessWriteOutcome outcome = SetMemory(p.Pid, p.Created, goal);
+            WriteResult result = outcome.Result;
+            tally.Count(outcome);
             if (result == WriteResult.Done)
             {
                 _lowered[p.Pid] = p with { Applied = goal };

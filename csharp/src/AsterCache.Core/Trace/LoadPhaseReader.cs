@@ -66,13 +66,16 @@ public sealed record LoadPhasePlayRecord(int Run, string SessionId, DateTimeOffs
     /// 플레이 기록 csv 로 이어진 플레이 식별자: 같은 csv 에 이어진 두 추적은 한 플레이입니다 (SessionId 는 추적마다 달라 플레이를 가르지 못함). 경기 창을 덮지 못한 플레이는 null.
     public string? MatchPlayId { get; init; }
 
-    /// 추적 당시의 파일 ID·크기 (집계가 남긴 것만, 옛 집계에는 없음).
+    /// 추적 당시의 파일 ID·크기·수정 시각 (집계가 남긴 것만, 옛 집계에는 없음).
     public IReadOnlyDictionary<string, IoSummaryFile> TraceFiles { get; init; } = new Dictionary<string, IoSummaryFile>();
+
+    /// 디스크 읽기 기록 (.reads.bin) 에서 만든 경기 구간 전용 기록인가: 같은 플레이에 원시 트레이스 기록이 있으면 쓰지 않고, 구간 (Phases) 은 없어 첫 로딩 학습에는 들어가지 않습니다.
+    public bool FromDiskLog { get; init; }
 }
 
 /// 계획 폴더의 회차별 논리 트레이스와 집계, 초 단위 기록에서 플레이마다 로딩 구간 기록을 읽습니다 (파일 시스템 조회 없음, 게임 데이터 파일은 읽지 않음).
 /// 플레이는 집계에 든 시각과 세션 식별자로 순서를 정하고, 자기 트레이스의 지문과 맞는 집계가 없으면 순서를 정할 수 없어 뺍니다. 평가 명령과 서비스의 집합 계산이 같은 코드를 씁니다.
-public static class LoadPhaseReader
+public static partial class LoadPhaseReader
 {
     private const double Mib = 1048576;
     private const long Block = LoadBoundaries.Block;
@@ -262,7 +265,7 @@ public static class LoadPhaseReader
             MatchWindowCovered = matchCovered,
             MatchSkipReason = matchReason,
             MatchPlayId = matchPlayId,
-            TraceFiles = io.Files.Where(file => file.FileReference != 0 || file.Size >= 0).GroupBy(file => file.Path, StringComparer.OrdinalIgnoreCase)
+            TraceFiles = io.Files.Where(file => file.FileReference != 0 || file.Size >= 0 || file.MTimeTicks >= 0).GroupBy(file => file.Path, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase),
         };
     }
@@ -471,7 +474,7 @@ public static class LoadPhaseReader
             return all;
         }
 
-        string key = new(game.Select(c => char.IsLetterOrDigit(c) || c is '-' or '.' ? c : '_').ToArray());
+        string key = SeriesKey(game);
         var pattern = new Regex($@"^{Regex.Escape(key)}_(\d{{8}}-\d{{6}})\.csv$", RegexOptions.CultureInvariant);
         foreach (string path in Directory.EnumerateFiles(directory, key + "_*.csv"))
         {
@@ -532,6 +535,9 @@ public static class LoadPhaseReader
 
         return [.. all.OrderBy(s => s.StartUtc)];
     }
+
+    /// 플레이 기록 (csv) 을 찾는 게임 키: 기존 읽기 규칙 그대로입니다 (밑줄·특수 문자가 든 이름은 PlaySeriesFile.Key 와 달라 그런 게임은 csv 를 찾지 못함).
+    private static string SeriesKey(string game) => new(game.Select(c => char.IsLetterOrDigit(c) || c is '-' or '.' ? c : '_').ToArray());
 
     private static double Cell(string[] f, int index, double blank = 0) =>
         index >= 0 && index < f.Length && double.TryParse(f[index], NumberStyles.Float, CultureInfo.InvariantCulture, out double v) ? v : blank;

@@ -87,7 +87,7 @@ public static class IoLayoutScan
                 bool changedDuringSession = writtenUtc > snapshot.ObservedAtUtc.UtcDateTime;
                 changed += changedDuringSession ? 1 : 0;
                 bool convertible = (attributes & (FileAttributes.Compressed | FileAttributes.Encrypted)) == 0;
-                mapper.AddFile(path, changedDuringSession, convertible, volume.Disk, extents.Select(e => volume.ToBytes(e)), length, () => UsnJournal.FileReference(path));
+                mapper.AddFile(path, changedDuringSession, convertible, volume.Disk, extents.Select(e => volume.ToBytes(e)), length, () => UsnJournal.FileReference(path), writtenUtc.Ticks);
             }
         }
 

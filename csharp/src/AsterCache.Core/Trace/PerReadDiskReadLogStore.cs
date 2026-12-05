@@ -47,6 +47,13 @@ public readonly record struct PerReadDiskReadRow(
     uint LatencyUs,
     uint Flags);
 
+/// 파일 하나의 세대: 읽을 때의 파일 ID·크기·수정 시각 (UTC 틱) 이고, 모르는 값은 0·-1·-1 입니다.
+public readonly record struct PerReadFileGeneration(ulong FileReference, long Size, long MTimeTicks);
+
+/// 학습에 쓰는 플레이 메타데이터 (판 2 의 끝 부분): 그 플레이의 ETW 유실 수와 파일 표 (Files) 와 같은 순서의 파일 세대.
+public sealed record PerReadLearningMeta(long EventsLost, IReadOnlyList<PerReadFileGeneration> Files);
+
+/// Learning 은 판 2 에만 있습니다: 없는 판 1 은 진단에만 쓰고 학습에는 쓰지 않습니다.
 public sealed record PerReadDiskReadLog(
     string SessionId,
     DateTimeOffset PlayStartedAtUtc,
@@ -55,23 +62,33 @@ public sealed record PerReadDiskReadLog(
     ulong MissingReads,
     ulong TruncatedRecords,
     IReadOnlyList<string> Files,
-    IReadOnlyList<PerReadDiskReadRow> Records);
+    IReadOnlyList<PerReadDiskReadRow> Records,
+    PerReadLearningMeta? Learning = null);
 
 /// 플레이별 물리 디스크 읽기 완료를 이진 파일로 저장하고 읽습니다.
 public static class PerReadDiskReadLogStore
 {
     public const int Version = 1;
+
+    /// 판 2 는 판 1 의 끝에 학습용 메타데이터 (표지 8 + ETW 유실 수 8 + 파일 수 4, 파일마다 ID 8·크기 8·수정 시각 8) 를 덧붙인 것입니다.
+    public const int LearningVersion = 2;
     public const int HeaderSize = 96;
     public const int RecordSize = 40;
     public const int MaxFileBytes = 20 * 1024 * 1024;
     public const int MaxBufferedBytes = 16 * 1024 * 1024;
     public const int MaxBufferedReads = MaxBufferedBytes / RecordSize;
     public const int RetainedRunFiles = 8;
-    public const uint IrpFlagsMask = 0x3fff_ffff;
+    public const uint IrpFlagsMask = 0x1fff_ffff;
+
+    /// 서비스 자신의 읽기와 겹친 행 표시 (IRP 표시는 하위 16 비트만 쓰여 이 비트는 비어 있음). 쓸 때 서비스의 읽기 기록과 맞춰 켭니다.
+    public const uint ServiceReadFlag = 0x2000_0000;
     public const uint GameProcessFlag = 0x4000_0000;
     public const uint OtherProcessFlag = 0x8000_0000;
 
     private static readonly byte[] Magic = Encoding.ASCII.GetBytes("ACRREAD1");
+    private static readonly byte[] LearningMagic = Encoding.ASCII.GetBytes("ACRLEARN");
+    private const int LearningFixedBytes = 20;
+    private const int LearningFileBytes = 24;
     private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
     private const string Suffix = ".reads.bin";
 
@@ -85,16 +102,25 @@ public static class PerReadDiskReadLogStore
         WriteForRun(runPath, snapshot, sessionId, origin, allowedRoots, layout, mayPublish, MaxFileBytes, default, null);
 
     internal static bool WriteForRun(string runPath, PerReadDiskReadSnapshot snapshot, string sessionId, PlayOrigin origin,
-        IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, Func<bool>? mayPublish, int maxFileBytes) =>
-        WriteForRun(runPath, snapshot, sessionId, origin, allowedRoots, layout, mayPublish, maxFileBytes, default, null);
+        IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, Func<bool>? mayPublish, int maxFileBytes, long? eventsLost = null) =>
+        WriteForRun(runPath, snapshot, sessionId, origin, allowedRoots, layout, mayPublish, maxFileBytes, default, null, eventsLost is { } lost ? new LearningInput(lost, null) : null);
 
     /// Diagnostic files are prepared under a play-specific temporary name. The caller publishes all three artifacts together.
     public static bool StageForPlay(string path, PerReadDiskReadSnapshot snapshot, string sessionId, PlayOrigin origin,
         IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, CancellationToken cancellationToken) =>
         WriteForRun(path, snapshot, sessionId, origin, allowedRoots, layout, null, MaxFileBytes, cancellationToken, path);
 
+    /// 학습용 메타데이터를 붙여 (판 2) 플레이 진단 파일을 준비합니다. eventsLost 는 그 플레이의 ETW 유실 수이고,
+    /// isServiceRead (경로, 파일 오프셋, 길이, 완료 시각 µs → 서비스 자신의 읽기와 겹침) 가 참인 행에는 ServiceReadFlag 를 켭니다.
+    public static bool StageForPlay(string path, PerReadDiskReadSnapshot snapshot, string sessionId, PlayOrigin origin,
+        IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, long eventsLost, Func<string, long, long, long, bool>? isServiceRead, CancellationToken cancellationToken) =>
+        WriteForRun(path, snapshot, sessionId, origin, allowedRoots, layout, null, MaxFileBytes, cancellationToken, path, new LearningInput(eventsLost, isServiceRead));
+
+    private sealed record LearningInput(long EventsLost, Func<string, long, long, long, bool>? IsServiceRead);
+
     private static bool WriteForRun(string runPath, PerReadDiskReadSnapshot snapshot, string sessionId, PlayOrigin origin,
-        IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, Func<bool>? mayPublish, int maxFileBytes, CancellationToken cancellationToken, string? stagedPath)
+        IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, Func<bool>? mayPublish, int maxFileBytes, CancellationToken cancellationToken, string? stagedPath,
+        LearningInput? learning = null)
     {
         DateTimeOffset playStartedAtUtc = origin.StartedAtUtc;
         ArgumentNullException.ThrowIfNull(snapshot);
@@ -114,7 +140,8 @@ public static class PerReadDiskReadLogStore
         Directory.CreateDirectory(directory);
         string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         long tableBytes = HeaderSize;
-        int[] fileNumbers = layout is null ? [] : FileNumbers(layout, allowedRoots, maxFileBytes, cancellationToken, out tableBytes);
+        int[] fileNumbers = layout is null ? [] : FileNumbers(layout, allowedRoots, maxFileBytes, cancellationToken, out tableBytes,
+            learning is null ? 0 : LearningFixedBytes, learning is null ? 0 : LearningFileBytes);
         int fileCount = 0;
         if (layout is not null)
         {
@@ -129,7 +156,8 @@ public static class PerReadDiskReadLogStore
             using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 64 * 1024, FileOptions.SequentialScan))
             using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true))
             {
-                WriteHeader(writer, sessionGuid.ToString("N"), playStartedAtUtc, RelativeUs(snapshot.ObservedAtUtc, playStartedAtUtc),
+                int version = learning is null ? Version : LearningVersion;
+                WriteHeader(writer, version, sessionGuid.ToString("N"), playStartedAtUtc, RelativeUs(snapshot.ObservedAtUtc, playStartedAtUtc),
                     RelativeUs(snapshot.EndedAtUtc, playStartedAtUtc), (ulong)Math.Max(0, snapshot.DroppedReads), 0, (uint)fileCount, 0);
                 if (layout is not null)
                 {
@@ -152,7 +180,8 @@ public static class PerReadDiskReadLogStore
                     throw new InvalidDataException("The per-read log file table size is inconsistent.");
                 }
 
-                long maxRows = Math.Max(0, (maxFileBytes - stream.Position) / RecordSize);
+                long learningBytes = learning is null ? 0 : LearningFixedBytes + ((long)fileCount * LearningFileBytes);
+                long maxRows = Math.Max(0, (maxFileBytes - stream.Position - learningBytes) / RecordSize);
                 uint writtenRows = 0;
                 ulong truncatedRows = 0;
                 Dictionary<uint, IoReadLayoutRange[]> rangesByDisk = RangesByDisk(layout, cancellationToken);
@@ -164,7 +193,7 @@ public static class PerReadDiskReadLogStore
                     requestNumber++;
                     PerReadDiskRead read = snapshot.Reads[i];
                     rows.Clear();
-                    RowsOf(rows, read, requestNumber, RelativeUs(read.CompletionTimestamp, origin.StartedTick), rangesByDisk, fileNumbers, cancellationToken);
+                    RowsOf(rows, read, requestNumber, RelativeUs(read.CompletionTimestamp, origin.StartedTick), rangesByDisk, fileNumbers, cancellationToken, layout, learning?.IsServiceRead);
                     if (writtenRows + (long)rows.Count > maxRows)
                     {
                         // 한 요청의 일부 행만 남지 않게 요청 단위로 적고, 못 들어간 행은 머리의 잘린 수에 더함
@@ -180,13 +209,18 @@ public static class PerReadDiskReadLogStore
                     }
                 }
 
+                if (learning is not null)
+                {
+                    WriteLearning(writer, learning.EventsLost, layout?.Files, fileNumbers, (uint)fileCount);
+                }
+
                 stream.Position = 0;
-                WriteHeader(writer, sessionGuid.ToString("N"), playStartedAtUtc, RelativeUs(snapshot.ObservedAtUtc, playStartedAtUtc),
+                WriteHeader(writer, version, sessionGuid.ToString("N"), playStartedAtUtc, RelativeUs(snapshot.ObservedAtUtc, playStartedAtUtc),
                     RelativeUs(snapshot.EndedAtUtc, playStartedAtUtc), (ulong)Math.Max(0, snapshot.DroppedReads), truncatedRows, (uint)fileCount, writtenRows);
                 cancellationToken.ThrowIfCancellationRequested();
                 stream.Flush(flushToDisk: true);
                 cancellationToken.ThrowIfCancellationRequested();
-                if (stream.Length > maxFileBytes || stream.Length != tableBytes + (long)writtenRows * RecordSize)
+                if (stream.Length > maxFileBytes || stream.Length != tableBytes + ((long)writtenRows * RecordSize) + learningBytes)
                 {
                     throw new InvalidDataException("The per-read log exceeded its size limit.");
                 }
@@ -232,7 +266,9 @@ public static class PerReadDiskReadLogStore
         }
 
         using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
-        if (!reader.ReadBytes(Magic.Length).SequenceEqual(Magic) || reader.ReadUInt32() != Version || reader.ReadUInt32() != HeaderSize)
+        bool magicOk = reader.ReadBytes(Magic.Length).SequenceEqual(Magic);
+        uint version = reader.ReadUInt32();
+        if (!magicOk || (version != Version && version != LearningVersion) || reader.ReadUInt32() != HeaderSize)
         {
             throw new InvalidDataException("The per-read log header is not supported.");
         }
@@ -269,7 +305,8 @@ public static class PerReadDiskReadLogStore
             files.Add(Utf8.GetString(reader.ReadBytes((int)byteCount)));
         }
 
-        long expectedLength = stream.Position + (long)recordCount * RecordSize;
+        long learningBytes = version == LearningVersion ? LearningFixedBytes + ((long)fileCount * LearningFileBytes) : 0;
+        long expectedLength = stream.Position + ((long)recordCount * RecordSize) + learningBytes;
         if (expectedLength != stream.Length)
         {
             throw new InvalidDataException("The per-read log record table is truncated or has trailing data.");
@@ -288,8 +325,31 @@ public static class PerReadDiskReadLogStore
             records.Add(row);
         }
 
+        PerReadLearningMeta? learning = null;
+        if (version == LearningVersion)
+        {
+            if (!reader.ReadBytes(LearningMagic.Length).SequenceEqual(LearningMagic))
+            {
+                throw new InvalidDataException("The per-read log learning metadata is invalid.");
+            }
+
+            long eventsLost = reader.ReadInt64();
+            if (eventsLost < 0 || reader.ReadUInt32() != fileCount)
+            {
+                throw new InvalidDataException("The per-read log learning metadata is inconsistent.");
+            }
+
+            var generations = new List<PerReadFileGeneration>((int)fileCount);
+            for (uint i = 0; i < fileCount; i++)
+            {
+                generations.Add(new PerReadFileGeneration(reader.ReadUInt64(), reader.ReadInt64(), reader.ReadInt64()));
+            }
+
+            learning = new PerReadLearningMeta(eventsLost, generations);
+        }
+
         return new PerReadDiskReadLog(sessionGuid.ToString("N"), new DateTimeOffset(playStartedTicks, TimeSpan.Zero), observationStartedUs,
-            observationEndedUs, missingReads, truncatedRecords, files, records);
+            observationEndedUs, missingReads, truncatedRecords, files, records, learning);
     }
 
     public static void KeepRecentForGame(string rawTracePath)
@@ -363,7 +423,8 @@ public static class PerReadDiskReadLogStore
 
     public static uint IrpFlagsOf(uint flags) => flags & IrpFlagsMask;
 
-    private static int[] FileNumbers(IoReadLayout layout, IReadOnlyCollection<string> roots, int maxFileBytes, CancellationToken cancellationToken, out long tableBytes)
+    private static int[] FileNumbers(IoReadLayout layout, IReadOnlyCollection<string> roots, int maxFileBytes, CancellationToken cancellationToken, out long tableBytes,
+        long reserveFixedBytes = 0, long reserveBytesPerFile = 0)
     {
         var fileNumbers = new int[layout.Files.Count];
         string[] normalizedRoots = roots.Select(FullPathOrNull).Where(root => root is not null).Select(root => root!).ToArray();
@@ -390,9 +451,9 @@ public static class PerReadDiskReadLogStore
             }
 
             long nextBytes = tableBytes + sizeof(uint) + (long)byteCount;
-            if (nextBytes + RecordSize > maxFileBytes)
+            if (nextBytes + reserveFixedBytes + (nextNumber * reserveBytesPerFile) + RecordSize > maxFileBytes)
             {
-                break;
+                break; // 뒤에 붙는 학습용 메타데이터 몫도 남겨 둠
             }
 
             fileNumbers[i] = nextNumber++;
@@ -475,7 +536,8 @@ public static class PerReadDiskReadLogStore
 
     // 요청 하나를 파일 구간별 행으로 나눠 rows 에 더합니다 (나뉜 행은 같은 요청 순번, 길이·지연의 합은 보존).
     private static void RowsOf(List<PerReadDiskReadRow> rows, PerReadDiskRead read, uint requestNumber, long completionUs,
-        IReadOnlyDictionary<uint, IoReadLayoutRange[]> rangesByDisk, IReadOnlyList<int> fileNumbers, CancellationToken cancellationToken)
+        IReadOnlyDictionary<uint, IoReadLayoutRange[]> rangesByDisk, IReadOnlyList<int> fileNumbers, CancellationToken cancellationToken,
+        IoReadLayout? layout = null, Func<string, long, long, long, bool>? isServiceRead = null)
     {
         uint flags = EncodeFlags(read);
         if (read.Length == 0 || read.DiskOffset < 0 || read.DiskOffset > long.MaxValue - read.Length
@@ -504,15 +566,20 @@ public static class PerReadDiskReadLogStore
             uint length = (uint)(partEnd - position);
             uint fileNumber = 0;
             long offset = position;
+            uint rowFlags = flags;
             if (inRange && ranges[index].FileNumber >= 0 && ranges[index].FileNumber < fileNumbers.Count
                 && fileNumbers[ranges[index].FileNumber] > 0)
             {
                 fileNumber = (uint)fileNumbers[ranges[index].FileNumber];
                 offset = ranges[index].FileOffset + (position - ranges[index].DiskOffset);
+                if (isServiceRead is not null && layout is not null && isServiceRead(layout.Files[ranges[index].FileNumber].Path, offset, length, completionUs))
+                {
+                    rowFlags |= ServiceReadFlag;
+                }
             }
 
             uint latency = LatencyPart(read.LatencyUs, read.Length, consumed, length);
-            rows.Add(new PerReadDiskReadRow(completionUs, offset, requestNumber, read.DiskNumber, fileNumber, length, latency, flags));
+            rows.Add(new PerReadDiskReadRow(completionUs, offset, requestNumber, read.DiskNumber, fileNumber, length, latency, rowFlags));
             consumed += length;
             position = partEnd;
         }
@@ -570,11 +637,30 @@ public static class PerReadDiskReadLogStore
         writer.Write(row.Flags);
     }
 
-    private static void WriteHeader(BinaryWriter writer, string sessionId, DateTimeOffset playStartedAtUtc, long observationStartedUs,
+    // 파일 표 (번호가 붙은 파일, 표와 같은 순서) 의 세대와 ETW 유실 수를 기록 끝에 적습니다.
+    private static void WriteLearning(BinaryWriter writer, long eventsLost, IReadOnlyList<IoSummaryFile>? files, int[] fileNumbers, uint fileCount)
+    {
+        writer.Write(LearningMagic);
+        writer.Write(Math.Max(0, eventsLost));
+        writer.Write(fileCount);
+        for (int i = 0; i < fileNumbers.Length; i++)
+        {
+            if (fileNumbers[i] == 0 || files is null)
+            {
+                continue;
+            }
+
+            writer.Write(files[i].FileReference);
+            writer.Write(files[i].Size);
+            writer.Write(files[i].MTimeTicks);
+        }
+    }
+
+    private static void WriteHeader(BinaryWriter writer, int version, string sessionId, DateTimeOffset playStartedAtUtc, long observationStartedUs,
         long observationEndedUs, ulong missingReads, ulong truncatedRows, uint fileCount, uint recordCount)
     {
         writer.Write(Magic);
-        writer.Write((uint)Version);
+        writer.Write((uint)version);
         writer.Write((uint)HeaderSize);
         writer.Write(Encoding.ASCII.GetBytes(sessionId));
         writer.Write(playStartedAtUtc.UtcDateTime.Ticks);

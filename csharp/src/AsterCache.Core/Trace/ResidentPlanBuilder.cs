@@ -209,7 +209,7 @@ public static class ResidentPlanBuilder
             return (null, "no eligible ranges");
         }
 
-        // 1 단계: 가벼운 파일 정보만으로 파일을 가립니다. 뺄 것: 허용 뿌리·볼륨 밖, 집합을 만든 때와 달라진 파일, 가변 파일, 압축 파일, 안티치트 구성요소.
+        // 1 단계: 가벼운 파일 정보만으로 파일을 가립니다. 뺄 것: 허용 뿌리·볼륨 밖, 집합을 만든 때와 달라진 파일 (크기·수정 시각·집합이 적은 파일 ID), 가변 파일, 압축 파일, 안티치트 구성요소.
         // 스파스·작은 파일·쥐면 손해인 파일·쥐기 판정이 없는 파일은 빼지 않고 올리기 전용 (hold: false) 으로 둡니다.
         var verdicts = new Dictionary<string, FileVerdict?>(StringComparer.OrdinalIgnoreCase);
         var byReference = new Dictionary<ulong, FileVerdict>();
@@ -228,6 +228,7 @@ public static class ResidentPlanBuilder
                 && !AntiCheat.IsProcessName(Path.GetFileName(path))
                 && fileInfo(path) is { FileReference: not 0 } info
                 && info.Length == saved.Size && info.MTimeTicks == saved.MTimeTicks
+                && (source.SavedFileReference(path) is not { } savedReference || savedReference == info.FileReference) // 집합이 채택한 파일 세대의 ID 와 같은 파일만
                 && !FileHoldRules.IsCompressed(info.Attributes)
                 && IsAllowed(game, path, fileAllowed))
             {

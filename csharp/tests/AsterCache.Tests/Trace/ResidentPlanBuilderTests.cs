@@ -247,6 +247,32 @@ public sealed class ResidentPlanBuilderTests
     }
 
     [Fact]
+    public void AFileWhoseCurrentIdDiffersFromTheIdTheSetAdoptedIsLeftOutForFirstLoadAndMatchRangesWhileASetWithoutIdsKeepsTheSizeAndTimeCheck()
+    {
+        const string same = @"D:\game\same.pak";
+        const string replaced = @"D:\game\replaced.pak"; // 크기·수정 시각이 같아도 집합이 채택한 ID 와 다른 파일 (교체됨)
+        const string legacy = @"D:\game\legacy.pak"; // ID 없이 만든 옛 기록: 크기·수정 시각만 봄
+        string[] paths = [same, replaced, legacy];
+        var saved = paths.ToDictionary(path => path, _ => new LoadRefillFileStat(32 * Mib, 123), StringComparer.OrdinalIgnoreCase);
+        var exclusions = paths.ToDictionary(path => path, _ => (string?)null, StringComparer.OrdinalIgnoreCase);
+        LoadPhaseSetFile source = SetOf(saved, [(same, 0, 1d), (replaced, 0, 0.9d), (legacy, 0, 0.8d)]) with
+        {
+            FileReferences = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase) { [same] = ReferenceOf(same), [replaced] = 1 },
+            MatchPlays = 2,
+            MatchBlocks = [new LoadPhaseMatchBlock(replaced, 1, 2, 200), new LoadPhaseMatchBlock(same, 1, 2, 200)],
+        };
+
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(Game(source, exclusions, 8 * BlockBytes)), path => Info(path, 32 * Mib), _ => [0, 0], _ => Layout(1)));
+
+        List<JObject> files = [.. Assert.IsType<List<object?>>(set["files"]).Select(row => Assert.IsType<JObject>(row))];
+        Assert.Equal([legacy, same], files.Select(file => (string)file["path"]!).Order(StringComparer.Ordinal));
+        Assert.Equal(
+            [same],
+            Assert.IsType<List<object?>>(set["match_ranges"]).Select(row => (string)files[(int)Assert.IsType<long>(Assert.IsType<List<object?>>(row)[0])]["path"]!));
+        AssertTheResidentServiceAccepts(set);
+    }
+
+    [Fact]
     public void TheSharedMatchRangeFixtureIsExactlyWhatTheBuilderPublishes()
     {
         string text = File.ReadAllText(FixturePath());

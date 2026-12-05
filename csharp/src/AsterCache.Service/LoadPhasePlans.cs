@@ -50,7 +50,7 @@ internal static class LoadPhasePlans
         return file;
     }
 
-    /// 읽기 목록에 쓸 행: 집합 파일을 지금 파일 상태 (크기·수정 시각) 로 걸러 구간 순서대로 이은 것. 호출마다 지금 상태로 새로 걸러 업데이트가 바로 반영되고, 집합이 없거나 행이 모두 빠졌으면 null (그러면 기존 목록이 그대로).
+    /// 읽기 목록에 쓸 행: 집합 파일을 지금 파일 상태 (크기·수정 시각, 집합이 파일 ID 를 적었으면 ID) 로 걸러 구간 순서대로 이은 것. 호출마다 지금 상태로 새로 걸러 업데이트가 바로 반영되고, 집합이 없거나 행이 모두 빠졌으면 null (그러면 기존 목록이 그대로).
     public static List<TraceEvent>? Rows(GameSettings g, Func<bool>? abort = null)
     {
         if (Load(g) is not { Keys.Count: > 0 } file)
@@ -59,14 +59,22 @@ internal static class LoadPhasePlans
         }
 
         Func<string, LoadRefillFileStat?> current = LoadRefillPlans.StatOf(g);
-        List<TraceEvent> rows = file.Rows(path =>
+        void CheckAbort()
         {
             if (abort?.Invoke() == true)
             {
                 throw new PlanAbortedException();
             }
+        }
 
+        List<TraceEvent> rows = file.Rows(path =>
+        {
+            CheckAbort();
             return current(path);
+        }, null, path =>
+        {
+            CheckAbort();
+            return UsnJournal.FileReference(path); // 크기·수정 시각이 같은 교체 파일은 ID 로만 가려짐
         });
         return rows.Count == 0 ? null : rows;
     }
@@ -110,7 +118,7 @@ internal static class LoadPhasePlans
     /// 한 열쇠 (구간) 가 읽을 목록: 지금 파일 상태로 거른 행을 디스크 위치 순으로 (캐시 없이만 읽히는 파일과 스파스 파일은 지금 예열 목록처럼 뜸). 쓸 블록이 없으면 null.
     public static List<ReadOp>? Ops(GameSettings g, LoadPhaseSetFile file, LoadPhaseKeySet key, Func<string, FileLayoutInfo?>? layout, CancellationToken stop)
     {
-        List<TraceEvent> rows = file.Rows(LoadRefillPlans.StatOf(g), key);
+        List<TraceEvent> rows = file.Rows(LoadRefillPlans.StatOf(g), key, UsnJournal.FileReference);
         if (rows.Count == 0)
         {
             return null;
@@ -205,6 +213,8 @@ internal static class LoadPhasePlans
         var table = new LoadPhasePaths();
         var skipped = new List<(string Id, string Reason)>();
         List<LoadPhasePlayRecord> plays = LoadPhaseReader.Read(Path.GetDirectoryName(raw) ?? string.Empty, seriesDirectory, g.Name, LoadPhaseRules.ReadPlays, table, skipped, cancelled);
+        var diskLogSkipped = new List<(string Id, string Reason)>();
+        List<LoadPhasePlayRecord> diskLogPlays = LoadPhaseReader.ReadDiskLogs(seriesDirectory, g.Name, table, diskLogSkipped, cancelled); // 경기 범위에만 쓰는 입력: 첫 로딩·가변 표시·읽기 방식에는 들어가지 않음
         string? volatileLine = MarkVolatile(g, plays, table); // 집합을 만들기 전에 표시해야 표시한 파일이 이번 집합에서 빠짐
         HashSet<string> unbuffered = UnbufferedFiles.Excluded(g);
         var sparse = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
@@ -222,7 +232,7 @@ internal static class LoadPhasePlans
         // 읽기 목록의 블록 (Blocks) 은 지금 규칙 (Default, 스파스 파일 뺌) 그대로이고, 지시 파일 전용 블록 (ResidentBlocks) 은 빈도 순 규칙 (FillByFrequency, 한 번만 나온 블록·스파스 파일 포함) 으로 따로 고릅니다.
         double ramMib = SystemMemory.TotalBytes() / 1048576d;
         LoadPhaseSetFile file = LoadPhaseSetBuilder.Build(plays, table, stat, p => unbuffered.Contains(p) || IsSparse(p), LoadPhaseRules.CapBlocks(ramMib), LoadPhaseSetRule.Default, now,
-            LoadPhaseSetRule.FillByFrequency, LoadPhaseRules.TotalCapBlocks(ramMib), unbuffered.Contains, UsnJournal.FileReference);
+            LoadPhaseSetRule.FillByFrequency, LoadPhaseRules.TotalCapBlocks(ramMib), unbuffered.Contains, UsnJournal.FileReference, diskLogPlays);
         var lines = new List<string>();
         string path = PathOf(g);
         bool hasSet = file.Keys.Count > 0 || file.MatchBlocks is { Count: > 0 };
@@ -245,8 +255,7 @@ internal static class LoadPhasePlans
             lines.Add($"load phase sets built from {plays.Count} plays ({skipped.Count} left out): {summary}");
         }
 
-        int coveredMatchPlays = plays.Where(play => play.MatchWindowCovered && !string.IsNullOrEmpty(play.MatchPlayId)).Select(play => play.MatchPlayId!)
-            .Distinct(StringComparer.OrdinalIgnoreCase).Count();
+        int coveredMatchPlays = LoadPhaseSet.MatchSessions([.. plays, .. diskLogPlays]).Count;
         IReadOnlyList<LoadPhaseMatchBlock> matchBlocks = file.MatchBlocks ?? [];
         long matchBytes = matchBlocks.Sum(block => Math.Min(LoadBoundaries.Block, file.Files[block.Path].Size - (block.Block * LoadBoundaries.Block)));
         string matchNote = matchBlocks.Count > 0 ? string.Empty
@@ -254,6 +263,11 @@ internal static class LoadPhasePlans
             : " (empty: no repeated eligible cacheable blocks)";
         lines.Add(string.Create(CultureInfo.InvariantCulture,
             $"match ranges: {matchBytes / (double)(1 << 20):0.0} MiB/{matchBlocks.Count} blocks from {file.MatchPlays} plays{matchNote}"));
+
+        if (diskLogPlays.Count > 0 || diskLogSkipped.Count > 0)
+        {
+            lines.Add($"disk read logs for match ranges: {diskLogPlays.Count} used, {diskLogSkipped.Count} left out{string.Concat(diskLogSkipped.Take(3).Select(left => $" [{left.Id}: {left.Reason}]"))}");
+        }
 
         if (volatileLine is not null)
         {

@@ -159,6 +159,7 @@ public sealed class IoLayoutScanTests
         IoSummaryFile file = Assert.Single(summary.Files);
         Assert.Equal(path, file.Path, StringComparer.OrdinalIgnoreCase);
         Assert.False(file.ChangedDuringSession);
+        Assert.Equal(new FileInfo(path).LastWriteTimeUtc.Ticks, file.MTimeTicks); // 추적 당시 수정 시각 (파일 세대 대조용)
         Assert.Equal(bytes, summary.Rows.Sum(row => row.Bytes));
         Assert.Equal(fileOffset / IoBlockMapper.BlockSizeBytes, summary.Rows.Min(row => row.BlockNumber));
         Assert.Equal(1, summary.Quality.FilesScanned);

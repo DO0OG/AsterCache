@@ -3,8 +3,8 @@ namespace AsterCache.Core.Trace;
 public sealed record IoSummaryWindow(long StartedUs, long EndedUs);
 
 /// 파일 표의 한 행. ChangedDuringSession 은 관찰 시작 뒤에 쓰인 파일이라 끝난 뒤 읽은 배치가 읽을 때의 배치와 다를 수 있다는 표시입니다.
-/// FileReference·Size 는 추적 당시의 파일 ID 와 크기입니다 (옛 집계에는 없어 0 과 -1: 그때는 지금 수정 시각과 크기로만 거릅니다).
-public sealed record IoSummaryFile(string Path, bool ChangedDuringSession = false, ulong FileReference = 0, long Size = -1);
+/// FileReference·Size·MTimeTicks 는 추적 당시의 파일 ID·크기·수정 시각 (UTC 틱) 입니다 (옛 집계에는 없어 0·-1·-1: 그때는 지금 수정 시각과 크기로만 거릅니다).
+public sealed record IoSummaryFile(string Path, bool ChangedDuringSession = false, ulong FileReference = 0, long Size = -1, long MTimeTicks = -1);
 
 /// 대상 프로세스의 파일 읽기 요청 표시별 집계입니다. OpenOptions 는 대상 프로세스가 이 파일을 열 때 준 옵션 중 IoSummaryCollector.OpenOptionsMask 비트의 합집합입니다
 /// (순차 FILE_SEQUENTIAL_ONLY 0x4, 캐시 없음 FILE_NO_INTERMEDIATE_BUFFERING 0x8, 임의 접근 FILE_RANDOM_ACCESS 0x800): 관찰이 시작되기 전에 열린 파일은 열기 이벤트가 없어 0 입니다.

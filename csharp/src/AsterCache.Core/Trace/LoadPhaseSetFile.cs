@@ -19,16 +19,22 @@ public sealed record LoadPhaseKeySet(string Key, IReadOnlyList<(string Path, lon
 public readonly record struct LoadPhaseCandidate(string Path, long Block, double Score);
 
 /// 게임 하나의 구간별 집합 파일의 내용. Files 는 집합을 만들 때의 파일 크기·수정 시각입니다 (지금 파일과 다르면 그 파일의 블록은 읽을 때 빠짐).
+/// FileReferences 는 집합을 만들 때 채택한 파일 세대의 ID 입니다 (ID 를 적지 않은 옛 파일이나 조회하지 못한 파일은 없음: 그 파일은 크기·수정 시각으로만 거름).
 public sealed record LoadPhaseSetFile(
     DateTimeOffset BuiltAtUtc,
     IReadOnlyDictionary<string, LoadRefillFileStat> Files,
     IReadOnlyList<LoadPhaseKeySet> Keys,
     int Plays,
     int MatchPlays = 0,
-    IReadOnlyList<LoadPhaseMatchBlock>? MatchBlocks = null)
+    IReadOnlyList<LoadPhaseMatchBlock>? MatchBlocks = null,
+    IReadOnlyDictionary<string, ulong>? FileReferences = null)
 {
+    /// 집합을 만들 때 그 파일의 ID (없으면 null).
+    public ulong? SavedFileReference(string path) => FileReferences is not null && FileReferences.TryGetValue(path, out ulong id) ? id : null;
+
     /// 구간 순서대로 이어 붙인 읽기 목록의 행: 열쇠마다 처음 읽히는 순서 (연속한 블록은 한 행) 로 놓습니다. 지금 파일의 크기·수정 시각이 저장한 값과 다르거나 (current 가 null) 파일이 없으면 그 파일의 블록은 뺍니다.
-    public List<TraceEvent> Rows(Func<string, LoadRefillFileStat?> current, LoadPhaseKeySet? only = null)
+    /// 저장한 ID 가 있는 파일은 지금 ID (currentFileReference) 가 같아야 하고, 지금 ID 를 알 수 없으면 뺍니다.
+    public List<TraceEvent> Rows(Func<string, LoadRefillFileStat?> current, LoadPhaseKeySet? only = null, Func<string, ulong?>? currentFileReference = null)
     {
         var rows = new List<TraceEvent>();
         var seen = new HashSet<(string Path, long Block)>();
@@ -40,7 +46,8 @@ public sealed record LoadPhaseSetFile(
             {
                 if (!valid.TryGetValue(file.Key, out bool ok))
                 {
-                    valid[file.Key] = ok = Files.TryGetValue(file.Key, out LoadRefillFileStat saved) && current(file.Key) is { } now && now == saved;
+                    valid[file.Key] = ok = Files.TryGetValue(file.Key, out LoadRefillFileStat saved) && current(file.Key) is { } now && now == saved
+                        && (SavedFileReference(file.Key) is not { } savedId || currentFileReference?.Invoke(file.Key) == savedId);
                 }
 
                 if (!ok)
@@ -126,7 +133,7 @@ public static class LoadPhaseSetStore
             { "block_size", LoadBoundaries.Block },
             { "built_at_utc", file.BuiltAtUtc.ToString("O", CultureInfo.InvariantCulture) },
             { "plays", (long)file.Plays },
-            { "files", paths.Select(p => (object?)new JObject { { "path", p }, { "size", file.Files[p].Size }, { "mtime_ticks", file.Files[p].MTimeTicks } }).ToList() },
+            { "files", paths.Select(p => (object?)FileRow(file, p)).ToList() },
             { "keys", file.Keys.Select(k => (object?)KeyRow(k, index)).ToList() },
         };
         if (file.MatchBlocks is { } matchBlocks)
@@ -145,6 +152,17 @@ public static class LoadPhaseSetStore
         string text = PyJson.Dumps(root, ensureAscii: false) + "\n";
         DurableFile.WriteAllBytes(temp, PyJson.Utf8.GetBytes(PyJson.ToCrlf(text)));
         File.Move(temp, path, true);
+    }
+
+    private static JObject FileRow(LoadPhaseSetFile file, string path)
+    {
+        var row = new JObject { { "path", path }, { "size", file.Files[path].Size }, { "mtime_ticks", file.Files[path].MTimeTicks } };
+        if (file.SavedFileReference(path) is { } reference)
+        {
+            row.Add("file_ref", "0x" + reference.ToString("x16", CultureInfo.InvariantCulture)); // 없으면 기존 파일과 같은 모양
+        }
+
+        return row;
     }
 
     private static JObject KeyRow(LoadPhaseKeySet k, Dictionary<string, long> index)
@@ -189,6 +207,7 @@ public static class LoadPhaseSetStore
 
             var paths = new List<string>();
             var files = new Dictionary<string, LoadRefillFileStat>(StringComparer.OrdinalIgnoreCase);
+            var references = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
             foreach (object? row in fileRows)
             {
                 if (row is not JObject f || !f.TryGetValue("path", out object? name) || name is not string text || text.Length == 0
@@ -199,6 +218,13 @@ public static class LoadPhaseSetStore
 
                 paths.Add(text);
                 files[text] = new LoadRefillFileStat(size, ticks);
+
+                // 파일 ID 는 선택 필드: 없거나 깨졌으면 ID 없이 만든 옛 파일과 같게 모름으로 둡니다.
+                if (f.TryGetValue("file_ref", out object? referenceValue) && referenceValue is string referenceText && referenceText.StartsWith("0x", StringComparison.Ordinal)
+                    && ulong.TryParse(referenceText.AsSpan(2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ulong reference))
+                {
+                    references[text] = reference;
+                }
             }
 
             var keys = new List<LoadPhaseKeySet>();
@@ -242,7 +268,7 @@ public static class LoadPhaseSetStore
             // 경기 부분 (선택 필드) 이 깨져도 기존 열쇠는 그대로 돌려줍니다: 경기 부분만 버림.
             (List<LoadPhaseMatchBlock>? matchBlocks, int matchPlays) = ReadMatchBlocks(root, paths, files);
 
-            return new LoadPhaseSetFile(builtAt, files, keys, (int)Math.Clamp(plays, 0, int.MaxValue), matchPlays, matchBlocks);
+            return new LoadPhaseSetFile(builtAt, files, keys, (int)Math.Clamp(plays, 0, int.MaxValue), matchPlays, matchBlocks, references.Count == 0 ? null : references);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or PyValueException or OverflowException or FormatException or ArgumentException)
         {
@@ -360,9 +386,14 @@ public static class LoadPhaseSetBuilder
     /// 열쇠마다 최근 HistoryPlays 개 구간으로 후보를 고르고, 같은 블록은 가장 높은 점수를 남긴 뒤 전체 후보를 점수순으로 capBlocks 까지 담습니다.
     /// residentRule 이 있으면 같은 구간 기록에서 지시 파일 전용 블록 (ResidentBlocks) 도 따로 고릅니다: 그 규칙의 점수·횟수·플레이 수로 residentCapBlocks 까지, residentExcluded 인 파일만 빼고
     /// (스파스 파일도 담음), 파일의 수정 시각이 그 플레이를 관찰하기 시작한 때보다 뒤이면 (업데이트 전의 낡은 기록) 그 플레이에서 나온 것으로 세지 않습니다. MatchBlocks 도 같은 제외 규칙을 씁니다.
+    /// 추적 당시 파일 세대 (ID·크기·수정 시각) 를 남긴 플레이는 읽기 목록·지시 파일 전용 블록·경기 블록 모두 순위를 세기 전에 지금 파일과 대조해 세대가 다른 파일의 블록을 그 플레이에서 뺍니다
+    /// (fileReference 는 지금 파일 ID 조회: ID 를 남긴 플레이의 파일은 조회하지 못하면 뺌). 표지가 없는 옛 플레이는 읽기 목록은 지금 그대로, 지시 파일 전용·경기 블록은 수정 시각만 봅니다.
+    /// 채택한 파일의 지금 ID 는 집합 파일에 남겨 (FileReferences) 쓸 때·내보낼 때 다시 대조하게 합니다. diskLogPlays 는 디스크 읽기 기록에서 만든 경기 구간 전용 기록으로, 경기 블록에만 쓰고 읽기 목록·플레이 수에는 넣지 않습니다.
     public static LoadPhaseSetFile Build(IReadOnlyList<LoadPhasePlayRecord> plays, LoadPhasePaths table, Func<string, LoadRefillFileStat?> stat, Func<string, bool> excluded, long capBlocks, LoadPhaseSetRule rule, DateTimeOffset now,
-        LoadPhaseSetRule? residentRule = null, long residentCapBlocks = 0, Func<string, bool>? residentExcluded = null, Func<string, ulong?>? fileReference = null)
+        LoadPhaseSetRule? residentRule = null, long residentCapBlocks = 0, Func<string, bool>? residentExcluded = null, Func<string, ulong?>? fileReference = null,
+        IReadOnlyList<LoadPhasePlayRecord>? diskLogPlays = null)
     {
+        Func<string, ulong?>? reference = LoadPhaseSet.Memoized(fileReference);
         var files = new Dictionary<string, LoadRefillFileStat>(StringComparer.OrdinalIgnoreCase);
         var verdict = new Dictionary<string, LoadRefillFileStat?>(StringComparer.OrdinalIgnoreCase);
         LoadRefillFileStat? Usable(string path)
@@ -386,13 +417,43 @@ public static class LoadPhaseSetBuilder
             return v;
         }
 
-        Dictionary<int, long> observedTicks = plays.ToDictionary(p => p.Run, p => p.ObservedAtUtc.UtcTicks);
+        // 그 플레이가 읽을 때와 세대가 다른 파일 (또는 지금 쓸 수 없는 파일) 의 블록을 필요 블록에서 뺍니다: 플레이·파일마다 판정은 한 번.
+        // 판정할 표지도 수정 시각 규칙도 없는 플레이는 그대로 돌려줍니다.
+        Dictionary<int, LoadPhasePlayRecord> playByRun = plays.ToDictionary(p => p.Run);
+        IReadOnlyDictionary<long, float> NeedOf(LoadPhaseRecord phase, Func<string, LoadRefillFileStat?> usable, bool timeRule, Dictionary<(int Run, int File), bool> sameGeneration)
+        {
+            if (!playByRun.TryGetValue(phase.Run, out LoadPhasePlayRecord? play) || (play.TraceFiles.Count == 0 && !timeRule))
+            {
+                return phase.Need;
+            }
+
+            var kept = new Dictionary<long, float>();
+            foreach ((long key, float firstRead) in phase.Need)
+            {
+                int file = (int)(key >> 32);
+                if (!sameGeneration.TryGetValue((phase.Run, file), out bool same))
+                {
+                    string path = table.Paths[file];
+                    sameGeneration[(phase.Run, file)] = same = usable(path) is { } current && LoadPhaseSet.SameGeneration(play, path, current, reference, timeRule);
+                }
+
+                if (same)
+                {
+                    kept[key] = firstRead;
+                }
+            }
+
+            return kept;
+        }
+
+        var readGeneration = new Dictionary<(int Run, int File), bool>();
+        var residentGeneration = new Dictionary<(int Run, int File), bool>();
         LoadPhaseRecord[][] phaseGroups = [.. plays.SelectMany(p => p.Phases).GroupBy(p => p.Key).OrderBy(g => g.First().Order)
             .Select(group => group.ToArray()).Where(phases => phases.Length >= MinPhases)];
         var historiesByKey = new List<IReadOnlyList<IReadOnlyDictionary<long, float>>>(phaseGroups.Length);
         foreach (LoadPhaseRecord[] phases in phaseGroups)
         {
-            historiesByKey.Add([.. phases.Select(p => (IReadOnlyDictionary<long, float>)p.Need)]);
+            historiesByKey.Add([.. phases.Select(p => NeedOf(p, Usable, false, readGeneration))]);
         }
 
         var chosenByKey = Enumerable.Range(0, phaseGroups.Length)
@@ -432,9 +493,7 @@ public static class LoadPhaseSetBuilder
                 var residentHistoriesByKey = new List<IReadOnlyList<IReadOnlyDictionary<long, float>>>(phaseGroups.Length);
                 foreach (LoadPhaseRecord[] phases in phaseGroups)
                 {
-                    residentHistoriesByKey.Add([.. phases.Select(p => (IReadOnlyDictionary<long, float>)p.Need
-                        .Where(n => !OlderThanFile(n.Key, observedTicks.GetValueOrDefault(p.Run, long.MaxValue)))
-                        .ToDictionary(n => n.Key, n => n.Value))]);
+                    residentHistoriesByKey.Add([.. phases.Select(p => NeedOf(p, ResidentUsable, true, residentGeneration))]);
                 }
 
                 long residentCount = 0;
@@ -459,8 +518,9 @@ public static class LoadPhaseSetBuilder
             }
         }
 
+        List<LoadPhasePlayRecord> matchPlayRecords = [.. plays, .. diskLogPlays ?? []];
         var matchFiles = new Dictionary<string, LoadRefillFileStat?>(StringComparer.OrdinalIgnoreCase);
-        foreach (LoadPhasePlayRecord play in plays.Where(play => play.MatchWindowCovered))
+        foreach (LoadPhasePlayRecord play in matchPlayRecords.Where(play => play.MatchWindowCovered))
         {
             foreach (long key in play.MatchNeed.Keys)
             {
@@ -479,7 +539,7 @@ public static class LoadPhaseSetBuilder
             }
         }
 
-        List<LoadPhaseMatchBlock> matchBlocks = LoadPhaseSet.SelectMatchRanges(plays, table.Paths, matchFiles, LoadPhaseRules.MatchCapBytes, null, fileReference);
+        List<LoadPhaseMatchBlock> matchBlocks = LoadPhaseSet.SelectMatchRanges(matchPlayRecords, table.Paths, matchFiles, LoadPhaseRules.MatchCapBytes, null, reference);
         var matchKeys = new HashSet<long>();
         foreach (LoadPhaseMatchBlock block in matchBlocks)
         {
@@ -494,26 +554,9 @@ public static class LoadPhaseSetBuilder
             }
         }
 
-        int matchPlays = plays
-            .Where(play => play.MatchWindowCovered && !string.IsNullOrEmpty(play.MatchPlayId))
-            .GroupBy(play => play.MatchPlayId!, StringComparer.OrdinalIgnoreCase)
-            .Select(group => group.OrderByDescending(play => play.ObservedAtUtc).First())
-            .Count(play => play.MatchNeed.Keys.Any(key =>
-            {
-                if (!matchKeys.Contains(key))
-                {
-                    return false;
-                }
-
-                int fileId = (int)(key >> 32);
-                string path = table.Paths[fileId];
-                return play.WrittenPaths?.Contains(path) != true
-                    && matchFiles.TryGetValue(path, out LoadRefillFileStat? matchStat)
-                    && matchStat is { } current
-                    && current.MTimeTicks <= play.ObservedAtUtc.UtcTicks
-                    && current.Size > 0
-                    && (key & 0xFFFFFFFFL) * LoadBoundaries.Block < current.Size;
-            }));
+        // 기여한 플레이 수도 블록을 고른 것과 같은 검증 (같은 플레이 묶음·원시 우선·세대 대조) 으로 셉니다.
+        int matchPlays = LoadPhaseSet.MatchSessions(matchPlayRecords)
+            .Count(session => session.Any(play => play.MatchNeed.Keys.Any(key => matchKeys.Contains(key) && LoadPhaseSet.MatchKeyIsCurrent(play, key, table.Paths, matchFiles, reference))));
 
         var keys = new List<LoadPhaseKeySet>(phaseGroups.Length);
         for (int keyIndex = 0; keyIndex < phaseGroups.Length; keyIndex++)
@@ -524,9 +567,18 @@ public static class LoadPhaseSetBuilder
             keys.Add(new LoadPhaseKeySet(phases[0].Key, chosenByKey[keyIndex], gaps, phases.Length, Median([.. phases.Select(p => p.WindowS)]), maxWs.Length == 0 ? null : Median(maxWs), residentByKey?[keyIndex]));
         }
 
-        return new LoadPhaseSetFile(now, files, keys, plays.Count, matchPlays, matchBlocks);
+        Dictionary<string, ulong>? references = null;
+        if (reference is not null)
+        {
+            foreach (string path in files.Keys)
+            {
+                if (reference(path) is { } id)
+                {
+                    (references ??= new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase))[path] = id;
+                }
+            }
+        }
 
-        // 지금 파일의 수정 시각이 그 플레이를 관찰하기 시작한 때보다 뒤이면 그 플레이는 바뀌기 전 파일을 읽은 것입니다 (파일을 알 수 없으면 그대로 둠: 뒤의 지금 파일 대조가 거름).
-        bool OlderThanFile(long key, long observed) => ResidentUsable(table.Paths[(int)(key >> 32)]) is { } current && current.MTimeTicks > observed;
+        return new LoadPhaseSetFile(now, files, keys, plays.Count, matchPlays, matchBlocks, references);
     }
 }

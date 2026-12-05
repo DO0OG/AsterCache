@@ -87,12 +87,18 @@ english.TaskDesktop=Create a desktop shortcut
 korean.TaskDesktop=바탕화면 바로가기 만들기
 english.TaskStartMenu=Create a Start menu shortcut
 korean.TaskStartMenu=시작 메뉴 바로가기 만들기
-english.TaskAutostart=Start AsterCache (management window and tray icon) when I sign in to Windows (with administrator rights on an administrator account)
-korean.TaskAutostart=Windows 로그인 때 AsterCache 관리 창과 트레이 아이콘 실행 (관리자 계정은 관리자 권한으로)
-english.TaskService=Install and start the AsterCache service
-korean.TaskService=AsterCache 서비스 설치 및 시작
+english.TaskAutostart=Start AsterCache (management window and tray icon) when I sign in to Windows (when installed under Program Files, an administrator account starts it with administrator rights through a scheduled task)
+korean.TaskAutostart=Windows 로그인 때 AsterCache 관리 창과 트레이 아이콘 실행 (Program Files 에 설치한 경우 관리자 계정에서는 예약 작업을 통해 관리자 권한으로 시작)
+english.TaskService=Install and start the AsterCache and AsterCacheResident services
+korean.TaskService=기록 서비스와 상주 서비스 설치 및 시작
 english.RunTray=Open the AsterCache management window
 korean.RunTray=설치 후 AsterCache 관리 창 실행
+english.CmdFailed=Command failed (exit code %1): %2 %3
+korean.CmdFailed=명령을 실행하지 못했습니다(종료 코드 %1): %2 %3
+english.ServiceNotStopped=The existing %1 service did not stop. Stop it (net stop %1) and run Setup again.
+korean.ServiceNotStopped=기존 %1 서비스를 중지하지 못했습니다. 직접 중지(net stop %1)한 뒤 설치 프로그램을 다시 실행하십시오.
+english.ServiceNotDeleted=The existing %1 service could not be deleted. Close programs that use it (for example Services or Task Manager) and run Setup again.
+korean.ServiceNotDeleted=기존 %1 서비스를 삭제하지 못했습니다. 서비스 관리 도구나 작업 관리자처럼 이 서비스를 쓰는 프로그램을 닫고 설치 프로그램을 다시 실행하십시오.
 english.DataKept=The data folder (%1) was kept. Delete it yourself if you do not need it.
 korean.DataKept=데이터 폴더(%1)는 남겨 두었습니다. 필요 없으면 직접 지우십시오.
 
@@ -140,7 +146,7 @@ var
 begin
   Result := Exec(Exe, Args, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
   if MustSucceed and (not Result) then
-    MsgBox('Command failed (exit ' + IntToStr(ResultCode) + '): ' + Exe + ' ' + Args, mbCriticalError, MB_OK);
+    MsgBox(FmtMessage(CustomMessage('CmdFailed'), [IntToStr(ResultCode), Exe, Args]), mbCriticalError, MB_OK);
 end;
 
 // A step the install cannot go on without: the reason was shown by RunTool, so stop Setup here (Abort is silent).
@@ -200,7 +206,7 @@ begin
   if not ServiceExists(Name) then Exit;
   RunTool(ExpandConstant('{sys}\net.exe'), 'stop ' + Name, False);
   if not WaitService(Name, True) then
-    Result := 'The existing ' + Name + ' service did not stop. Stop it (net stop ' + Name + ') and run Setup again.';
+    Result := FmtMessage(CustomMessage('ServiceNotStopped'), [Name]);
 end;
 
 // Deletes one earlier service that is already stopped. A non-empty result is the message that stops Setup.
@@ -210,7 +216,7 @@ begin
   if not ServiceExists(Name) then Exit;
   RunTool(ExpandConstant('{sys}\sc.exe'), 'delete ' + Name, False);
   if not WaitService(Name, False) then
-    Result := 'The existing ' + Name + ' service could not be deleted. Close programs that use it (for example Services or Task Manager) and run Setup again.';
+    Result := FmtMessage(CustomMessage('ServiceNotDeleted'), [Name]);
 end;
 
 // Starts an earlier service again if its registration is still there (no-op otherwise). A failure is ignored: this only undoes the stops of an aborted upgrade.
@@ -291,7 +297,7 @@ begin
   // binPath= "\"<exe>\" --data-dir \"<ProgramData>\AsterCache\""  (sc.exe quoting; LocalSystem, automatic start)
   Args := 'create {#ServiceName} binPath= "\"' + App + '\{#ServiceExe}\" --data-dir \"' + Common + '\{#AppName}\"" start= auto obj= LocalSystem DisplayName= {#AppName}';
   RunRequired(ExpandConstant('{sys}\sc.exe'), Args);
-  RunTool(ExpandConstant('{sys}\sc.exe'), 'description {#ServiceName} "AsterCache game detection, prefetch and layout maintenance"', False);
+  RunTool(ExpandConstant('{sys}\sc.exe'), 'description {#ServiceName} "AsterCache game detection, read tracing, and resident plan export"', False);
   // The resident service (same quoting, same data folder). Without it the first-load set is never lifted, so a failure stops Setup like the old service's;
   // the old service registered just above is started first so it is not left stopped.
   Args := 'create {#ResidentName} binPath= "\"' + App + '\{#ResidentExe}\" --data-dir \"' + Common + '\{#AppName}\"" start= auto obj= LocalSystem DisplayName= "{#AppName} Resident"';
@@ -300,7 +306,7 @@ begin
     RunTool(ExpandConstant('{sys}\sc.exe'), 'start {#ServiceName}', False);
     Abort;
   end;
-  RunTool(ExpandConstant('{sys}\sc.exe'), 'description {#ResidentName} "AsterCache resident warm-up of the first-load set (reads the plan file written by the AsterCache service)"', False);
+  RunTool(ExpandConstant('{sys}\sc.exe'), 'description {#ResidentName} "AsterCache file-cache preloading, read-only mapping retention, and rereading (reads the plan file written by the AsterCache service)"', False);
 end;
 
 procedure SetDataAcl();

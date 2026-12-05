@@ -50,7 +50,7 @@ public sealed class RecordOnlyLifecycleTests
         int reapplyCalls = 0;
         int prewarmCalls = 0;
         GameSettings game = Games.Make("record only", "record-only-game.exe") with { OriginRoot = @"D:\Games\record-only" };
-        AsterSettings settings = new AsterSettings(1000, [game]) with { Memory = new MemorySettings(BackgroundYield: true), Auto = AutoSettings.Default with { Relocate = true } };
+        AsterSettings settings = new AsterSettings(1000, [game]) with { Auto = AutoSettings.Default with { Relocate = true } };
 
         rig.Editor.Add(rig.Input("record-only", "record-only-game.exe", @"D:\Games\record-only", "auto"));
         rig.Reload();

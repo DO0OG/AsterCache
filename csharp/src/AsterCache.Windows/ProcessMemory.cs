@@ -16,9 +16,6 @@ public readonly record struct ProcessWriteError(int? Win32Error = null, int? NtS
 /// 프로세스 쓰기 결과와 실패 코드.
 public readonly record struct ProcessWriteOutcome(WriteResult Result, ProcessWriteError Error = default);
 
-/// 작업 집합 비우기의 결과와, 같은 핸들에서 읽은 비우기 직전·직후 작업 집합 (바이트, 읽지 못했거나 비우지 못했으면 null).
-public readonly record struct TrimOutcome(WriteResult Result, long? Before = null, long? After = null, ProcessWriteError Error = default);
-
 /// 다른 프로세스에 쓴 결과. Ended 는 그 번호의 프로세스가 없거나 (끝남) 생성 시각이 달라진 것 (번호를 다른 프로세스가 이어받음) 이라 쓰지 않았고, Denied 는 열 권한이 없음, Failed 는 그 밖의 실패입니다.
 /// 되돌리는 함수만 돌려주는 값: Changed 는 현재 값이 서비스가 설정한 값이 아니라 (프로그램이 바꿈) 쓰지 않았고, Unreadable 은 현재 값을 읽지 못해 쓰지 않았습니다.
 public enum WriteResult
@@ -31,9 +28,9 @@ public enum WriteResult
     Unreadable,
 }
 
-/// 배경 프로세스의 메모리 양보에 쓰는 프로세스 단위 호출. 다른 프로세스에 하는 일은 작업 집합 비우기와 메모리·I/O·CPU 우선순위 변경 네 가지뿐입니다.
-/// 실패 (접근 거부, 이미 종료) 는 예외가 아니라 null 이거나 WriteResult 이며 핸들은 항상 닫습니다. 열기 권한은 호출마다 필요한 최소: 조회 0x1000, 비우기 0x1100, 우선순위 쓰기 0x0200 에 같은 핸들로 생성 시각을 읽는 조회 0x1000 을 더함.
-/// 쓰는 함수는 모두 고른 때 읽어 둔 생성 시각을 받아, 열고 난 같은 핸들에서 대조한 뒤에만 씁니다 (그 사이 번호를 다른 프로세스가 이어받았으면 쓰지 않음).
+/// 이전 판이 낮춰 둔 프로세스 우선순위를 되돌리는 데 쓰는 프로세스 단위 호출. 다른 프로세스에 하는 일은 메모리·I/O·CPU 우선순위를 원래 값으로 되돌리는 것뿐입니다.
+/// 실패 (접근 거부, 이미 종료) 는 예외가 아니라 null 이거나 WriteResult 이며 핸들은 항상 닫습니다. 열기 권한은 호출마다 필요한 최소: 조회 0x1000, 우선순위 쓰기 0x0200 에 같은 핸들로 생성 시각을 읽는 조회 0x1000 을 더함.
+/// 쓰는 함수는 모두 낮춘 때 기록해 둔 생성 시각을 받아, 열고 난 같은 핸들에서 대조한 뒤에만 씁니다 (그 사이 번호를 다른 프로세스가 이어받았으면 쓰지 않음).
 public static unsafe class ProcessMemory
 {
     private const int ErrorAccessDenied = 5;
@@ -89,30 +86,6 @@ public static unsafe class ProcessMemory
         return new ProcessInfo(new string(buf, 0, (int)size), (long)Math.Min(counters.WorkingSetSize, long.MaxValue), created, parent);
     }
 
-    /// 작업 집합을 비웁니다 (페이지는 대기 목록으로 가고, 프로세스가 다시 만지면 소프트 폴트로 돌아옴). 생성 시각을 확인한 같은 핸들에서 비우기 직전과 직후의 작업 집합을 읽어 함께 돌려줍니다 (읽지 못하면 null).
-    public static TrimOutcome Trim(int pid, long created)
-    {
-        WriteResult opened = OpenSame(pid, created, Win32.ProcessSetQuota, out SafeProcessHandle h, out ProcessWriteError error);
-        using (h)
-        {
-            if (opened != WriteResult.Done)
-            {
-                return new TrimOutcome(opened, Error: error);
-            }
-
-            long? before = WorkingSetOf(h);
-            bool succeeded = NativeMethods.EmptyWorkingSet(h, out int lastError);
-            WriteResult result = ClassifyWin32Write(succeeded, lastError, out error);
-            return result == WriteResult.Done && before is not null && WorkingSetOf(h) is { } after ? new TrimOutcome(result, before, after) : new TrimOutcome(result, Error: error);
-        }
-    }
-
-    private static long? WorkingSetOf(SafeProcessHandle h)
-    {
-        ProcessMemoryCounters counters = default;
-        return NativeMethods.GetProcessMemoryInfo(h, &counters, (uint)sizeof(ProcessMemoryCounters)) ? (long)Math.Min(counters.WorkingSetSize, long.MaxValue) : null;
-    }
-
     /// 메모리 우선순위 (0~7, 보통 5).
     public static int? MemoryPriority(int pid)
     {
@@ -124,24 +97,6 @@ public static unsafe class ProcessMemory
 
         uint value = 0;
         return NativeMethods.GetProcessInformation(h, Win32.ProcessMemoryPriorityClass, (byte*)&value, sizeof(uint)) ? (int)value : null;
-    }
-
-    public static WriteResult SetMemoryPriority(int pid, long created, int priority) => SetMemoryPriority(pid, created, priority, out _);
-
-    public static WriteResult SetMemoryPriority(int pid, long created, int priority, out ProcessWriteError error)
-    {
-        WriteResult opened = OpenSame(pid, created, Win32.ProcessSetInformation, out SafeProcessHandle h, out error);
-        using (h)
-        {
-            uint value = (uint)priority;
-            if (opened != WriteResult.Done)
-            {
-                return opened;
-            }
-
-            bool succeeded = NativeMethods.SetProcessInformation(h, Win32.ProcessMemoryPriorityClass, (byte*)&value, sizeof(uint), out int lastError);
-            return ClassifyWin32Write(succeeded, lastError, out error);
-        }
     }
 
     /// 프로세스 I/O 우선순위 (0~3, 보통 2).
@@ -157,23 +112,6 @@ public static unsafe class ProcessMemory
         return NativeMethods.NtQueryInformationProcess(h, Win32.ProcessIoPriorityClass, (nuint*)&value, sizeof(uint), out _) >= 0 ? (int)value : null;
     }
 
-    public static WriteResult SetIoPriority(int pid, long created, int priority) => SetIoPriority(pid, created, priority, out _);
-
-    public static WriteResult SetIoPriority(int pid, long created, int priority, out ProcessWriteError error)
-    {
-        WriteResult opened = OpenSame(pid, created, Win32.ProcessSetInformation, out SafeProcessHandle h, out error);
-        using (h)
-        {
-            if (opened != WriteResult.Done)
-            {
-                return opened;
-            }
-
-            uint value = (uint)priority;
-            return ClassifyNtStatusWrite(NativeMethods.NtSetInformationProcess(h, Win32.ProcessIoPriorityClass, &value, sizeof(uint)), out error);
-        }
-    }
-
     /// CPU 우선순위 등급 (GetPriorityClass 값 그대로, 못 읽으면 null).
     public static int? CpuPriorityClass(int pid)
     {
@@ -185,23 +123,6 @@ public static unsafe class ProcessMemory
 
         uint value = NativeMethods.GetPriorityClass(h);
         return value == 0 ? null : (int)value;
-    }
-
-    public static WriteResult SetCpuPriorityClass(int pid, long created, int priorityClass) => SetCpuPriorityClass(pid, created, priorityClass, out _);
-
-    public static WriteResult SetCpuPriorityClass(int pid, long created, int priorityClass, out ProcessWriteError error)
-    {
-        WriteResult opened = OpenSame(pid, created, Win32.ProcessSetInformation, out SafeProcessHandle h, out error);
-        using (h)
-        {
-            if (opened != WriteResult.Done)
-            {
-                return opened;
-            }
-
-            bool succeeded = NativeMethods.SetPriorityClass(h, (uint)priorityClass, out int lastError);
-            return ClassifyWin32Write(succeeded, lastError, out error);
-        }
     }
 
     /// 되돌리기: 쓰는 핸들에서 현재 값을 다시 읽어 서비스가 설정한 값 (메모리 우선순위는 IsServiceMemoryPriority) 일 때만 원래 값을 씁니다. 읽기와 쓰기 사이에 프로그램이 값을 바꾸는 틈은 남습니다 (같은 핸들의 두 호출 사이).

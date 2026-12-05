@@ -66,7 +66,7 @@ var streamer = new PrefetchStreamer();
 DiskActivity.Start(); // 디스크 처리량 수집을 미리 켬 (첫 호출이 표본 없이 null 을 받는 구간을 줄임)
 AutoStatus? orbitStatus = canApply ? new AutoStatus(Path.Combine(dataDir, "auto_status.json"), log) : null;
 var coordinator = new DiskReadCoordinator(VolumeDisks.Shared, log); // 서비스와 같은 대여 장부: 게임 실행·종료 유예를 같은 등록으로 판단함
-// 배경 메모리 양보: 상태 파일을 쓰므로 canApply 일 때만 (설정은 매번 최신값으로 읽음). 기록 전용에서는 Worker 가 새 양보를 막고 시작 때 이전 판의 복구만 돌림
+// 이전 판이 낮춰 둔 우선순위 복구: 상태 파일을 쓰므로 canApply 일 때만 (Worker 가 시작 때 한 번 돌림, 새로 낮추지는 않음)
 Func<IReadOnlyList<string>> knownGameFolders = () => []; // 자동 모드를 만든 뒤 런처 탐색의 최근 결과로 바꿈
 BackgroundYield? backgroundYield = canApply ? new BackgroundYield(() => settings, BackgroundYieldEnv.Create(Path.Combine(dataDir, "background_yield.json"), () => knownGameFolders()), log) : null;
 PrewarmEnv? prewarmEnv = canApply && !LegacyServiceMode.RecordOnly ? PrewarmEnv.Create(() => settings.Memory.StandbyLadder) : null;
@@ -83,7 +83,8 @@ var playRecorder = new PlayRecorder(canApply ? Path.Combine(dataDir, "play_sampl
     openFrames: canApply ? FrameTimeSession.Open : null, frameEnabled: () => settings.Play.FrameTimes,
     frameBlocker: g => !GamePolicy.AllowsTracking(g) ? "policy" : autoEnv?.TraceBlocker(g) ?? (autoEnv is null ? "unknown" : null),
     openSystem: PlayRecorder.WindowsPlaySystemProbe.Open,
-    openSeries: canApply ? graphics => WindowsPlaySeriesProbe.Open(() => backgroundYield?.AppliedTotal ?? 0, log, graphics) : null, seriesDirectory: canApply ? Path.Combine(dataDir, "play_series") : null, seriesEnabled: () => settings.Play.Series, diskRequests: diskRequests,
+    // 배경 양보가 새로 적용하는 일이 없어 초 단위 기록의 "그 초에 새로 적용한 수" 는 늘 0 (기록 열은 그대로 둠)
+    openSeries: canApply ? graphics => WindowsPlaySeriesProbe.Open(() => 0, log, graphics) : null, seriesDirectory: canApply ? Path.Combine(dataDir, "play_series") : null, seriesEnabled: () => settings.Play.Series, diskRequests: diskRequests,
     isTraceBlocked: g => autoEnv?.TraceBlocker(g) is not null,
     blockedGameRunning: () => settings.Games.Any(g => autoEnv?.TraceBlocker(g) is not null && DispatchEnv.IsGameRunning(g))); // 막는 게임과 같이 실행 중이면 세션을 열지 않음 (게임이 이미 떠 있는 서비스 시작 때도)
 if (autoEnv is not null)

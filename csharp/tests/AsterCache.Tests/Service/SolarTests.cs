@@ -596,10 +596,23 @@ public sealed class SolarTests
     public void TheSettingDefaultsToOnIsReadAndRejectsBadValues()
     {
         Assert.True(ParseMemory("{}").StandbyLadder);
-        Assert.True(ParseMemory("""{"background_yield":false}""").StandbyLadder);
         Assert.False(ParseMemory("""{"standby_ladder":false}""").StandbyLadder);
-        Assert.True(ParseMemory("""{"standby_ladder":false,"background_yield":true}""").BackgroundYield); // 서로 독립
         Assert.Throws<SettingsException>(() => ParseMemory("""{"standby_ladder":"yes"}"""));
+    }
+
+    [Theory]
+    [InlineData("background_yield")]
+    [InlineData("background_io_priority")]
+    [InlineData("background_cpu_priority")]
+    [InlineData("background_yield_fast")]
+    [InlineData("background_in_use_memory_priority")]
+    [InlineData("keep_hold")]
+    [InlineData("keep_sparse")]
+    public void KeysOfRemovedMemoryFeaturesAreReadAndIgnoredWhileOtherUnknownKeysAreStillRejected(string key)
+    {
+        Assert.Equal(MemorySettings.Default, ParseMemory($"{{\"{key}\":true}}"));
+        Assert.Equal(MemorySettings.Default, ParseMemory($"{{\"{key}\":\"not a switch\"}}")); // 값은 읽지 않으므로 형식이 틀려도 오류가 아님
+        Assert.Throws<SettingsException>(() => ParseMemory($"{{\"{key}_other\":true}}"));
     }
 
     private static MemorySettings ParseMemory(string memory)

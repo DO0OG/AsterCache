@@ -41,7 +41,6 @@ public sealed class ProcessWriteErrorTests
         Assert.Equal(1, tally.Denied);
         Assert.Equal("4 failed (1 access denied, 0 ended, 3 other: NTSTATUS 0xC0000008, Win32 8)", tally.FailureText);
 
-        tally.Clear();
-        Assert.Equal("0 failed (0 access denied, 0 ended, 0 other)", tally.FailureText);
+        Assert.Equal("0 failed (0 access denied, 0 ended, 0 other)", new YieldTally().FailureText);
     }
 }

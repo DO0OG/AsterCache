@@ -21,8 +21,8 @@ public sealed partial class Prewarmer
     /// 회차 사이의 최소 간격: 재사용이 몰려도 이 간격보다 자주 돌지 않습니다.
     public static readonly TimeSpan KeepMinInterval = TimeSpan.FromSeconds(10);
 
-    /// 대기 목록을 읽을 수 없을 때 (재사용 누계를 모름) 회차를 도는 고정 주기: 배경 양보가 세션 중 유지하는 주기 (BackgroundYield.MaintainEvery) 와 같은 2 분.
-    public static readonly TimeSpan PlayTouchEvery = BackgroundYield.MaintainEvery;
+    /// 대기 목록을 읽을 수 없을 때 (재사용 누계를 모름) 회차를 도는 고정 주기: 2 분.
+    public static readonly TimeSpan PlayTouchEvery = TimeSpan.FromMinutes(2);
 
     /// 회차를 부르는 재사용 문턱의 상한: 1 GiB. 문턱은 min(이 값, 우선순위 5~7 대기 양에서 유지 목록 크기를 뺀 값의 절반) 입니다: 대기 목록은 먼저 들어온 페이지부터 재사용되므로 유지 목록 앞에 있는 캐시 (다른 데이터) 가 다 먹히기 전에 다시 만져야 하고,
     /// 그 앞의 양이 작을수록 문턱도 낮아져 자주 돕니다. 반으로 둔 것은 한 회차 (최소 간격 10 초와 만지는 시간) 사이에 늘어날 재사용에 여유를 두려는 것이며 실험으로 고른 값이 아닙니다 (2026-11-21 플레이 기록에서 시작 뒤 180 초에 8.5 GiB 재사용).

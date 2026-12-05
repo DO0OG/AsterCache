@@ -301,16 +301,11 @@ public sealed record RiotSettings(bool ChampSelectPrewarm = false, int ChampSele
     public static RiotSettings Default { get; } = new();
 }
 
-/// 메모리 설정 (config 의 memory 객체): background_yield 는 게임 세션 동안 게임과 무관한 배경 프로세스가 메모리를 양보하게 함 (기본 꺼짐: 실제 플레이에서 게임 쪽 이득이 확인되지 않았고 게임 밖 프로그램에 비용을 줌).
-/// standby_ladder 는 예열한 캐시를 디스크 읽기 없이 다시 만져 중요한 것이 마지막에 밀려나게 하고 밀려나기 전에 새로 고침 (기본 켜짐).
-/// background_io_priority 는 배경 양보 동안 그 프로세스들의 디스크 I/O 우선순위도 낮춤 (기본 켜짐이지만 background_yield 가 꺼져 있으면 하지 않음).
-/// background_cpu_priority 는 같은 프로세스 가운데 CPU 우선순위 등급이 보통인 것을 보통보다 낮음으로 낮춤 (기본 꺼짐: 실제 플레이의 초 단위 기록에서 끊긴 초와 아닌 초의 다른 프로세스 CPU 에 차이가 없었음, background_yield 가 꺼져 있으면 하지 않음).
+/// 메모리 설정 (config 의 memory 객체): standby_ladder 는 예열한 캐시를 디스크 읽기 없이 다시 만져 중요한 것이 마지막에 밀려나게 하고 밀려나기 전에 새로 고침 (기본 켜짐).
 /// keep_hold_written_files 는 게임이 플레이 중에 쓰는 파일 (트레이스가 가변으로 표시한 xpak_cache 같은 것) 의 블록도 조건이 맞으면 순위 목록과 상주 지시 파일에 넣음 (기본 켜짐): 크기가 줄어든 적이 없고 업데이트 직후가 아닌 파일만. 끄면 그런 파일은 넣지 않음.
-/// 옛 키 keep_hold·keep_sparse 는 읽기만 하고 값은 쓰지 않음 (게임 실행 중 붙들기와 스파스 유지가 없어져서 설정 파일에 남아 있어도 오류로 보지 않음).
-/// background_yield_fast 는 게임이 실행되는 동안 새로 뜬 프로세스를 약 3 초 안에 알아채 기존 배경 양보를 적용함 (기본 켜짐, 프로세스 번호 목록만 비교하고 작업 집합은 비우지 않음, background_yield 가 꺼져 있으면 하지 않음).
-/// background_in_use_memory_priority 는 쓰고 있는 배경 프로세스의 메모리 우선순위를 보통보다 낮음 (4) 으로 낮춤 (기본 켜짐, 작업 집합은 비우지 않음, background_yield 가 꺼져 있으면 하지 않음).
+/// 옛 키 keep_hold·keep_sparse (게임 실행 중 붙들기와 스파스 유지) 와 background_yield·background_io_priority·background_cpu_priority·background_yield_fast·background_in_use_memory_priority (배경 프로세스 우선순위 양보) 는 읽기만 하고 값은 쓰지 않음 (그 기능이 없어져서 설정 파일에 남아 있어도 오류로 보지 않음).
 /// hold_floor_mib 는 쥔 뷰를 놓기 시작하는 가용 메모리 바닥 (MiB, 1024~16384, 기본 4096): 상주 서비스가 지시 파일의 limits.hold_floor_mib 로 받아 이 값 아래로 가용 메모리가 내려가면 쥔 것을 등급이 낮은 것부터 놓음. 범위 밖이면 기본값을 쓰고 지시 파일을 만들 때 경고를 남김.
-public sealed record MemorySettings(bool BackgroundYield = false, bool StandbyLadder = true, bool BackgroundIoPriority = true, bool BackgroundCpuPriority = false, bool KeepHoldWrittenFiles = true, bool BackgroundYieldFast = true, bool BackgroundInUseMemoryPriority = true, int HoldFloorMib = MemorySettings.DefaultHoldFloorMib)
+public sealed record MemorySettings(bool StandbyLadder = true, bool KeepHoldWrittenFiles = true, int HoldFloorMib = MemorySettings.DefaultHoldFloorMib)
 {
     public const int DefaultHoldFloorMib = 4096;
     public const int MinHoldFloorMib = 1024;

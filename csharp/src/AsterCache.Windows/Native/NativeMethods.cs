@@ -29,7 +29,6 @@ internal static class Win32
     public const int FileIoPriorityHintInfoClass = 12; // FILE_INFO_BY_HANDLE_CLASS.FileIoPriorityHintInfo
     public const int IoPriorityHintLow = 1; // PRIORITY_HINT: VeryLow = 0, Low = 1, Normal = 2
     public const uint ProcessSetInformation = 0x0200;
-    public const uint ProcessSetQuota = 0x0100;
     public const uint ProcessQueryLimitedInformation = 0x1000;
     public const int ProcessMemoryPriorityClass = 0; // PROCESS_INFORMATION_CLASS.ProcessMemoryPriority
     public const int ProcessBasicInformation = 0; // PROCESSINFOCLASS.ProcessBasicInformation
@@ -149,19 +148,6 @@ internal static unsafe partial class NativeMethods
     [LibraryImport(Kernel32, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool GetThreadTimes(nint thread, long* creation, long* exit, long* kernel, long* user);
-
-    [LibraryImport(Kernel32, EntryPoint = "K32EmptyWorkingSet", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool EmptyWorkingSetNative(SafeProcessHandle process);
-
-    internal static bool EmptyWorkingSet(SafeProcessHandle process, out int lastError)
-    {
-        bool succeeded = EmptyWorkingSetNative(process);
-        lastError = succeeded ? 0 : Marshal.GetLastPInvokeError();
-        return succeeded;
-    }
-
-    internal static bool EmptyWorkingSet(SafeProcessHandle process) => EmptyWorkingSet(process, out _);
 
     [LibraryImport(Kernel32, EntryPoint = "K32EnumDeviceDrivers", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

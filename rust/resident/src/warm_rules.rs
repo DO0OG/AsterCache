@@ -8,13 +8,9 @@ use crate::constants::{
 use crate::plan::{Game, Plan};
 use std::collections::VecDeque;
 
-/// 올릴 게임 하나: 런처가 새로 떴으면 그 런처의 게임, 아니면 가장 최근에 한 게임. 올릴 집합과 `idle_warm` 이 있는 게임 가운데 `usable`(변경 감시가 서 있고 쉬는 중이 아님 등)인 것만 후보입니다.
-pub fn choose_target(plan: &Plan, launcher_game: Option<&str>, usable: &dyn Fn(&Game) -> bool) -> Option<usize> {
+/// 올릴 게임 하나: 가장 최근에 한 게임. 올릴 집합과 `idle_warm` 이 있는 게임 가운데 `usable`(변경 감시가 서 있고 쉬는 중이 아님 등)인 것만 후보입니다.
+pub fn choose_target(plan: &Plan, usable: &dyn Fn(&Game) -> bool) -> Option<usize> {
     let eligible = |i: &usize| plan.games[*i].warm_set().is_some() && usable(&plan.games[*i]);
-    if let Some(i) = launcher_game.and_then(|name| plan.game_index(name)).filter(eligible) {
-        return Some(i);
-    }
-
     let mut best: Option<(usize, u64)> = None;
     for i in (0..plan.games.len()).filter(eligible) {
         let played = plan.games[i].last_play_end_filetime.unwrap_or(0);
@@ -26,21 +22,13 @@ pub fn choose_target(plan: &Plan, launcher_game: Option<&str>, usable: &dyn Fn(&
     best.map(|(i, _)| i)
 }
 
-/// 한 표본에 여러 런처가 있으면 올릴 수 있는 게임 중 마지막 플레이가 가장 최근인 게임을 고릅니다.
-pub fn choose_launcher_target(plan: &Plan, launcher_games: &[String], usable: &dyn Fn(&Game) -> bool) -> Option<usize> {
-    let mut best: Option<(usize, u64)> = None;
-    for (i, game) in plan.games.iter().enumerate() {
-        if !launcher_games.iter().any(|name| name == &game.name) || game.warm_set().is_none() || !usable(game) {
-            continue;
-        }
-
-        let played = game.last_play_end_filetime.unwrap_or(0);
-        if best.map_or(true, |(_, previous)| played > previous) {
-            best = Some((i, played));
-        }
+/// 빠짐 확인 대상을 설정 순서로 돌아가며 고릅니다.
+pub fn choose_probe_target(plan: &Plan, start: usize, exclude: Option<usize>, usable: &dyn Fn(&Game) -> bool) -> Option<usize> {
+    let count = plan.games.len();
+    if count == 0 {
+        return None;
     }
-
-    best.map(|(i, _)| i)
+    (0..count).map(|offset| (start + offset) % count).find(|&index| Some(index) != exclude && plan.games[index].warm_set().is_some() && usable(&plan.games[index]))
 }
 
 #[derive(Debug, Default, Clone)]
@@ -220,43 +208,34 @@ mod tests {
 
     #[test]
     fn r2_target_is_the_game_played_most_recently() {
-        assert_eq!(choose_target(&plan_with((true, Some(5)), (true, Some(9))), None, &|_| true), Some(1));
-        assert_eq!(choose_target(&plan_with((true, Some(9)), (true, Some(5))), None, &|_| true), Some(0));
-        assert_eq!(choose_target(&plan_with((true, Some(9)), (true, None)), None, &|_| true), Some(0));
+        assert_eq!(choose_target(&plan_with((true, Some(5)), (true, Some(9))), &|_| true), Some(1));
+        assert_eq!(choose_target(&plan_with((true, Some(9)), (true, Some(5))), &|_| true), Some(0));
+        assert_eq!(choose_target(&plan_with((true, Some(9)), (true, None)), &|_| true), Some(0));
     }
 
     #[test]
     fn r2_target_skips_games_without_idle_warm_or_set() {
-        assert_eq!(choose_target(&plan_with((true, Some(5)), (false, Some(9))), None, &|_| true), Some(0));
-        assert_eq!(choose_target(&plan_with((false, Some(5)), (false, Some(9))), None, &|_| true), None);
+        assert_eq!(choose_target(&plan_with((true, Some(5)), (false, Some(9))), &|_| true), Some(0));
+        assert_eq!(choose_target(&plan_with((false, Some(5)), (false, Some(9))), &|_| true), None);
         let example = parse(include_bytes!("../tests/data/plan_v3_example.json")).unwrap();
-        assert_eq!(choose_target(&example, None, &|_| true), Some(0)); // VALORANT 은 집합이 없음
+        assert_eq!(choose_target(&example, &|_| true), Some(0)); // VALORANT 은 집합이 없음
     }
 
     #[test]
     fn r2_target_skips_games_the_caller_cannot_use_such_as_unwatched_or_paused_ones() {
         let plan = plan_with((true, Some(5)), (true, Some(9)));
-        assert_eq!(choose_target(&plan, None, &|g| g.name != "VALORANT"), Some(0));
-        assert_eq!(choose_target(&plan, Some("VALORANT"), &|g| g.name != "VALORANT"), Some(0)); // 런처의 게임을 쓸 수 없으면 가장 최근 게임
-        assert_eq!(choose_target(&plan, None, &|_| false), None);
+        assert_eq!(choose_target(&plan, &|g| g.name != "VALORANT"), Some(0));
+        assert_eq!(choose_target(&plan, &|_| false), None);
     }
 
     #[test]
-    fn r2_a_new_launcher_overrides_the_most_recent_game_when_that_game_can_warm() {
-        let plan = plan_with((true, Some(5)), (true, Some(9)));
-        assert_eq!(choose_target(&plan, Some("Call of Duty"), &|_| true), Some(0));
-        let plan = plan_with((false, Some(5)), (true, Some(9)));
-        assert_eq!(choose_target(&plan, Some("Call of Duty"), &|_| true), Some(1)); // 그 게임이 올릴 수 없으면 가장 최근 게임
-        assert_eq!(choose_target(&plan, Some("unknown"), &|_| true), Some(1));
-    }
-
-    #[test]
-    fn r2_multiple_launcher_matches_choose_the_most_recent_eligible_game() {
-        let plan = plan_with((true, Some(5)), (true, Some(9)));
-        let matches = ["Call of Duty".to_string(), "VALORANT".to_string()];
-        assert_eq!(choose_launcher_target(&plan, &matches, &|_| true), Some(1));
-        assert_eq!(choose_launcher_target(&plan, &matches, &|g| g.name != "VALORANT"), Some(0));
-        assert_eq!(choose_launcher_target(&plan, &matches, &|_| false), None);
+    fn probes_rotate_across_games_and_skip_the_current_warm_target() {
+        let plan = plan_with((true, Some(9)), (true, Some(5)));
+        assert_eq!(choose_probe_target(&plan, 0, None, &|_| true), Some(0));
+        assert_eq!(choose_probe_target(&plan, 1, None, &|_| true), Some(1));
+        assert_eq!(choose_probe_target(&plan, 0, Some(0), &|_| true), Some(1));
+        assert_eq!(choose_probe_target(&plan, 1, None, &|g| g.name == "Call of Duty"), Some(0));
+        assert_eq!(choose_probe_target(&plan, 0, None, &|_| false), None);
     }
 
     #[test]

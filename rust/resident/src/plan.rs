@@ -1,5 +1,6 @@
 //! 지시 파일 읽기와 검증 (형식 문서 2·4~8절). 운영체제를 부르지 않는 순수 코드입니다.
 
+use crate::budget::GameShares;
 use crate::constants::{
     HOLD_FLOOR_MAX_MIB, HOLD_FLOOR_MIN_MIB, HOLD_SET_CAP_BYTES, MATCH_RANGES_CAP_BYTES, MAX_GRADE, PLAN_FORMAT, PLAN_MAX_BYTES, PLAN_VERSION, RANGE_ALIGN, SET_CAP_BYTES, SET_MAX_RANGES,
 };
@@ -124,6 +125,18 @@ pub struct Plan {
 impl Plan {
     pub fn game_index(&self, name: &str) -> Option<usize> {
         self.games.iter().position(|g| g.name == name)
+    }
+
+    /// 게임별 하루 읽기 몫의 입력: 각 물리 디스크에 집합을 가진 게임의 수와, 게임마다 올리기 집합 바이트.
+    pub fn game_shares(&self) -> GameShares {
+        let mut shares = GameShares::default();
+        for game in self.games.iter().filter(|g| g.set.is_some()) {
+            for disk in game.disk_keys() {
+                *shares.games_per_disk.entry(disk).or_default() += 1;
+            }
+            shares.set_bytes.insert(game.name.clone(), game.set.as_ref().map_or(0, |set| set.warm_set().bytes));
+        }
+        shares
     }
 }
 
@@ -637,6 +650,21 @@ mod tests {
 
     fn parse_value(v: &Value) -> Result<Plan, PlanError> {
         parse(v.to_string().as_bytes())
+    }
+
+    #[test]
+    fn the_per_game_share_counts_only_games_that_have_a_set_on_the_disk_and_keeps_each_lift_set_size() {
+        let mut v = example();
+        let cod = v["games"][0].clone();
+        let mut second = cod.clone();
+        second["name"] = json!("Second");
+        v["games"].as_array_mut().unwrap().push(second); // 한 디스크에 게임 셋: 집합이 있는 둘과 없는 하나(VALORANT)
+        let plan = parse_value(&v).unwrap();
+        assert_eq!(plan.games.len(), 3);
+        let shares = plan.game_shares();
+        assert_eq!(shares.games_per_disk, BTreeMap::from([("disk 1".to_string(), 2)]));
+        assert_eq!(shares.set_bytes.keys().map(String::as_str).collect::<Vec<_>>(), ["Call of Duty", "Second"]);
+        assert_eq!(shares.set_bytes["Second"], plan.games[0].set.as_ref().unwrap().warm_set().bytes);
     }
 
     #[test]

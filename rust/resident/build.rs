@@ -88,7 +88,7 @@ fn entry_header(data_size: u32, kind: u16, name: u16) -> Vec<u8> {
     }
 
     h.extend(0u32.to_le_bytes()); // 데이터 버전
-    h.extend((if data_size == 0 { 0u16 } else { 0x0030 }).to_le_bytes()); // MOVEABLE | PURE
+    h.extend((if data_size == 0 { 0u16 } else { 0x0030 }).to_le_bytes()); // 메모리 플래그 MOVEABLE | PURE (옮길 수 있고 읽기 전용인 자원)
     h.extend((if data_size == 0 { 0u16 } else { 0x0409 }).to_le_bytes()); // 언어
     h.extend(0u32.to_le_bytes()); // 버전
     h.extend(0u32.to_le_bytes()); // 특성

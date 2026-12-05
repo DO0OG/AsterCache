@@ -4,6 +4,8 @@
 
 > Details that continue from [How it works](../README.md#how-it-works) in the README.
 
+> This page describes the ORBIT calculation and benchmarks of the old C# service. The installed service in this build runs no automatic calibration or reordering. "Value-weighted ready time" is the data ready time weighted per loading scenario, and it differs from the real game loading time.
+
 ORBIT is a calculation that decides in which order a game's prewarm reads its data. It changes only the order. The data read and the amount read stay the same.
 
 ## Why it exists
@@ -14,9 +16,9 @@ What is left is the later part, such as the map chunks of games that are often i
 
 ## How it decides
 
-1. **Learn what is read together.** From the play records it groups the data that is read together (an episode, for example one map's loading) and counts how often each episode occurs.
+1. **Learn what is read together.** From the play records it groups the data that is read together (in this page an episode is one read scenario, such as one map's loading; the set of blocks read together in each episode is computed) and counts how often each episode occurs.
 2. **Count interruptions.** It counts how often a game starts during a prewarm and interrupts it.
-3. **Measure the disk.** Right before its own prewarm, the service reads a little from the disk to learn the range of seek latency and transfer rate.
+3. **Measure the disk.** Right before the prewarm, the service reads a little from the disk to learn the range of seek latency and transfer rate.
 4. **Try other orders.** It calculates candidate orders in chunks of about 64 MiB and compares each with the current order. The first tier0 chunks stay fixed.
 5. **Change only when it is safe.** It uses a candidate only if the calculation shows a gain even in the worst case of the measured range, and every episode stays within `max(5% of its baseline ready time, 200 ms)`. Otherwise it prewarms exactly as before and records the reason (`episode_regression`) in the plan file. The whole decision has a 500 ms budget.
 

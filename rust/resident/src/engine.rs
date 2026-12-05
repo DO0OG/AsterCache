@@ -1,9 +1,9 @@
 //! 상주 서비스의 한 걸음 루프: 판단 규칙 모듈과 운영체제 모듈을 이어, 1초마다 지시 파일·프로세스 표본·쥐고 있는 뷰를 살피고
 //! 게임이 없을 때의 일(올리기·빠짐 확인)을 합니다. 판단은 규칙 모듈에 있고 여기는 순서와 기록만 맡습니다.
 
-use crate::budget::Ledger;
+use crate::budget::{GameShares, Ledger};
 use crate::constants::*;
-use crate::guarded_walk::{lift as guarded_lift, probe as guarded_probe, GuardedReport};
+use crate::guarded_walk::{lift_with_budget_stop as guarded_lift, probe_with_budget_stop as guarded_probe, GuardedReport};
 use crate::hold_rules::{choose_arm, grab_cap_bytes, may_grab, memory_decision, release_reason, Arm, MemoryDecision, MemoryReading, ReleaseInput, ReleaseReason};
 use crate::load_monitor::LoadMonitor;
 use crate::os::clock::filetime_now;
@@ -29,7 +29,7 @@ use crate::timefmt::{day_number, utc_string};
 use crate::touch_walk::{plan_windows, walk, StopCheck, StopReason, WalkOptions, WalkReport};
 use crate::tracker::{Event, Tracker};
 use crate::walk_stops::{idle_may_start, start_blocker, stop_reason, IdleGate, Kind, SampleState, Signals, StartGate};
-use crate::warm_rules::{choose_launcher_target, choose_target, disk_state, observe_due, warm_allowance, DiskReadDelayWindow, DiskState, ForeignLoadWindow};
+use crate::warm_rules::{choose_probe_target, choose_target, disk_state, observe_due, warm_allowance, DiskReadDelayWindow, DiskState, ForeignLoadWindow};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -40,6 +40,64 @@ use std::time::{Duration, Instant};
 /// 멈춘 뒤 다시 시도하기까지의 쉼.
 const BUSY_RETRY_MS: u64 = 60_000;
 const NO_MEMORY_RETRY_MS: u64 = 5 * 60_000;
+const WAIT_LOG_INTERVAL_MS: u64 = 10 * 60_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum WaitAction {
+    Lift,
+    Probe,
+}
+
+impl WaitAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Lift => "lifting",
+            Self::Probe => "probe",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum WaitReason {
+    DiskBusy,
+    DiskUnknown,
+    MemoryLow,
+    MemoryUnknown,
+}
+
+impl WaitReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::DiskBusy => "disk_busy",
+            Self::DiskUnknown => "disk_unknown",
+            Self::MemoryLow => "low_available_memory",
+            Self::MemoryUnknown => "available_memory_unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct WaitLogKey {
+    game: String,
+    action: WaitAction,
+    reason: WaitReason,
+}
+
+struct WaitLogState {
+    started_ms: u64,
+    last_logged_ms: Option<u64>,
+    retries: u32,
+}
+
+#[derive(Clone)]
+struct WarmRequest {
+    /// `None` 는 서비스 시작·새 지시 파일 뒤의 일반 올리기 요청입니다.
+    game: Option<String>,
+    requested_at_ms: u64,
+    retry_at_ms: u64,
+    retries: u32,
+    waiting: bool,
+}
 
 pub struct Engine<'a> {
     data_dir: PathBuf,
@@ -55,6 +113,8 @@ pub struct Engine<'a> {
     next_plan_check_ms: u64,
     world: World,
     ledger: Ledger,
+    /// 게임별 하루 읽기 몫의 입력: 새 세대 때 한 번 셉니다.
+    shares: GameShares,
     play: Option<PlayState>,
     watchers: Vec<DirWatcher>,
     reread_gates: HashMap<String, Arc<PublishGate>>,
@@ -62,14 +122,15 @@ pub struct Engine<'a> {
     pause_until_ms: HashMap<String, u64>,
     /// 게임별로 바뀐 집합 파일(정규화한 경로)만 쉬는 시각: 올리기·빠짐 확인·만지기에서 그 파일만 뺍니다 (이슈 #456).
     pause_files_until_ms: HashMap<String, HashMap<String, u64>>,
-    warm_wanted: bool,
-    warm_retry_at_ms: u64,
-    /// 런처로 고른 게임: 그 올리기 요청 한 번에만 쓰고, 요청이 끝나거나 새 세대가 오면 비웁니다.
-    launcher_game: Option<String>,
+    /// 게임별 올리기 요청. 바쁜 게임의 재시도와 새 런처 요청을 따로 보존합니다.
+    warm_requests: VecDeque<WarmRequest>,
     /// 빠짐 확인의 10분 주기: 올리기 재시도 대기와 따로 돕니다.
     next_probe_ms: u64,
+    probe_next_index: usize,
     next_watch_retry_ms: u64,
-    last_op_log: String,
+    wait_logs: HashMap<WaitLogKey, WaitLogState>,
+    /// 건너뜀 줄을 마지막으로 남긴 때: 게임·행동·까닭마다 첫 줄과 그 뒤 10분마다만 남깁니다.
+    skip_logs: HashMap<(String, WaitAction, &'static str), u64>,
     reread_worker: Option<RereadWorker>,
     reread_finishing: VecDeque<PlayState>,
     pagefile_samples: VecDeque<(u64, Option<u64>)>,
@@ -296,18 +357,19 @@ impl<'a> Engine<'a> {
             next_plan_check_ms: 0,
             world: World::new(started, changes_rx),
             ledger,
+            shares: GameShares::default(),
             play: None,
             watchers: Vec::new(),
             reread_gates: HashMap::new(),
             changes_tx,
             pause_until_ms: HashMap::new(),
             pause_files_until_ms: HashMap::new(),
-            warm_wanted: true, // 서비스 시작은 올리기의 계기 (R-2)
-            warm_retry_at_ms: 0,
-            launcher_game: None,
+            warm_requests: VecDeque::from([WarmRequest { game: None, requested_at_ms: 0, retry_at_ms: 0, retries: 0, waiting: false }]),
             next_probe_ms: PROBE_EVERY_MS,
+            probe_next_index: 0,
             next_watch_retry_ms: PROBE_EVERY_MS,
-            last_op_log: String::new(),
+            wait_logs: HashMap::new(),
+            skip_logs: HashMap::new(),
             reread_worker: RereadWorker::spawn(started).ok(),
             reread_finishing: VecDeque::new(),
             pagefile_samples: VecDeque::from([(0, initial_pagefile_sample)]),
@@ -456,9 +518,17 @@ impl<'a> Engine<'a> {
 
     /// 새 세대: 진행 중이던 올리기·빠짐 확인은 이미 멈췄고, 새 내용으로 다시 정합니다.
     fn on_new_generation(&mut self, plan: &Plan) {
-        self.warm_wanted = true;
-        self.warm_retry_at_ms = 0;
-        self.launcher_game = None;
+        let now_ms = self.now_ms();
+        self.shares = plan.game_shares();
+        let can_lift = |name: &str| plan.game_index(name).is_some_and(|i| plan.games[i].warm_set().is_some());
+        self.warm_requests.retain(|request| request.game.as_deref().map_or(true, can_lift));
+        self.wait_logs.retain(|key, _| can_lift(&key.game));
+        self.skip_logs.retain(|(game, _, _), _| can_lift(game));
+        for request in &mut self.warm_requests {
+            request.retry_at_ms = now_ms;
+        }
+        self.enqueue_warm(None, now_ms);
+        self.probe_next_index = 0;
         self.rebuild_watchers(plan);
     }
 
@@ -500,36 +570,28 @@ impl<'a> Engine<'a> {
 
     fn handle_pending(&mut self, now_ft: u64, plan: &Arc<Plan>) {
         let mut launcher_logged = HashSet::new();
-        let mut launcher_games = Vec::new();
         while let Some(event) = self.world.pending.pop_front() {
             match event {
                 Event::PlayStarted { game, started_ms, ambiguous } => self.on_play_started(plan, &game, started_ms, now_ft, ambiguous),
                 Event::PlayEnded { game, ran_ms, fast_exit } => self.on_play_ended(&game, ran_ms, fast_exit),
-                Event::LauncherStarted { game } => launcher_games.push(game),
+                Event::LauncherStarted { game } => self.on_launcher_started(plan, &game, &mut launcher_logged),
                 Event::UpdateProcessStarted { game } => self.on_update_process_started(&game),
             }
-        }
-        let now_ms = self.now_ms();
-        if let Some(target) = choose_launcher_target(plan, &launcher_games, &|game| self.usable(game, now_ms)) {
-            self.on_launcher_started(plan, plan.games[target].name.clone(), &mut launcher_logged);
         }
     }
 
     /// 런처가 뜸: 올릴 집합이 있고 `idle_warm` 이 허락된 게임이면 그 게임의 올리기를 바로 요청합니다 (런처가 뜨는 때는 곧 게임을 할 때).
     /// 같은 게임의 요청이 이미 있거나 이번 묶음(`logged`)에서 이미 남겼으면 (런처 프로세스가 여럿 뜬 경우) 줄은 다시 남기지 않고 재시도 대기만 풉니다.
-    fn on_launcher_started(&mut self, plan: &Plan, game: String, logged: &mut HashSet<String>) {
-        let can_warm = plan.game_index(&game).is_some_and(|i| plan.games[i].warm_set().is_some());
+    fn on_launcher_started(&mut self, plan: &Plan, game: &str, logged: &mut HashSet<String>) {
+        let now_ms = self.now_ms();
+        let can_warm = plan.game_index(game).is_some_and(|i| plan.games[i].warm_set().is_some() && self.usable(&plan.games[i], now_ms));
         if self.world.tracker.game_active() || !can_warm {
             return;
         }
 
-        if self.launcher_game.as_deref() != Some(game.as_str()) && logged.insert(game.clone()) {
-            self.log(&format!("{game}: launcher started, will lift the first-load set if it is not in memory"));
+        if self.enqueue_warm(Some(game.to_string()), now_ms) && logged.insert(game.to_string()) {
+            self.log(&format!("{game}: launcher started, queued a first-load set lift if it is not in memory"));
         }
-
-        self.launcher_game = Some(game);
-        self.warm_wanted = true;
-        self.warm_retry_at_ms = 0;
     }
 
     /// 플레이 중인 게임의 업데이트 프로세스가 뜸: 쥔 뷰가 있으면 바로 놓습니다 (R-9).
@@ -736,6 +798,12 @@ impl<'a> Engine<'a> {
             play.record.reread_started = Some(false);
         }
 
+        if arm == Some(Arm::NoHold) {
+            play.record.touch_stop_reason = Some("no_hold_comparison_arm".into());
+            self.log(&format!("{}: no_hold comparison arm; touching skipped", game.name));
+            return;
+        }
+
         // R4 는 낮은 I/O 우선순위 힌트를 쓰지 않으며, 쥐지 않아도 알림은 압박 문턱에 필요합니다.
         let notice = LowMemoryNotice::create();
         if notice.is_none() && arm == Some(Arm::Hold) {
@@ -752,14 +820,10 @@ impl<'a> Engine<'a> {
         // 쉬는 파일은 빼고, 쥘 수 없는 파일(`hold: false`)은 `plan_windows` 가 뺍니다: 어느 팔에서도 그 파일들에는 섹션을 만들지 않음.
         let set = self.live_set(&game.name, full_set, self.now_ms());
         let disks = game.disk_keys();
+        let (read_room, budget_stop) = self.ledger.game_room(&game.name, &disks, &self.shares);
         let mut mapper = Mapper::new(&set, game.normalized_roots());
         // 처음 쥘 때의 한도: 가용 메모리 − 바닥 − 여유 (두 팔 모두 같은 한도로 비교함). 등급이 높은 쪽부터 이만큼만 만지고 쥡니다.
-        let opts = WalkOptions {
-            keep_views: arm == Some(Arm::Hold),
-            read_budget_bytes: self.ledger.read_room_of(&disks),
-            touch_cap_bytes: grab_cap_bytes(available_mib(), plan.hold_floor_mib),
-            max_views: MAX_HELD_VIEWS,
-        };
+        let opts = start_touch_options(arm == Some(Arm::Hold), read_room, budget_stop, grab_cap_bytes(available_mib(), plan.hold_floor_mib));
         let started = Instant::now();
         let mut check = self.walk_check(Kind::Start, plan, &game.name, &disks);
         check.load = Some(&mut play.load);
@@ -819,7 +883,7 @@ impl<'a> Engine<'a> {
             play.held.view_count(),
             play.record.arm.as_deref().unwrap_or("none"),
             game.disk_keys().join(" + "),
-            self.ledger.read_room_of(&game.disk_keys()) >> 20
+            self.ledger.game_room(&game.name, &game.disk_keys(), &self.shares).0 >> 20
         ));
         if save_failed {
             self.log("state file write failed");
@@ -838,7 +902,7 @@ impl<'a> Engine<'a> {
         play.record.fast_exit = fast_exit;
         play.record.ran_seconds = ran_ms as f64 / 1000.0;
         // 쥐지 않는 팔의 횟수는 만지기를 실제로 한 플레이만 셉니다 (우선순위 설정 실패 등으로 건너뛴 플레이는 비교에 쓸 수 없음).
-        let no_hold = play.record.arm.as_deref() == Some(Arm::NoHold.label()) && play.record.touch_bytes > 0;
+        let no_hold = play.record.arm.as_deref() == Some(Arm::NoHold.label()) && play.record.touch_stop_reason.as_deref() == Some("no_hold_comparison_arm");
         self.ledger.note_play_end(game, fast_exit, no_hold);
         self.bill_reread_requests(&mut play);
         self.save_ledger();
@@ -1246,20 +1310,56 @@ impl<'a> Engine<'a> {
             return;
         }
 
-        let warm_target = if self.warm_wanted { choose_target(plan, self.launcher_game.as_deref(), &|g| self.usable(g, now_ms)) } else { None };
-        if let Some(target) = warm_target.filter(|_| now_ms >= self.warm_retry_at_ms) {
-            self.warm(plan, target, now_ms);
-            return;
-        }
-
-        // 빠짐 확인은 올리기 재시도 대기와 따로 돕니다: 올리기를 기다리는 게임이 아닌 다른 게임이면 그 게임은 확인함
-        if now_ms >= self.next_probe_ms {
-            let target = choose_target(plan, None, &|g| self.usable(g, now_ms)).filter(|t| Some(*t) != warm_target);
-            if let Some(target) = target.filter(|t| self.can_start_idle(&plan.games[*t], now_ms)) {
-                self.next_probe_ms = now_ms + PROBE_EVERY_MS;
-                self.probe_game(plan, target);
+        let warm_candidate = self.warm_candidate(plan, now_ms);
+        if let Some((request_index, target)) = warm_candidate {
+            if now_ms >= self.warm_requests[request_index].retry_at_ms && self.can_start_idle(&plan.games[target], now_ms) {
+                let request_game = self.warm_requests[request_index].game.clone();
+                self.warm(plan, target, request_game, now_ms);
+                return;
             }
         }
+
+        // 빠짐 확인은 재시도 중인 올리기와 따로 돕니다. 게임마다 번갈아 골라 한 게임만 계속 확인하지 않습니다.
+        if now_ms >= self.next_probe_ms {
+            let exclude = warm_candidate.map(|(_, target)| target);
+            if let Some(target) = choose_probe_target(plan, self.probe_next_index, exclude, &|g| self.usable(g, now_ms)) {
+                self.probe_next_index = (target + 1) % plan.games.len();
+                self.next_probe_ms = now_ms + PROBE_EVERY_MS;
+                if self.can_start_idle(&plan.games[target], now_ms) {
+                    self.probe_game(plan, target, now_ms);
+                }
+            }
+        }
+    }
+
+    /// 올릴 요청과 그 게임: 기한이 된 게임 요청(런처·빠짐 확인에서 온 것), 기한이 된 일반 요청, 아직 기다리는 요청 순입니다.
+    /// 기다리는 요청의 게임도 돌려주므로 호출한 쪽이 그 게임을 빠짐 확인에서 뺄 수 있습니다.
+    fn warm_candidate(&self, plan: &Plan, now_ms: u64) -> Option<(usize, usize)> {
+        let usable = |game: &Game| self.usable(game, now_ms);
+        let resolve = |request: &WarmRequest| match request.game.as_deref() {
+            Some(name) => plan.game_index(name).filter(|&target| plan.games[target].warm_set().is_some() && usable(&plan.games[target])),
+            None => choose_target(plan, &usable),
+        };
+        let find = |game_request: bool, due_only: bool| {
+            let wanted = self.warm_requests.iter().enumerate().filter(|(_, request)| request.game.is_some() == game_request && (!due_only || request.retry_at_ms <= now_ms));
+            wanted.into_iter().find_map(|(index, request)| resolve(request).map(|target| (index, target)))
+        };
+        find(true, true).or_else(|| find(false, true)).or_else(|| find(true, false)).or_else(|| find(false, false))
+    }
+
+    fn enqueue_warm(&mut self, game: Option<String>, now_ms: u64) -> bool {
+        if let Some(request) = self.warm_requests.iter_mut().find(|request| request.game == game) {
+            request.retry_at_ms = now_ms;
+            return false;
+        }
+        let request = WarmRequest { game: game.clone(), requested_at_ms: now_ms, retry_at_ms: now_ms, retries: 0, waiting: false };
+        if game.is_some() {
+            let index = self.warm_requests.iter().position(|request| request.game.is_none()).unwrap_or(self.warm_requests.len());
+            self.warm_requests.insert(index, request);
+        } else {
+            self.warm_requests.push_back(request);
+        }
+        true
     }
 
     /// 걸음의 멈춤 확인과 읽기 예산 저장을 묶은 점검기. 호출한 쪽이 `load`·`disk` 등을 채웁니다.
@@ -1271,7 +1371,7 @@ impl<'a> Engine<'a> {
             plan_file: &mut self.plan_file,
             game,
             stop: self.stop,
-            spend: Spend { ledger: &mut self.ledger, store: &self.store, disks, accounted: 0, saved: 0, save_failed: false },
+            spend: Spend { ledger: &mut self.ledger, store: &self.store, game, disks, accounted: 0, saved: 0, save_failed: false },
             load: None,
             play_started_ms: 0,
             notice: None,
@@ -1285,33 +1385,35 @@ impl<'a> Engine<'a> {
     }
 
     /// 올리기: 메모리에 없는 블록을 물리 위치 순서로, 낮은 I/O 우선순위로, 디스크가 한가할 때만 읽습니다.
-    fn warm(&mut self, plan: &Arc<Plan>, target: usize, now_ms: u64) {
+    fn warm(&mut self, plan: &Arc<Plan>, target: usize, request_game: Option<String>, now_ms: u64) {
         let game = &plan.games[target];
         let Some(base_set) = game.warm_set() else { return };
         let set = base_set.warm_set();
         if !self.can_start_idle(game, now_ms) {
             return;
         }
+        let game_name = game.name.clone();
 
-        // 디스크 번호를 모르는 게임은 하루 읽기 예산을 매길 수 없으므로 예산 확인보다 먼저 거름
+        // 디스크 번호를 모르거나 디스크를 열지 못하는 게임은 하루 읽기 예산을 매길 수 없고 기다려도 나아지지 않으므로, 예산 확인보다 먼저 요청을 끝냅니다.
         let Some(monitor) = DiskMonitor::open(&game.disk_numbers) else {
-            self.finish_warm_request();
-            self.log(&format!("{}: lifting skipped, the game disk is unknown or cannot be sampled", game.name));
+            self.finish_warm_request(&request_game, &game_name);
+            self.log_limited(&game_name, WaitAction::Lift, "disk_unknown", &format!("{game_name}: lifting skipped, the game disk is unknown or cannot be sampled"));
             return;
         };
 
         let disks = game.disk_keys();
-        let room = self.ledger.read_room_of(&disks);
+        let (room, budget_stop) = self.ledger.game_room(&game_name, &disks, &self.shares);
         if room == 0 {
-            self.finish_warm_request();
-            self.log(&format!("{}: lifting skipped, today's read budget of {} is used up", game.name, disks.join(" + ")));
+            self.finish_warm_request(&request_game, &game_name);
+            self.log_limited(&game_name, WaitAction::Lift, budget_stop.label(), &format!("{game_name}: lifting skipped, {}", budget_stop.label()));
             return;
         }
 
-        let allowance = warm_allowance(set.bytes, available_mib(), plan.hold_floor_mib, room);
+        let available = available_mib();
+        let allowance = warm_allowance(set.bytes, available, plan.hold_floor_mib, room);
         if allowance == 0 {
-            self.warm_retry_at_ms = now_ms + NO_MEMORY_RETRY_MS;
-            self.log_once(&format!("{}: lifting waits, available memory leaves no room above {} MiB", game.name, plan.hold_floor_mib));
+            let reason = if available.is_some() { WaitReason::MemoryLow } else { WaitReason::MemoryUnknown };
+            self.defer_warm_request(&request_game, &game_name, reason, now_ms, NO_MEMORY_RETRY_MS);
             return;
         }
 
@@ -1319,89 +1421,179 @@ impl<'a> Engine<'a> {
         // 호출 직후 `OVERLAPPED.Internal` 이 펜딩이 아니게 되어 식은 읽기가 모두 캐시 적중으로 세어집니다(W262 실측: 512 MiB 를 읽고도 센 바이트 0).
 
         // 시작 전에 읽기를 멈춘 구간을 한 번 재서 한가할 때만 읽습니다.
-        if observe_disk(&monitor, self.stop) != DiskState::Idle {
-            self.warm_retry_at_ms = now_ms + BUSY_RETRY_MS;
-            self.log_once(&format!("{}: lifting waits, the game disk is busy or unknown", game.name));
+        let disk_state = observe_disk(&monitor, self.stop);
+        if disk_state != DiskState::Idle {
+            let reason = if disk_state == DiskState::Busy { WaitReason::DiskBusy } else { WaitReason::DiskUnknown };
+            self.defer_warm_request(&request_game, &game_name, reason, now_ms, BUSY_RETRY_MS);
             return;
         }
 
         // 관측 대기(약 1초) 동안 게임이 떴을 수 있으므로 표본을 바로 다시 떠서 확인합니다.
         self.world.poll(plan, 0);
-        if !self.can_start_idle(game, now_ms) {
+        let observed_at = self.world.now_ms();
+        if !self.can_start_idle(game, observed_at) {
             return;
         }
 
+        self.begin_warm_request(&request_game, &game_name, observed_at);
+
         // 변경이 알려진 파일은 30분 뺍니다 (그 파일만).
-        let live = self.live_set(&game.name, &set, now_ms);
+        let live = self.live_set(&game_name, &set, observed_at);
         let set = &*live;
         let mut reader = GuardedReader::new(set, game.normalized_roots());
-        let observed_at = self.world.now_ms();
         let started = Instant::now();
-        let mut check = self.walk_check(Kind::Idle, plan, &game.name, &disks);
+        let mut check = self.walk_check(Kind::Idle, plan, &game_name, &disks);
         check.disk = Some(&monitor);
         check.last_observed_ms = observed_at;
-        let report = guarded_lift(&mut reader, set, allowance, &mut check);
+        let report = guarded_lift(&mut reader, set, allowance, budget_stop, &mut check);
         check.spend.settle(report.read_bytes);
         let save_failed = check.spend.save_failed;
-        self.after_idle_walk(&format!("lift source={}", set.source.label()), &game.name, &disks, &report, started.elapsed().as_secs_f64(), save_failed);
+        self.after_idle_walk(&format!("lift source={}", set.source.label()), &game_name, &disks, &report, started.elapsed().as_secs_f64(), save_failed);
         // 재시도 시각은 읽기를 시작한 때가 아니라 멈춘 때부터 셉니다 (긴 순회가 끝난 뒤 이미 만료돼 있지 않게).
         let stopped_at_ms = self.world.now_ms();
         match report.stop {
-            StopReason::Completed | StopReason::BudgetExhausted => self.finish_warm_request(),
-            StopReason::DiskBusy => self.warm_retry_at_ms = stopped_at_ms + BUSY_RETRY_MS,
-            StopReason::LowMemory | StopReason::MemoryUnknown => self.warm_retry_at_ms = stopped_at_ms + NO_MEMORY_RETRY_MS,
+            StopReason::Completed => self.finish_lifted_requests(plan, target, &request_game, stopped_at_ms),
+            StopReason::BudgetExhausted | StopReason::GameBudgetExhausted => self.finish_warm_request(&request_game, &game_name),
+            StopReason::DiskBusy => self.defer_warm_request(&request_game, &game_name, WaitReason::DiskBusy, stopped_at_ms, BUSY_RETRY_MS),
+            StopReason::LowMemory => self.defer_warm_request(&request_game, &game_name, WaitReason::MemoryLow, stopped_at_ms, NO_MEMORY_RETRY_MS),
+            StopReason::MemoryUnknown => self.defer_warm_request(&request_game, &game_name, WaitReason::MemoryUnknown, stopped_at_ms, NO_MEMORY_RETRY_MS),
             _ => {} // 게임이 뜨거나 멈춤·변경: 쉬는 게 끝나거나 게임이 끝난 뒤 이어서
         }
     }
 
-    /// 올리기 요청이 끝남: 런처로 고른 게임도 그 요청 한 번에만 쓰므로 비웁니다.
-    fn finish_warm_request(&mut self) {
-        self.warm_wanted = false;
-        self.launcher_game = None;
+    fn defer_warm_request(&mut self, request_game: &Option<String>, game: &str, reason: WaitReason, now_ms: u64, delay_ms: u64) {
+        let Some(index) = self.warm_requests.iter().position(|request| request.game == *request_game) else { return };
+        let (started_ms, retries) = {
+            let request = &mut self.warm_requests[index];
+            request.retry_at_ms = now_ms.saturating_add(delay_ms);
+            request.retries = request.retries.saturating_add(1);
+            request.waiting = true;
+            (request.requested_at_ms, request.retries)
+        };
+        self.note_wait(WaitAction::Lift, game, reason, started_ms, now_ms, retries);
+    }
+
+    fn begin_warm_request(&mut self, request_game: &Option<String>, game: &str, now_ms: u64) {
+        let Some(index) = self.warm_requests.iter().position(|request| request.game == *request_game) else { return };
+        let was_waiting = {
+            let request = &mut self.warm_requests[index];
+            if request.waiting {
+                request.waiting = false;
+                request.requested_at_ms = now_ms;
+                request.retries = 0;
+                true
+            } else {
+                false
+            }
+        };
+        if was_waiting {
+            self.finish_wait(WaitAction::Lift, game, now_ms);
+        }
+    }
+
+    /// 올리기 요청을 끝낼 때 다른 게임의 대기 요청은 그대로 두고, 이 게임의 올리기 기다림 기록은 지웁니다.
+    fn finish_warm_request(&mut self, request_game: &Option<String>, game: &str) {
+        self.warm_requests.retain(|request| request.game != *request_game);
+        self.wait_logs.retain(|key, _| !(key.action == WaitAction::Lift && key.game == game));
+    }
+
+    /// 올리기가 끝난 게임으로 풀리는 요청을 모두 끝냅니다: 그 게임의 게임 요청, 그리고 지금 그 게임을 고르는 일반 요청 (같은 집합을 두 번 올리지 않게).
+    fn finish_lifted_requests(&mut self, plan: &Plan, target: usize, request_game: &Option<String>, now_ms: u64) {
+        let game = plan.games[target].name.clone();
+        let general_picks_it = request_game.is_none() || choose_target(plan, &|g| self.usable(g, now_ms)) == Some(target);
+        self.warm_requests.retain(|request| match request.game.as_deref() {
+            Some(name) => name != game,
+            None => !general_picks_it,
+        });
+        self.wait_logs.retain(|key, _| !(key.action == WaitAction::Lift && key.game == game));
+    }
+
+    /// 건너뜀·기다림 줄은 같은 게임·행동·까닭이면 첫 줄과 그 뒤 10분마다만 남깁니다.
+    fn log_limited(&mut self, game: &str, action: WaitAction, reason: &'static str, message: &str) {
+        let now_ms = self.now_ms();
+        let key = (game.to_string(), action, reason);
+        if self.skip_logs.get(&key).is_some_and(|last| now_ms.saturating_sub(*last) < WAIT_LOG_INTERVAL_MS) {
+            return;
+        }
+        self.skip_logs.insert(key, now_ms);
+        self.log(message);
+    }
+
+    fn note_wait(&mut self, action: WaitAction, game: &str, reason: WaitReason, started_ms: u64, now_ms: u64, retries: u32) {
+        let key = WaitLogKey { game: game.to_string(), action, reason };
+        let message = {
+            let state = self.wait_logs.entry(key).or_insert(WaitLogState { started_ms, last_logged_ms: None, retries: 0 });
+            state.retries = state.retries.saturating_add(1);
+            if state.last_logged_ms.map_or(true, |last| now_ms.saturating_sub(last) >= WAIT_LOG_INTERVAL_MS) {
+                state.last_logged_ms = Some(now_ms);
+                Some(format!("{game}: {} waits ({}, waited {} s, retries {})", action.label(), reason.label(), now_ms.saturating_sub(state.started_ms) / 1000, retries.max(state.retries)))
+            } else {
+                None
+            }
+        };
+        if let Some(message) = message {
+            self.log(&message);
+        }
+    }
+
+    fn finish_wait(&mut self, action: WaitAction, game: &str, now_ms: u64) {
+        let keys: Vec<WaitLogKey> = self.wait_logs.keys().filter(|key| key.game == game && key.action == action).cloned().collect();
+        if keys.is_empty() {
+            return;
+        }
+        let started_ms = keys.iter().filter_map(|key| self.wait_logs.get(key).map(|state| state.started_ms)).min().unwrap_or(now_ms);
+        let retries = keys.iter().filter_map(|key| self.wait_logs.get(key).map(|state| state.retries)).fold(0u32, u32::saturating_add);
+        let reason = keys.iter().max_by_key(|key| self.wait_logs.get(*key).and_then(|state| state.last_logged_ms).unwrap_or(0)).map_or("unknown", |key| key.reason.label());
+        self.wait_logs.retain(|key, _| !(key.game == game && key.action == action));
+        self.log(&format!("{game}: {} starts after waiting ({}, waited {} s, retries {})", action.label(), reason, now_ms.saturating_sub(started_ms) / 1000, retries));
     }
 
     /// 빠짐 확인(R-3): 64 개의 4 KiB 조각을 겹친 읽기로 읽고 캐시에 없는 표본이 10% 를 넘으면 올리기로 넘깁니다.
-    fn probe_game(&mut self, plan: &Arc<Plan>, target: usize) {
+    fn probe_game(&mut self, plan: &Arc<Plan>, target: usize, now_ms: u64) {
         let game = &plan.games[target];
         let Some(base_set) = game.warm_set() else { return };
         let set = base_set.warm_set();
+        let game_name = game.name.clone();
+        let disks = game.disk_keys();
         let Some(monitor) = DiskMonitor::open(&game.disk_numbers) else {
-            self.log_once(&format!("{}: probe skipped, the game disk is unknown or cannot be sampled", game.name));
+            self.note_wait(WaitAction::Probe, &game_name, WaitReason::DiskUnknown, now_ms, now_ms, 1);
             return;
         };
 
-        let disks = game.disk_keys();
-        let room = self.ledger.read_room_of(&disks);
+        let (room, budget_stop) = self.ledger.game_room(&game_name, &disks, &self.shares);
         if room < PROBE_MISS_COST_BYTES {
-            self.log_once(&format!("{}: probe skipped, today's read budget of {} is used up", game.name, disks.join(" + ")));
+            self.log_limited(&game_name, WaitAction::Probe, budget_stop.label(), &format!("{game_name}: probe skipped, {}", budget_stop.label()));
             return;
         }
 
-        if observe_disk(&monitor, self.stop) != DiskState::Idle {
-            self.log_once(&format!("{}: probe waits, the game disk is busy or unknown", game.name));
+        let disk_state = observe_disk(&monitor, self.stop);
+        if disk_state != DiskState::Idle {
+            let reason = if disk_state == DiskState::Busy { WaitReason::DiskBusy } else { WaitReason::DiskUnknown };
+            self.note_wait(WaitAction::Probe, &game_name, reason, now_ms, self.world.now_ms(), 1);
             return;
         }
         self.world.poll(plan, 0);
-        if !self.can_start_idle(game, self.world.now_ms()) {
+        let observed_at = self.world.now_ms();
+        if !self.can_start_idle(game, observed_at) {
             return;
         }
 
-        let live = self.live_set(&game.name, &set, self.world.now_ms());
+        self.finish_wait(WaitAction::Probe, &game_name, observed_at);
+        let live = self.live_set(&game_name, &set, observed_at);
         let set = &*live;
         let samples = pick_samples(set, PROBE_SAMPLES);
         let started = Instant::now();
         let mut reader = GuardedReader::new(set, game.normalized_roots());
-        let observed_at = self.world.now_ms();
-        let mut check = self.walk_check(Kind::Idle, plan, &game.name, &disks);
+        let mut check = self.walk_check(Kind::Idle, plan, &game_name, &disks);
         check.disk = Some(&monitor);
         check.last_observed_ms = observed_at;
-        let result = guarded_probe(&mut reader, &samples, room, &mut check);
+        let result = guarded_probe(&mut reader, &samples, room, budget_stop, &mut check);
         check.spend.settle(result.read_bytes);
         let save_failed = check.spend.save_failed;
         let ratio = missing_ratio(&result.samples);
         self.log(&format!(
             "probe {} source={}: {} samples, missing share {}, cache hits {}, cache misses {}, read {} KiB, {} files skipped, {:.2} s, stopped: {}",
-            game.name,
+            game_name,
             set.source.label(),
             result.samples.iter().flatten().count(),
             ratio.map_or("unknown".to_string(), |r| format!("{:.1}%", r * 100.0)),
@@ -1416,10 +1608,13 @@ impl<'a> Engine<'a> {
             self.log("state file write failed");
         }
 
+        if result.stop == StopReason::DiskBusy {
+            self.note_wait(WaitAction::Probe, &game_name, WaitReason::DiskBusy, observed_at, self.world.now_ms(), 1);
+        }
+
         // 중간에 멈춘 확인의 일부 표본으로는 올릴지 정하지 않습니다.
         if result.stop == StopReason::Completed && needs_rewarm(ratio) {
-            self.warm_wanted = true;
-            self.warm_retry_at_ms = 0;
+            self.enqueue_warm(Some(game_name), self.world.now_ms());
         }
     }
 
@@ -1432,7 +1627,7 @@ impl<'a> Engine<'a> {
             cache_misses: report.cache_misses,
             seconds,
             stopped_because: report.stop.label(),
-            budget_left_bytes: self.ledger.read_room_of(disks),
+            budget_left_bytes: self.ledger.game_room(game, disks, &self.shares).0,
         };
         self.log(&format!("{} (processed {} MiB, {} files skipped, {} retries)", line.format(), report.processed_bytes >> 20, report.skipped.len(), report.retries));
         for (file, why) in &report.skipped {
@@ -1444,18 +1639,23 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// 같은 줄이 되풀이되지 않게 (기다림 로그).
-    fn log_once(&mut self, message: &str) {
-        if self.last_op_log != message {
-            self.log(message);
-            self.last_op_log = message.to_string();
-        }
-    }
-
     fn save_ledger(&self) {
         if let Err(e) = self.store.save_ledger(&self.ledger) {
             self.log(&format!("state file write failed: {e}"));
         }
+    }
+}
+
+/// 시작 만지기의 걸음 설정: 쥐는 팔이든 쥐지 않는 만지기든 같은 두 한도(메모리에 없던 몫 10%, 어림한 읽기 4 MiB)를 둡니다.
+fn start_touch_options(keep_views: bool, read_budget_bytes: u64, read_budget_stop_reason: StopReason, touch_cap_bytes: u64) -> WalkOptions {
+    WalkOptions {
+        keep_views,
+        read_budget_bytes,
+        touch_cap_bytes,
+        max_views: MAX_HELD_VIEWS,
+        stop_when_cold_share_exceeds: Some(MISS_RATIO_LIMIT),
+        max_est_read_bytes: START_TOUCH_READ_CAP_BYTES,
+        read_budget_stop_reason,
     }
 }
 
@@ -1537,6 +1737,7 @@ fn observe_disk(monitor: &DiskMonitor, stop: &StopSignal) -> DiskState {
 struct Spend<'a> {
     ledger: &'a mut Ledger,
     store: &'a Store,
+    game: &'a str,
     /// 읽기를 센 물리 디스크들의 이름 (`Game::disk_keys`).
     disks: &'a [String],
     /// 지금까지 실제 캐시 미스 읽기량과 마지막으로 저장한 때의 값.
@@ -1548,7 +1749,7 @@ struct Spend<'a> {
 impl Spend<'_> {
     fn account(&mut self, read_bytes: u64) {
         let add = read_bytes.saturating_sub(self.accounted);
-        self.ledger.add_read_to(self.disks, add);
+        self.ledger.add_game_read_to(self.game, self.disks, add);
         self.accounted += add;
     }
 
@@ -2029,6 +2230,7 @@ fn absorb_reread_outcome(play: &mut PlayState, outcome: &RereadOutcome, _now_ms:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::touch_walk::{plan_windows, walk};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("astercache_resident_engine_{}_{}", tag, std::process::id()));
@@ -2042,7 +2244,7 @@ mod tests {
         let store = Store::open(&dir).unwrap();
         let mut ledger = Ledger::default();
         let disks = ["g".to_string()];
-        let mut spend = Spend { ledger: &mut ledger, store: &store, disks: &disks, accounted: 0, saved: 0, save_failed: false };
+        let mut spend = Spend { ledger: &mut ledger, store: &store, game: "test", disks: &disks, accounted: 0, saved: 0, save_failed: false };
         spend.progress(10 * MIB);
         assert!(!store.load_ledger().disks.contains_key("g"), "64 MiB 에 못 미치면 아직 저장하지 않음");
         spend.progress(70 * MIB);
@@ -2165,6 +2367,11 @@ mod tests {
         assert!(bill_reread_requests(&mut play, &mut ledger));
         assert_eq!(ledger.disks["disk 1"].read_bytes_today, 7 * GUARDED_READ_BYTES, "두 번째 티켓도 플레이 누계에 더합니다");
         assert!(!bill_reread_requests(&mut play, &mut ledger));
+
+        // R4 는 디스크 전체 예산에만 들어가고 그 게임의 게임별 몫은 줄이지 않음
+        let shares = GameShares { games_per_disk: BTreeMap::from([("disk 1".to_string(), 2)]), set_bytes: BTreeMap::new() };
+        assert!(ledger.games.get("g").map_or(true, |game| game.read_bytes_today_by_disk.is_empty()));
+        assert_eq!(ledger.game_room("g", &play.reread.disks, &shares).0, DAILY_DISK_READ_BYTES / 2);
     }
 
     #[test]
@@ -2400,7 +2607,7 @@ mod tests {
         let stop = StopSignal::new();
         let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
         let plan = example_plan();
-        engine.warm_wanted = false;
+        engine.warm_requests.clear();
         for event in [
             Event::LauncherStarted { game: "Call of Duty".into() },
             Event::LauncherStarted { game: "Call of Duty".into() },
@@ -2411,14 +2618,14 @@ mod tests {
         }
 
         engine.handle_pending(0, &plan);
-        assert_eq!((engine.launcher_game.as_deref(), engine.warm_wanted), (Some("Call of Duty"), true));
+        assert_eq!(engine.warm_requests.iter().filter_map(|request| request.game.as_deref()).collect::<Vec<_>>(), ["Call of Duty"]);
         assert!(engine.pause_until_ms.is_empty() && !engine.paused("Call of Duty", 0));
         assert_eq!(log_text(&engine).matches("launcher started").count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn r2_launcher_events_of_two_games_in_one_batch_leave_one_line_for_the_most_recent_game() {
+    fn r2_launcher_events_for_two_games_in_one_batch_keep_both_requests() {
         let dir = temp_dir("launcher_two");
         let stop = StopSignal::new();
         let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
@@ -2427,13 +2634,15 @@ mod tests {
         v["games"][1]["allow"]["idle_warm"] = serde_json::json!(true);
         v["games"][1]["last_play_end_filetime"] = serde_json::json!(134090200000000000u64);
         let plan = Arc::new(crate::plan::parse(v.to_string().as_bytes()).unwrap());
+        engine.warm_requests.clear();
         for game in ["Call of Duty", "VALORANT", "Call of Duty", "VALORANT"] {
             engine.world.pending.push_back(Event::LauncherStarted { game: game.into() });
         }
 
         engine.handle_pending(0, &plan);
         let log = log_text(&engine);
-        assert_eq!((log.matches("Call of Duty: launcher started").count(), log.matches("VALORANT: launcher started").count()), (0, 1));
+        assert_eq!((log.matches("Call of Duty: launcher started").count(), log.matches("VALORANT: launcher started").count()), (1, 1));
+        assert_eq!(engine.warm_requests.iter().filter_map(|request| request.game.as_deref()).collect::<Vec<_>>(), ["Call of Duty", "VALORANT"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2443,10 +2652,10 @@ mod tests {
         let stop = StopSignal::new();
         let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
         let plan = example_plan();
-        engine.warm_wanted = false;
+        engine.warm_requests.clear();
         engine.world.pending.push_back(Event::LauncherStarted { game: "VALORANT".into() });
         engine.handle_pending(0, &plan);
-        assert_eq!((engine.launcher_game.as_deref(), engine.warm_wanted), (None, false));
+        assert!(engine.warm_requests.is_empty());
         assert!(!log_text(&engine).contains("launcher started"));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2505,6 +2714,67 @@ mod tests {
             staged_released_bytes: 0,
             reread: RereadPlayState::default(),
         }
+    }
+
+    #[test]
+    fn no_hold_comparison_plays_are_counted_without_touching_bytes() {
+        let dir = temp_dir("no_hold_count");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let mut play = bare_play("Call of Duty");
+        play.record.arm = Some(Arm::NoHold.label().into());
+        play.record.touch_stop_reason = Some("no_hold_comparison_arm".into());
+        engine.play = Some(play);
+
+        engine.on_play_ended("Call of Duty", 120_000, false);
+
+        assert_eq!(engine.ledger.no_hold_plays("Call of Duty"), 1);
+        let saved = std::fs::read_to_string(Store::open(&dir).unwrap().dir().join("plays.jsonl")).unwrap();
+        assert!(saved.contains("\"touch_bytes\":0") && saved.contains("no_hold_comparison_arm"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wait_logs_are_per_game_and_reason_and_repeat_at_most_every_ten_minutes() {
+        let dir = temp_dir("wait_log");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        engine.note_wait(WaitAction::Lift, "A", WaitReason::DiskBusy, 0, 0, 1);
+        engine.note_wait(WaitAction::Lift, "A", WaitReason::DiskBusy, 0, 5 * 60_000, 2);
+        engine.note_wait(WaitAction::Lift, "A", WaitReason::DiskUnknown, 0, 5 * 60_000, 3);
+        let before = log_text(&engine);
+        assert_eq!(before.matches("A: lifting waits (disk_busy").count(), 1);
+        assert_eq!(before.matches("A: lifting waits (disk_unknown").count(), 1);
+
+        engine.note_wait(WaitAction::Lift, "A", WaitReason::DiskBusy, 0, 10 * 60_000, 4);
+        engine.finish_wait(WaitAction::Lift, "A", 10 * 60_000 + 1);
+        let after = log_text(&engine);
+        assert_eq!(after.matches("A: lifting waits (disk_busy").count(), 2);
+        assert!(after.contains("lifting starts after waiting") && after.contains("retries 4"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_waiting_lift_request_survives_another_games_request_and_starts_once_the_disk_is_free() {
+        let dir = temp_dir("wait_request");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        engine.warm_requests.clear();
+        let (a, b) = (Some("A".to_string()), Some("B".to_string()));
+        engine.enqueue_warm(a.clone(), 0);
+        engine.defer_warm_request(&a, "A", WaitReason::DiskBusy, 0, BUSY_RETRY_MS);
+        engine.defer_warm_request(&a, "A", WaitReason::DiskBusy, BUSY_RETRY_MS, BUSY_RETRY_MS);
+
+        assert!(engine.enqueue_warm(b.clone(), 2 * BUSY_RETRY_MS), "다른 게임의 새 요청이 앞 요청을 덮지 않음");
+        assert_eq!(engine.warm_requests.iter().map(|request| request.game.clone()).collect::<Vec<_>>(), [a.clone(), b.clone()]);
+
+        engine.begin_warm_request(&a, "A", 2 * BUSY_RETRY_MS);
+        engine.finish_warm_request(&a, "A");
+        assert_eq!(engine.warm_requests.iter().map(|request| request.game.clone()).collect::<Vec<_>>(), [b]);
+        let log = log_text(&engine);
+        assert_eq!(log.matches("A: lifting waits (disk_busy").count(), 1);
+        assert_eq!(log.matches("A: lifting starts after waiting (disk_busy, waited 120 s, retries 2)").count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 실제 파일 둘(a: 등급 7, b: 등급 2)을 매핑해 쥔 플레이와, 그 파일들을 집합으로 가진 지시.
@@ -2702,5 +2972,125 @@ mod tests {
         engine.on_play_started(&Arc::new(plan), "Call of Duty", 0, 0, false);
         assert_eq!(engine.play.as_ref().unwrap().record.no_action_reason.as_deref(), Some("game_disk_unknown"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 한 디스크를 쓰는 올릴 수 있는 게임 둘: VALORANT 가 가장 최근에 한 게임입니다.
+    fn two_game_plan() -> Arc<Plan> {
+        let mut v: serde_json::Value = serde_json::from_slice(EXAMPLE).unwrap();
+        v["games"][1]["set"] = v["games"][0]["set"].clone();
+        v["games"][1]["allow"]["idle_warm"] = serde_json::json!(true);
+        v["games"][1]["last_play_end_filetime"] = serde_json::json!(134090200000000000u64);
+        Arc::new(crate::plan::parse(v.to_string().as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn a_game_request_goes_before_the_general_one_and_a_waiting_game_is_left_out_of_the_probe() {
+        let dir = temp_dir("warm_order");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = two_game_plan();
+        let cod = Some("Call of Duty".to_string());
+        engine.warm_requests.clear();
+        engine.enqueue_warm(None, 0);
+        engine.enqueue_warm(cod.clone(), 0);
+        assert_eq!(engine.warm_candidate(&plan, 0), Some((0, 0)), "게임 요청이 일반 요청(가장 최근 게임 VALORANT)보다 먼저");
+
+        engine.defer_warm_request(&cod, "Call of Duty", WaitReason::DiskBusy, 0, BUSY_RETRY_MS);
+        assert_eq!(engine.warm_candidate(&plan, 1000), Some((1, 1)), "게임 요청이 기다리는 동안은 기한이 된 일반 요청");
+
+        engine.warm_requests.retain(|request| request.game.is_some());
+        let (_, waiting) = engine.warm_candidate(&plan, 1000).unwrap();
+        assert_eq!(waiting, 0, "기다리는 요청의 게임도 알려 줌");
+        assert_eq!(choose_probe_target(&plan, 0, Some(waiting), &|_| true), Some(1), "기다리는 게임은 빠짐 확인에서 빠짐");
+        assert_eq!((choose_probe_target(&plan, 0, None, &|_| true), choose_probe_target(&plan, 1, None, &|_| true)), (Some(0), Some(1)), "빠짐 확인은 돌아가며 고름");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_generation_keeps_a_launcher_request_and_drops_one_whose_game_lost_its_lift_set() {
+        let dir = temp_dir("generation_keeps_launcher");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = two_game_plan();
+        engine.warm_requests.clear();
+        engine.world.pending.push_back(Event::LauncherStarted { game: "Call of Duty".into() });
+        engine.handle_pending(0, &plan);
+
+        engine.on_new_generation(&plan);
+        assert_eq!(engine.warm_requests.iter().map(|request| request.game.as_deref()).collect::<Vec<_>>(), [Some("Call of Duty"), None], "런처 요청이 남고 일반 요청이 새로 생김");
+        assert_eq!(engine.shares.games_per_disk, BTreeMap::from([("disk 1".to_string(), 2)]));
+
+        let mut without_set = (*plan).clone();
+        without_set.games[0].set = None;
+        engine.on_new_generation(&without_set);
+        assert_eq!(engine.warm_requests.iter().map(|request| request.game.as_deref()).collect::<Vec<_>>(), [None]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_finished_lift_also_ends_the_other_requests_that_resolve_to_the_same_game() {
+        let dir = temp_dir("lift_done_requests");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = two_game_plan();
+        let (cod, valorant) = (Some("Call of Duty".to_string()), Some("VALORANT".to_string()));
+        let requests = |engine: &Engine| engine.warm_requests.iter().map(|request| request.game.clone()).collect::<Vec<_>>();
+
+        // 게임 요청으로 올렸고 일반 요청은 다른 게임(VALORANT)을 고름: 그 게임 요청만 끝남
+        engine.warm_requests.clear();
+        engine.enqueue_warm(None, 0);
+        engine.enqueue_warm(cod.clone(), 0);
+        engine.finish_lifted_requests(&plan, 0, &cod, 10);
+        assert_eq!(requests(&engine), [None]);
+
+        // 일반 요청으로 VALORANT 를 올렸으면 그 게임의 게임 요청도 끝남
+        engine.enqueue_warm(valorant.clone(), 0);
+        engine.enqueue_warm(cod.clone(), 0);
+        engine.finish_lifted_requests(&plan, 1, &None, 10);
+        assert_eq!(requests(&engine), [cod.clone()]);
+
+        // 게임 요청으로 VALORANT 를 올렸고 일반 요청도 VALORANT 를 고르므로 둘 다 끝남
+        engine.enqueue_warm(None, 0);
+        engine.enqueue_warm(valorant.clone(), 0);
+        engine.finish_lifted_requests(&plan, 1, &valorant, 10);
+        assert_eq!(requests(&engine), [cod]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ending_a_request_clears_that_games_lift_wait_record_and_skip_lines_repeat_at_most_every_ten_minutes() {
+        let dir = temp_dir("skip_logs");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let a = Some("A".to_string());
+        engine.warm_requests.clear();
+        engine.enqueue_warm(a.clone(), 0);
+        engine.defer_warm_request(&a, "A", WaitReason::DiskBusy, 0, BUSY_RETRY_MS);
+        engine.note_wait(WaitAction::Probe, "A", WaitReason::DiskBusy, 0, 0, 1);
+        assert_eq!(engine.wait_logs.len(), 2);
+        engine.finish_warm_request(&a, "A");
+        assert!(engine.warm_requests.is_empty());
+        assert_eq!(engine.wait_logs.keys().map(|key| key.action).collect::<Vec<_>>(), [WaitAction::Probe], "빠짐 확인의 기다림 기록은 그대로");
+
+        for _ in 0..3 {
+            engine.log_limited("A", WaitAction::Lift, "daily_budget", "A: lifting skipped, daily_budget");
+        }
+        engine.log_limited("A", WaitAction::Lift, "disk_unknown", "A: lifting skipped, disk_unknown");
+        engine.log_limited("B", WaitAction::Lift, "daily_budget", "B: lifting skipped, daily_budget");
+        let log = log_text(&engine);
+        assert_eq!((log.matches("A: lifting skipped, daily_budget").count(), log.matches("A: lifting skipped, disk_unknown").count(), log.matches("B: lifting skipped").count()), (1, 1, 1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_start_touch_without_a_hold_arm_has_the_same_two_limits_as_the_hold_arm() {
+        for keep_views in [true, false] {
+            let options = start_touch_options(keep_views, 7, StopReason::GameBudgetExhausted, 9);
+            assert_eq!((options.keep_views, options.read_budget_bytes, options.touch_cap_bytes), (keep_views, 7, 9));
+            assert_eq!(
+                (options.stop_when_cold_share_exceeds, options.max_est_read_bytes, options.read_budget_stop_reason),
+                (Some(MISS_RATIO_LIMIT), START_TOUCH_READ_CAP_BYTES, StopReason::GameBudgetExhausted)
+            );
+        }
     }
 }

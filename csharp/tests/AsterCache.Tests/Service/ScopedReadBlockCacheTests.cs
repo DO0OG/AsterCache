@@ -132,4 +132,64 @@ public sealed class ScopedReadBlockCacheTests
         Assert.Equal(1, changed);
         Assert.Equal("vanguard", env.AutoTraceBlocker(game));
     }
+
+    [Fact]
+    public void AnUnknownVerdictIsDetectedOnceForTenMinutesThenAgainAndRefreshDetectsAtOnce()
+    {
+        DateTimeOffset clock = new(2026, 12, 6, 0, 0, 0, TimeSpan.Zero);
+        int calls = 0;
+        var cache = new ScopedReadBlockCache(_ => { calls++; return AutoTraceVerdict.FromKind("unknown"); }, () => clock);
+        GameSettings game = Games.Make("g", "g.exe");
+
+        Assert.Equal("unknown", cache.Of(game));
+        clock += TimeSpan.FromMinutes(9);
+        Assert.Equal("unknown", cache.Of(game));
+        Assert.Equal(1, calls); // 10분 안에는 다시 탐지하지 않음
+
+        clock += TimeSpan.FromMinutes(2);
+        _ = cache.Of(game);
+        Assert.Equal(2, calls); // 10분이 지나면 다시 탐지함
+
+        _ = cache.Refresh(game);
+        Assert.Equal(3, calls); // Refresh 는 즉시 다시 탐지함
+    }
+
+    [Fact]
+    public void AKnownVerdictIsStillCachedWithoutExpiry()
+    {
+        DateTimeOffset clock = new(2026, 12, 6, 0, 0, 0, TimeSpan.Zero);
+        int calls = 0;
+        var cache = new ScopedReadBlockCache(_ => { calls++; return AutoTraceVerdict.FromKind("eac"); }, () => clock);
+        GameSettings game = Games.Make("g", "g.exe");
+
+        _ = cache.Of(game);
+        clock += TimeSpan.FromHours(5);
+        _ = cache.Of(game);
+
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public void TheTraceBlockCacheKeepsAnUnknownForTenMinutesAndAKnownResultForGood()
+    {
+        DateTimeOffset clock = new(2026, 12, 6, 0, 0, 0, TimeSpan.Zero);
+        int calls = 0;
+        string found = AutoEnv.AntiCheatUnknown;
+        var cache = new TraceBlockCache(_ => { calls++; return found; }, () => clock);
+        GameSettings game = Games.Make("g", "g.exe");
+
+        _ = cache.Of(game);
+        clock += TimeSpan.FromMinutes(9);
+        _ = cache.Of(game);
+        Assert.Equal(1, calls);
+
+        clock += TimeSpan.FromMinutes(2);
+        found = "vanguard";
+        Assert.Equal("vanguard", cache.Of(game));
+        Assert.Equal(2, calls);
+
+        clock += TimeSpan.FromHours(5);
+        Assert.Equal("vanguard", cache.Of(game));
+        Assert.Equal(2, calls);
+    }
 }

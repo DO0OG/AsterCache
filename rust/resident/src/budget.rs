@@ -1,6 +1,7 @@
 //! 하루 읽기 예산과 빠른 종료 횟수 (R-2, R-7, 5.1, 5.6). 서비스가 다시 시작해도 이어지도록 `state.json` 에 담는 값입니다.
 
 use crate::constants::{DAILY_DISK_READ_BYTES, FAST_EXIT_LIMIT};
+use crate::touch_walk::StopReason;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -12,8 +13,18 @@ pub struct DiskLedger {
     pub read_bytes_today: u64,
 }
 
+/// 게임별 하루 몫의 입력: 디스크마다 집합을 가진 게임 수, 게임마다 올리기 집합 바이트. 새 세대 때 한 번 셉니다.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GameShares {
+    pub games_per_disk: BTreeMap<String, usize>,
+    pub set_bytes: BTreeMap<String, u64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameLedger {
+    /// 오늘 게임별·물리 디스크별로 읽은 양.
+    #[serde(default)]
+    pub read_bytes_today_by_disk: BTreeMap<String, u64>,
     /// 이어진 빠른 종료 횟수. 정상 플레이가 끝나면 0.
     #[serde(default)]
     pub fast_exit_streak: u32,
@@ -45,6 +56,7 @@ impl Ledger {
             self.day = day;
             self.version = Self::VERSION;
             self.disks.values_mut().for_each(|d| d.read_bytes_today = 0);
+            self.games.values_mut().for_each(|g| g.read_bytes_today_by_disk.clear());
         }
     }
 
@@ -64,10 +76,42 @@ impl Ledger {
         disks.iter().map(|d| self.read_room(d)).min().unwrap_or(0)
     }
 
+    /// 이 게임이 오늘 더 읽어도 되는 양과, 그 양이 다 차면 기록할 멈춘 까닭입니다.
+    /// 디스크마다 `max(하루 예산 ÷ 그 디스크에 집합을 가진 게임 수, 그 게임의 올리기 집합 바이트)` 에서 그 게임이 오늘 읽은 양을 빼고,
+    /// 디스크 전체의 남은 예산보다 크지 않게 하며, 걸친 디스크 가운데 가장 적은 값을 씁니다. 게임별 몫이 먼저 제한하면 까닭이 `GameBudgetExhausted` 입니다.
+    pub fn game_room(&self, game: &str, disks: &[String], shares: &GameShares) -> (u64, StopReason) {
+        let set_bytes = shares.set_bytes.get(game).copied().unwrap_or(0);
+        let room = disks
+            .iter()
+            .map(|disk| {
+                let users = shares.games_per_disk.get(disk).copied().unwrap_or(0);
+                if users == 0 {
+                    return 0;
+                }
+                let cap = (DAILY_DISK_READ_BYTES / users as u64).max(set_bytes);
+                let used = self.games.get(game).and_then(|g| g.read_bytes_today_by_disk.get(disk)).copied().unwrap_or(0);
+                self.read_room(disk).min(cap.saturating_sub(used))
+            })
+            .min()
+            .unwrap_or(0);
+        let reason = if room < self.read_room_of(disks) { StopReason::GameBudgetExhausted } else { StopReason::BudgetExhausted };
+        (room, reason)
+    }
+
     /// 읽은 양을 걸친 물리 디스크 모두에 더합니다.
     pub fn add_read_to(&mut self, disks: &[String], bytes: u64) {
         for d in disks {
             self.add_read(d, bytes);
+        }
+    }
+
+    /// 읽은 양을 디스크 전체 누계와 해당 게임의 디스크별 누계에 더합니다.
+    pub fn add_game_read_to(&mut self, game: &str, disks: &[String], bytes: u64) {
+        self.add_read_to(disks, bytes);
+        let game = self.games.entry(game.to_string()).or_default();
+        for disk in disks {
+            let used = game.read_bytes_today_by_disk.entry(disk.clone()).or_default();
+            *used = used.saturating_add(bytes);
         }
     }
 
@@ -126,6 +170,53 @@ mod tests {
         let mut l = Ledger::default();
         l.add_read("disk 1", 3 * 1024 * MIB); // 한 게임이 읽은 양
         assert_eq!(l.read_room("disk 1"), 9 * 1024 * MIB); // 다른 게임도 같은 몫에서 씀
+    }
+
+    fn shares(games: usize, set_bytes: &[(&str, u64)]) -> GameShares {
+        GameShares { games_per_disk: BTreeMap::from([("disk 1".to_string(), games)]), set_bytes: set_bytes.iter().map(|(game, bytes)| (game.to_string(), *bytes)).collect() }
+    }
+
+    #[test]
+    fn two_games_on_one_disk_keep_the_other_games_share_after_repeated_lifts() {
+        let mut l = Ledger::default();
+        let disks = ["disk 1".to_string()];
+        let shares = shares(2, &[("a", MIB), ("b", MIB)]);
+        let share = DAILY_DISK_READ_BYTES / 2;
+
+        for _ in 0..3 {
+            let (room, _) = l.game_room("a", &disks, &shares);
+            l.add_game_read_to("a", &disks, room.min(2 * 1024 * MIB));
+        }
+
+        assert_eq!(l.game_room("a", &disks, &shares), (0, StopReason::GameBudgetExhausted));
+        assert_eq!(l.game_room("b", &disks, &shares).0, share);
+        assert_eq!(l.read_room("disk 1"), DAILY_DISK_READ_BYTES - share);
+    }
+
+    #[test]
+    fn a_game_whose_set_is_larger_than_its_share_can_still_lift_it_once() {
+        let mut l = Ledger::default();
+        let disks = ["disk 1".to_string()];
+        let shares = shares(4, &[("big", 5 * 1024 * MIB)]); // 하루 예산 ÷ 4 = 3 GiB 보다 큰 집합
+        assert_eq!(l.game_room("big", &disks, &shares).0, 5 * 1024 * MIB);
+        l.add_game_read_to("big", &disks, 5 * 1024 * MIB);
+        assert_eq!(l.game_room("big", &disks, &shares), (0, StopReason::GameBudgetExhausted));
+
+        // 집합 크기가 디스크 전체의 남은 예산을 넘게 하지는 못하고, 그때는 디스크 예산이 까닭입니다.
+        let mut tight = Ledger::default();
+        tight.add_read("disk 1", DAILY_DISK_READ_BYTES - 2 * 1024 * MIB);
+        assert_eq!(tight.game_room("big", &disks, &shares), (2 * 1024 * MIB, StopReason::BudgetExhausted));
+    }
+
+    #[test]
+    fn per_game_disk_reads_roll_over_and_old_state_files_still_load() {
+        let old = r#"{"version":2,"day":9,"games":{"g":{"fast_exit_streak":1,"no_hold_plays":3}},"disks":{"disk 1":{"read_bytes_today":5}}}"#;
+        let mut ledger: Ledger = serde_json::from_str(old).unwrap();
+        assert!(ledger.games["g"].read_bytes_today_by_disk.is_empty());
+        ledger.add_game_read_to("g", &["disk 1".into()], MIB);
+        ledger.roll_day(10);
+        assert!(ledger.games["g"].read_bytes_today_by_disk.is_empty());
+        assert_eq!(ledger.games["g"].no_hold_plays, 3);
     }
 
     #[test]

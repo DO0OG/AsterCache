@@ -46,9 +46,39 @@ public sealed class NtfsVolumeTests
             return;
         }
 
+        // 시스템 드라이브가 로컬 NTFS인지 확인할 수 없으면 볼륨 시험을 건너뜁니다.
+        // UNC 루트는 DriveInfo 생성자가 ArgumentException 을 내므로 X:\ 형태만 통과시킵니다.
+        string? driveRoot = Path.GetPathRoot(Environment.SystemDirectory);
+        if (driveRoot is not { Length: 3 } || !char.IsAsciiLetter(driveRoot[0]) || driveRoot[1] != ':')
+        {
+            return;
+        }
+
+        DriveInfo drive = new(driveRoot);
+        if (drive.DriveType != DriveType.Fixed)
+        {
+            return;
+        }
+
+        string driveFormat;
+        try
+        {
+            driveFormat = drive.DriveFormat;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return;
+        }
+
+        if (driveFormat != "NTFS")
+        {
+            return;
+        }
+
+        string driveLetter = driveRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).ToUpperInvariant();
         // 승격된 환경에서는 읽기 전용 핸들이므로 열어 보기만 합니다.
-        using NtfsVolume v = NtfsVolume.Open("D:");
-        Assert.Equal("D:", v.Letter);
+        using NtfsVolume v = NtfsVolume.Open(driveLetter);
+        Assert.Equal(driveLetter, v.Letter);
         Assert.True(v.ClusterBytes > 0);
     }
 

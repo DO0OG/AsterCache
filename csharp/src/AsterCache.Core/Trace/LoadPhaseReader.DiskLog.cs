@@ -16,7 +16,7 @@ public static partial class LoadPhaseReader
     /// 같은 이름의 플레이 기록 (csv) 의 경기 창 전체를 덮는 기록뿐이고, 그 밖의 파일은 까닭을 skipped 에 적고 뺍니다. 행 단위로는 파일에 붙은 행 가운데 경기 창 안, 게임 프로세스 귀속,
     /// 서비스 자신의 읽기와 겹치지 않음, 캐시를 거치는 (페이징) 읽기, 파일 세대를 아는 파일의 범위 안인 행만 씁니다.
     /// 이 기록은 경기 블록에만 쓰고 구간 (첫 로딩)·읽기 방식에는 넣지 않습니다 (Phases 가 비어 있음). 같은 플레이에 원시 트레이스 기록이 있으면 선택 단계에서 빠집니다 (LoadPhaseSet.MatchSessions).
-    public static List<LoadPhasePlayRecord> ReadDiskLogs(string seriesDirectory, string game, LoadPhasePaths table, List<(string Id, string Reason)> skipped, Func<bool>? cancelled = null)
+    public static List<LoadPhasePlayRecord> ReadDiskLogs(string seriesDirectory, string game, LoadPhasePaths table, List<(string Id, string Reason)> skipped, Func<bool>? cancelled = null, IReadOnlyCollection<string>? knownGameNames = null)
     {
         var plays = new List<LoadPhasePlayRecord>();
         if (!Directory.Exists(seriesDirectory))
@@ -24,12 +24,22 @@ public static partial class LoadPhaseReader
             return plays;
         }
 
-        string key = SeriesKey(game);
-        var pattern = new Regex($@"^({Regex.Escape(key)}_\d{{8}}-\d{{6}})\.reads\.bin$", RegexOptions.CultureInvariant);
-        DiskLogFile[] logs = [.. Directory.EnumerateFiles(seriesDirectory, key + "_*.reads.bin")
-            .Select(path => (Match: pattern.Match(Path.GetFileName(path)), Full: path))
-            .Where(item => item.Match.Success)
-            .Select(item => new DiskLogFile(item.Match.Groups[1].Value, item.Full))
+        // 새 키 파일과 옛 키 파일을 함께 찾고, 같은 시작 시각이 두 키로 다 있으면 먼저 오는 새 키 파일만 씀
+        var byStamp = new Dictionary<string, DiskLogFile>(StringComparer.Ordinal);
+        foreach (string key in PlaySeriesKeys.KeysFor(game, knownGameNames))
+        {
+            var pattern = new Regex($@"^({Regex.Escape(key)}_(\d{{8}}-\d{{6}}))\.reads\.bin$", RegexOptions.CultureInvariant);
+            foreach (string path in Directory.EnumerateFiles(seriesDirectory, key + "_*.reads.bin"))
+            {
+                Match m = pattern.Match(Path.GetFileName(path));
+                if (m.Success)
+                {
+                    _ = byStamp.TryAdd(m.Groups[2].Value, new DiskLogFile(m.Groups[1].Value, path));
+                }
+            }
+        }
+
+        DiskLogFile[] logs = [.. byStamp.Values
             .OrderByDescending(item => item.Stem, StringComparer.Ordinal)
             .Take(LoadPhaseRules.ReadPlays)];
         if (logs.Length == 0)
@@ -37,7 +47,7 @@ public static partial class LoadPhaseReader
             return plays;
         }
 
-        List<Series> series = ReadSeries(seriesDirectory, game);
+        List<Series> series = ReadSeries(seriesDirectory, game, knownGameNames);
         foreach (DiskLogFile log in logs)
         {
             if (cancelled?.Invoke() == true)

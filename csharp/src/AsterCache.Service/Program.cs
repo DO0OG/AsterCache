@@ -142,7 +142,8 @@ if (auto is not null)
 // 실행 직후 종료 감지: 상태 파일을 쓰므로 canApply 일 때만, 알림은 자동 모드의 상태 파일 (auto_status.json) 로
 QuickExitGuard? quickExit = canApply ? new QuickExitGuard(QuickExitEnv.Create(Path.Combine(dataDir, "quick_exit.json"), () => settings.Auto.QuickExitSeconds, auto?.Status), log) : null;
 var reloader = new SettingsReloader(() => SettingsReloader.StampOf(configPath), LoadChecked, s => Worker.ChooseWatchers(s, admin), log, configStamp);
-builder.Services.AddHostedService(_ => LegacyServiceMode.CreateWorker(settings, log, primary, fallback, streamer, checker, prewarm, auto, reloader, DispatchEnv.Create(), coordinator, playRecorder, backgroundYield, quickExit, residentPlan));
+Action<CancellationToken>? cleanTraceArchives = autoEnv is null ? null : ct => AutoRelocator.CleanTraceArchives(autoEnv, () => settings, log, ct); // 시작 때 한 번 (트레이스 보관본 정리)
+builder.Services.AddHostedService(_ => LegacyServiceMode.CreateWorker(settings, log, primary, fallback, streamer, checker, prewarm, auto, reloader, DispatchEnv.Create(), coordinator, playRecorder, backgroundYield, quickExit, residentPlan, cleanTraceArchives));
 await builder.Build().RunAsync();
 DiskActivity.StopSampling();
 return 0;

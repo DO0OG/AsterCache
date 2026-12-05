@@ -35,6 +35,7 @@ public sealed class Worker : BackgroundService
     private readonly QuickExitGuard? _quickExit;
     private readonly ResidentPlanExporter? _residentPlan;
     private readonly bool _recordOnly;
+    private readonly Action<CancellationToken>? _cleanTraceArchives;
     private readonly DiskReadCoordinator _coordinator;
     private readonly object _watchLock = new();
     private readonly QueuedStarts _queuedStarts = new(); // 디스패처 대기열의 게임별 시작 수 (단계 스트림이 다른 게임의 시작이 기다리는지 봄)
@@ -62,13 +63,14 @@ public sealed class Worker : BackgroundService
     public Worker(AsterSettings settings, ILog log, IProcessWatcher primary, IProcessWatcher? fallback, IGameStreamer streamer, ReapplyChecker checker,
         ReapplyGate? gate = null, Prewarmer? prewarm = null, AutoMode? auto = null, SettingsReloader? reload = null, KeepAwake? keepAwake = null, DispatchEnv? dispatchEnv = null,
         RiotPhaseWatcher? riot = null, BootQuiet? quiet = null, DiskReadCoordinator? coordinator = null, PlayRecorder? playRecorder = null, Func<DateTimeOffset>? now = null, BackgroundYield? backgroundYield = null, QuickExitGuard? quickExit = null,
-        ResidentPlanExporter? residentPlan = null, bool recordOnly = false)
+        ResidentPlanExporter? residentPlan = null, bool recordOnly = false, Action<CancellationToken>? cleanTraceArchives = null)
     {
         _now = now ?? (() => DateTimeOffset.UtcNow);
         _tickProfile = new TickProfile(log, "reapply tick");
         _exits = new GameExitTracker(_now);
         _coordinator = coordinator ?? new DiskReadCoordinator(AsterCache.Windows.VolumeDisks.Shared, log);
         _recordOnly = recordOnly;
+        _cleanTraceArchives = cleanTraceArchives;
         _prewarm = recordOnly ? null : prewarm;
         _prewarm?.SetDiskReadCoordinator(_coordinator);
         _prewarm?.SetAuto(settings.Auto);
@@ -171,10 +173,36 @@ public sealed class Worker : BackgroundService
     private static string WatchKey(AsterSettings s) =>
         $"{EffectiveWatcher(s)}|{s.PollMs}|" + string.Join('|', WatchNames(s, SystemMemory.TotalBytes()).Select(n => n.ToUpperInvariant()).Distinct().Order(StringComparer.Ordinal));
 
+    // 시작 때 한 번, 주 루프를 막지 않게 따로 돎. 실패해도 서비스는 계속 (취소는 조용히).
+    private void StartTraceArchiveCleanup(CancellationToken stoppingToken)
+    {
+        if (_cleanTraceArchives is not { } clean)
+        {
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                clean(stoppingToken);
+            }
+            catch (OperationCanceledException)
+            {
+                // 종료
+            }
+            catch (Exception e)
+            {
+                _log.Warn($"trace archive cleanup failed ({e.GetType().Name}: {e.Message})");
+            }
+        }, CancellationToken.None);
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _coordinator.SetServiceToken(stoppingToken);
         _yieldRecovery?.Recover(); // 직전 실행이 비정상 종료하며 낮춰 둔 우선순위가 있으면 먼저 되돌림
+        StartTraceArchiveCleanup(stoppingToken);
         if (_settings.Games.Count == 0 && _auto is null && _reload is null)
         {
             _residentPlan?.Rebuild();

@@ -2,7 +2,6 @@ using AsterCache.Cli;
 using AsterCache.Cli.Commands;
 using AsterCache.Core.Json;
 using AsterCache.Service;
-using AsterCache.Tests.Service;
 using Xunit;
 
 namespace AsterCache.Tests.Cli;
@@ -38,7 +37,7 @@ public sealed class OrbitCommandTests : IDisposable
         Assert.Equal(0, code);
         Assert.Empty(stderr.ToString());
         Assert.Equal(mode, ((JObject)JsonRead.Parse(stdout.ToString())!)["mode"]);
-        Assert.Equal(mode, new OrbitRuntime(_dir, null, null, new ListLog()).Mode);
+        Assert.Equal(mode, new OrbitRuntime(_dir, null).Mode);
     }
 
     [Fact]

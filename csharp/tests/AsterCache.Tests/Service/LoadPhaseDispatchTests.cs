@@ -4,6 +4,7 @@ using AsterCache.Core.Settings;
 using AsterCache.Core.Trace;
 using AsterCache.Prefetch;
 using AsterCache.Service;
+using AsterCache.Windows;
 using Xunit;
 
 namespace AsterCache.Tests.Service;
@@ -21,9 +22,12 @@ public sealed class LoadPhaseDispatchTests
     private bool _traceBlocked;
     private bool _autoTraceOnly;
     private bool _usageAvailable = true;
+    private Action? _onSleep;
     private bool _forbidOpen = true; // 프로세스를 여는 읽기 카운터 (ReadCounters 계열) 가 불리면 시험 실패
     private int _usageCalls;
     private long _available = 20_000;
+    private MemoryLists? _lists = new(long.MaxValue, 0); // 메모리 목록 조회 결과 (null 은 조회 실패)
+    private const long Mib = 1L << 20;
     private (int Samples, int Slow)? _probe = (16, 8);
     private IReadOnlyList<(int Pid, string Exe)> _processes = [(5, "cod.exe")];
     private LoadPhaseSetFile? _sets;
@@ -44,15 +48,19 @@ public sealed class LoadPhaseDispatchTests
             OtherProcesses = (g, s) => DispatchEnv.RegisteredOthers(g, _processes, s.Pid),
             Age = s => TimeSpan.FromSeconds(_sec - s.Timestamp),
             ReadCounters = _ => _forbidOpen ? throw new InvalidOperationException("a process-opening read counter was used") : [.. _counters.Select(c => (c.Pid, c.Bytes))],
-            ReadCountersWithExeNames = _ => _forbidOpen ? throw new InvalidOperationException("a process-opening read counter was used") : [.. _counters],
             PhaseUsage = _ =>
             {
                 _usageCalls++;
                 return _usageAvailable ? [.. _counters.Select(c => (c.Pid, c.Bytes, 1L << 30))] : null;
             },
             Timestamp = () => (long)(_sec * Stopwatch.Frequency),
-            Sleep = (span, _) => _sec += span.TotalSeconds,
+            Sleep = (span, _) =>
+            {
+                _sec += span.TotalSeconds;
+                _onSleep?.Invoke();
+            },
             AvailableMib = () => _available,
+            Lists = () => _lists,
             LoadPhasePrewarmEnabled = () => _enabled,
             TraceBlocked = _ => _traceBlocked,
             AutoTraceOnly = _ => _autoTraceOnly,
@@ -122,7 +130,7 @@ public sealed class LoadPhaseDispatchTests
     }
 
     [Fact]
-    public void AGameAllowedOnlyTheAutomaticDiskTraceStartsNeitherTheStartNorTheStageStreamAndNeverQueriesItsProcesses()
+    public void AGameAllowedOnlyTheAutomaticDiskTraceStartsNoStreamAndNeverQueriesItsProcesses()
     {
         _autoTraceOnly = true;
         _enabled = false; // 구간별 집합 경로가 아닌 시작·단계 스트림 경로를 확인
@@ -265,7 +273,7 @@ public sealed class LoadPhaseDispatchTests
     }
 
     [Fact]
-    public void APhaseThePathDidNotTakeDoesNotBlockTheNextExecutablesStageStream()
+    public void APhaseThePathDidNotTakeDoesNotBlockTheNextExecutablesStartPath()
     {
         _forbidOpen = false;
         _sets = SetFile([3, 4, 5], "2:cod.exe", "2:sp26-cod.exe"); // 첫 구간은 집합이 없어 이 경로가 맡지 않음
@@ -275,10 +283,9 @@ public sealed class LoadPhaseDispatchTests
 
         _sec = 52;
         _processes = [(5, "cod.exe"), (7, "sp26-cod.exe")];
-        _ = dispatcher.Handle(Start(7, "sp26-cod.exe")); // 단계 스트림이 돎 (막히지 않음)
+        _ = dispatcher.Handle(Start(7, "sp26-cod.exe")); // 시작 스트림 경로가 판정함 (막히지 않음)
 
         Assert.Null(Line("absorbed into the open phase"));
-        Assert.NotNull(Line("stage stream"));
     }
 
     [Fact]
@@ -317,6 +324,71 @@ public sealed class LoadPhaseDispatchTests
 
         Assert.Equal(0, _streamer.Batches);
         Assert.Contains("stopped: memory budget", Line("load phase prewarm key 1:cod.exe:")!, StringComparison.Ordinal);
+    }
+
+    private string EndLine() => _log.Lines.Single(l => l.Contains("stream reads: ", StringComparison.Ordinal));
+
+    [Fact]
+    public void EnoughHeadroomIssuesEveryBatchWithoutWaitingAndRecordsTheMinimum()
+    {
+        _lists = new MemoryLists(10_000 * Mib, 0);
+        GameDispatcher dispatcher = Dispatcher();
+        dispatcher.LoadPhases = new LoadPhaseBoard(_log);
+
+        Assert.True(dispatcher.Handle(Start(5, "cod.exe")));
+
+        Assert.Equal(6, _streamer.Batches);
+        Assert.EndsWith("; memory headroom held 0 batches 0.0 s, min 9680 MiB", EndLine(), StringComparison.Ordinal); // 묶음 다섯 개를 낸 뒤 조회 결과에서 낸 만큼 뺀 최솟값
+    }
+
+    [Fact]
+    public void ShortHeadroomIssuesNoBatchAndTheReadStillEndsAtTheGapBudget()
+    {
+        _lists = new MemoryLists(64 * Mib + 255 * Mib, 0); // 묶음 + 여분 256 MiB 에 1 MiB 모자람
+        GameDispatcher dispatcher = Dispatcher();
+        dispatcher.LoadPhases = new LoadPhaseBoard(_log);
+
+        _ = dispatcher.Handle(Start(5, "cod.exe"));
+
+        Assert.Equal(0, _streamer.Batches);
+        Assert.Contains("stopped: gap budget", Line("load phase prewarm key 1:cod.exe:")!, StringComparison.Ordinal);
+        Assert.Contains("; memory headroom held 1 batches ", EndLine(), StringComparison.Ordinal);
+        Assert.EndsWith("s, min 319 MiB", EndLine(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void HeadroomThatReturnsLetsTheWaitingBatchGoAndTheRestFollow()
+    {
+        _lists = new MemoryLists(100 * Mib, 0);
+        int sleeps = 0;
+        _onSleep = () =>
+        {
+            if (++sleeps == 2)
+            {
+                _lists = new MemoryLists(10_000 * Mib, 0);
+            }
+        };
+        GameDispatcher dispatcher = Dispatcher();
+        dispatcher.LoadPhases = new LoadPhaseBoard(_log);
+
+        Assert.True(dispatcher.Handle(Start(5, "cod.exe")));
+
+        Assert.Equal(6, _streamer.Batches);
+        Assert.EndsWith("; memory headroom held 1 batches 2.0 s, min 100 MiB", EndLine(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AFailedLookupHoldsEveryBatchAndLogsOnlyOncePerStream()
+    {
+        _lists = null;
+        GameDispatcher dispatcher = Dispatcher();
+        dispatcher.LoadPhases = new LoadPhaseBoard(_log);
+
+        _ = dispatcher.Handle(Start(5, "cod.exe"));
+
+        Assert.Equal(0, _streamer.Batches);
+        Assert.Single(_log.Lines, l => l.Contains("stream memory lists unavailable", StringComparison.Ordinal));
+        Assert.EndsWith("s, min none", EndLine(), StringComparison.Ordinal);
     }
 
     [Fact]

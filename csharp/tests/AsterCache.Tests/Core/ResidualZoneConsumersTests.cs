@@ -202,10 +202,6 @@ public sealed class ResidualZoneConsumersTests : ApplyTestBase
         var s = (JObject)((JObject)((JObject)JsonRead.ReadFile(status)!)["games"]!)["a"]!;
         Assert.Equal((50L, 80L), ((long)s["warmed_mib"]!, (long)s["hot_mib"]!)); // 새 구간 크기 74 가 아니라 핫셋 80
         Assert.True(p.SupplementPending("a"));
-        Assert.False(p.SupplementWhenIdle(g, default));
-        _now += TimeSpan.FromSeconds(61);
-        Assert.True(p.SupplementWhenIdle(g, default));
-        Assert.False(p.SupplementPending("a"));
     }
 
     [Theory]

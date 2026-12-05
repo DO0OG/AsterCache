@@ -29,7 +29,6 @@ internal static class Win32
     public const int FileIoPriorityHintInfoClass = 12; // FILE_INFO_BY_HANDLE_CLASS.FileIoPriorityHintInfo
     public const int IoPriorityHintLow = 1; // PRIORITY_HINT: VeryLow = 0, Low = 1, Normal = 2
     public const uint ProcessSetInformation = 0x0200;
-    public const uint ProcessSetQuota = 0x0100;
     public const uint ProcessQueryLimitedInformation = 0x1000;
     public const int ProcessMemoryPriorityClass = 0; // PROCESS_INFORMATION_CLASS.ProcessMemoryPriority
     public const int ProcessBasicInformation = 0; // PROCESSINFOCLASS.ProcessBasicInformation
@@ -150,10 +149,6 @@ internal static unsafe partial class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool GetThreadTimes(nint thread, long* creation, long* exit, long* kernel, long* user);
 
-    [LibraryImport(Kernel32, EntryPoint = "K32EmptyWorkingSet", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    internal static partial bool EmptyWorkingSet(SafeProcessHandle process);
-
     [LibraryImport(Kernel32, EntryPoint = "K32EnumDeviceDrivers", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool EnumDeviceDrivers(nint* bases, uint size, out uint needed);
@@ -168,18 +163,32 @@ internal static unsafe partial class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool GetProcessInformation(SafeProcessHandle process, int infoClass, byte* info, uint size);
 
-    [LibraryImport(Kernel32, SetLastError = true)]
+    [LibraryImport(Kernel32, EntryPoint = "SetProcessInformation", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    internal static partial bool SetProcessInformation(SafeProcessHandle process, int infoClass, byte* info, uint size);
+    private static partial bool SetProcessInformationNative(SafeProcessHandle process, int infoClass, byte* info, uint size);
+
+    internal static bool SetProcessInformation(SafeProcessHandle process, int infoClass, byte* info, uint size, out int lastError)
+    {
+        bool succeeded = SetProcessInformationNative(process, infoClass, info, size);
+        lastError = succeeded ? 0 : Marshal.GetLastPInvokeError();
+        return succeeded;
+    }
 
     // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getpriorityclass (조회 권한 0x1000 으로 읽음, 실패하면 0)
     [LibraryImport(Kernel32, SetLastError = true)]
     internal static partial uint GetPriorityClass(SafeProcessHandle process);
 
     // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setpriorityclass (PROCESS_SET_INFORMATION 0x0200 필요)
-    [LibraryImport(Kernel32, SetLastError = true)]
+    [LibraryImport(Kernel32, EntryPoint = "SetPriorityClass", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    internal static partial bool SetPriorityClass(SafeProcessHandle process, uint priorityClass);
+    private static partial bool SetPriorityClassNative(SafeProcessHandle process, uint priorityClass);
+
+    internal static bool SetPriorityClass(SafeProcessHandle process, uint priorityClass, out int lastError)
+    {
+        bool succeeded = SetPriorityClassNative(process, priorityClass);
+        lastError = succeeded ? 0 : Marshal.GetLastPInvokeError();
+        return succeeded;
+    }
 
     // https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntqueryinformationprocess
     [LibraryImport("ntdll.dll")]

@@ -1,6 +1,4 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.Globalization;
 using AsterCache.Core;
 using AsterCache.Core.Json;
 using AsterCache.Core.Logging;
@@ -16,34 +14,23 @@ public sealed class OrbitRuntime
 
     private readonly string _modePath;
     private readonly OrbitCalibration? _calibration;
-    private readonly AutoStatus? _status;
-    private readonly ILog _log;
-    private readonly bool _enabled;
     private readonly Func<GameSettings, CancellationToken, OrbitModelSnapshot> _loadModel;
     private readonly Func<GameSettings, DeviceFit?> _device;
     private readonly Func<GameSettings, long> _headBytes;
     private readonly Func<Orbit3Input, CancellationToken, Orbit3Decision> _decide;
     private readonly Func<Orbit3Input, CancellationToken, int, Action<string, double>, Orbit3Decision> _decideMeasured;
     private readonly Func<Orbit3Input, IReadOnlyList<int>, CancellationToken, int, Action<string, double>, Orbit3Decision> _decideOrderMeasured;
-    private readonly Func<DateTimeOffset> _now;
-    private readonly ConcurrentDictionary<string, int> _exceptionStreak = new(StringComparer.OrdinalIgnoreCase); // 게임별 연속 계산 예외 횟수
     private readonly object _modeLock = new();
     private (DateTime Stamp, long Length, string Mode)? _modeCache; // 수정 시각과 길이가 같으면 파일을 다시 읽지 않음
-    private bool _modeFileSeen; // 모드 파일이 있던 것을 본 적이 있는지
-    private DateTimeOffset? _modeMissingSince; // 파일이 사라진 것을 처음 관측한 시각
 
-    public OrbitRuntime(string dataDir, OrbitCalibration? calibration, AutoStatus? status, ILog log, bool enabled = true,
+    public OrbitRuntime(string dataDir, OrbitCalibration? calibration,
         Func<GameSettings, CancellationToken, OrbitModelSnapshot>? loadModel = null, Func<GameSettings, DeviceFit?>? device = null,
         Func<GameSettings, long>? headBytes = null, Func<Orbit3Input, CancellationToken, Orbit3Decision>? decide = null,
-        Func<DateTimeOffset>? now = null,
         Func<Orbit3Input, CancellationToken, int, Action<string, double>, Orbit3Decision>? decideMeasured = null,
         Func<Orbit3Input, IReadOnlyList<int>, CancellationToken, int, Action<string, double>, Orbit3Decision>? decideOrderMeasured = null)
     {
         _modePath = Path.Combine(dataDir, ModeFileName);
         _calibration = calibration;
-        _status = status;
-        _log = log;
-        _enabled = enabled;
         _loadModel = loadModel ?? ((game, token) =>
         {
             token.ThrowIfCancellationRequested();
@@ -56,171 +43,9 @@ public sealed class OrbitRuntime
         _decide = decide ?? Orbit3.Decide;
         _decideMeasured = decideMeasured ?? Orbit3.DecideMeasured;
         _decideOrderMeasured = decideOrderMeasured ?? Orbit3.DecideOrderMeasured;
-        _now = now ?? (() => DateTimeOffset.UtcNow);
     }
-
-    public string ModePath => _modePath;
 
     public string Mode => ReadMode();
-
-    /// 모드 파일을 마지막으로 바꾼 시각입니다. null이면 재시작 뒤 삭제 관측이 없고, 현재 프로세스의 표본은 모두 유효합니다.
-    public DateTimeOffset? ModeChangedAt => ObserveModeFile(File.Exists(_modePath));
-
-    private DateTimeOffset? ObserveModeFile(bool exists)
-    {
-        lock (_modeLock)
-        {
-            if (exists)
-            {
-                _modeFileSeen = true;
-                _modeMissingSince = null;
-                return new DateTimeOffset(File.GetLastWriteTimeUtc(_modePath), TimeSpan.Zero);
-            }
-
-            if (_modeFileSeen)
-            {
-                _modeMissingSince ??= _now();
-                return _modeMissingSince;
-            }
-
-            return _modeMissingSince;
-        }
-    }
-
-    public List<ReadOp> Reorder(GameSettings game, List<ReadOp> ops) => Reorder(game, ops, CancellationToken.None);
-
-    internal List<ReadOp> Reorder(GameSettings game, List<ReadOp> ops, CancellationToken cancellationToken)
-    {
-        if (!_enabled)
-        {
-            return ops;
-        }
-
-        string mode = ReadMode(); // 결정 한 번에 한 번만 읽음
-        if (mode == "off")
-        {
-            return ops; // off 는 스트림마다 상태 파일 쓰기·로그를 남기지 않음
-        }
-
-        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        budget.CancelAfter(Orbit3Constants.DecisionBudgetMs);
-        CancellationToken token = budget.Token;
-        var clock = Stopwatch.StartNew();
-        OrbitModelSnapshot? snapshot = null;
-        DeviceFit? fit = null;
-        OrbitSegmentSet? set = null;
-        Orbit3Decision? decision = null;
-        int blocks = 0;
-        string reason;
-        try
-        {
-            token.ThrowIfCancellationRequested();
-            fit = _device(game);
-            if (fit is null)
-            {
-                reason = "no_device_calibration";
-                ResetExceptionStreak(game);
-                return FinishBaseline(game, ops, mode, reason, fit, snapshot, decision, set, blocks, clock);
-            }
-
-            snapshot = _loadModel(game, token);
-            token.ThrowIfCancellationRequested();
-            if (snapshot.Episodes.Count == 0)
-            {
-                reason = "no_episode_model";
-                ResetExceptionStreak(game);
-                return FinishBaseline(game, ops, mode, reason, fit, snapshot, decision, set, blocks, clock);
-            }
-
-            if (snapshot.LambdaLow is not { } lambdaLow || snapshot.LambdaHat is not { } lambdaHat || snapshot.LambdaHigh is not { } lambdaHigh)
-            {
-                reason = "no_hazard_model";
-                ResetExceptionStreak(game);
-                return FinishBaseline(game, ops, mode, reason, fit, snapshot, decision, set, blocks, clock);
-            }
-
-            set = OrbitSegments.Build(ops, _headBytes(game));
-            (List<Orbit3Episode> episodes, int totalBlocks, double confidence) = MapEpisodes(snapshot, set, ops, token);
-            var device = new Orbit3Device(fit.SeekHatMs, fit.ThroughputHatMBps * 1000,
-                fit.Envelope.SeekMin, fit.Envelope.SeekMax, fit.Envelope.ThroughputMin, fit.Envelope.ThroughputMax);
-            var input = new Orbit3Input(set, episodes, lambdaLow, lambdaHat, lambdaHigh, device, confidence);
-            blocks = totalBlocks;
-            decision = _decide(input, token);
-            if (decision.Reason == "calculation_error")
-            {
-                if (OnCalculationException(game, "calculation_error"))
-                {
-                    mode = "shadow";
-                }
-            }
-            else
-            {
-                ResetExceptionStreak(game);
-            }
-
-            token.ThrowIfCancellationRequested();
-            bool shouldApply = mode == "active" && decision.Order is not null;
-            List<ReadOp> result = shouldApply ? OrbitApply.Reorder(ops, set, decision.Order) : ops;
-            bool applied = !ReferenceEquals(result, ops);
-            reason = decision.Reason;
-            if (!PersistDecision(game, mode, decision.Reason, decision.WorstEpisodeDelayMs))
-            {
-                result = ops;
-                applied = false;
-                reason = "decision_record_failed";
-            }
-
-            Record(game, mode, applied, reason, fit, snapshot, decision, set, blocks, clock.Elapsed.TotalMilliseconds);
-            return result;
-        }
-        catch (OperationCanceledException)
-        {
-            ResetExceptionStreak(game);
-            reason = cancellationToken.IsCancellationRequested ? "cancelled" : "timeout";
-            return FinishBaseline(game, ops, mode, reason, fit, snapshot, decision, set, blocks, clock);
-        }
-        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
-        {
-            if (OnCalculationException(game, "calculation_error"))
-            {
-                mode = "shadow";
-            }
-
-            _log.Warn($"{game.Name}: orbit decision failed ({e.GetType().Name})");
-            return FinishBaseline(game, ops, mode, "calculation_error", fit, snapshot, decision, set, blocks, clock);
-        }
-    }
-
-    public bool Demote(string reason)
-    {
-        if (!_enabled || ReadMode() != "active")
-        {
-            return false;
-        }
-
-        try
-        {
-            var root = new JObject
-            {
-                ["mode"] = "shadow",
-                ["demoted_at"] = _now().ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
-                ["reason"] = reason,
-            };
-            WriteAtomic(_modePath, root);
-            lock (_modeLock)
-            {
-                _modeCache = null;
-            }
-
-            _log.Warn($"orbit mode changed to shadow: {reason}");
-            return true;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            _log.Warn("orbit mode was not changed: " + e.GetType().Name);
-            return false;
-        }
-    }
 
     public static void WriteMode(string path, string mode)
     {
@@ -231,10 +56,6 @@ public sealed class OrbitRuntime
 
         WriteAtomic(path, new JObject { ["mode"] = mode });
     }
-
-    public static Func<GameSettings, bool> GameActiveOnDisk(IReadOnlyList<GameSettings> games,
-        Func<string, string, bool> sameDisk, Func<GameSettings, bool> gameRunning) => game =>
-        games.Any(other => sameDisk(game.OriginRoot, other.OriginRoot) && gameRunning(other));
 
     /// 벤치 후보 결과: 순서 (없으면 null), 이유 (후보가 없을 때 왜 없는지), 위험률 출처 (model | bench_override | 위험률 단계 전이면 null)와 분당 값.
     public sealed record ForcedCandidate(List<ReadOp>? Ops, string Reason, string? LambdaSource = null, double? LambdaPerMin = null);
@@ -248,7 +69,7 @@ public sealed class OrbitRuntime
         string dataDir = Path.GetDirectoryName(plansDir) ?? plansDir;
         var calibration = new OrbitCalibration(dataDir, QuietLog.Instance, (_, _, _, _) => null,
             () => DateTimeOffset.UtcNow, _ => false, _ => false, Random.Shared, diskKey: OrbitCalibration.PhysicalDiskKey);
-        var runtime = new OrbitRuntime(dataDir, calibration, null, QuietLog.Instance);
+        var runtime = new OrbitRuntime(dataDir, calibration);
         return runtime.ForceCandidate(game, incumbent, lambdaPerMin);
     }
 
@@ -267,7 +88,7 @@ public sealed class OrbitRuntime
         var calibration = new OrbitCalibration(dataDir, QuietLog.Instance, (_, _, _, _) => null,
             () => DateTimeOffset.UtcNow, _ => false, _ => false, Random.Shared, diskKey: OrbitCalibration.PhysicalDiskKey);
         Func<GameSettings, long>? headBytes = headBytesOverride is { } bytes ? _ => bytes : null;
-        var runtime = new OrbitRuntime(dataDir, calibration, null, QuietLog.Instance,
+        var runtime = new OrbitRuntime(dataDir, calibration,
             loadModel: loadModelOverride, headBytes: headBytes);
         return runtime.DecideCandidate(game, incumbent, lambdaPerMin, decisionBudgetMs, reportStage, candidateOps);
     }
@@ -347,18 +168,6 @@ public sealed class OrbitRuntime
         {
             return new CandidateAssessment(false, "calculation_error", null);
         }
-    }
-
-    private List<ReadOp> FinishBaseline(GameSettings game, List<ReadOp> ops, string mode, string reason,
-        DeviceFit? fit, OrbitModelSnapshot? snapshot, Orbit3Decision? decision, OrbitSegmentSet? set, int blocks, Stopwatch clock)
-    {
-        if (mode != "off" && !PersistDecision(game, mode, reason, decision?.WorstEpisodeDelayMs))
-        {
-            reason = "decision_record_failed";
-        }
-
-        Record(game, mode, false, reason, fit, snapshot, decision, set, blocks, clock.Elapsed.TotalMilliseconds);
-        return ops;
     }
 
     private string? BuildInput(GameSettings game, List<ReadOp> ops, CancellationToken token, double lambdaPerMin,
@@ -517,47 +326,6 @@ public sealed class OrbitRuntime
         return result;
     }
 
-    // 게임별 연속 횟수가 기준에 닿으면 강등하고, 강등됐으면 참을 돌려줍니다.
-    private bool OnCalculationException(GameSettings game, string reason)
-    {
-        if (_exceptionStreak.AddOrUpdate(game.Name, 1, (_, n) => n + 1) < Orbit3Constants.ExceptionDemoteStreak)
-        {
-            return false;
-        }
-
-        _ = _exceptionStreak.TryRemove(game.Name, out _);
-        return Demote(reason);
-    }
-
-    private void ResetExceptionStreak(GameSettings game) => _exceptionStreak.TryRemove(game.Name, out _);
-
-    private bool PersistDecision(GameSettings game, string mode, string reason, double? worstEpisodeDelayMs)
-    {
-        if (mode == "off")
-        {
-            return true;
-        }
-
-        try
-        {
-            OrbitModel.SetDecision(game, Guid.NewGuid().ToString("N"), _now(), mode, reason, worstEpisodeDelayMs);
-            return true;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or PyValueException or ArgumentException)
-        {
-            _log.Warn($"{game.Name}: orbit decision was not saved ({e.GetType().Name})");
-            return false;
-        }
-    }
-
-    private void Record(GameSettings game, string mode, bool applied, string reason, DeviceFit? fit,
-        OrbitModelSnapshot? snapshot, Orbit3Decision? decision, OrbitSegmentSet? set, int blocks, double ms)
-    {
-        _status?.RecordOrbitRuntime(game.Name, new OrbitRuntimeRecord(mode, applied, reason,
-            fit is null ? null : Math.Min(fit.SeekN, fit.ThroughputN), snapshot?.Runs, snapshot?.LambdaHat, decision?.DLow, _status.ReplanGeneration(game.Name)));
-        _log.Info($"{game.Name}: orbit {mode}, applied {applied}, reason {reason}, blocks {blocks}, segments {set?.Segments.Count ?? 0}, {Math.Round(ms, 1)} ms");
-    }
-
     // 파일이 없으면 active, 깨졌으면 shadow. 수정 시각과 길이가 그대로면 캐시를 씁니다.
     private string ReadMode()
     {
@@ -566,12 +334,10 @@ public sealed class OrbitRuntime
             var info = new FileInfo(_modePath);
             if (!info.Exists)
             {
-                ObserveModeFile(false);
                 return "active";
             }
 
             (DateTime Stamp, long Length) key = (info.LastWriteTimeUtc, info.Length);
-            ObserveModeFile(true);
             lock (_modeLock)
             {
                 if (_modeCache is { } hit && (hit.Stamp, hit.Length) == key)

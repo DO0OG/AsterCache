@@ -3,7 +3,7 @@ using Xunit;
 
 namespace AsterCache.Tests.Core;
 
-/// auto.stage_stream_enabled: 선택 필드 (없으면 켜짐), 끄면 저장·읽기가 왕복하고 기본값은 파일에 쓰지 않음.
+/// auto.stage_stream_enabled 는 없어진 기능의 옛 키: 설정 파일에 남아 있어도 읽고 무시하며, 편집기는 그 키를 새로 쓰지 않고, 다른 모르는 키는 지금처럼 거부함.
 public sealed class StageStreamSettingsTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "aster_stage_" + Guid.NewGuid().ToString("N"));
@@ -12,34 +12,22 @@ public sealed class StageStreamSettingsTests : IDisposable
 
     public void Dispose() => Directory.Delete(_dir, true);
 
-    private ConfigEditor Editor()
+    [Fact]
+    public void TheOldKeyIsReadAndIgnoredButOtherUnknownKeysAreRejected()
+    {
+        Assert.True(SettingsStore.Parse("""{"games":[],"auto":{"stage_stream_enabled":false}}""", _dir).Auto.StartStreamEnabled);
+        Assert.True(SettingsStore.Parse("""{"games":[],"auto":{"stage_stream_enabled":true}}""", _dir).Auto.StartStreamEnabled);
+        Assert.Throws<SettingsException>(() => SettingsStore.Parse("""{"games":[],"auto":{"stage_stream_enabeld":false}}""", _dir));
+    }
+
+    [Fact]
+    public void TheEditorNeverWritesTheOldKey()
     {
         var editor = new ConfigEditor(_dir);
         editor.Add(new GameInput("a", ["a.exe"], Path.Combine(_dir, "plans", "a.prefetch.json"), Path.Combine(_dir, "plans", "a.plan.json"),
             Path.Combine(_dir, "Games", "a"), [Path.Combine(_dir, "Games")], "게임"));
-        return editor;
-    }
+        editor.SetAuto(AutoSettings.Default with { StartStreamEnabled = false });
 
-    [Fact]
-    public void MissingKeyMeansEnabledAndTheDefaultIsNotWritten()
-    {
-        ConfigEditor editor = Editor();
-        editor.SetAuto(AutoSettings.Default);
-
-        Assert.True(editor.Load()!.Auto.StageStreamEnabled);
         Assert.DoesNotContain("stage_stream_enabled", File.ReadAllText(editor.ConfigPath), StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public void FalseIsReadAndRoundTripsThroughTheEditor()
-    {
-        ConfigEditor editor = Editor();
-        editor.SetAuto(AutoSettings.Default with { StageStreamEnabled = false });
-
-        Assert.Contains("\"stage_stream_enabled\": false", File.ReadAllText(editor.ConfigPath), StringComparison.Ordinal);
-        Assert.False(editor.Load()!.Auto.StageStreamEnabled);
-
-        editor.UpdateAuto(a => a with { Relocate = false }); // 다른 값만 바꿔도 보존
-        Assert.False(editor.Load()!.Auto.StageStreamEnabled);
     }
 }

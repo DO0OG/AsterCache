@@ -215,7 +215,6 @@ public sealed partial class Prewarmer
         lock (_gate)
         {
             _coldMib.Remove(game);
-            _supplementRetry.Remove(game); // 플레이 뒤 재예열은 정체 기한을 넘겨서 다시 채울 수 있음
         }
     }
 

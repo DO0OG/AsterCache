@@ -151,8 +151,6 @@ public sealed class RewarmBudgetTests
 
         string detail = "the cache budget of 8192 MiB has 7937 MiB assigned to warm targets; no allocation of at least 256 MiB fits this game";
         Assert.Contains(_log.Lines, line => line.Contains($"b: rewarm check skipped ({detail})", StringComparison.Ordinal));
-        Assert.False(p.SupplementWhenIdle(b, CancellationToken.None));
-        Assert.Contains(_log.Lines, line => line.Contains($"b: supplement prewarm skipped ({detail})", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -216,38 +214,6 @@ public sealed class RewarmBudgetTests
         Assert.Equal((8192L, 12000L), p.PartialInfo("a"));
     }
 
-    [Fact]
-    public void SupplementUsesTheSameAllocationAndFollowsTheRank()
-    {
-        GameSettings a = Game("a");
-        GameSettings b = Game("b");
-        Prewarmer p = Ranked(a, b);
-        Assert.True(p.Run(a, "service start").Ran); // 가용 6000: 둘 다 앞부분만 읽은 보충 대기
-        Assert.True(p.Run(b, "service start").Ran);
-        Assert.True(p.SupplementPending("a"));
-        Assert.True(p.SupplementPending("b"));
-        _avail = 16000;
-        _streamer.Calls.Clear();
-
-        Assert.False(p.SupplementWhenIdle(b, CancellationToken.None)); // 부분 예열 대기는 60초 유휴를 채워야 함
-        _now += TimeSpan.FromSeconds(61);
-        Assert.True(p.SupplementWhenIdle(b, CancellationToken.None)); // 남은 3192 MiB 를 배정받음
-        Assert.Equal(("b", 3192), Assert.Single(_streamer.Calls));
-
-        p.SupplementWhenIdle(a, CancellationToken.None);
-        _now += TimeSpan.FromSeconds(61);
-        Assert.True(p.SupplementWhenIdle(a, CancellationToken.None));
-        Assert.Equal("a", _streamer.Calls[^1].Game);
-        Assert.InRange(_streamer.Calls[^1].MaxStreamMib, 1, 5000);
-
-        _order = ["b", "a"]; // 순위가 바뀌면 b 가 대상
-        p.SupplementWhenIdle(b, CancellationToken.None);
-        _now += TimeSpan.FromSeconds(61);
-        Assert.True(p.SupplementWhenIdle(b, CancellationToken.None));
-        Assert.Equal("b", _streamer.Calls[^1].Game);
-        Assert.InRange(_streamer.Calls[^1].MaxStreamMib, 1, 5000);
-    }
-
     private static GameSettings Launched(string name, int maxCacheMib = 0) =>
         Game(name) with { Prewarm = PrewarmSettings.Default with { TriggerExes = ["launcher.exe"], MaxCacheMib = maxCacheMib } };
 
@@ -291,28 +257,6 @@ public sealed class RewarmBudgetTests
         Assert.Equal(8192, budget.UsedMib);
         Assert.Equal(5000, budget.AllocMib["b"]); // b 의 관찰 범위가 전부 배정됨
         Assert.Equal(3192, budget.AllocMib["a"]); // a 는 관찰 1000 + 남은 예산의 보충 2192
-    }
-
-    [Fact]
-    public void SupplementStaysWithinTheGamesAllocationSoItDoesNotTakeAnotherGamesObservedShare()
-    {
-        GameSettings a = Game("a"), b = Game("b");
-        _avail = 6000;
-        _observedMib["a"] = 1000; // a 의 나머지 4000 MiB 는 보충 범위
-        _observedMib["b"] = 5000;
-        Prewarmer p = Ranked(a, b);
-        Assert.True(p.Run(a, "service start").Ran); // 가용 6000: 앞부분만 읽은 보충 대기
-        Assert.True(p.Run(b, "service start").Ran);
-        Assert.True(p.SupplementPending("a"));
-        _avail = 20000;
-        _streamer.Calls.Clear();
-        p.SupplementWhenIdle(a, CancellationToken.None);
-        _now += TimeSpan.FromSeconds(61);
-
-        Assert.True(p.SupplementWhenIdle(a, CancellationToken.None));
-
-        Assert.Equal(("a", 3192), Assert.Single(_streamer.Calls)); // 보충 5000 MiB 전체가 아니라 b 의 관찰분 5000 MiB 를 뺀 배정량까지만
-        Assert.Equal(5000, p.WarmBudget()!.Value.AllocMib["b"]);
     }
 
     [Fact]

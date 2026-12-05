@@ -77,7 +77,7 @@ F 절(SOLAR: 캐시 유지·순서·배경 양보)은 2026-11-14 에 같은 방�
 
 ### B3. LCN ↔ 물리 위치, SMR
 - NTFS LCN 0 은 "파티션 시작"이다. 물리 위치는 파티션 오프셋 + LBA→실린더 매핑에 달렸다. 대부분 HDD 는 LBA 0 이 바깥 트랙(가장 빠름)이지만 보장되지 않고 드라이브마다 방향이 다를 수 있다는 커널 개발자 응답이 있다. 가정하지 말고 처음·중간·끝에서 순차 읽기 속도를 재서 확인해야 한다. [2차] https://lore.kernel.org/all/CALjAwxjJXEaDjacbfT5=rS6XzFxDwJOP5Rnktqc1+Y95UKcWsg@mail.gmail.com/T/
-- 바깥 트랙이 빠른 이유: 존 비트 기록(ZBR)으로 바깥 존에 트랙당 섹터가 많음. 형제 모델 실측: WD Blue 2TB WD20EZRZ(HD Tune)에서 읽기가 바깥 약 155MB/s → 안쪽 약 70MB/s(약 2.2:1), 평균 117.7MB/s, 접근 시간 15.7ms. [2차: 리뷰] https://www.legitreviews.com/wd-blue-2tb-hard-drive-wd20ezrz-review_205093/4
+- 바깥 트랙이 빠른 이유: 존 비트 기록(ZBR)으로 바깥 존에 트랙당 섹터가 많음. 같은 제품군의 다른 모델(WD20EZRZ)의 측정값: WD Blue 2TB WD20EZRZ(HD Tune)에서 읽기가 바깥 약 155MB/s → 안쪽 약 70MB/s(약 2.2:1), 평균 117.7MB/s, 접근 시간 15.7ms. [2차: 리뷰] https://www.legitreviews.com/wd-blue-2tb-hard-drive-wd20ezrz-review_205093/4
 - WD20EZAZ 는 SMR(드라이브 관리형)로 보인다: WD 가 2020-04 공개한 SMR 목록에 WD20EZAZ 포함으로 다수 보도됨(WD60EZAZ 등 동일 계열). 단 WD 공식 표/PDF 자체를 읽지 못했고 WD 블로그 표는 "3.5인치 Blue 2~6TB 는 SMR/CMR 혼재"로만 나와 모델 특정은 2차 자료에 의존한다. 직접 지속 쓰기 시험으로 확인하는 것이 확실하다. [2차] https://wccftech.com/western-digital-officially-states-which-specific-hdd-models-use-smr-technology/ , https://blog.westerndigital.com/wd-red-nas-drives/ , https://datacenterdisk.com/cmr-or-smr/wd20ezaz
 - SMR 의 문제: DM-SMR 은 소량의 CMR 영역/영속 캐시에 무작위 쓰기를 받고 유휴 시 밴드로 재기록한다. 캐시가 차면 쓰기가 급락하고 수 분 정체할 수 있다. 대량 재배치(수 GB~수십 GB 쓰기)는 이를 유발할 수 있다. WD20EZAZ 에서의 실제 수치는 찾지 못함 [미확인]. 큰 순차 청크로 쓰면 영향이 줄 것으로 기대되나 [추측] — 반드시 실측(예: 20GB 를 1MB~64MB 단위로 이동하는 시험). [2차] https://www.storagereview.com/news/methods-of-smr-data-management
 - 4Kn/512e: FSCTL_MOVE_FILE 과 직접 관련된 근거는 못 찾음 [미확인]. 클러스터 4KB 정렬이면 큰 문제 없을 것으로 기대 [추측].
@@ -112,7 +112,7 @@ F 절(SOLAR: 캐시 유지·순서·배경 양보)은 2026-11-14 에 같은 방�
 ## D. HDD 물리 특성
 
 ### D1. 바깥/안쪽 속도, WD20EZAZ
-- 바깥:안쪽 약 2:1 — 형제 모델(WD20EZRZ) 실측 155→70MB/s(2.2:1). 1997 USENIX 논문은 1.45~1.9배라는 과거 값. [2차] https://www.legitreviews.com/wd-blue-2tb-hard-drive-wd20ezrz-review_205093/4
+- 바깥:안쪽 약 2:1 — 같은 제품군의 다른 모델(WD20EZRZ)의 측정값 155→70MB/s(2.2:1). 1997 USENIX 논문은 1.45~1.9배라는 과거 값. [2차] https://www.legitreviews.com/wd-blue-2tb-hard-drive-wd20ezrz-review_205093/4
 - WD20EZAZ 자체의 순차·4K·접근시간 리뷰 수치는 찾지 못함 [미확인]. 판매처 스펙에 호스트 지속 180MB/s(인터페이스 쪽 수치, 매체 속도 아님), 256MB 캐시, 5400rpm 급. 한 판매처 사용자 리뷰의 읽기 428MB/s, 접근 0.61ms 는 물리적으로 불가능해 신뢰하지 않음.
 - 5400rpm 이면 평균 회전 지연 5.56ms(1회전 11.11ms). 평균 탐색은 스펙시트 유형상 약 12ms 안팎. [2차] https://www.comx-computers.co.za/ST980811AS-view-pdf-296559.php
 - 권고: 대상 드라이브에서 직접 LBA 0 / 25% / 50% / 75% / 끝의 순차 읽기 속도를 재서 존 곡선을 얻기(HD Tune 방식).
@@ -124,7 +124,7 @@ F 절(SOLAR: 캐시 유지·순서·배경 양보)은 2026-11-14 에 같은 방�
 
 ### D3. 탐색 vs 그냥 읽기 손익분기 (계산, 추측 등급)
 - 모델: 건너뛰기 비용 = 탐색 + 회전 지연, 그냥 읽기 비용 = gap / 전송률.
-  - 완전 임의 접근: 형제 모델 접근시간 15.7ms × 평균 117.7MB/s ≈ 1.8MB.
+  - 완전 임의 접근: 같은 제품군의 다른 모델 접근시간 15.7ms × 평균 117.7MB/s ≈ 1.8MB.
   - 짧은 탐색(인접 실린더 1~2ms + 회전 지연 평균 5.56ms, 합 약 7ms): 바깥 155MB/s 에서 약 1.1MB, 안쪽 70MB/s 에서 약 0.5MB.
   - 같은 트랙 안에서의 순방향 소규모 건너뛰기는 헤드가 그대로 기다리므로 그냥 읽기와 동일 비용.
 - 따라서 1.2MB 추정은 "짧은 탐색, 바깥 존" 가정과 일치하는 합리적 값이다. 안쪽이나 긴 탐색이면 0.5~1.8MB 로 범위가 퍼진다. 정확한 값은 대상 드라이브에서 "N바이트 읽고 G바이트 건너뛰고 반복" 실험으로 구해야 한다. [계산/추측]

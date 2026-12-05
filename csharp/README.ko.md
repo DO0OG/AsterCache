@@ -2,7 +2,7 @@
 
 # AsterCache C#
 
-Python 참조 구현(`relayout/`, `prefetch/`, `bench/`)을 C#으로 옮긴 최종본입니다. Python 은 참조 구현과 교차 검증 정답 생성기로 그대로 둡니다.
+이 문서는 C# 트레이·CLI·기록 서비스와 Python 참조 구현(`relayout/`, `prefetch/`, `bench/`)을 설명합니다. 파일 캐시 작업은 Rust 상주 서비스(`AsterCacheResident`)가 맡습니다. Python 은 참조 구현과 교차 검증 정답 생성기로 그대로 둡니다.
 
 ## 빌드와 시험
 
@@ -111,20 +111,22 @@ csharp\publish\gui\AsterCache.Tray.exe [--data-dir <폴더>]
 
 ## 서비스 동작
 
-- 재적용 중 등록된 게임이 시작되면 (ETW/폴링 시작 알림) 취소 토큰이 `Applier` 의 조각 루프까지 전해집니다. 이동 중이던 한 조각(`MOVE_FILE` 한 번)만 끝내고 멈추며 `stopped = "cancelled"` 와 저널의 재개 지점이 남습니다. 게임이 끝난 뒤 5분 간격 검사에서 같은 계획·저널로 이어갑니다 (`aster verify` 는 이 상태를 오류가 아니라 `verdict = "resume-needed"` 로 보고합니다).
+이 절의 재적용·선행 읽기·예열·공유 프로필 설명은 이전 C# 서비스의 자동 경로이며, 이 빌드의 설치 서비스(기록 전용)는 실행하지 않습니다. 수동 `aster apply`·`aster prewarm` 옵션은 그대로 쓸 수 있습니다. 수치(SSD 비교 포함)는 당시 읽기 패턴 재생 시험의 결과입니다.
+
+- (이전 C# 서비스) 재적용 중 등록된 게임이 시작되면 (ETW/폴링 시작 알림) 취소 토큰이 `Applier` 의 조각 루프까지 전해집니다. 이동 중이던 한 조각(`MOVE_FILE` 한 번)만 끝내고 멈추며 `stopped = "cancelled"` 와 저널의 재개 지점이 남습니다. 게임이 끝난 뒤 5분 간격 검사에서 같은 계획·저널로 이어갑니다 (`aster verify` 는 이 상태를 오류가 아니라 `verdict = "resume-needed"` 로 보고합니다).
 - `aster apply --execute` 의 JSON 에 `timings` 객체가 붙습니다 (`open_s`, `digest_before_s`, `move_s`, `digest_after_s`, `journal_s`, `other_s`, `total_s`, `tasks`, `files`: 단계별 누적 초). 서비스 로그의 "auto relocation moved …" 줄 끝에는 `(open X s, digest Y s, move Z s)` 가 붙습니다. 대상 클러스터가 이미 쓰이는 중이라 `FSCTL_MOVE_FILE` 이 거부되면 (액세스 거부 / already committed) 그 단계만 `reason = "target busy"` 로 실패하고 다음 단계를 계속합니다. 연속 20 회를 넘으면 `stopped = "zone region appears occupied, stopping"` 으로 멈추고, 서비스는 계획을 `.stale` 로 치워 다음 틱에 다시 계획합니다.
 - 재배치의 이동 전후 내용 비교는 `aster apply` 의 `--verify all|sample|off` (기본 `sample`) 와 서비스의 `config.json` `auto.relocate_verify` 로 정합니다. `sample` 은 각 파일의 첫 작업과 4번째마다의 작업 가장자리만 읽고 나머지는 이동 결과와 extent 위치로만 확인하며, `all` 은 모든 작업, `off` 는 읽지 않습니다. 이어하는 저널은 시작 때의 규칙을 유지합니다.
 - 재배치 작업의 실행 순서는 `aster apply` 의 `--order target|source` (기본 `target`) 와 서비스의 `config.json` `auto.relocate_order` (`auto` 기본, `target`, `source`) 로 정합니다. `target` 은 계획(존) 순서, `source` 는 현재 원본 LCN 오름차순으로 실행해 읽기 탐색은 줄 수 있으나 존 쓰기가 흩어지며, 어떤 작업의 대상이 다른 작업의 현재 extent 와 겹치면 `target` 으로 돌아갑니다. 결과 배치는 같습니다. 기본은 `target` (`auto` 는 `target`) 이고 `source` 는 실험용입니다 (SMR HDD 실측에서 더 느렸음). 서비스 로그에 쓴 순서가 남습니다.
-- 서비스의 `config.json` `auto.relocate_layout` (`whole_file` 기본, `ranges`) 은 존의 배치 방식을 정합니다. `ranges` 는 플레이가 읽는 조각을 처음 읽은 순서로 옮깁니다. `whole_file` 은 고른 파일을 통째로 한 조각으로 옮기고 (계획이 읽는 양의 2배 이하 크기이며 압축·암호화·게임이 다시 쓰는 파일·구멍 있는 스파스가 아닌 파일, 존이 차면 뒤의 파일은 옮기지 않음), 배치 검사는 놓은 파일마다 한 조각으로 존 안에 있는지 보고, 한 번의 쓰기 상한보다 큰 파일은 하루 남은 예산을 넘지 않는 범위에서 한 회에 끝까지 옮기고, 아직 범위 계획인 게임을 서비스 실행마다 한 번 따져 새 존으로 옮기고 (이미 옮긴 게임은 다시 옮기지 않음), 드라이브 최적화가 끝나면 통째 계획이 있는 게임의 배치 검사를 앞당깁니다. 계획이 읽는 양의 2배보다 큰 파일도 계획이 많이 읽는(바이트의 절반 이상) 80 MiB 이상의 구간은 한 조각씩 존에 놓습니다(큰 조각, 80 MiB 는 재 본 효과가 아니라 예약 드라이브 최적화로 한 시험에서 정한 값). 게임마다 `config.json` 에 자기 `layout`(`whole_file` 또는 `ranges`)을 둘 수 있고, 그 게임에 한해 `auto.relocate_layout` 보다 우선합니다. 재배치가 정책으로 막힌 게임은 통째 계획을 만들지 않습니다. `aster plan --zone-cap-mib N` 은 손으로 통째 계획을 만듭니다. `config.json` 에 `ranges` 가 적혀 있으면 그 값을 따릅니다. 한 PC 에서 Windows 예약 드라이브 최적화가 켜진 하드디스크의 `ranges` 배치가 되돌려져 다시 놓기가 되풀이되는 것이 관찰됐습니다. `whole_file` 배치는 시험 파일과 게임 하나에서 최적화의 조각 모음 단계 뒤에도 남았지만, 빈 공간 통합 단계가 끝난 뒤 상태는 확인하지 못했고 로딩 시간에 주는 효과도 재지 않았습니다. 두 방식 모두, 원본 파일이 그대로인데 게임의 파일을 다시 놓은 회차가 7일 안에 3번이면 해당 게임의 자동 재배치를 쉽니다. 원본이 바뀌어 다시 계획하거나, 새 계획이 옛 계획을 대신하거나(예: 존 확장), 배치 방식 설정이 바뀌거나, 7일 창의 해당 회차가 3번 미만이 되면 다시 허용하며 (존 점유로 남은 부분만 다시 계획하는 것으로는 풀리지 않습니다), 쉬는 동안 예열은 계속합니다. 자세한 내용: [docs/AUTO_MODE.ko.md](../docs/AUTO_MODE.ko.md#3-재배치).
-- 재배치는 서로 다른 파일의 이동을 겹쳐 실행할 수 있습니다: `aster apply --parallel N` (1~8, 기본 8) 과 서비스의 `config.json` `auto.relocate_parallel` (1~8, 기본 8). 같은 파일의 작업은 계획 순서대로 하나씩 실행하고, 작업자마다 볼륨 핸들을 따로 쓰며, 보고서의 `timings.move_wall_s` 는 이동이 진행 중이던 벽시계 시간 (`move_s` 는 모든 작업자의 합) 입니다. 기본 8, 유휴 때만 돌므로 체감 영향 없음, 실측 HDD 2.1 배·NVMe 3.3 배.
-- 재적용은 `aster verify` 와 같은 판정으로 배치가 연속이 아닐 때(`non-contiguous`, 취소돼 부분 적용된 `resume-needed` 포함)만 합니다. 존 안 비율(`zone hit`)은 참고 로그일 뿐입니다: 계획이 이미 연속인 구간을 제자리에 보존하면 비율이 낮아도(실제 게임 계획에서 10.5%) 배치는 연속이라 재적용하지 않습니다. 파일 배치를 읽지 못한 항목이 있으면 판단하지 않고 건강으로 봅니다.
+- (이전 C# 서비스) 서비스의 `config.json` `auto.relocate_layout` (`whole_file` 기본, `ranges`) 은 존의 배치 방식을 정합니다. `ranges` 는 플레이가 읽는 조각을 처음 읽은 순서로 옮깁니다. `whole_file` 은 고른 파일을 통째로 한 조각으로 옮기고 (계획이 읽는 양의 2배 이하 크기이며 압축·암호화·게임이 다시 쓰는 파일·구멍 있는 스파스가 아닌 파일, 존이 차면 뒤의 파일은 옮기지 않음), 배치 검사는 놓은 파일마다 한 조각으로 존 안에 있는지 보고, 한 번의 쓰기 상한보다 큰 파일은 하루 남은 예산을 넘지 않는 범위에서 한 회에 끝까지 옮기고, 아직 범위 계획인 게임을 서비스 실행마다 한 번 따져 새 존으로 옮기고 (이미 옮긴 게임은 다시 옮기지 않음), 드라이브 최적화가 끝나면 통째 계획이 있는 게임의 배치 검사를 앞당깁니다. 계획이 읽는 양의 2배보다 큰 파일도 계획이 많이 읽는(바이트의 절반 이상) 80 MiB 이상의 구간은 한 조각씩 존에 놓습니다(큰 조각, 80 MiB 는 재 본 효과가 아니라 예약 드라이브 최적화로 한 시험에서 정한 값). 게임마다 `config.json` 에 자기 `layout`(`whole_file` 또는 `ranges`)을 둘 수 있고, 그 게임에 한해 `auto.relocate_layout` 보다 우선합니다. 재배치가 정책으로 막힌 게임은 통째 계획을 만들지 않습니다. `aster plan --zone-cap-mib N` 은 손으로 통째 계획을 만듭니다. `config.json` 에 `ranges` 가 적혀 있으면 그 값을 따릅니다. 한 PC 에서 Windows 예약 드라이브 최적화가 켜진 하드디스크의 `ranges` 배치가 되돌려져 다시 놓기가 되풀이되는 것이 관찰됐습니다. `whole_file` 배치는 시험 파일과 게임 하나에서 최적화의 조각 모음 단계 뒤에도 남았지만, 빈 공간 통합 단계가 끝난 뒤 상태는 확인하지 못했고 로딩 시간에 주는 효과도 재지 않았습니다. 두 방식 모두, 원본 파일이 그대로인데 게임의 파일을 다시 놓은 회차가 7일 안에 3번이면 해당 게임의 자동 재배치를 쉽니다. 원본이 바뀌어 다시 계획하거나, 새 계획이 옛 계획을 대신하거나(예: 존 확장), 배치 방식 설정이 바뀌거나, 7일 창의 해당 회차가 3번 미만이 되면 다시 허용하며 (존 점유로 남은 부분만 다시 계획하는 것으로는 풀리지 않습니다), 쉬는 동안 예열은 계속합니다. 자세한 내용: [docs/AUTO_MODE.ko.md](../docs/AUTO_MODE.ko.md#3-재배치).
+- 재배치는 서로 다른 파일의 이동을 겹쳐 실행할 수 있습니다: `aster apply --parallel N` (1~8, 기본 8) 과 서비스의 `config.json` `auto.relocate_parallel` (1~8, 기본 8). 같은 파일의 작업은 계획 순서대로 하나씩 실행하고, 작업자마다 볼륨 핸들을 따로 쓰며, 보고서의 `timings.move_wall_s` 는 이동이 진행 중이던 실제 경과 시간 (`move_s` 는 모든 작업자의 합) 입니다. 기본 8, 유휴 때만 돌므로 체감 영향 없음, 실측 HDD 2.1 배·NVMe 3.3 배.
+- (이전 C# 서비스) 재적용은 `aster verify` 와 같은 판정으로 배치가 연속이 아닐 때(`non-contiguous`, 취소돼 부분 적용된 `resume-needed` 포함)만 합니다. 존 안 비율(`zone hit`)은 참고 로그일 뿐입니다: 계획이 이미 연속인 구간을 제자리에 보존하면 비율이 낮아도(실제 게임 계획에서 10.5%) 배치는 연속이라 재적용하지 않습니다. 파일 배치를 조회할 수 없으면 그 항목의 배치 판정을 보류합니다.
 - 등록된 게임이 0개인 `config.json` 은 정상입니다. 서비스는 감시·재적용 없이 대기만 하고, 트레이는 "등록된 게임 없음" 으로 표시합니다. 게임을 추가·제거하면 다시 시작하지 않아도 5초 안에 반영됩니다.
 - 계획·추적 파일이 아직 없는 게임은 검사·스트림을 건너뛰고 정보 줄만 남깁니다 (오류 아님). 게임 프로세스 감지는 로그에 `<이름>: <exe> started (pid N)` 로 매번 남고, 어떤 감시기를 쓰는지는 `process watcher: EtwProcessWatcher` 또는 `PollingProcessWatcher` 로 남습니다.
-- 자동 모드([자동 모드](../docs/AUTO_MODE.ko.md))는 서비스 안에서 돕니다. 서비스는 `config.json` 전체를 5초마다 다시 읽으므로 바꾼 값이 다시 시작하지 않아도 적용됩니다. 상태는 `%ProgramData%\AsterCacheuto_status.json` 에 쓰며, 이 파일은 서비스만 씁니다.
-- 선행 읽기 엔진(`Prefetch\ReadAhead`)은 서비스 안에서 첫 실행 학습을 맡습니다. `Tracer` 의 실시간 콜백을 받아 50 ms 마다 플러시합니다. [자동 모드](../docs/AUTO_MODE.ko.md)를 보십시오.
-- 기록 없는 게임의 통째 예열 (`auto.full_prewarm`).
-- 부팅·서비스 시작 예열 (0.9.0-beta.14): 최근에 플레이한 게임만(`prewarm_recent`), 부팅 5분 뒤, 디스크가 유휴일 때만 합니다. 통째 예열 상한은 기본 1024 MiB입니다(`auto.full_prewarm_max_mib`; 0이면 RAM의 4분의 1 대신 1024 MiB). `auto.load_boundary`는 기본 꺼짐이며 게임이 끝나면 멈춥니다.
-- 엔진 프로필 예열 (`auto.engine_profiles`, 임베디드 `Core\Profiles\engines.json`).
+- 자동 모드([자동 모드](../docs/AUTO_MODE.ko.md))는 서비스 안에서 돕니다. 서비스는 `config.json` 전체를 5초마다 다시 읽으므로 바꾼 값이 다시 시작하지 않아도 적용됩니다. 상태는 `%ProgramData%\AsterCache\auto_status.json` 에 쓰며, 이 파일은 서비스만 씁니다.
+- (이전 C# 서비스) 선행 읽기 엔진(`Prefetch\ReadAhead`)은 서비스 안에서 첫 실행 학습을 맡습니다. `Tracer` 의 실시간 콜백을 받아 50 ms 마다 플러시합니다. [자동 모드](../docs/AUTO_MODE.ko.md)를 보십시오.
+- (이전 C# 서비스) 기록 없는 게임의 통째 예열 (`auto.full_prewarm`).
+- (이전 C# 서비스) 부팅·서비스 시작 예열 (0.9.0-beta.14): 최근에 플레이한 게임만(`prewarm_recent`), 부팅 5분 뒤, 디스크가 유휴일 때만 합니다. 통째 예열 상한은 기본 1024 MiB입니다(`auto.full_prewarm_max_mib`; 0이면 RAM의 4분의 1 대신 1024 MiB). `auto.load_boundary`는 기본 꺼짐이며 게임이 끝나면 멈춥니다.
+- (이전 C# 서비스) 엔진 프로필 예열 (`auto.engine_profiles`, 임베디드 `Core\Profiles\engines.json`).
 
 ## 자동 부트 자료: 구성 요소와 공유 프로필 index
 
@@ -197,14 +199,14 @@ csharp\publish\gui\AsterCache.Tray.exe [--data-dir <폴더>]
 
 ## 설치 프로그램
 
-`packaging\windows\aster.iss` (Inno Setup 6) 는 관리 창, `aster.exe`, 서비스, 런타임 전체를 `Program Files\AsterCache` 에 설치하고, `AsterCache` 서비스를 등록하며(LocalSystem, 자동 시작), 데이터 폴더 전체의 ACL 을 설정합니다. 관리자 설치만 허용합니다. 설치 중 언어(English 또는 한국어, `config.json` 의 `"language"` 에 기록), 바탕화면·시작 메뉴 바로가기, 로그인 때 관리 창 실행과 트레이 아이콘 상주(UAC 창 없이 관리자 권한으로 뜨는 예약 작업 `AsterCache`, 로그온 트리거·Users 그룹·가장 높은 권한이라 관리자 계정은 관리자 권한으로, 표준 사용자는 일반 권한으로 뜨며 배터리 제약 없음. Program Files 아래 설치일 때만 만들고, 그 밖의 폴더에서는 예전처럼 일반 권한의 모든 사용자 시작 프로그램 바로가기를 씀. 업그레이드 때 쓰지 않는 쪽을 지우고, 제거하면 둘 다 삭제함), 서비스 설치와 시작, 마지막 화면의 관리 창 실행을 고를 수 있으며 모두 기본으로 켜져 있습니다. 제거하면 먼저 `aster tier revert --all` 로 SSD 보조 저장의 링크를 되돌리고(사본은 tier 폴더에 남음), 서비스를 멈추고 지우며 트레이를 종료합니다. 데이터 폴더는 남깁니다.
+`packaging\windows\aster.iss` (Inno Setup 6) 는 관리 창, `aster.exe`, 서비스, 런타임 전체를 `Program Files\AsterCache` 에 설치하고, 기록 서비스 `AsterCache` 와 상주 서비스 `AsterCacheResident` 를 등록하고 순서대로 시작하며(LocalSystem, 자동 시작), 데이터 폴더 전체의 ACL 을 설정합니다. 관리자 설치만 허용합니다. 설치 중 언어(English 또는 한국어, `config.json` 의 `"language"` 에 기록), 바탕화면·시작 메뉴 바로가기, 로그인 때 관리 창 실행과 트레이 아이콘 상주(UAC 창 없이 관리자 권한으로 뜨는 예약 작업 `AsterCache`, 로그온 트리거·Users 그룹·가장 높은 권한이라 관리자 계정은 관리자 권한으로, 표준 사용자는 일반 권한으로 뜨며 배터리 제약 없음. Program Files 아래 설치일 때만 만들고, 그 밖의 폴더에서는 예전처럼 일반 권한의 모든 사용자 시작 프로그램 바로가기를 씀. 업그레이드 때 쓰지 않는 쪽을 지우고, 제거하면 둘 다 삭제함), 서비스 설치와 시작, 마지막 화면의 관리 창 실행을 고를 수 있으며 모두 기본으로 켜져 있습니다. 제거하면 먼저 `aster tier revert --all` 로 SSD 보조 저장의 링크를 되돌리고(사본은 tier 폴더에 남음), 두 서비스를 멈추고 등록을 삭제하며 트레이를 종료합니다. 데이터 폴더는 남깁니다.
 
 정의(`/D`): `/DAppDir`(관리 창·`aster.exe`·런타임이 든 폴더), `/DAppVersion`(사용자에게 보이는 버전), `/DAppNumVersion`(숫자 버전), `/DOutputDir`(설치본 `.exe` 를 쓸 폴더). 컴파일은 `ISCC.exe /DAppDir=<관리 창 publish 경로> /DAppVersion=<버전> aster.iss` 로 합니다. 릴리스 워크플로도 같은 방식으로 컴파일합니다.
 
 ## 배포와 CI
 
 - `.github/workflows/csharp-ci.yml`: windows-latest, .NET 10.0.x, restore·build·test(Live 제외)·format.
-- `.github/workflows/csharp-release.yml`: 수동 실행(`workflow_dispatch`, `version` 입력, 기본 `0.9.0-beta.3`, 러너 windows-2022). verify → package(관리 창 zip `AsterCache-<version>-win-x64.zip`, Inno Setup 설치본) → release(GitHub Release 생성, 버전에 `-` 가 있으면 프리릴리스, zip 과 설치본 `.exe` 를 자산으로 첨부) 순으로 돌아갑니다. 코드 서명은 없습니다(게시자 미확인 경고만).
+- `.github/workflows/csharp-release.yml`: 수동 실행(`workflow_dispatch`, `version` 입력, 기본 `1.0.6`, 러너 windows-2022). verify → package(관리 창 zip `AsterCache-<version>-win-x64.zip`, Inno Setup 설치본) → release(GitHub Release 생성, 버전에 `-` 가 있으면 프리릴리스, zip 과 설치본 `.exe` 를 자산으로 첨부) 순으로 돌아갑니다. 코드 서명은 없습니다(게시자 미확인 경고만).
 
 ## 성능 결론 (참조 측정)
 
@@ -220,17 +222,17 @@ csharp\publish\gui\AsterCache.Tray.exe [--data-dir <폴더>]
 
 ## 한계와 미검증 항목
 
-- S1~S6 와 Live 시험은 실행하지 않았습니다. 관리자 권한과 실제 D: 디스크가 필요합니다.
+- 위 표에는 S4 시작 감지 실측 결과가 있습니다. 나머지 S1~S6 항목과 Live 시험은 이 표에 실행 결과가 없으며, 관리자 권한과 실제 D: 디스크가 필요합니다.
 - 비관리자 실행 확인(첫 단계 멈춤)은 실행 금지 지시에 따라 하지 않았습니다. 정적 검사만 했습니다.
-- 성능 수치는 비관리자 언버퍼드 프록시 콜드, SMR 의심 드라이브 1대, 합성 데이터 기준입니다. 이동 직후 캐시 영향 때문에 24시간 뒤 지속성은 측정하지 않았습니다.
+- 성능 수치는 비관리자 시험에서 Windows 파일 캐시를 우회하는 읽기로 콜드 조건을 근사한 값이며(드라이브 자체 캐시는 남아 있을 수 있습니다), SMR 의심 드라이브 1대와 합성 데이터 기준입니다. 이동 직후 캐시 영향 때문에 24시간 뒤 지속성은 측정하지 않았습니다.
 - TraceEvent 3.0.2 의 커널 파서 필드(`FileIORead`: `Offset` `IoSize` `FileKey` `FileObject` `ProcessID`, `FileIOName/FileCreate/FileRundown`: `FileKey` `FileName`, `FileIOCreate`: `FileObject` `FileName`, `ProcessStart`: `KernelImageFileName` `CommandLine` `ParentID`)는 어셈블리 리플렉션으로 이름·형식을 대조했고, 서비스가 읽는 `Microsoft-Windows-Kernel-Process` 이벤트 1 의 `ProcessID` `ImageName` 은 이 PC 에 등록된 매니페스트와 대조했습니다. 실제 .etl 변환은 `aster trace --etl <파일> --exe <이름> --origin-root <루트> --out <파일> --dump-first 20` 로 확인합니다 (요약 한 줄과 처음 20건의 읽기). 사설 커널 세션의 실시간 동작, FileIO 읽기가 캐시 적중을 포함하는지, PrefetchVirtualMemory 의 동기성은 확인하지 않았습니다.
 - ETW 수집 버퍼: 실시간 세션(`LiveSession`)은 버퍼 256 MB 로 열고 (WPR 로 받은 .etl 에서 수백만 건의 유실이 관찰돼 키움, 열지 못하면 64 MB 로 한 번 다시 시도), `trace --live`/`--etl` 의 통계 줄에 `'events_lost': N` 을 남깁니다 (trace JSON 형식은 그대로). `cs_etw_check.ps1` 의 WPR 수집은 `scripts\aster_fileio.wprp` (FileIO, 1 MB × 512 버퍼, 파일 모드) 를 씁니다.
 - 읽기 재현율의 상한: 실제 .etl 의 파이썬 재생 읽기 4,000건 중 FileIO 읽기 이벤트는 앱 수준 IRP(`IoFlags` 0 또는 0x60900) 약 2,811건과, 캐시 관리자의 페이징 읽기(0x60403) 1,244건이었습니다. 페이징 읽기는 같은 오프셋에서 약 50 µs 뒤에 한 번 더 나와 중복 블록(1,358개 대 기준 284개)의 원인이고 (Init/Complete 이중 집계가 아님: Complete 는 별도 `FileIOOperationEnd`), 캐시 적중으로 끝난 읽기(FastIO)는 이벤트가 없어서 서로 다른 블록이 기준의 약 72.6% 에 그쳤습니다. 블록 단위 합집합에서는 중복이 사라지지만, 캐시 적중 읽기는 ETW 로 얻을 수 없으므로 수집 전에 캐시를 비우거나 언버퍼드 재생으로 모아야 합니다.
 - 알려진 한계: 파일 삭제(`FileIOFileDelete`)로 사라진 FileKey 이름은 처리하지 않습니다.
 - 파일 이름은 FileKey(정리 이벤트는 세션 끝에 옴)를 우선하고 읽을 때의 FileObject 이름을 보조로 씁니다. FileObject 주소는 재사용되기 때문입니다. WPR FileIO 프로필의 실제 .etl 에서 이벤트 유실이 크면 (한 번의 수집에서 3.8M건) 읽기 일부가 빠지므로, 이 .etl 변환의 재현율은 수집 손실과 분리해 평가할 수 없습니다.
 - 안티치트 게임(Ricochet, Vanguard)에서 ETW 수집과 서비스 상주의 영향은 통제된 검증을 하지 않았습니다. 이 PC 에서 Vanguard 게임(League of Legends)과 Ricochet 게임(Call of Duty)을 설치본으로 플레이한 사용 기록만 있고, 계정 제재 여부는 보증하지 않습니다. 2026-11-02 ~ 2026-11-10 서비스 로그 집계는 League of Legends 게임 시작 감지 10회(트레이스 2회 수집 뒤 8회 건너뜀, 재배치 완료 4회), Call of Duty 62회(트레이스 수집 14회 시작, 재배치 완료 5회)입니다. 표본 수와 집계 방법은 [실사용 기록](../docs/RESULTS_SUMMARY.ko.md#실사용-기록), 안티치트 정책은 [안티치트 호환](../docs/ANTICHEAT.ko.md)에 있습니다. 안티치트가 없는 게임으로 먼저 확인합니다.
-- 안티치트 게임(eac, battleye, vanguard, 탐지 실패; Vanguard 가 설치된 시스템의 Riot 게임은 수동 등록도 vanguard)에서는 서비스가 ETW 트레이스를 시작하지 않고 파일을 고정(pin)하지도 않습니다. 읽기 전용 예열과, 게임이 실행 중이 아닐 때의 재배치는 그대로입니다. 휴리스틱은 열 수 없는 프로세스에 커널 ETW 세션을 걸지 않고 건너뜁니다.
-- 0.9.0-beta.14 부터 서비스는 Vanguard·EAC·BattlEye 게임(탐지 실패 포함)에는 자동 ETW 트레이스를 시작하지 않습니다. 예열·시작 스트림·재배치는 그대로입니다 (실제 Vanguard 클라이언트가 트레이스 시작 뒤 두 번 종료되었습니다).
+- 안티치트 게임의 기능별 허용 여부는 [안티치트 문서](../docs/ANTICHEAT.ko.md)의 정책표를 따릅니다. 휴리스틱은 열 수 없는 프로세스에 커널 ETW 세션을 걸지 않고 건너뜁니다.
+- 현재 정책은 Easy Anti-Cheat 와 BattlEye 게임의 자동 디스크 기록과 조건부 상주 동작을 허용합니다. Vanguard 와 탐지 실패 게임에는 자동 ETW 트레이스를 시작하지 않습니다(실제 Vanguard 클라이언트가 트레이스 시작 뒤 두 번 종료되었습니다). 수동 기록 등 기능별 제한은 [안티치트 문서](../docs/ANTICHEAT.ko.md)의 정책표를 따릅니다.
 - 자동 업데이트 ("트레이 갱신과 서비스" 참고) 는 가짜 HTTP·파일 시스템·프로세스 실행으로만 시험했습니다. 실제 다운로드·조용한 설치·트레이 복귀는 시험하지 않았습니다.
 - WDK 설치 크기와 winget 패키지 ID 는 확인하지 않았습니다.
 - 커널 미니필터(AsterFlt)는 소스 단계이며, 이 PC 에 적재하지 않습니다. 적재 검증은 VM 절차로만 다룹니다.

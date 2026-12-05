@@ -361,7 +361,7 @@ impl GuardedFile {
         let completed_at_check = status_at_check != STATUS_PENDING;
         let checked_ms = started.elapsed().as_secs_f64() * 1000.0;
         let cache_hit_max_ms = if shared.reread { REREAD_SYNC_MISS_MS } else { CACHE_HIT_MAX_MS };
-        let cache_hit = is_cache_hit(pending_at_return, completed_at_check, issue_ms, checked_ms, cache_hit_max_ms, cancel_pending);
+        let cache_hit = is_cache_hit(pending_at_return, completed_at_check, issue_ms, checked_ms, cache_hit_max_ms, shared.reread);
         let mut observation = ReadObservation { cache_hit, elapsed_ms: checked_ms, pending_at_return, issue_ms, cancel_wait_ms: 0.0 };
         let cancel_started = if cancel_pending && pending_at_return {
             let started = Instant::now();

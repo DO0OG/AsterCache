@@ -566,7 +566,8 @@ mod tests {
     }
 
     #[test]
-    fn a_cached_probe_does_not_repeat_the_lift_or_spend_the_daily_budget() {
+    // 동작 고정 시험: 적중을 적중으로 세는 판정 자체(원인)는 `is_cache_hit` 와 `os/guarded_read.rs` 의 시험이 봅니다.
+    fn a_probe_that_counts_its_samples_as_hits_asks_for_no_lift_and_spends_no_budget() {
         let set = set(vec![Range { file: 0, offset: 0, length: MIB, grade: 0 }], vec![file()]);
         let samples = [Sample { file: 0, offset: 0, length: 4096 }];
         let mut backend = Fake { hits: vec![true], ..Fake::default() };

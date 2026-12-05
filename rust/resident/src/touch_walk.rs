@@ -6,9 +6,9 @@
 //! 쥘 수 없는 파일(`hold: false`)은 어떤 팔에서도 섹션을 만들지 않도록 입력에서 먼저 뺍니다 (섹션을 만들면 그 파일의 캐시가 버려짐).
 //! 만지기가 일으킨 읽기는 하드 폴트 수로 어림해 예산에 넣습니다: 메모리에 있던 묶음은 예산을 쓰지 않고, 식은 파일을 만지면 하루 누계에 반영합니다.
 //! 하드 폴트 조회는 약 수 ms 의 CPU 가 들므로 묶음마다 하지 않고 64 MiB 마다 (느린 조각이 나오면 8 MiB 마다) 합니다 (`StandbyTouch.cs` 와 같은 방식, R-11).
+//! 시작 만지기처럼 한도(메모리에 없던 몫의 비율·어림한 읽기 상한)를 둔 걸음은 처음 8 MiB 동안만 1 MiB 를 만질 때마다 조회해 한도를 일찍 봅니다.
 
 use crate::constants::{BUNDLE_BYTES, FAULT_CHECK_BYTES, FAULT_READ_BYTES, MAX_GRADE, MIB, SUSPECT_CHECK_BYTES, SUSPECT_CHECK_MIN_MS, SUSPECT_MIN_MS, SUSPECT_MS_PER_MIB, VIEW_RUN_BYTES};
-use crate::hold_rules::Arm;
 use crate::plan::SetData;
 use std::collections::{BTreeMap, HashSet};
 
@@ -482,9 +482,9 @@ impl<B: TouchBackend> Walk<'_, B> {
             self.meter.since_ms += ms;
             let suspect = ms > SUSPECT_MIN_MS.max(SUSPECT_MS_PER_MIB * len as f64 / MIB as f64);
             self.report.suspect_pieces += u64::from(suspect);
-            // 한도를 둔 팔은 처음 SUSPECT_CHECK_BYTES 까지만 묶음마다 조회하고(조회마다 수 ms 의 CPU), 그 뒤는 기존 주기로 돌아갑니다.
+            // 한도를 둔 걸음은 처음 SUSPECT_CHECK_BYTES 까지만 1 MiB 를 만질 때마다 조회하고(조회마다 수 ms 의 CPU, 작은 범위가 많아도 조회 수는 만진 양에 비례), 그 뒤는 기존 주기로 돌아갑니다.
             let limited = self.opts.stop_when_cold_share_exceeds.is_some() || self.opts.max_est_read_bytes != u64::MAX;
-            let due = (limited && self.report.touched_bytes <= SUSPECT_CHECK_BYTES)
+            let due = (limited && self.report.touched_bytes <= SUSPECT_CHECK_BYTES && self.meter.since_bytes >= MIB)
                 || self.meter.since_bytes >= FAULT_CHECK_BYTES
                 || (suspect && self.meter.since_bytes >= SUSPECT_CHECK_BYTES && self.meter.since_ms >= SUSPECT_CHECK_MIN_MS);
             if due {
@@ -579,14 +579,6 @@ pub fn walk<B: TouchBackend>(backend: &mut B, windows: &[Window], opts: WalkOpti
     }
 
     state.report
-}
-
-/// 쥐지 않는 비교 팔은 매핑·만지기 없이 기준선으로 둡니다.
-pub fn walk_start_touch<B: TouchBackend>(arm: Option<Arm>, backend: &mut B, set: &SetData, opts: WalkOptions, stop: &mut dyn StopCheck) -> Option<WalkReport<B::View>> {
-    if arm == Some(Arm::NoHold) {
-        return None;
-    }
-    Some(walk(backend, &plan_windows(set), opts, stop))
 }
 
 #[cfg(test)]
@@ -839,16 +831,6 @@ mod tests {
     }
 
     #[test]
-    fn no_hold_arm_does_not_map_touch_or_query_hard_faults() {
-        let set = set(&[(0, 0, 2 * MIB)], vec![file(true)]);
-        let mut mapper = Fake::default();
-        let result = walk_start_touch(Some(Arm::NoHold), &mut mapper, &set, WalkOptions::unlimited(false, u64::MAX), &mut Never);
-        assert!(result.is_none());
-        assert!(mapper.touched.is_empty() && mapper.sections.is_empty() && mapper.views.is_empty());
-        assert_eq!(mapper.fault_queries, 0);
-    }
-
-    #[test]
     fn hold_arm_stops_after_a_cold_bundle_pushes_the_missing_share_over_ten_percent() {
         let mut mapper = Fake { fault_plan: vec![0, 4, 0, 0], ..Fake::default() };
         let options = WalkOptions { keep_views: true, stop_when_cold_share_exceeds: Some(0.10), max_est_read_bytes: 4 * MIB, ..OPTS };
@@ -863,14 +845,14 @@ mod tests {
     fn hold_arm_keeps_touching_a_fully_cached_set_and_the_estimated_read_cap_stays_available() {
         let mut mapper = Fake::default();
         let set = set(&[(0, 0, 4 * MIB)], vec![file(true)]);
-        let report =
-            walk_start_touch(Some(Arm::Hold), &mut mapper, &set, WalkOptions { keep_views: true, stop_when_cold_share_exceeds: Some(0.10), max_est_read_bytes: 4 * MIB, ..OPTS }, &mut Never).unwrap();
+        let options = WalkOptions { keep_views: true, stop_when_cold_share_exceeds: Some(0.10), max_est_read_bytes: 4 * MIB, ..OPTS };
+        let report = walk(&mut mapper, &plan_windows(&set), options, &mut Never);
         assert_eq!((report.stop, report.touched_bytes, report.est_read_bytes), (StopReason::Completed, 4 * MIB, 0));
         assert_eq!(report.held.iter().map(|view| view.bytes).sum::<u64>(), 4 * MIB);
     }
 
     #[test]
-    fn hold_arm_stops_before_estimated_start_touch_reads_exceed_four_mib() {
+    fn hold_arm_stops_at_the_estimated_read_cap() {
         let mut mapper = Fake { fault_plan: vec![16, 16, 16, 16], ..Fake::default() };
         let options = WalkOptions { keep_views: true, max_est_read_bytes: 2 * MIB, ..OPTS };
         let report = walk(&mut mapper, &four_mib(), options, &mut Never);
@@ -895,12 +877,19 @@ mod tests {
     }
 
     #[test]
-    fn the_limited_arm_queries_faults_per_bundle_only_for_the_first_8_mib() {
-        let mut b = Fake::default();
+    fn the_limited_arm_queries_faults_once_per_mib_only_for_the_first_8_mib() {
         let options = WalkOptions { keep_views: true, stop_when_cold_share_exceeds: Some(0.10), max_est_read_bytes: 4 * MIB, ..OPTS };
+        let mut b = Fake::default();
         let r = walk(&mut b, &one_file(256), options, &mut Never);
         assert_eq!(r.touched_bytes, 256 * MIB);
         assert!(b.fault_queries <= 8 + 256 / 64 + 1, "256 MiB 를 만지는 데 조회 {}번", b.fault_queries);
+
+        // 128 KiB 범위 64개(묶음 64개, 모두 8 MiB 안): 조회 수는 묶음 수가 아니라 만진 양(1 MiB 마다)에 비례
+        let small: Vec<_> = (0..64).map(|i| (0, i * MIB, 128 * KIB)).collect();
+        let mut b = Fake::default();
+        let r = walk(&mut b, &plan_windows(&set(&small, vec![file(true)])), options, &mut Never);
+        assert_eq!(r.bundles, 64);
+        assert!(b.fault_queries <= 8 + 2, "작은 범위 64개를 만지는 데 조회 {}번", b.fault_queries);
     }
 
     #[test]

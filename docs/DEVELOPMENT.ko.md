@@ -56,6 +56,8 @@ cargo build --release --locked
 
 - 산출물 `rust\target\release\astercache-resident.exe` 는 이름을 `AsterCache.Resident.exe` 로 바꿔 관리 창 게시 폴더(`csharp\publish\gui`)에 넣습니다. 설치 프로그램은 그 폴더(`AppDir`)의 파일을 씁니다.
 - 게시 워크플로는 Rust 1.81.0 으로 같은 빌드를 합니다(`.github/workflows/csharp-release.yml`). cargo 는 대상 이름의 점을 받지 않으므로 빌드 이름과 배포 이름을 나눕니다.
+- 상주 서비스 실행 파일의 제품 버전은 환경 변수 `ASTERCACHE_VERSION`(`버전+커밋`)으로 정하며 `rust/resident/build.rs` 가 버전 리소스로 넣습니다. 없으면 패키지 버전에 현재 커밋을 붙입니다. Rust CI(`0.0.0-ci+<커밋>`)와 게시 워크플로가 `ProductVersion`·`FileVersion`·`ProductName` 을 확인합니다.
+- 가변 파일 판정의 공통 사례는 `testdata/volatile_file_cases.json` 이고, 상주 서비스의 `rust/resident/src/os/watch.rs` 시험이 그 가운데 Rust 사례를 대조합니다. C# 쪽 판정은 아직 같은 규칙에 맞추지 않았습니다(이슈 #462).
 
 ## 프로젝트
 

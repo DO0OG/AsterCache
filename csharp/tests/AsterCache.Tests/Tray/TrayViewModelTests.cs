@@ -160,7 +160,7 @@ public sealed class TrayViewModelTests : IDisposable
     {
         _service.State = ServiceState.NotInstalled;
         _vm.Refresh();
-        Assert.Equal("AsterCache: 기록 서비스 AsterCache 미설치 · 등록된 게임 없음", _vm.StatusText);
+        Assert.Equal("AsterCache: 기록 서비스 미설치 · 등록된 게임 없음", _vm.StatusText);
         Assert.Empty(_vm.Games);
     }
 

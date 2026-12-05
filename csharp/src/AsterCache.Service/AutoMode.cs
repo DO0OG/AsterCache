@@ -38,6 +38,8 @@ public sealed class AutoMode
         Status = status;
         _log = log;
         _settings = settings;
+        PlaySeriesFile.AddKnownGameNames(settings.Games.Select(g => g.Name));
+        StopStaleTraceSessions(env, log);
         env.GameRunningOnDisk ??= drive => env.AnyRunning([.. _settings.Games.Where(g => env.SameDisk(drive, g.OriginRoot)).SelectMany(g => g.ExeNames).Distinct(StringComparer.OrdinalIgnoreCase)]); // 회복 표본은 같은 물리 디스크에서 게임이 도는 동안 시작하지 않음
         _registry = new AutoRegistry(editor, env, status, log, () => _settings);
         _feed = new ProfileFeed(Path.GetDirectoryName(editor.ConfigPath) ?? string.Empty, feedHttp ?? new HttpFeedClient(), log, env.Now, env.ExeFiles);
@@ -100,12 +102,37 @@ public sealed class AutoMode
 
     public AutoTracer Tracer => _tracer;
 
+    private static void StopStaleTraceSessions(AutoEnv env, ILog log)
+    {
+        List<string> stopped = [];
+        foreach (string sessionName in AutoEnv.TraceSessionNames)
+        {
+            try
+            {
+                if (env.StopStaleTraceSession(sessionName))
+                {
+                    stopped.Add(sessionName);
+                }
+            }
+            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+            {
+                log.Warn($"stale trace session not stopped ({sessionName}; {e.GetType().Name})");
+            }
+        }
+
+        if (stopped.Count > 0)
+        {
+            log.Info("stale trace sessions stopped: " + string.Join(", ", stopped));
+        }
+    }
+
     public void SetSettings(AsterSettings s)
     {
         AsterSettings old = _settings;
         HashSet<string> liveGames = new(s.Games.Select(g => g.Name), StringComparer.OrdinalIgnoreCase);
         GameSettings[] removed = old.Games.Where(g => !liveGames.Contains(g.Name)).ToArray();
         _settings = s;
+        PlaySeriesFile.AddKnownGameNames(s.Games.Select(g => g.Name));
         SettingsChanged?.Invoke();
         _registry.SettingsReloaded(s, removed);
         _tracer.SettingsReloaded(removed);

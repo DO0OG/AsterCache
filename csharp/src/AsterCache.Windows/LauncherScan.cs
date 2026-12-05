@@ -267,15 +267,15 @@ public static partial class LauncherScan
     public static List<string> ListNames(string dir, int maxDepth, out bool complete) => ListNames(dir, maxDepth, out complete, strictDirectories: false);
 
     /// strictDirectories 가 참이면 항목이 폴더인지 속성으로 읽고, 읽지 못하면 (Directory.Exists 는 실패를 거짓으로 돌려줌) 그 항목 안을 모르는 것으로 보아 complete 를 false 로 합니다.
-    public static List<string> ListNames(string dir, int maxDepth, out bool complete, bool strictDirectories)
+    public static List<string> ListNames(string dir, int maxDepth, out bool complete, bool strictDirectories, Action<string, Exception>? onFailure = null)
     {
         var names = new List<string>();
         complete = true;
-        Collect(dir, maxDepth, names, ref complete, strictDirectories);
+        Collect(dir, maxDepth, names, ref complete, strictDirectories, onFailure);
         return names;
     }
 
-    private static void Collect(string dir, int maxDepth, List<string> names, ref bool complete, bool strictDirectories)
+    private static void Collect(string dir, int maxDepth, List<string> names, ref bool complete, bool strictDirectories, Action<string, Exception>? onFailure)
     {
         try
         {
@@ -297,6 +297,7 @@ public static partial class LauncherScan
                     catch (Exception e) when (e is IOException or UnauthorizedAccessException)
                     {
                         complete = false;
+                        onFailure?.Invoke(entry, e);
                         continue;
                     }
                 }
@@ -307,13 +308,14 @@ public static partial class LauncherScan
 
                 if (isDirectory)
                 {
-                    Collect(entry, maxDepth - 1, names, ref complete, strictDirectories);
+                    Collect(entry, maxDepth - 1, names, ref complete, strictDirectories, onFailure);
                 }
             }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             complete = false;
+            onFailure?.Invoke(dir, e);
         }
     }
 
@@ -321,17 +323,17 @@ public static partial class LauncherScan
     public const string AntiCheatUnknown = "unknown";
 
     /// 설치 폴더의 안티치트 종류. 트레이스를 금지하는 값을 찾았으면 그 값, 열거가 불완전한데 그 밖이면 AntiCheatUnknown, 완전하게 훑고도 없으면 null. lister 는 시험이 접근 거부를 흉내 내려고 바꿔 끼움.
-    public static string? DetectAntiCheat(string dir, Func<string, int, (List<string> Names, bool Complete)>? lister = null)
+    public static string? DetectAntiCheat(string dir, Func<string, int, (List<string> Names, bool Complete)>? lister = null, Action<string, Exception>? onFailure = null)
     {
-        (List<string> names, bool complete) = lister is null ? (ListNames(dir, AntiCheatDepth, out bool c), c) : lister(dir, AntiCheatDepth);
+        (List<string> names, bool complete) = lister is null ? (ListNames(dir, AntiCheatDepth, out bool c, strictDirectories: false, onFailure), c) : lister(dir, AntiCheatDepth);
         string? found = AntiCheat.Detect(names);
         return complete || AntiCheat.ForbidsTrace(found) ? found : AntiCheatUnknown; // 불완전하면 트레이스를 금지하는 판정만 유지: 리코셰·없음은 안 보인 폴더에 더 센 안티치트가 있을 수 있어 모름
     }
 
     /// 자동 트레이스·상주 허용 판정용: 모든 흔적을 살피고 금지 종류가 하나라도 있으면 그 종류를 우선합니다.
-    public static string? DetectAutoTraceAntiCheat(string dir, Func<string, int, (List<string> Names, bool Complete)>? lister = null)
+    public static string? DetectAutoTraceAntiCheat(string dir, Func<string, int, (List<string> Names, bool Complete)>? lister = null, Action<string, Exception>? onFailure = null)
     {
-        (IReadOnlyList<string> kinds, bool complete) = DetectAutoTraceKinds(dir, lister);
+        (IReadOnlyList<string> kinds, bool complete) = DetectAutoTraceKinds(dir, lister, onFailure);
         string? blocked = kinds.FirstOrDefault(IsScopedReadBlocked);
         if (blocked is not null)
         {
@@ -347,9 +349,9 @@ public static partial class LauncherScan
     }
 
     /// 폴더에서 찾은 모든 종류와 열거가 끝까지 갔는지. 하위 폴더 속성을 읽지 못한 것도 불완전로 셉니다.
-    public static (IReadOnlyList<string> Kinds, bool Complete) DetectAutoTraceKinds(string dir, Func<string, int, (List<string> Names, bool Complete)>? lister = null)
+    public static (IReadOnlyList<string> Kinds, bool Complete) DetectAutoTraceKinds(string dir, Func<string, int, (List<string> Names, bool Complete)>? lister = null, Action<string, Exception>? onFailure = null)
     {
-        (List<string> names, bool complete) = lister is null ? (ListNames(dir, AntiCheatDepth, out bool c, strictDirectories: true), c) : lister(dir, AntiCheatDepth);
+        (List<string> names, bool complete) = lister is null ? (ListNames(dir, AntiCheatDepth, out bool c, strictDirectories: true, onFailure), c) : lister(dir, AntiCheatDepth);
         return (AntiCheat.DetectKinds(names), complete);
     }
 

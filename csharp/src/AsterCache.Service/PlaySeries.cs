@@ -445,6 +445,8 @@ internal sealed class PlaySeriesFile(string directory, string gameName, DateTime
 {
     public const int KeepPerGame = 8;
     public static readonly TimeSpan FlushEvery = TimeSpan.FromSeconds(60);
+    private static readonly object KnownGameNamesGate = new();
+    private static readonly HashSet<string> KnownGameNames = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly object _gate = new();
     private readonly StringBuilder _rows = new();
@@ -531,6 +533,43 @@ internal sealed class PlaySeriesFile(string directory, string gameName, DateTime
         return key.ToString();
     }
 
+    /// 설정된 이름을 기억해 옛 키와 새 키가 다른 게임의 파일을 가리키는지 확인합니다.
+    internal static void AddKnownGameNames(IEnumerable<string> names)
+    {
+        lock (KnownGameNamesGate)
+        {
+            foreach (string name in names)
+            {
+                KnownGameNames.Add(name);
+            }
+        }
+    }
+
+    private static string LegacyKey(string name) => new(name.Select(c => char.IsLetterOrDigit(c) || c is '-' or '.' ? c : '_').ToArray());
+
+    private static List<string> KeysForPrune(string gameName)
+    {
+        string current = Key(gameName);
+        string legacy = LegacyKey(gameName);
+        string[] names;
+        lock (KnownGameNamesGate)
+        {
+            names = [.. KnownGameNames, gameName];
+        }
+
+        var keys = new List<string>(2) { current };
+        bool legacyShared = !string.Equals(legacy, current, StringComparison.OrdinalIgnoreCase)
+            && names.Any(other => !string.Equals(other, gameName, StringComparison.OrdinalIgnoreCase)
+                && (string.Equals(Key(other), legacy, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(LegacyKey(other), legacy, StringComparison.OrdinalIgnoreCase))); // 옛 키는 다른 게임의 키와 겹칠 수 있어 그때는 지우지 않음
+        if (!legacyShared && !string.Equals(legacy, current, StringComparison.OrdinalIgnoreCase))
+        {
+            keys.Add(legacy);
+        }
+
+        return keys;
+    }
+
     public static string Stamp(DateTimeOffset at) => at.ToLocalTime().ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
 
     public static string StemFor(string gameName, DateTimeOffset startedAt) => $"{Key(gameName)}_{Stamp(startedAt)}";
@@ -538,15 +577,24 @@ internal sealed class PlaySeriesFile(string directory, string gameName, DateTime
     /// 플레이 진단 세 파일을 같은 게임의 실제 플레이 키와 시각으로 묶어 최근 8회만 남깁니다.
     internal static void PruneDiagnosticFiles(string directory, string gameName)
     {
-        string key = Key(gameName);
-        var pattern = new Regex($@"^{Regex.Escape(key)}_(\d{{8}}-\d{{6}})\.(?:reads\.bin|diskio\.csv|longframes\.csv)$", RegexOptions.CultureInvariant);
-        var files = new List<(string Path, string Stamp)>();
-        foreach (string path in Directory.EnumerateFiles(directory, key + "_*"))
+        List<string> keys = KeysForPrune(gameName);
+        if (keys.Count == 0)
         {
-            Match match = pattern.Match(Path.GetFileName(path));
-            if (match.Success)
+            return;
+        }
+
+        string keyPattern = string.Join("|", keys.Select(Regex.Escape));
+        var pattern = new Regex($@"^(?:{keyPattern})_(\d{{8}}-\d{{6}})\.(?:reads\.bin|diskio\.csv|longframes\.csv)$", RegexOptions.CultureInvariant);
+        var files = new List<(string Path, string Stamp)>();
+        foreach (string key in keys)
+        {
+            foreach (string path in Directory.EnumerateFiles(directory, key + "_*"))
             {
-                files.Add((path, match.Groups[1].Value));
+                Match match = pattern.Match(Path.GetFileName(path));
+                if (match.Success)
+                {
+                    files.Add((path, match.Groups[1].Value));
+                }
             }
         }
 
@@ -642,14 +690,24 @@ internal sealed class PlaySeriesFile(string directory, string gameName, DateTime
     // 같은 게임 키의 파일 가운데 시작 시각이 가장 늦은 KeepPerGame 개의 기록만 남깁니다 (초 단위 기록과 목록 파일을 같은 한 개로 셈). 지우지 못해도 다음 플레이에서 다시 시도합니다.
     private void Prune()
     {
-        var pattern = new Regex($@"^{Regex.Escape(_key)}_(\d{{8}}-\d{{6}})(\.lists)?\.csv$", RegexOptions.CultureInvariant);
-        List<(string Path, string Stamp)> files = [];
-        foreach (string path in Directory.EnumerateFiles(directory, _key + "_*.csv"))
+        List<string> keys = KeysForPrune(gameName);
+        if (keys.Count == 0)
         {
-            Match m = pattern.Match(Path.GetFileName(path));
-            if (m.Success)
+            return;
+        }
+
+        string keyPattern = string.Join("|", keys.Select(Regex.Escape));
+        var pattern = new Regex($@"^(?:{keyPattern})_(\d{{8}}-\d{{6}})(\.lists)?\.csv$", RegexOptions.CultureInvariant);
+        List<(string Path, string Stamp)> files = [];
+        foreach (string key in keys)
+        {
+            foreach (string path in Directory.EnumerateFiles(directory, key + "_*.csv"))
             {
-                files.Add((path, m.Groups[1].Value));
+                Match m = pattern.Match(Path.GetFileName(path));
+                if (m.Success)
+                {
+                    files.Add((path, m.Groups[1].Value));
+                }
             }
         }
 

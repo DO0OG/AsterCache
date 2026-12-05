@@ -22,10 +22,14 @@ internal static class PlayDiskIoFile
     internal static string StagePath(string directory, string playId) => Path.Combine(directory, $".{playId}.diskio.tmp");
 
     /// 한 번에 써서 (임시 파일 뒤 이동) 같은 게임의 오래된 파일을 지웁니다 (초 단위 기록과 같은 보존 개수). 쓰지 못하면 예외 (호출 쪽이 알림).
-    public static void Save(string directory, string gameName, DateTimeOffset startedAt, DiskIoSeriesSnapshot series, ILog log)
+    public static void Save(string directory, string gameName, DateTimeOffset startedAt, DiskIoSeriesSnapshot series, ILog log) =>
+        SaveForStem(directory, gameName, PlaySeriesFile.StemFor(gameName, startedAt), series, log);
+
+    /// 플레이 기록이 쓰는 파일 줄기 (게임 키와 시작 시각) 를 그대로 받아 같은 이름으로 저장합니다.
+    public static void SaveForStem(string directory, string gameName, string stem, DiskIoSeriesSnapshot series, ILog log)
     {
         _ = Directory.CreateDirectory(directory);
-        string path = Path.Combine(directory, FileName(gameName, startedAt));
+        string path = Path.Combine(directory, stem + Suffix);
         string temp = path + ".tmp";
         try
         {

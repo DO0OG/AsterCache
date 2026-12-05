@@ -39,6 +39,19 @@ public sealed class LiveSession : IDisposable
     /// 디스크 진단 모드는 게임 중 플러시 비용을 낮추기 위해 1초마다 내립니다.
     public static readonly TimeSpan DiskReadLogFlushInterval = TimeSpan.FromSeconds(1);
 
+    /// 비정상 종료 뒤 남은 자동 추적 세션이 있으면 끕니다.
+    public static bool StopStale(string sessionName)
+    {
+        using TraceEventSession? stale = TraceEventSession.GetActiveSession(sessionName);
+        if (stale is null)
+        {
+            return false;
+        }
+
+        stale.Stop();
+        return true;
+    }
+
     private readonly TraceEventSession _session;
     private readonly KernelCollector _collector;
     private readonly Task _pump;

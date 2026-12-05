@@ -35,6 +35,13 @@ public sealed class AutoTracer
     private readonly object _perReadWritersLock = new(); // _lock 과 따로: 쓰기 스레드 목록만 보호
     private readonly List<Thread> _perReadWriters = []; // 읽기별 기록 쓰기 스레드, _perReadWritersLock 으로 보호
     private readonly List<Run> _ioDeferred = []; // 끝난 플레이 중 같은 디스크의 다른 게임이 떠 있어 I/O 집계를 미룬 것 (그 게임이 끝나면 만듦), _lock 으로 보호. 서비스가 다시 시작되면 사라짐 (원시 읽기 요청은 메모리에만 있음)
+    private readonly List<Run> _perReadDeferred = [];
+    private readonly List<Run> _derivedDeferred = []; // 원시 기록 저장은 끝났으나 등록 게임 때문에 파생 단계를 미룬 것, _lock 으로 보호
+    private readonly List<WrittenSizeWork> _writtenSizesDeferred = [];
+    private readonly List<JournalWork> _journalDeferred = [];
+    private readonly Dictionary<string, string> _wantedStartReasons = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _pendingStartPaths = new(StringComparer.OrdinalIgnoreCase);
+    private bool _writtenSizeWorkerActive;
     private readonly HashSet<string> _cheatLogged = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _startedSinceOpen = new(StringComparer.OrdinalIgnoreCase); // 세션을 열려고 확인한 뒤 감시기가 알린 프로세스 시작 (_lock 으로 보호). 점검 사이에 떴다가 사라진 금지 게임도 놓치지 않음
     private const int MaxSampleFailures = 5; // 읽기량 표본이 이만큼 연속으로 실패하면 읽기 상한에 닿은 것으로 처리
@@ -737,10 +744,45 @@ public sealed class AutoTracer
     public bool WantsRun(GameSettings g)
     {
         AutoSettings auto = _settings().Auto;
-        return NextTrace(g, auto, _env, _status, MinRunBytes).Wanted
-            || StageTraceAttempt(g, auto, _env) > 0
-            || IoSummaryAttemptForService(g, auto) > 0
-            || LoadListAttempt(g, auto, _env) > 0;
+        TraceNext next = NextTrace(g, auto, _env, _status, MinRunBytes);
+        int stageAttempt = next.Wanted ? 0 : StageTraceAttempt(g, auto, _env);
+        int ioSummaryAttempt = next.Wanted ? 0 : IoSummaryAttemptForService(g, auto);
+        int loadListAttempt = next.Wanted ? 0 : LoadListAttempt(g, auto, _env);
+        bool wanted = next.Wanted || stageAttempt > 0 || ioSummaryAttempt > 0 || loadListAttempt > 0;
+        if (wanted)
+        {
+            lock (_lock)
+            {
+                _wantedStartReasons[g.Name] = TraceStartReason(g, auto, next, stageAttempt, ioSummaryAttempt, loadListAttempt);
+            }
+        }
+
+        return wanted;
+    }
+
+    private string TraceStartReason(GameSettings game, AutoSettings auto, TraceNext next, int stageAttempt, int ioSummaryAttempt, int loadListAttempt)
+    {
+        if (next.Wanted)
+        {
+            if (RelearnDue(game, _env, _status, MinRunBytes))
+            {
+                return "relearn";
+            }
+
+            return next.Valid < auto.TraceRuns ? "configured trace run" : "new blocks after merge";
+        }
+
+        if (stageAttempt > 0)
+        {
+            return "stage index";
+        }
+
+        if (ioSummaryAttempt > 0)
+        {
+            return "I/O summary";
+        }
+
+        return loadListAttempt > 0 ? "load list" : "game start request";
     }
 
     // 직전 병합 (run lastRun) 이 더한 새 고유 블록 (MiB). 메타가 없거나 다른 병합의 것이거나 읽을 수 없으면 null.
@@ -857,7 +899,7 @@ public sealed class AutoTracer
     }
 
     /// 디스크 진단 세션의 시작·수집·게시 때 쓰는 기존 자동 추적 관문.
-    private string? DiskReadLogRefusal(GameSettings game, bool includeStartNotices = false)
+    private string? DiskReadLogRefusal(GameSettings game, bool includeStartNotices = false, bool collecting = true)
     {
         AsterSettings all = _settings();
         GameSettings? registered = all.Games.FirstOrDefault(x => string.Equals(x.Name, game.Name, StringComparison.OrdinalIgnoreCase));
@@ -882,7 +924,7 @@ public sealed class AutoTracer
             return $"anti-cheat: {cheat}";
         }
 
-        if (BlockingConcurrentGame(includeStartNotices) is { } blockedGame)
+        if (collecting && BlockingConcurrentGame(includeStartNotices) is { } blockedGame) // 수집이 멈춘 뒤에 뜬 게임은 이미 끝난 기록을 버릴 사유가 아님
         {
             return $"a blocked game is running: {blockedGame}";
         }
@@ -892,7 +934,12 @@ public sealed class AutoTracer
 
     private string? CurrentDiagnosticBlocker(Run run)
     {
-        string? refusal = DiskReadLogRefusal(run.Game);
+        if (run.StickyDiscardReason is not null)
+        {
+            return run.StickyDiscardReason;
+        }
+
+        string? refusal = DiskReadLogRefusal(run.Game, collecting: run.Session is not null);
         if (refusal is not null)
         {
             run.StickyDiscardReason ??= refusal;
@@ -920,6 +967,9 @@ public sealed class AutoTracer
         }
     }
 
+    private bool GameRunningOnDisk(GameSettings game) =>
+        _env.GameRunningOnDisk?.Invoke(PlanFile.SplitDrive(game.OriginRoot).ToUpperInvariant()) == true;
+
     /// 감시기가 알린 프로세스 시작 (게임 실행 파일이든 아니든 모두). 열려 있는 세션이 있으면 다음 점검에서 금지 게임의 시작인지 봅니다.
     public void NoteProcessStart(string exe)
     {
@@ -932,6 +982,11 @@ public sealed class AutoTracer
 
             foreach (Run run in _diagnosticRuns)
             {
+                if (run.Session is null)
+                {
+                    continue; // 수집이 멈춘 뒤 시작한 게임은 보류 기록을 버릴 사유가 아님
+                }
+
                 GameSettings? blocked = _settings().Games.FirstOrDefault(game => game.ExeNames.Contains(exe, StringComparer.OrdinalIgnoreCase)
                     && TraceBlocker(game) is not null);
                 if (blocked is not null)
@@ -1225,6 +1280,8 @@ public sealed class AutoTracer
         int ioSummaryAttempt; // 물리 읽기 집계를 위한 추가 추적의 차례 (아니면 0)
         int loadListAttempt; // 로드 구간 목록 보강을 위한 추가 추적의 차례 (아니면 0)
         int runNumber = 0;
+        string startReason = "game start request";
+        string startPath = "game start";
         lock (_lock)
         {
             if (_shutdown)
@@ -1246,6 +1303,10 @@ public sealed class AutoTracer
             ioSummaryAttempt = next.Wanted ? 0 : IoSummaryAttemptForService(g, auto);
             loadListAttempt = next.Wanted ? 0 : LoadListAttempt(g, auto, _env);
             firstRun = !_env.FileExists(RawTracePath(g));
+            startReason = _wantedStartReasons.GetValueOrDefault(g.Name)
+                ?? TraceStartReason(g, auto, next, stageAttempt, ioSummaryAttempt, loadListAttempt);
+            startPath = _pendingStartPaths.GetValueOrDefault(g.Name)
+                ?? (wantedAtGameStart ? "retry after previous session" : "game start");
             if (_run is { } running)
             {
                 if (running.DiskReadLogOnly && !running.Finishing)
@@ -1257,6 +1318,7 @@ public sealed class AutoTracer
                     }
 
                     _rawStartReservation = g.Name;
+                    _pendingStartPaths[g.Name] = "disk read log handoff";
                     running.DiskHandoffRequested = true;
                     running.RawWhy = "raw trace requested";
                     long cutoffTick = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -1268,6 +1330,7 @@ public sealed class AutoTracer
                 }
                 else if (running.Finishing || running.EndRequested)
                 {
+                    _pendingStartPaths[g.Name] = "wait for previous trace save";
                     previousFinish = running.Finished.Task;
                 }
 
@@ -1341,6 +1404,8 @@ public sealed class AutoTracer
                     }; // 번호는 유효 회차 수가 아니라 있는 run 파일 기준 (덮어쓰기 금지)
                     _run = opened;
                     _rawStartReservation = null;
+                    _ = _wantedStartReasons.Remove(g.Name);
+                    _ = _pendingStartPaths.Remove(g.Name);
                     if (BlockingConcurrentGame(includeStartNotices: true) is { } blockedDuringOpen)
                     {
                         CloseAndDiscard(opened);
@@ -1448,18 +1513,18 @@ public sealed class AutoTracer
             }
 
             string purpose = string.Join(" and ", purposes);
-            _log.Info($"{g.Name}: auto trace started (run {runNumber} for {purpose})");
+            _log.Info($"{g.Name}: auto trace started (run {runNumber} for {purpose}) (path: {startPath}; reason: {startReason})");
             return true;
         }
 
         if (!firstRun)
         {
-            _log.Info($"{g.Name}: auto trace started (run {done + 1}/{next.Limit}" + (next.Coverage is { } cov && done >= _settings().Auto.TraceRuns ? $", coverage {cov}%" : string.Empty) + ")");
+            _log.Info($"{g.Name}: auto trace started (run {done + 1}/{next.Limit}" + (next.Coverage is { } cov && done >= _settings().Auto.TraceRuns ? $", coverage {cov}%" : string.Empty) + $") (path: {startPath}; reason: {startReason})");
             return true;
         }
 
         _status.Set(g.Name, g.Source, null, learn is null ? AutoStage.Tracing : AutoStage.Learning, learn is null ? null : AutoLearn.Detail(learn.Stats));
-        _log.Info($"{g.Name}: auto trace started" + (learn is null ? string.Empty : " (learning: read ahead while the game runs)"));
+        _log.Info($"{g.Name}: auto trace started" + (learn is null ? string.Empty : " (learning: read ahead while the game runs)") + $" (path: {startPath}; reason: {startReason})");
         return true;
     }
 
@@ -1469,7 +1534,14 @@ public sealed class AutoTracer
         DiscardBlockedDiskReadLogs();
         FinishStopped(false);
         BuildDeferredIoSummaries();
-        _shadow.Flush();
+        BuildDeferredDerived();
+        BuildDeferredPerReadLogs();
+        TryStartWrittenSizeWorker();
+        BuildDeferredJournalFills();
+        if (!AnyRegisteredGameRunning())
+        {
+            _shadow.Flush();
+        }
         Run? run;
         lock (_lock)
         {
@@ -2050,7 +2122,12 @@ public sealed class AutoTracer
         Run[] leftovers;
         lock (_lock)
         {
-            leftovers = [.. _stopped, .. _ioDeferred];
+            leftovers = [.. _stopped, .. _ioDeferred, .. _perReadDeferred];
+            if (_perReadDeferred.Count > 0)
+            {
+                _log.Info($"deferred per-read disk logs dropped at service shutdown ({_perReadDeferred.Count})");
+                _perReadDeferred.Clear();
+            }
         }
 
         foreach (Run left in leftovers)
@@ -2133,6 +2210,7 @@ public sealed class AutoTracer
                 if (!summaryChanged)
                 {
                     LogIoSummary(run);
+                    FinishDerived(run, lockWait);
                 }
 
                 _log.Warn($"{g.Name}: auto trace ended ({why}) with no reads captured");
@@ -2156,6 +2234,7 @@ public sealed class AutoTracer
                 if (!summaryChanged)
                 {
                     LogIoSummary(run);
+                    FinishDerived(run, lockWait);
                 }
 
                 _log.Info($"{g.Name}: auto trace ended ({why}), run {run.Number} too small ({small}), not saved and not counted");
@@ -2247,21 +2326,9 @@ public sealed class AutoTracer
                 LogIoSummary(run);
                 SaveVolatile(g, marks);
                 run.RawWrittenAtStart = _env.FileWriteTime(RawTracePath(g)); // 이 저장이 바꾼 원시 트레이스 시각: 미룬 집계가 그 사이 정리가 바꾸지 않았는지 보는 기준
-                if (run.Number > 1 && _env.TraceBlocker(g) is null)
-                {
-                    lock (_lock)
-                    {
-                        if (!_shutdown)
-                        {
-                            _orbitModel.Schedule(g, _log, MinRunBytes); // 새 회차 병합 뒤 에피소드를 낮은 우선순위로 갱신
-                        }
-                    }
-                }
-
-                if (replanGeneration is { } generation)
-                {
-                    _shadow.Schedule(g.Name, canonical, _env.TraceBlocker(g), generation); // 병합 뒤 메모리의 이번 회차 읽기로 그림자 계획 (트레이스 루프 스레드, 계산은 낮은 우선순위 별도 스레드)
-                }
+                run.Canonical = canonical;
+                run.ReplanGeneration = replanGeneration;
+                FinishDerived(run, lockWait); // 저장 뒤 단계: 등록 게임이 떠 있으면 멈추고 끝난 뒤 이어서 함
                 _log.Info($"{g.Name}: auto trace ended ({why}), {canonical.Count} read events saved" + (run.Number == 1 ? string.Empty : $" (run {run.Number}, merged)"));
             }
 
@@ -2342,6 +2409,7 @@ public sealed class AutoTracer
         {
             if (run.Held is null)
             {
+                _ = CurrentDiagnosticBlocker(run); // 수집이 끝나는 순간의 금지 판정을 먼저 굳힘 (멈춘 뒤에 뜬 게임은 보지 않음)
                 long endTick = run.PlayEndTick ?? System.Diagnostics.Stopwatch.GetTimestamp();
                 string stopReason = run.DiskHandoffRequested ? "raw trace handoff" : run.Ring?.StopReason ?? why;
                 run.Ring?.Close(endTick, stopReason);
@@ -2421,8 +2489,23 @@ public sealed class AutoTracer
         PerReadDiskReadSnapshot? reads = null;
         CancellationTokenSource? processing = null;
         string result = "saved";
+        bool holdAgain = false; // 수집이 끝난 뒤 게임이 떠서 멈춘 경우: 버리지 않고 그 게임이 끝난 뒤 다시 게시
         string? directory = _env.SeriesDirectory;
         string[] staged = [];
+        bool MustStop(string stage)
+        {
+            string? refusal = CurrentDiagnosticBlocker(run);
+            if (refusal is not null)
+            {
+                run.Ring?.MarkDiscarded();
+                result = $"discarded{stage} ({refusal})";
+                return true;
+            }
+
+            holdAgain = AnyRegisteredGameRunning() || SameDriveGameRunning(run);
+            return holdAgain;
+        }
+
         try
         {
             reads = Interlocked.Exchange(ref run.PerReadDiskReads, null);
@@ -2447,22 +2530,16 @@ public sealed class AutoTracer
 
             processing.CancelAfter(IoScanBudget);
             CancellationToken cancellationToken = processing.Token;
-            string? initialRefusal = CurrentDiagnosticBlocker(run);
-            if (initialRefusal is not null || AnyRegisteredGameRunning() || SameDriveGameRunning(run))
+            if (MustStop(string.Empty))
             {
-                run.Ring?.MarkDiscarded();
-                result = $"discarded ({initialRefusal ?? "a game is running on the output disk"})";
                 return;
             }
 
             run.IoRequests = BuildDiagnosticIoRequestSnapshot(run, reads, cancellationToken);
             ResolveIoSummary(run, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
-            string? scanRefusal = CurrentDiagnosticBlocker(run);
-            if (scanRefusal is not null || AnyRegisteredGameRunning() || SameDriveGameRunning(run))
+            if (MustStop(" before staging"))
             {
-                run.Ring?.MarkDiscarded();
-                result = $"discarded before staging ({scanRefusal ?? "a game is running on the output disk"})";
                 return;
             }
 
@@ -2492,11 +2569,8 @@ public sealed class AutoTracer
             _ = LongFrameLog.StagePending(directory, run.PlaySession, run.Ring, cancellationToken, run.Ring?.StopReason ?? run.Why);
 
             cancellationToken.ThrowIfCancellationRequested();
-            string? publishRefusal = CurrentDiagnosticBlocker(run);
-            if (publishRefusal is not null || AnyRegisteredGameRunning() || SameDriveGameRunning(run))
+            if (MustStop(" before publishing"))
             {
-                run.Ring?.MarkDiscarded();
-                result = $"discarded before publishing ({publishRefusal ?? "a game is running on the output disk"})";
                 return;
             }
 
@@ -2505,8 +2579,21 @@ public sealed class AutoTracer
         }
         catch (OperationCanceledException)
         {
-            run.Ring?.MarkDiscarded();
-            result = "discarded (processing cancelled or 30 second budget expired)";
+            bool gameStarted;
+            lock (_lock)
+            {
+                gameStarted = _ioScanGameStarted && !_shutdownSource.IsCancellationRequested;
+            }
+
+            if ((gameStarted || AnyRegisteredGameRunning() || SameDriveGameRunning(run)) && CurrentDiagnosticBlocker(run) is null)
+            {
+                holdAgain = true; // 30 초 상한이 아니라 등록 게임이 떠서 멈춤
+            }
+            else
+            {
+                run.Ring?.MarkDiscarded();
+                result = "discarded (processing cancelled or 30 second budget expired)";
+            }
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
@@ -2531,8 +2618,23 @@ public sealed class AutoTracer
                 }
             }
 
+            if (holdAgain && reads is not null && TryDeferPerReadLog(run, reads))
+            {
+                reads = null;
+                _log.Info($"{run.Game.Name}: disk read log publishing paused (a registered game is running), saving after it exits");
+            }
+            else if (holdAgain)
+            {
+                holdAgain = false; // 서비스 종료 중: 보관하지 않음
+                result = "discarded (service shutdown)";
+            }
+
             reads?.Release();
-            LongFrameLog.DiscardPending(run.PlaySession);
+            if (!holdAgain)
+            {
+                LongFrameLog.DiscardPending(run.PlaySession); // 보관하는 기록의 긴 프레임 표는 다시 게시할 때 쓰므로 남김
+            }
+
             if (processing is not null)
             {
                 lock (_lock)
@@ -2546,13 +2648,17 @@ public sealed class AutoTracer
                 processing.Dispose();
             }
 
-            lock (_lock)
+            if (!holdAgain)
             {
-                _diagnosticRuns.Remove(run);
+                lock (_lock)
+                {
+                    _diagnosticRuns.Remove(run);
+                }
+
+                LogDiskReadLogResult(run, result);
+                run.Finished.TrySetResult(true);
             }
 
-            LogDiskReadLogResult(run, result);
-            run.Finished.TrySetResult(true);
             lock (_perReadWritersLock)
             {
                 _ = _perReadWriters.Remove(Thread.CurrentThread);
@@ -2738,6 +2844,7 @@ public sealed class AutoTracer
         run.IoSummaryResolved = true;
         GameSettings game = run.Game;
         CancellationTokenSource? ownedScan = null;
+        CancellationTokenSource? budgetScan = null;
         CancellationToken cancellationToken = processingToken;
         lock (_lock)
         {
@@ -2747,7 +2854,15 @@ public sealed class AutoTracer
                 return;
             }
 
-            if (_env.GameRunningOnDisk?.Invoke(PlanFile.SplitDrive(game.OriginRoot).ToUpperInvariant()) == true)
+            if (processingToken.CanBeCanceled && AnyRegisteredGameRunning())
+            {
+                _ioScanGameStarted = true; // 진단 기록 쪽: 등록 게임이 뜨면 취소로 알려 게시를 미룸
+                _ioScanSource?.Cancel();
+                run.IoSummaryResolved = false;
+                throw new OperationCanceledException(processingToken);
+            }
+
+            if (GameRunningOnDisk(game))
             {
                 if (!run.DiskReadLogOnly && DeferIoSummary(run))
                 {
@@ -2767,9 +2882,15 @@ public sealed class AutoTracer
                 _ioScanGameStarted = false;
                 cancellationToken = ownedScan.Token;
             }
+            else
+            {
+                budgetScan = CancellationTokenSource.CreateLinkedTokenSource(processingToken);
+                cancellationToken = budgetScan.Token;
+            }
         }
 
         ownedScan?.CancelAfter(IoScanBudget);
+        budgetScan?.CancelAfter(IoScanBudget);
         if (requests.SelfReadDroppedOps > 0)
         {
             _log.Info($"{game.Name}: I/O summary self-read observations were limited; physical offsets stay in the I/O summary");
@@ -2806,11 +2927,16 @@ public sealed class AutoTracer
         }
         catch (OperationCanceledException)
         {
+            bool outerCancelled = processingToken.CanBeCanceled && processingToken.IsCancellationRequested;
             string reason;
             lock (_lock)
             {
                 reason = _shutdownSource.IsCancellationRequested ? "service shutdown" : _ioScanGameStarted ? "a game started" : "time budget";
-                if (reason == "a game started" && !run.DiskReadLogOnly)
+                if (outerCancelled)
+                {
+                    run.IoSummaryResolved = false;
+                }
+                else if (reason == "a game started" && !run.DiskReadLogOnly)
                 {
                     _ = DeferIoSummary(run);
                 }
@@ -2818,7 +2944,7 @@ public sealed class AutoTracer
 
             _log.Info($"{game.Name}: I/O summary not built ({reason})"
                 + (reason == "a game started" && !run.DiskReadLogOnly ? ", deferred until it exits" : string.Empty));
-            if (processingToken.CanBeCanceled)
+            if (outerCancelled)
             {
                 throw;
             }
@@ -2841,6 +2967,8 @@ public sealed class AutoTracer
 
                 ownedScan.Dispose();
             }
+
+            budgetScan?.Dispose();
         }
     }
 
@@ -2912,14 +3040,76 @@ public sealed class AutoTracer
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
+            run.IoSummaryWriteFailed = true;
             _log.Warn($"{run.Game.Name}: I/O summary not saved ({e.GetType().Name})");
-            return;
+        }
+    }
+
+    // 집계가 저장된 뒤의 목록 (로드 재채움·캐시 없이 읽는 파일·순위·구간별 집합) 갱신. 폴더 잠금 안에서 단계마다 새 게임이 떴는지 보고, 끝낸 단계는 표시해 이어서 하면 끊기지 않은 결과와 같음.
+    // 모두 끝났으면 true, 새 게임이 떴거나 잠금이 바빠 멈췄으면 false.
+    private bool RebuildIoSummaryArtifacts(Run run, TimeSpan? lockWait, string logSuffix = "")
+    {
+        GameSettings game = run.Game;
+        if (run.IoSummaryWriteFailed || run.IoSummary is not { } summary || run.LoadPhasesRebuilt)
+        {
+            return true;
         }
 
-        RebuildLoadRefill(run.Game);
-        RebuildUnbufferedFiles(run.Game);
-        RebuildRanked(run.Game);
-        _ = RebuildLoadPhases(run.Game, sessionId: summary.SessionId);
+        bool complete = false;
+        RunBelowNormal(() =>
+        {
+            using AsterCache.Core.Apply.DataLock? gate = AsterCache.Core.Apply.DataLock.TryAcquire(game.Plan, lockWait);
+            if (gate is null)
+            {
+                return;
+            }
+
+            if (!run.LoadRefillRebuilt)
+            {
+                if (AnyRegisteredGameRunning())
+                {
+                    return;
+                }
+
+                RebuildLoadRefill(game, logSuffix);
+                run.LoadRefillRebuilt = true;
+            }
+
+            if (!run.UnbufferedRebuilt)
+            {
+                if (AnyRegisteredGameRunning())
+                {
+                    return;
+                }
+
+                RebuildUnbufferedFiles(game, logSuffix);
+                run.UnbufferedRebuilt = true;
+            }
+
+            if (!run.RankedRebuilt)
+            {
+                if (AnyRegisteredGameRunning())
+                {
+                    return;
+                }
+
+                RebuildRanked(game, logSuffix);
+                run.RankedRebuilt = true;
+            }
+
+            if (AnyRegisteredGameRunning())
+            {
+                return;
+            }
+
+            if (RebuildLoadPhases(game, logSuffix, sessionId: summary.SessionId) || !AnyRegisteredGameRunning())
+            {
+                run.LoadPhasesRebuilt = true;
+                complete = true;
+            }
+        });
+
+        return complete;
     }
 
     // 요청별 읽기 기록은 부가 파일입니다: 회차 저장 (원시 트레이스·집계) 이 끝난 뒤에만, 낮은 우선순위 별도 스레드에서 씁니다.
@@ -3011,6 +3201,96 @@ public sealed class AutoTracer
         return writers.All(t => t.Join(timeout - System.Diagnostics.Stopwatch.GetElapsedTime(start) is { Ticks: > 0 } left ? left : TimeSpan.Zero));
     }
 
+    // 버퍼 예산 (동시 둘) 중 하나는 다음 플레이의 수집이 쓰도록 비워 두므로 보관은 이만큼까지.
+    private const int MaxDeferredPerReadLogs = PerReadBufferBudget.DefaultMaxBuffers - 1;
+
+    // 수집이 이미 끝난 읽기별 기록을 버리지 않고 보관합니다 (게시는 등록 게임이 모두 끝난 뒤 BuildDeferredPerReadLogs). 서비스가 끝나는 중이면 false.
+    // 보관이 상한을 넘으면 가장 오래된 기록을 버리고 까닭을 남깁니다.
+    private bool TryDeferPerReadLog(Run run, PerReadDiskReadSnapshot reads)
+    {
+        List<Run> dropped = [];
+        lock (_lock)
+        {
+            if (_shutdown)
+            {
+                return false;
+            }
+
+            run.PerReadDiskReads = reads;
+            run.PerReadDiskLogQueued = false;
+            while (_perReadDeferred.Count >= MaxDeferredPerReadLogs)
+            {
+                Run oldest = _perReadDeferred.OrderBy(r => r.StartedAt).First();
+                _ = _perReadDeferred.Remove(oldest);
+                dropped.Add(oldest);
+            }
+
+            _perReadDeferred.Add(run);
+        }
+
+        foreach (Run old in dropped)
+        {
+            DropDeferredPerReadLog(old, "the buffer budget is kept for the next play");
+        }
+
+        return true;
+    }
+
+    private void DropDeferredPerReadLog(Run run, string reason)
+    {
+        DiscardPerReadLog(run);
+        if (!run.DiskReadLogOnly)
+        {
+            _log.Info($"{run.Game.Name}: deferred per-read disk log discarded ({reason})");
+            return;
+        }
+
+        run.Ring?.MarkDiscarded();
+        DiscardDiskReadArtifacts(run);
+        lock (_lock)
+        {
+            _diagnosticRuns.Remove(run);
+        }
+
+        LogDiskReadLogResult(run, $"discarded ({reason})");
+        run.Finished.TrySetResult(true);
+    }
+
+    private void BuildDeferredPerReadLogs()
+    {
+        lock (_lock)
+        {
+            if (_perReadDeferred.Count == 0)
+            {
+                return;
+            }
+        }
+
+        if (AnyRegisteredGameRunning())
+        {
+            return;
+        }
+
+        Run[] ready;
+        lock (_lock)
+        {
+            ready = [.. _perReadDeferred];
+            _perReadDeferred.Clear();
+        }
+
+        foreach (Run run in ready)
+        {
+            if (run.DiskReadLogOnly)
+            {
+                QueueDiagnosticPublish(run);
+            }
+            else
+            {
+                QueuePerReadLog(run);
+            }
+        }
+    }
+
     private void PublishPerReadLog(Run run)
     {
         GameSettings g = run.Game;
@@ -3024,8 +3304,15 @@ public sealed class AutoTracer
         {
             string raw = RawTracePath(g);
             string runPath = TraceWriter.RunPath(raw, run.Number);
-            if (_env.AnyRunning([.. _settings().Games.SelectMany(x => x.ExeNames).Distinct(StringComparer.OrdinalIgnoreCase)]))
+            if (AnyRegisteredGameRunning())
             {
+                if (PublishBlocker(run) is null && TryDeferPerReadLog(run, reads)) // 수집은 이미 끝났으니 게임이 끝난 뒤 게시
+                {
+                    reads = null;
+                    _log.Info($"{g.Name}: per-read disk log deferred (a registered game is running), written after it exits");
+                    return;
+                }
+
                 _log.Info($"{g.Name}: per-read disk log dropped (a registered game is running)");
                 return;
             }
@@ -3078,7 +3365,7 @@ public sealed class AutoTracer
         }
         finally
         {
-            reads.Release();
+            reads?.Release();
         }
     }
 
@@ -3146,27 +3433,114 @@ public sealed class AutoTracer
 
         var thread = new Thread(() =>
         {
-            try
+            if (!TryRecordWrittenSizes(g, session, traced, WrittenSizesLockWait))
             {
-                using AsterCache.Core.Apply.DataLock? gate = AsterCache.Core.Apply.DataLock.TryAcquire(g.Plan, TimeSpan.FromSeconds(10));
-                if (gate is null)
-                {
-                    _log.Info($"{g.Name}: written file sizes not recorded at the end of the play (zone lock busy)");
-                    return;
-                }
-
-                int files = RecordWrittenSizes(g, session);
-                _log.Info($"{g.Name}: written file sizes recorded at the end of the play ({files} files, {(traced ? "raw trace of this play pending" : "no raw trace in this play")})");
-            }
-            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
-            {
-                _log.Warn($"{g.Name}: written file sizes not recorded ({e.GetType().Name})");
+                _log.Info($"{g.Name}: written file sizes not recorded at the end of the play (zone lock busy), retried later");
+                DeferWrittenSizes(new WrittenSizeWork(g, session, traced));
             }
         })
         {
             IsBackground = true,
             Priority = ThreadPriority.BelowNormal,
             Name = "written-sizes",
+        };
+        thread.Start();
+    }
+
+    // 폴더 잠금 안에서 크기를 남깁니다. 잠금이 바빠 못 남기면 false (호출 쪽이 나중에 다시 함).
+    private bool TryRecordWrittenSizes(GameSettings g, string session, bool traced, TimeSpan lockWait)
+    {
+        try
+        {
+            using AsterCache.Core.Apply.DataLock? gate = AsterCache.Core.Apply.DataLock.TryAcquire(g.Plan, lockWait);
+            if (gate is null)
+            {
+                return false;
+            }
+
+            int files = RecordWrittenSizes(g, session);
+            _log.Info($"{g.Name}: written file sizes recorded at the end of the play ({files} files, {(traced ? "raw trace of this play pending" : "no raw trace in this play")})");
+        }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+        {
+            _log.Warn($"{g.Name}: written file sizes not recorded ({e.GetType().Name})");
+        }
+
+        return true;
+    }
+
+    /// 플레이가 끝날 때 크기 기록이 폴더 잠금을 기다리는 시간: 넘으면 버리지 않고 다음 Step 들에서 다시 시도합니다.
+    public TimeSpan WrittenSizesLockWait { get; init; } = TimeSpan.FromSeconds(10);
+
+    private const int MaxDeferredWrittenSizes = 8; // 잠금이 오래 바쁜 채 플레이가 쌓여도 보관은 이만큼까지 (가장 오래된 것부터 버림)
+
+    private void DeferWrittenSizes(WrittenSizeWork work)
+    {
+        lock (_lock)
+        {
+            if (_shutdown)
+            {
+                return;
+            }
+
+            if (_writtenSizesDeferred.Count >= MaxDeferredWrittenSizes)
+            {
+                _log.Info($"{_writtenSizesDeferred[0].Game.Name}: an older deferred written file size record was dropped (too many waiting)");
+                _writtenSizesDeferred.RemoveAt(0);
+            }
+
+            _writtenSizesDeferred.Add(work);
+        }
+    }
+
+    // 미룬 크기 기록을 낮은 우선순위 스레드에서 한 번 더 시도합니다 (잠금을 기다리지 않음: 바쁘면 다음 Step).
+    private void TryStartWrittenSizeWorker()
+    {
+        lock (_lock)
+        {
+            if (_writtenSizeWorkerActive || _writtenSizesDeferred.Count == 0 || _shutdown)
+            {
+                return;
+            }
+
+            _writtenSizeWorkerActive = true;
+        }
+
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                WrittenSizeWork[] work;
+                lock (_lock)
+                {
+                    work = [.. _writtenSizesDeferred];
+                }
+
+                foreach (WrittenSizeWork item in work)
+                {
+                    if (!TryRecordWrittenSizes(item.Game, item.Session, item.Traced, TimeSpan.Zero))
+                    {
+                        continue;
+                    }
+
+                    lock (_lock)
+                    {
+                        _ = _writtenSizesDeferred.Remove(item);
+                    }
+                }
+            }
+            finally
+            {
+                lock (_lock)
+                {
+                    _writtenSizeWorkerActive = false;
+                }
+            }
+        })
+        {
+            IsBackground = true,
+            Priority = ThreadPriority.BelowNormal,
+            Name = "written-sizes-retry",
         };
         thread.Start();
     }
@@ -3188,7 +3562,7 @@ public sealed class AutoTracer
         foreach (Run run in pending)
         {
             GameSettings g = run.Game;
-            if (_env.GameRunningOnDisk?.Invoke(PlanFile.SplitDrive(g.OriginRoot).ToUpperInvariant()) == true)
+            if (GameRunningOnDisk(g))
             {
                 continue;
             }
@@ -3242,7 +3616,98 @@ public sealed class AutoTracer
             {
                 LogIoSummary(run);
                 _log.Info($"{g.Name}: deferred I/O summary built and saved (the game on the disk exited)");
+                FinishDerived(run, RetryLockWait);
             }
+        }
+    }
+
+    // 원시 기록·집계 저장 뒤의 파생 단계 (목록·순위·구간 집합, ORBIT 예약, 그림자 계획). 등록 게임이 떠 있거나 잠금이 바쁘면 단계 앞에서 멈추고 미룬 목록에 넣어, 끝난 뒤 이어서 함 (끝낸 단계는 표시돼 결과는 끊기지 않은 경우와 같음).
+    private void FinishDerived(Run run, TimeSpan? lockWait)
+    {
+        GameSettings g = run.Game;
+        bool done = RebuildIoSummaryArtifacts(run, lockWait);
+        if (done && run.TraceSaved && run.Number > 1 && !run.OrbitScheduled)
+        {
+            if (AnyRegisteredGameRunning())
+            {
+                done = false;
+            }
+            else
+            {
+                if (_env.TraceBlocker(g) is null)
+                {
+                    lock (_lock)
+                    {
+                        if (!_shutdown)
+                        {
+                            _orbitModel.Schedule(g, _log, MinRunBytes); // 새 회차 병합 뒤 에피소드를 낮은 우선순위로 갱신
+                        }
+                    }
+                }
+
+                run.OrbitScheduled = true;
+            }
+        }
+
+        if (done && run.ReplanGeneration is { } generation && !run.ShadowScheduled)
+        {
+            if (AnyRegisteredGameRunning())
+            {
+                done = false;
+            }
+            else
+            {
+                _shadow.Schedule(g.Name, run.Canonical ?? [], _env.TraceBlocker(g), generation); // 병합 뒤 메모리의 이번 회차 읽기로 그림자 계획 (계산은 낮은 우선순위 별도 스레드)
+                run.ShadowScheduled = true;
+            }
+        }
+
+        if (done)
+        {
+            run.Canonical = null;
+            return;
+        }
+
+        lock (_lock)
+        {
+            if (!_derivedDeferred.Contains(run))
+            {
+                _derivedDeferred.Add(run);
+            }
+        }
+
+        if (!run.PostGamePauseLogged)
+        {
+            _log.Info($"{g.Name}: post-save lists and schedules paused (a game is running or the zone lock is busy), finishing after it exits");
+            run.PostGamePauseLogged = true;
+        }
+    }
+
+    private void BuildDeferredDerived()
+    {
+        Run[] ready;
+        lock (_lock)
+        {
+            if (_derivedDeferred.Count == 0 || _shutdown)
+            {
+                return;
+            }
+        }
+
+        if (AnyRegisteredGameRunning())
+        {
+            return;
+        }
+
+        lock (_lock)
+        {
+            ready = [.. _derivedDeferred];
+            _derivedDeferred.Clear();
+        }
+
+        foreach (Run run in ready)
+        {
+            FinishDerived(run, RetryLockWait);
         }
     }
 
@@ -3272,6 +3737,55 @@ public sealed class AutoTracer
         thread.Start();
     }
 
+    // 게임이 떠 있어 저널을 못 읽거나 반영하지 못했으면 버리지 않고 같은 게임의 대상 파일을 합쳐 두었다가 등록 게임이 모두 끝난 뒤 다시 읽습니다.
+    private void DeferJournalFill(GameSettings g, IReadOnlyList<string> paths)
+    {
+        lock (_lock)
+        {
+            if (_shutdown)
+            {
+                return;
+            }
+
+            JournalWork? same = _journalDeferred.FirstOrDefault(w => string.Equals(w.Game.Name, g.Name, StringComparison.OrdinalIgnoreCase));
+            if (same is not null)
+            {
+                _ = _journalDeferred.Remove(same);
+                paths = [.. same.Paths.Concat(paths).Distinct(StringComparer.OrdinalIgnoreCase)];
+            }
+
+            _journalDeferred.Add(new JournalWork(g, paths));
+        }
+    }
+
+    private void BuildDeferredJournalFills()
+    {
+        lock (_lock)
+        {
+            if (_journalDeferred.Count == 0)
+            {
+                return;
+            }
+        }
+
+        if (AnyRegisteredGameRunning())
+        {
+            return;
+        }
+
+        JournalWork[] work;
+        lock (_lock)
+        {
+            work = [.. _journalDeferred];
+            _journalDeferred.Clear();
+        }
+
+        foreach (JournalWork item in work)
+        {
+            QueueJournalFill(item.Game, item.Paths);
+        }
+    }
+
     internal void FillFromJournal(GameSettings g, IReadOnlyList<string> paths)
     {
         if (!Monitor.TryEnter(_journalGate))
@@ -3285,6 +3799,7 @@ public sealed class AutoTracer
             if (GameRunning())
             {
                 _log.Info($"{g.Name}: change journal not read, a game is running (next time)");
+                DeferJournalFill(g, paths);
                 return;
             }
 
@@ -3318,6 +3833,7 @@ public sealed class AutoTracer
             if (cancel.IsCancellationRequested || GameRunning())
             {
                 _log.Info($"{g.Name}: change journal result dropped, a game started while it was read (next time)"); // 플레이 중에는 이력도 순위 목록도 바꾸지 않음 ("순위 목록을 만든 뒤 바뀐 파일" 기준 시각이 밀리지 않게)
+                DeferJournalFill(g, paths);
                 return;
             }
 
@@ -3330,7 +3846,8 @@ public sealed class AutoTracer
 
             if (GameRunning())
             {
-                return; // 잠금을 기다리는 사이 게임이 시작됨
+                DeferJournalFill(g, paths); // 잠금을 기다리는 사이 게임이 시작됨
+                return;
             }
 
             IReadOnlyList<SessionSpan> sessions = _env.PlaySessions(g.Name);
@@ -3607,8 +4124,7 @@ public sealed class AutoTracer
 
         try
         {
-            DateTimeOffset startedAt = run.DiskReadLogOnly ? run.PlayOrigin.StartedAtUtc : run.StartedAt;
-            PlayDiskIoFile.Save(directory, run.Game.Name, startedAt, series, _log);
+            PlayDiskIoFile.SaveForStem(directory, run.Game.Name, run.PlayFileStem, series, _log); // 플레이 기록과 같은 줄기
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -4162,6 +4678,10 @@ public sealed class AutoTracer
         _log.Info($"{run.Game.Name}: learn ended, {AutoLearn.Summary(learn.Stats)}");
     }
 
+    private sealed record WrittenSizeWork(GameSettings Game, string Session, bool Traced);
+
+    private sealed record JournalWork(GameSettings Game, IReadOnlyList<string> Paths);
+
     private sealed class Run(GameSettings game, IAutoTrace session, DateTimeOffset startedAt, GameExitTracker exits, PlayOrigin playOrigin,
         PlayIdentity? playIdentity = null)
     {
@@ -4260,6 +4780,26 @@ public sealed class AutoTracer
 
         /// 디스크 쓰기 초별 요약을 이미 저장했는지.
         public bool DiskIoSaved { get; set; }
+
+        public bool IoSummaryWriteFailed { get; set; }
+
+        public bool PostGamePauseLogged { get; set; }
+
+        public bool LoadRefillRebuilt { get; set; }
+
+        public bool UnbufferedRebuilt { get; set; }
+
+        public bool RankedRebuilt { get; set; }
+
+        public bool LoadPhasesRebuilt { get; set; }
+
+        public bool OrbitScheduled { get; set; }
+
+        public bool ShadowScheduled { get; set; }
+
+        public List<TraceEvent>? Canonical { get; set; }
+
+        public string? ReplanGeneration { get; set; }
 
         /// Finish 가 세션을 멈추기 시작했음 (_lock 으로 보호).
         public bool Finishing { get; set; }

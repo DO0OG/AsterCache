@@ -74,10 +74,14 @@ public sealed record DriveCapabilities(bool CanDiscover, bool CanPrewarm, bool C
     }
 }
 
-/// 트레이스를 금지하는 유효 안티치트 판정 (등록값 우선, 없으면 폴더 탐지 결과를 게임 이름별로 캐시: 루트·등록값이 바뀌면 무효). 탐지 실패 ("unknown") 는 캐시하지 않음.
-public sealed class TraceBlockCache(Func<string, string?> detect)
+/// 트레이스를 금지하는 유효 안티치트 판정 (등록값 우선, 없으면 폴더 탐지 결과를 게임 이름별로 캐시: 루트·등록값이 바뀌면 무효). 탐지 실패 ("unknown") 는 UnknownTtl 동안만 캐시함.
+public sealed class TraceBlockCache(Func<string, string?> detect, Func<DateTimeOffset>? now = null)
 {
-    private readonly ConcurrentDictionary<string, (string Root, string? Registered, string? Cheat)> _known = new(StringComparer.OrdinalIgnoreCase);
+    /// 모름 결과를 다시 탐지하지 않고 쓰는 시간 (폴더를 깊이 훑는 탐지가 표본 루프에서 매번 불리지 않게 함).
+    public static readonly TimeSpan UnknownTtl = TimeSpan.FromMinutes(10);
+
+    private readonly Func<DateTimeOffset> _now = now ?? (static () => DateTimeOffset.UtcNow);
+    private readonly ConcurrentDictionary<string, (string Root, string? Registered, string? Cheat, DateTimeOffset? Until)> _known = new(StringComparer.OrdinalIgnoreCase);
 
     public string? Of(GameSettings g)
     {
@@ -86,17 +90,14 @@ public sealed class TraceBlockCache(Func<string, string?> detect)
             return g.AntiCheat; // 명시된 금지값은 캐시보다 먼저 (설정이 나중에 바뀌어도 바로 반영)
         }
 
-        if (_known.TryGetValue(g.Name, out var known) && known.Root == g.OriginRoot && known.Registered == g.AntiCheat)
+        if (_known.TryGetValue(g.Name, out var known) && known.Root == g.OriginRoot && known.Registered == g.AntiCheat && (known.Until is null || _now() < known.Until))
         {
             return known.Cheat;
         }
 
         string? found = detect(g.OriginRoot);
         string? cheat = AntiCheat.ForbidsTrace(found) ? found : null;
-        if (found != AutoEnv.AntiCheatUnknown)
-        {
-            _known[g.Name] = (g.OriginRoot, g.AntiCheat, cheat);
-        }
+        _known[g.Name] = (g.OriginRoot, g.AntiCheat, cheat, found == AutoEnv.AntiCheatUnknown ? _now() + UnknownTtl : null);
 
         return cheat;
     }
@@ -112,9 +113,10 @@ public readonly record struct AutoTraceVerdict(string? Blocked, bool EacOrBattlE
 }
 
 /// 자동 디스크 추적과 상주 서비스 허용용 판정 (등록값과 폴더·Riot 탐지값을 모두 봄). 게임 이름별로 캐시하고, 루트·등록값·실행 파일 이름이 바뀌거나 Refresh 를 부르면 다시 탐지합니다.
-public sealed class ScopedReadBlockCache(Func<GameSettings, AutoTraceVerdict> detect)
+public sealed class ScopedReadBlockCache(Func<GameSettings, AutoTraceVerdict> detect, Func<DateTimeOffset>? now = null)
 {
-    private readonly ConcurrentDictionary<string, (string Root, string? Registered, string Exes, AutoTraceVerdict Verdict)> _known = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Func<DateTimeOffset> _now = now ?? (static () => DateTimeOffset.UtcNow);
+    private readonly ConcurrentDictionary<string, (string Root, string? Registered, string Exes, AutoTraceVerdict Verdict, DateTimeOffset? Until)> _known = new(StringComparer.OrdinalIgnoreCase);
 
     /// 허용하지 않는 종류 (없으면 null). 등록값이 이미 금지이면 탐지 없이 그 값.
     public string? Of(GameSettings game)
@@ -134,47 +136,37 @@ public sealed class ScopedReadBlockCache(Func<GameSettings, AutoTraceVerdict> de
     public bool Refresh(GameSettings game)
     {
         bool had = _known.TryGetValue(game.Name, out var before);
-        AutoTraceVerdict now = Detect(game, out bool cacheable);
-        if (cacheable)
-        {
-            _known[game.Name] = (game.OriginRoot, game.AntiCheat, ExesKey(game), now);
-        }
-        else
-        {
-            _ = _known.TryRemove(game.Name, out _);
-        }
+        AutoTraceVerdict current = Detect(game, out bool unknown);
+        _known[game.Name] = (game.OriginRoot, game.AntiCheat, ExesKey(game), current, unknown ? _now() + TraceBlockCache.UnknownTtl : null);
 
-        return had && (before.Verdict != now || !cacheable);
+        return had && (before.Verdict != current || unknown);
     }
 
     /// 캐시된 (없으면 새로 탐지한) 판정 전체.
     public AutoTraceVerdict VerdictFor(GameSettings game)
     {
-        if (_known.TryGetValue(game.Name, out var known) && known.Root == game.OriginRoot && known.Registered == game.AntiCheat && known.Exes == ExesKey(game))
+        if (_known.TryGetValue(game.Name, out var known) && known.Root == game.OriginRoot && known.Registered == game.AntiCheat && known.Exes == ExesKey(game) && (known.Until is null || _now() < known.Until))
         {
             return known.Verdict;
         }
 
-        AutoTraceVerdict verdict = Detect(game, out bool cacheable);
-        if (cacheable)
-        {
-            _known[game.Name] = (game.OriginRoot, game.AntiCheat, ExesKey(game), verdict);
-        }
+        AutoTraceVerdict verdict = Detect(game, out bool unknown);
+        _known[game.Name] = (game.OriginRoot, game.AntiCheat, ExesKey(game), verdict, unknown ? _now() + TraceBlockCache.UnknownTtl : null);
 
         return verdict;
     }
 
-    private AutoTraceVerdict Detect(GameSettings game, out bool cacheable)
+    private AutoTraceVerdict Detect(GameSettings game, out bool unknown)
     {
         try
         {
             AutoTraceVerdict verdict = detect(game);
-            cacheable = verdict.Blocked != AutoEnv.AntiCheatUnknown; // 모름은 캐시하지 않음
+            unknown = verdict.Blocked == AutoEnv.AntiCheatUnknown; // 모름은 UnknownTtl 동안만 캐시함
             return verdict;
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
-            cacheable = false;
+            unknown = true;
             return new AutoTraceVerdict(AutoEnv.AntiCheatUnknown, false);
         }
     }
@@ -189,6 +181,12 @@ public sealed class AutoEnv
 {
     /// 수동 수집 (aster trace --live 의 기본 세션 이름) 과 겹치지 않는 이름.
     public const string TraceSessionName = "AsterCacheAutoTrace";
+
+    /// 자동 모드가 여는 ETW 세션 이름. 디스크 진단도 같은 세션을 씁니다.
+    public static IReadOnlyList<string> TraceSessionNames { get; } = [TraceSessionName];
+
+    /// 서비스 시작 때 남은 세션을 끄는 동작. 시험에서는 가짜 함수로 바꿉니다.
+    public Func<string, bool> StopStaleTraceSession { get; set; } = static _ => false;
     private const int MinBatteryPercent = 50; // 배터리가 이만큼 남았을 때만 큰 디스크 쓰기를 시작함
 
     public required Func<DateTimeOffset> Now { get; init; }
@@ -548,6 +546,8 @@ public sealed class AutoEnv
     public static AutoEnv Create(string journalDir, ILog? log = null, DiskRequestRegistry? diskRequests = null)
     {
         var cpu = new CpuLoad();
+        var antiCheatLogged = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        bool ShouldLogAntiCheat(string game, string result) => antiCheatLogged.TryAdd($"{game}\0{result}", 0);
         return new AutoEnv
         {
             Now = () => DateTimeOffset.UtcNow,
@@ -564,8 +564,8 @@ public sealed class AutoEnv
             Pids = ProcessSnapshot.Pids,
             ImagePath = ProcessSnapshot.ImagePath,
             ReadBytes = ProcessSnapshot.ReadBytes,
-            AntiCheatOf = dir => DetectAntiCheat(dir, log: log),
-            AutoTraceVerdictOf = g => DetectAutoTraceVerdict(g, log: log),
+            AntiCheatOf = dir => DetectAntiCheat(dir, log: log, shouldLog: ShouldLogAntiCheat),
+            AutoTraceVerdictOf = g => DetectAutoTraceVerdict(g, log: log, shouldLog: (_, result) => ShouldLogAntiCheat(g.OriginRoot, result)),
             DescribeBlockers = DispatchEnv.DescribeBlockers,
             PhysicalRamBytes = SystemMemory.TotalBytes,
             WindowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows),
@@ -642,6 +642,7 @@ public sealed class AutoEnv
                 flushInterval: diskReadLogOnly ? LiveSession.DiskReadLogFlushInterval : listener is null ? null : EtwProcessWatcher.FlushInterval,
                 log: log, ioSummaryRoots: roots, requestRing: ring,
                 bufferMB: diskReadLogOnly ? LiveSession.DiskReadLogBufferMB : LiveSession.DefaultBufferMB, diskReadLogOnly: diskReadLogOnly), log, diskReadLogOnly),
+            StopStaleTraceSession = LiveSession.StopStale,
             DiskRequests = diskRequests,
             Canonicalize = events => TraceBuilder.CanonicalizeCase(events),
             PrefetchBoot = g => AutoTracer.BootFromPrefetch(g),
@@ -722,66 +723,78 @@ public sealed class AutoEnv
     /// 탐지를 못 한 결과 (I/O 실패 또는 열거 불완전): 없음이 아니라 모름. 티어는 거절하고 캐시하지 않으며, 등록에는 저장하지 않습니다.
     public const string AntiCheatUnknown = LauncherScan.AntiCheatUnknown;
 
+    private const int MaxAntiCheatFailurePaths = 3;
+    private readonly record struct AntiCheatScanFailure(string Path, string ExceptionType);
+
     /// 등록에 저장해도 되는 탐지 결과 (모름은 null).
     public static string? KnownAntiCheat(string? found) => found == AntiCheatUnknown ? null : found;
 
     // 발견 때와 같은 이름 열거 (LauncherScan 과 같은 깊이, 읽기 전용). 접근 못 한 하위 폴더가 있어 못 찾았으면 모름.
-    public static string? DetectAntiCheat(string dir, Func<string, int, (List<string> Names, bool Complete)>? lister = null, ILog? log = null)
+    public static string? DetectAntiCheat(string dir, Func<string, int, (List<string> Names, bool Complete)>? lister = null, ILog? log = null,
+        Func<string, string, bool>? shouldLog = null)
     {
+        List<AntiCheatScanFailure> failures = [];
         try
         {
-            string? found = LauncherScan.DetectAntiCheat(dir, lister);
+            string? found = LauncherScan.DetectAntiCheat(dir, lister, (path, e) => AddAntiCheatFailure(failures, path, e));
             if (found == AntiCheatUnknown)
             {
-                log?.Info($"anti-cheat check incomplete (inaccessible folders under {dir}), treated as unknown");
+                LogAntiCheatIncomplete(log, dir, dir, failures, shouldLog);
             }
 
             return found;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
+            AddAntiCheatFailure(failures, dir, e);
+            LogAntiCheatIncomplete(log, dir, dir, failures, shouldLog);
             return AntiCheatUnknown;
         }
     }
 
     /// 자동 추적·상주 허용용 안티치트 판정. 허용 종류와 금지 종류가 함께 있으면 금지 종류를, 불완전한 탐지는 unknown 을 돌려줍니다.
-    public static string? DetectAutoTraceAntiCheat(string dir, Func<string, int, (List<string> Names, bool Complete)>? lister = null, ILog? log = null)
+    public static string? DetectAutoTraceAntiCheat(string dir, Func<string, int, (List<string> Names, bool Complete)>? lister = null, ILog? log = null,
+        Func<string, string, bool>? shouldLog = null)
     {
+        List<AntiCheatScanFailure> failures = [];
         try
         {
-            string? found = LauncherScan.DetectAutoTraceAntiCheat(dir, lister);
+            string? found = LauncherScan.DetectAutoTraceAntiCheat(dir, lister, (path, e) => AddAntiCheatFailure(failures, path, e));
             if (found == AntiCheatUnknown)
             {
-                log?.Info($"anti-cheat check incomplete (inaccessible folders under {dir}), treated as unknown");
+                LogAntiCheatIncomplete(log, dir, dir, failures, shouldLog);
             }
 
             return found;
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
-            log?.Warn($"anti-cheat check failed ({e.GetType().Name}), treated as unknown");
+            LogAntiCheatFailure(log, dir, dir, e, shouldLog);
             return AntiCheatUnknown;
         }
     }
 
     /// 게임 하나의 자동 추적·상주 판정: 폴더의 모든 흔적 (하위 폴더 속성을 못 읽거나 열거가 끝까지 못 가면 모름) 과, 등록값과 무관하게 적용하는 Riot 식별 규칙 (Riot 게임이고 Vanguard 가 있으면 vanguard).
-    public static AutoTraceVerdict DetectAutoTraceVerdict(GameSettings g, Func<bool>? vanguardInstalled = null, Func<string, int, (List<string> Names, bool Complete)>? lister = null, ILog? log = null)
+    public static AutoTraceVerdict DetectAutoTraceVerdict(GameSettings g, Func<bool>? vanguardInstalled = null,
+        Func<string, int, (List<string> Names, bool Complete)>? lister = null, ILog? log = null, Func<string, string, bool>? shouldLog = null)
     {
         string? blocked;
         bool eacOrBattlEye;
+        List<AntiCheatScanFailure> failures = [];
         try
         {
-            (IReadOnlyList<string> kinds, bool complete) = LauncherScan.DetectAutoTraceKinds(g.OriginRoot, lister);
+            (IReadOnlyList<string> kinds, bool complete) = LauncherScan.DetectAutoTraceKinds(g.OriginRoot, lister,
+                (path, e) => AddAntiCheatFailure(failures, path, e));
             blocked = kinds.FirstOrDefault(LauncherScan.IsScopedReadBlocked) ?? (complete ? null : AntiCheatUnknown);
             eacOrBattlEye = kinds.Any(k => k is "eac" or "battleye");
             if (!complete)
             {
-                log?.Info($"anti-cheat check incomplete (inaccessible folders under {g.OriginRoot}), treated as unknown");
+                LogAntiCheatIncomplete(log, g.Name, g.OriginRoot, failures, shouldLog);
             }
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
-            log?.Warn($"anti-cheat check failed ({e.GetType().Name}), treated as unknown");
+            LogAntiCheatFailure(log, g.Name, g.OriginRoot, e, shouldLog);
             return new AutoTraceVerdict(AntiCheatUnknown, false);
         }
 
@@ -799,6 +812,36 @@ public sealed class AutoEnv
         }
 
         return new AutoTraceVerdict(blocked, eacOrBattlEye);
+    }
+
+    private static void AddAntiCheatFailure(List<AntiCheatScanFailure> failures, string path, Exception error)
+    {
+        if (failures.Count < MaxAntiCheatFailurePaths && !failures.Any(failure => string.Equals(failure.Path, path, StringComparison.OrdinalIgnoreCase)))
+        {
+            failures.Add(new AntiCheatScanFailure(path, error.GetType().Name));
+        }
+    }
+
+    private static void LogAntiCheatIncomplete(ILog? log, string game, string dir, IReadOnlyList<AntiCheatScanFailure> failures,
+        Func<string, string, bool>? shouldLog)
+    {
+        if (log is null || shouldLog?.Invoke(game, AntiCheatUnknown) == false)
+        {
+            return;
+        }
+
+        string detail = failures.Count == 0
+            ? string.Empty
+            : "; failures: " + string.Join(", ", failures.Select(failure => $"{failure.Path} ({failure.ExceptionType})"));
+        log.Info($"anti-cheat check incomplete (inaccessible folders under {dir}{detail}), treated as unknown");
+    }
+
+    private static void LogAntiCheatFailure(ILog? log, string game, string dir, Exception error, Func<string, string, bool>? shouldLog)
+    {
+        if (log is not null && shouldLog?.Invoke(game, AntiCheatUnknown) != false)
+        {
+            log.Warn($"anti-cheat check failed under {dir} ({error.GetType().Name}), treated as unknown");
+        }
     }
 
     private sealed class LiveAutoTrace(LiveSession session, ILog? log, bool diskReadLogOnly) : IAutoTrace

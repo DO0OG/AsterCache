@@ -470,6 +470,41 @@ public sealed class PlaySeriesTests
     }
 
     [Fact]
+    public void FilesWrittenUnderTheOldKeyRuleAreKeptToTheLimitWhenNoOtherGameSharesTheKey()
+    {
+        using var dir = new TempDir();
+        string folder = dir.Combine("play_series");
+        _ = Directory.CreateDirectory(folder);
+        string[] stamps = [.. Enumerable.Range(0, 9).Select(i => PlaySeriesFile.Stamp(Start.AddDays(i)))];
+        foreach (string stamp in stamps)
+        {
+            File.WriteAllText(Path.Combine(folder, $"Lone_Game_{stamp}{PlayDiskIoFile.Suffix}"), "old"); // 옛 키: 밑줄을 한 개로 적음
+        }
+
+        PlaySeriesFile.PruneDiagnosticFiles(folder, "Lone_Game");
+
+        Assert.Equal(8, Directory.GetFiles(folder, "Lone_Game_*").Length);
+        Assert.False(File.Exists(Path.Combine(folder, $"Lone_Game_{stamps[0]}{PlayDiskIoFile.Suffix}")));
+    }
+
+    [Fact]
+    public void OldKeyFilesAreLeftAloneWhenAnotherKnownGameOwnsThatKey()
+    {
+        using var dir = new TempDir();
+        string folder = dir.Combine("play_series");
+        _ = Directory.CreateDirectory(folder);
+        PlaySeriesFile.AddKnownGameNames(["Pair One"]); // 새 키 Pair_One 은 이름이 Pair_One 인 게임의 옛 키와 같음
+        for (int i = 0; i < 9; i++)
+        {
+            File.WriteAllText(Path.Combine(folder, $"Pair_One_{PlaySeriesFile.Stamp(Start.AddDays(i))}{PlayDiskIoFile.Suffix}"), "other game");
+        }
+
+        PlaySeriesFile.PruneDiagnosticFiles(folder, "Pair_One");
+
+        Assert.Equal(9, Directory.GetFiles(folder, "Pair_One_*").Length);
+    }
+
+    [Fact]
     public void TheSystemWideValuesAreReadSeparatelyAndAFailureThereLeavesTheOtherValuesAndEmptiesOnlyThose()
     {
         using var dir = new TempDir();

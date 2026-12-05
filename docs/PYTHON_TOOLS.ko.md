@@ -2,7 +2,7 @@
 
 # Python 연구·측정 도구
 
-이 문서는 저장소의 Python 참조 구현(`bench/`, `prefetch/`, `relayout/`, `astercache_v07.py` 등)의 구성과 실행 방법을 담습니다. C# 최종본의 사용법은 [README.ko.md](../README.ko.md)와 [csharp/README.ko.md](../csharp/README.ko.md)를 보십시오.
+이 문서는 저장소의 Python 참조 구현(`bench/`, `prefetch/`, `relayout/`, `astercache_v07.py` 등)의 구성과 실행 방법을 담습니다. 현재 배포판의 사용법은 최상위 [README.ko.md](../README.ko.md)를 보십시오. C# 트레이와 CLI 의 개발 안내는 [csharp/README.ko.md](../csharp/README.ko.md)에 있습니다.
 
 ## 구성
 
@@ -50,7 +50,7 @@ python -m bench.concurrent_run --root D:\AsterBench --repeat 3 --think-us 0 250 
 ```
 
 - `stream_tune`은 재배치된 존에서 청크 크기, 큐 깊이, SEQUENTIAL_SCAN 힌트를 바꿔 가며 잽니다. 캐시를 비우는 준비는 도구 설명대로 언버퍼드 읽기로 핫 범위를 밀어낸 뒤 `--flush-mib`만큼 다른 데이터를 읽는 방식입니다. 드라이브 캐시를 완전히 비웠는지는 확인하지 않았습니다. `--reuse`를 주면 파일 핸들을 유지합니다.
-- `concurrent_run`은 스트림과 트레이스 재생을 동시에 시작하고, 마지막 요청까지의 벽시계 시간을 잽니다. `--think-us`는 요청당 게임 연산 시간(마이크로초)입니다.
+- `concurrent_run`은 스트림과 트레이스 재생을 동시에 시작하고, 마지막 요청까지의 실제 경과 시간을 잽니다. `--think-us`는 요청당 게임 연산 시간(마이크로초)입니다.
 
 ### 재배치 (`relayout`)
 

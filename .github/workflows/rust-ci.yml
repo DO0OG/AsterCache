@@ -4,9 +4,9 @@ on:
   workflow_call:
   push:
     branches: [main]
-    paths: ["rust/**", ".github/workflows/rust-*.yml"]
+    paths: ["rust/**", "testdata/**", ".github/workflows/rust-*.yml"]
   pull_request:
-    paths: ["rust/**", ".github/workflows/rust-*.yml"]
+    paths: ["rust/**", "testdata/**", ".github/workflows/rust-*.yml"]
   workflow_dispatch:
 
 jobs:
@@ -27,7 +27,19 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
-      - run: cargo build --release --locked
+      - name: Build release with a test version
+        shell: pwsh
+        env:
+          ASTERCACHE_VERSION: 0.0.0-ci+${{ github.sha }}
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
+          $actual = (Get-Item target/release/astercache-resident.exe).VersionInfo.ProductVersion
+          if ($actual -ne $env:ASTERCACHE_VERSION) { throw "ProductVersion '$actual' is not '$env:ASTERCACHE_VERSION'" }
+          $info = (Get-Item -LiteralPath target/release/astercache-resident.exe).VersionInfo
+          $expectedFile = (($env:ASTERCACHE_VERSION -split '[-+]')[0]) + '.0'
+          if ($info.FileVersion -ne $expectedFile) { throw "FileVersion '$($info.FileVersion)' is not '$expectedFile'" }
+          if ($info.ProductName -ne 'AsterCache.Resident') { throw "ProductName '$($info.ProductName)' is not 'AsterCache.Resident'" }
       - name: Print executable size
         shell: pwsh
         run: |

@@ -39,11 +39,20 @@ jobs:
       - name: Build resident service (Rust 1.81.0, release)
         shell: pwsh
         working-directory: rust
+        env:
+          # build.rs puts this into the exe's version resource, so it carries the same ProductVersion as the C# executables (version+commit).
+          ASTERCACHE_VERSION: ${{ inputs.version }}+${{ github.sha }}
         run: |
           rustup toolchain install 1.81.0 --profile minimal
           # cargo does not accept a dot in the target name, so the build name is astercache-resident and the shipped name is AsterCache.Resident.exe.
           cargo +1.81.0 build --release --locked
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
+          $actual = (Get-Item -LiteralPath target/release/astercache-resident.exe).VersionInfo.ProductVersion
+          if ($actual -ne $env:ASTERCACHE_VERSION) { throw "ProductVersion '$actual' is not '$env:ASTERCACHE_VERSION'" }
+          $info = (Get-Item -LiteralPath target/release/astercache-resident.exe).VersionInfo
+          $expectedFile = (($env:ASTERCACHE_VERSION -split '[-+]')[0]) + '.0'
+          if ($info.FileVersion -ne $expectedFile) { throw "FileVersion '$($info.FileVersion)' is not '$expectedFile'" }
+          if ($info.ProductName -ne 'AsterCache.Resident') { throw "ProductName '$($info.ProductName)' is not 'AsterCache.Resident'" }
           Copy-Item -LiteralPath target/release/astercache-resident.exe -Destination ../artifacts/gui/AsterCache.Resident.exe
       - name: Add third-party license notices (zip and installer both carry artifacts/gui)
         shell: pwsh

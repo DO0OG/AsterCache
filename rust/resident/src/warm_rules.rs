@@ -26,21 +26,13 @@ pub fn choose_target(plan: &Plan, launcher_game: Option<&str>, usable: &dyn Fn(&
     best.map(|(i, _)| i)
 }
 
-/// 한 표본에 여러 런처가 있으면 올릴 수 있는 게임 중 마지막 플레이가 가장 최근인 게임을 고릅니다.
-pub fn choose_launcher_target(plan: &Plan, launcher_games: &[String], usable: &dyn Fn(&Game) -> bool) -> Option<usize> {
-    let mut best: Option<(usize, u64)> = None;
-    for (i, game) in plan.games.iter().enumerate() {
-        if !launcher_games.iter().any(|name| name == &game.name) || game.warm_set().is_none() || !usable(game) {
-            continue;
-        }
-
-        let played = game.last_play_end_filetime.unwrap_or(0);
-        if best.map_or(true, |(_, previous)| played > previous) {
-            best = Some((i, played));
-        }
+/// 빠짐 확인 대상을 설정 순서로 돌아가며 고릅니다.
+pub fn choose_probe_target(plan: &Plan, start: usize, exclude: Option<usize>, usable: &dyn Fn(&Game) -> bool) -> Option<usize> {
+    let count = plan.games.len();
+    if count == 0 {
+        return None;
     }
-
-    best.map(|(i, _)| i)
+    (0..count).map(|offset| (start + offset) % count).find(|&index| Some(index) != exclude && plan.games[index].warm_set().is_some() && usable(&plan.games[index]))
 }
 
 #[derive(Debug, Default, Clone)]
@@ -251,12 +243,13 @@ mod tests {
     }
 
     #[test]
-    fn r2_multiple_launcher_matches_choose_the_most_recent_eligible_game() {
-        let plan = plan_with((true, Some(5)), (true, Some(9)));
-        let matches = ["Call of Duty".to_string(), "VALORANT".to_string()];
-        assert_eq!(choose_launcher_target(&plan, &matches, &|_| true), Some(1));
-        assert_eq!(choose_launcher_target(&plan, &matches, &|g| g.name != "VALORANT"), Some(0));
-        assert_eq!(choose_launcher_target(&plan, &matches, &|_| false), None);
+    fn probes_rotate_across_games_and_skip_the_current_warm_target() {
+        let plan = plan_with((true, Some(9)), (true, Some(5)));
+        assert_eq!(choose_probe_target(&plan, 0, None, &|_| true), Some(0));
+        assert_eq!(choose_probe_target(&plan, 1, None, &|_| true), Some(1));
+        assert_eq!(choose_probe_target(&plan, 0, Some(0), &|_| true), Some(1));
+        assert_eq!(choose_probe_target(&plan, 1, None, &|g| g.name == "Call of Duty"), Some(0));
+        assert_eq!(choose_probe_target(&plan, 0, None, &|_| false), None);
     }
 
     #[test]

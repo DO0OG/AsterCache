@@ -32,10 +32,13 @@ pub trait GuardedReadBackend {
     fn read_at(&mut self, session: &mut Self::Session, offset: u64, length: u32, processed_bytes: u64, stop: &mut dyn StopCheck) -> ReadResult;
 }
 
-/// 호출 직후 `OVERLAPPED.Internal` 이 펜딩이 아니더라도 `ReadFile` 호출부터 그 값을 읽은 직후까지 `max_ms` 이상 걸렸으면 디스크 읽기입니다
-/// (읽는 스레드가 밀린 사이에 끝난 디스크 읽기를 적중으로 세지 않음).
-pub fn is_cache_hit(pending_at_return: bool, issue_ms: f64, max_ms: f64) -> bool {
-    !pending_at_return && issue_ms < max_ms
+/// 유휴 읽기는 분류 시점에 완료됐고 호출부터 그 시점까지 짧으면 적중입니다. R4 는 반환 때 펜딩이 아니고 호출도 짧아야 적중입니다.
+pub fn is_cache_hit(pending_at_return: bool, completed_at_check: bool, issue_ms: f64, elapsed_ms: f64, max_ms: f64, reread: bool) -> bool {
+    if reread {
+        !pending_at_return && completed_at_check && issue_ms < max_ms
+    } else {
+        completed_at_check && elapsed_ms < max_ms
+    }
 }
 
 #[derive(Debug)]
@@ -124,7 +127,15 @@ fn count_probe_observation(report: &mut GuardedProbeReport, observation: ReadObs
     stop.on_read_progress(report.read_bytes);
 }
 
-fn read_ranges<B: GuardedReadBackend>(backend: &mut B, file: usize, ranges: &[Range], budget_bytes: u64, report: &mut GuardedReport, stop: &mut dyn StopCheck) -> FileOutcome {
+fn read_ranges<B: GuardedReadBackend>(
+    backend: &mut B,
+    file: usize,
+    ranges: &[Range],
+    budget_bytes: u64,
+    budget_stop_reason: StopReason,
+    report: &mut GuardedReport,
+    stop: &mut dyn StopCheck,
+) -> FileOutcome {
     // 파일을 열기 직전에 멈춤 조건(게임 시작·서비스 정지·지시 파일 변경)을 봅니다.
     if let Some(reason) = stop.should_stop(report.processed_bytes, GUARDED_READ_BYTES) {
         return FileOutcome::Stopped(reason);
@@ -147,7 +158,7 @@ fn read_ranges<B: GuardedReadBackend>(backend: &mut B, file: usize, ranges: &[Ra
                 next_check = report.processed_bytes.saturating_add(MIB);
             }
             if report.read_bytes.saturating_add(length) > budget_bytes {
-                return FileOutcome::Stopped(StopReason::BudgetExhausted);
+                return FileOutcome::Stopped(budget_stop_reason);
             }
 
             match backend.read_at(&mut session, offset, length as u32, report.processed_bytes, stop) {
@@ -181,6 +192,10 @@ fn read_ranges<B: GuardedReadBackend>(backend: &mut B, file: usize, ranges: &[Ra
 
 /// 지시 파일의 순서대로 읽습니다: 연달아 나오는 같은 파일의 범위만 한 번 연 핸들로 읽고, 열지 못한 파일은 그 순회에서 다시 열지 않고 끝에서 한 번 다시 시도합니다.
 pub fn lift<B: GuardedReadBackend>(backend: &mut B, set: &SetData, budget_bytes: u64, stop: &mut dyn StopCheck) -> GuardedReport {
+    lift_with_budget_stop(backend, set, budget_bytes, StopReason::BudgetExhausted, stop)
+}
+
+pub fn lift_with_budget_stop<B: GuardedReadBackend>(backend: &mut B, set: &SetData, budget_bytes: u64, budget_stop_reason: StopReason, stop: &mut dyn StopCheck) -> GuardedReport {
     let mut report = GuardedReport { stop: StopReason::Completed, ..GuardedReport::default() };
     let segments = range_segments(set);
     let mut retry: Vec<&Segment<Range>> = Vec::new();
@@ -190,7 +205,7 @@ pub fn lift<B: GuardedReadBackend>(backend: &mut B, set: &SetData, budget_bytes:
             retry.push(segment);
             continue;
         }
-        match read_ranges(backend, segment.file, &segment.items, budget_bytes, &mut report, stop) {
+        match read_ranges(backend, segment.file, &segment.items, budget_bytes, budget_stop_reason, &mut report, stop) {
             FileOutcome::Complete => {}
             FileOutcome::Skipped(reason) => {
                 report.skipped.insert(segment.file, reason);
@@ -218,7 +233,7 @@ pub fn lift<B: GuardedReadBackend>(backend: &mut B, set: &SetData, budget_bytes:
             report.retries += 1;
             report.skipped.remove(&segment.file);
         }
-        match read_ranges(backend, segment.file, &segment.items, budget_bytes, &mut report, stop) {
+        match read_ranges(backend, segment.file, &segment.items, budget_bytes, budget_stop_reason, &mut report, stop) {
             FileOutcome::Complete => {}
             FileOutcome::Skipped(reason) => {
                 report.skipped.insert(segment.file, reason);
@@ -238,12 +253,14 @@ pub fn lift<B: GuardedReadBackend>(backend: &mut B, set: &SetData, budget_bytes:
     report
 }
 
+#[allow(clippy::too_many_arguments)] // 멈춘 까닭 인자 하나를 더하는 변경이라 구조체로 묶지 않음
 fn read_samples<B: GuardedReadBackend>(
     backend: &mut B,
     file: usize,
     indices: &[usize],
     samples: &[Sample],
     budget_bytes: u64,
+    budget_stop_reason: StopReason,
     report: &mut GuardedProbeReport,
     stop: &mut dyn StopCheck,
 ) -> FileOutcome {
@@ -267,7 +284,7 @@ fn read_samples<B: GuardedReadBackend>(
         }
         // 빠진 표본이면 미리 읽기까지 64 KiB 가 든다고 보고, 그만큼이 남아 있을 때만 읽습니다.
         if report.read_bytes.saturating_add(PROBE_MISS_COST_BYTES) > budget_bytes {
-            return FileOutcome::Stopped(StopReason::BudgetExhausted);
+            return FileOutcome::Stopped(budget_stop_reason);
         }
 
         match backend.read_at(&mut session, sample.offset, sample.length as u32, report.read_bytes, stop) {
@@ -298,6 +315,10 @@ fn read_samples<B: GuardedReadBackend>(
 
 /// 64개의 4 KiB 표본을 읽어 캐시에 없던 표본을 빠진 것으로 셉니다. 순서는 표본 순서(물리 순서)를 지킵니다.
 pub fn probe<B: GuardedReadBackend>(backend: &mut B, samples: &[Sample], budget_bytes: u64, stop: &mut dyn StopCheck) -> GuardedProbeReport {
+    probe_with_budget_stop(backend, samples, budget_bytes, StopReason::BudgetExhausted, stop)
+}
+
+pub fn probe_with_budget_stop<B: GuardedReadBackend>(backend: &mut B, samples: &[Sample], budget_bytes: u64, budget_stop_reason: StopReason, stop: &mut dyn StopCheck) -> GuardedProbeReport {
     let mut report = GuardedProbeReport { stop: StopReason::Completed, samples: vec![None; samples.len()], read_bytes: 0, cache_hits: 0, cache_misses: 0, retries: 0, skipped: BTreeMap::new() };
     let mut segments: Vec<Segment<usize>> = Vec::new();
     for (index, sample) in samples.iter().enumerate() {
@@ -310,7 +331,7 @@ pub fn probe<B: GuardedReadBackend>(backend: &mut B, samples: &[Sample], budget_
             retry.push(segment);
             continue;
         }
-        match read_samples(backend, segment.file, &segment.items, samples, budget_bytes, &mut report, stop) {
+        match read_samples(backend, segment.file, &segment.items, samples, budget_bytes, budget_stop_reason, &mut report, stop) {
             FileOutcome::Complete => {}
             FileOutcome::Skipped(reason) => {
                 report.skipped.insert(segment.file, reason);
@@ -337,7 +358,7 @@ pub fn probe<B: GuardedReadBackend>(backend: &mut B, samples: &[Sample], budget_
             report.retries += 1;
             report.skipped.remove(&segment.file);
         }
-        match read_samples(backend, segment.file, &segment.items, samples, budget_bytes, &mut report, stop) {
+        match read_samples(backend, segment.file, &segment.items, samples, budget_bytes, budget_stop_reason, &mut report, stop) {
             FileOutcome::Complete => {}
             FileOutcome::Skipped(reason) => {
                 report.skipped.insert(segment.file, reason);
@@ -438,11 +459,14 @@ mod tests {
     }
 
     #[test]
-    fn a_return_that_is_not_pending_counts_as_a_hit_only_when_the_call_was_quick() {
-        assert!(is_cache_hit(false, 0.05, 1.0));
-        assert!(!is_cache_hit(false, 1.0, 1.0)); // 호출이 문턱 이상 걸렸으면 디스크 읽기
-        assert!(!is_cache_hit(false, 40.0, 1.0));
-        assert!(!is_cache_hit(true, 0.01, 1.0)); // 펜딩이면 늘 디스크 읽기
+    fn idle_reads_that_complete_before_classification_count_as_hits_but_reread_keeps_its_pending_rule() {
+        assert!(is_cache_hit(false, true, 0.05, 0.05, 1.0, false));
+        assert!(is_cache_hit(true, true, 0.05, 0.2, 1.0, false), "펜딩 반환 뒤 확인 전에 완료된 짧은 유휴 읽기");
+        assert!(!is_cache_hit(true, false, 0.05, 0.05, 1.0, false));
+        assert!(!is_cache_hit(true, true, 0.05, 1.0, 1.0, false)); // 확인까지 문턱 이상 걸렸으면 디스크 읽기
+        assert!(is_cache_hit(false, true, 0.05, 0.05, 1.0, true));
+        assert!(!is_cache_hit(true, true, 0.01, 0.02, 1.0, true)); // R4 는 반환 때 펜딩이면 기존처럼 빗나감
+        assert!(!is_cache_hit(false, true, 1.0, 1.0, 1.0, true));
     }
 
     #[test]
@@ -539,6 +563,25 @@ mod tests {
         assert_eq!(report.samples, [Some(true), Some(true), Some(false), Some(false)]);
         assert_eq!((report.retries, backend.opens.as_slice()), (1, [0, 0].as_slice()));
         assert_eq!(backend.read_offsets.len(), 4); // 첫 관측 두 개는 다시 읽지 않음
+    }
+
+    #[test]
+    fn a_cached_probe_does_not_repeat_the_lift_or_spend_the_daily_budget() {
+        let set = set(vec![Range { file: 0, offset: 0, length: MIB, grade: 0 }], vec![file()]);
+        let samples = [Sample { file: 0, offset: 0, length: 4096 }];
+        let mut backend = Fake { hits: vec![true], ..Fake::default() };
+        let mut ledger = crate::budget::Ledger::default();
+        let probe = probe(&mut backend, &samples, u64::MAX, &mut Never);
+        let rewarm = crate::probe_rules::needs_rewarm(crate::probe_rules::missing_ratio(&probe.samples));
+        if rewarm {
+            let lift = lift(&mut backend, &set, u64::MAX, &mut Never);
+            ledger.add_game_read_to("g", &["disk 0".into()], lift.read_bytes);
+        }
+
+        assert!(!rewarm);
+        assert_eq!((probe.cache_hits, probe.cache_misses, probe.read_bytes), (1, 0, 0));
+        assert_eq!(backend.reads_done, 1, "적중 프로브 뒤 같은 집합을 다시 올리지 않음");
+        assert_eq!(ledger.disks.get("disk 0").map_or(0, |disk| disk.read_bytes_today), 0);
     }
 
     #[test]

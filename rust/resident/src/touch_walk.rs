@@ -8,6 +8,7 @@
 //! 하드 폴트 조회는 약 수 ms 의 CPU 가 들므로 묶음마다 하지 않고 64 MiB 마다 (느린 조각이 나오면 8 MiB 마다) 합니다 (`StandbyTouch.cs` 와 같은 방식, R-11).
 
 use crate::constants::{BUNDLE_BYTES, FAULT_CHECK_BYTES, FAULT_READ_BYTES, MAX_GRADE, MIB, SUSPECT_CHECK_BYTES, SUSPECT_CHECK_MIN_MS, SUSPECT_MIN_MS, SUSPECT_MS_PER_MIB, VIEW_RUN_BYTES};
+use crate::hold_rules::Arm;
 use crate::plan::SetData;
 use std::collections::{BTreeMap, HashSet};
 
@@ -167,6 +168,12 @@ pub enum StopReason {
     PlanChanged,
     /// 읽기 예산(하루 상한이나 이번 허용량)을 다 씀.
     BudgetExhausted,
+    /// 게임별 하루 읽기 몫을 다 씀.
+    GameBudgetExhausted,
+    /// 만진 범위에서 메모리에 없던 몫이 10% 를 넘음.
+    ColdPageShareExceeded,
+    /// 시작 만지기의 하드 폴트 읽기 어림 상한에 닿음.
+    ColdReadCap,
     /// 하드 폴트 수를 읽을 수 없어 읽은 양을 가릴 수 없음.
     FaultCountUnavailable,
 }
@@ -195,6 +202,9 @@ impl StopReason {
             StopReason::FilesChanged => "set_file_changed_or_watch_failed",
             StopReason::PlanChanged => "plan_file_changed",
             StopReason::BudgetExhausted => "read_budget_exhausted",
+            StopReason::GameBudgetExhausted => "game_daily_read_budget_exhausted",
+            StopReason::ColdPageShareExceeded => "cold_page_share_over_10_percent",
+            StopReason::ColdReadCap => "start_touch_read_cap_reached",
             StopReason::FaultCountUnavailable => "fault_count_unavailable",
         }
     }
@@ -210,6 +220,9 @@ impl StopReason {
             StopReason::Completed
                 | StopReason::GameReadRate
                 | StopReason::BudgetExhausted
+                | StopReason::GameBudgetExhausted
+                | StopReason::ColdPageShareExceeded
+                | StopReason::ColdReadCap
                 | StopReason::Overlap
                 | StopReason::LowMemory
                 | StopReason::TouchCap
@@ -282,12 +295,26 @@ pub struct WalkOptions {
     pub touch_cap_bytes: u64,
     /// 쥘 뷰 수의 상한: 쥐는 팔에서 이 수만큼 쥐었으면 새 뷰를 만들지 않고 멈춥니다.
     pub max_views: usize,
+    /// 일부 시작 만지기에서 묶음마다 폴트를 재고, 읽은 몫이 이 비율을 넘으면 멈춥니다.
+    pub stop_when_cold_share_exceeds: Option<f64>,
+    /// 하드 폴트 수로 어림한 읽기의 추가 상한.
+    pub max_est_read_bytes: u64,
+    /// 이 걸음에 적용한 읽기 예산을 다 썼을 때 기록할 까닭.
+    pub read_budget_stop_reason: StopReason,
 }
 
 impl WalkOptions {
     /// 메모리 한도와 뷰 수 상한이 없는 설정 (시험과 실측 도구용).
     pub const fn unlimited(keep_views: bool, read_budget_bytes: u64) -> Self {
-        Self { keep_views, read_budget_bytes, touch_cap_bytes: u64::MAX, max_views: usize::MAX }
+        Self {
+            keep_views,
+            read_budget_bytes,
+            touch_cap_bytes: u64::MAX,
+            max_views: usize::MAX,
+            stop_when_cold_share_exceeds: None,
+            max_est_read_bytes: u64::MAX,
+            read_budget_stop_reason: StopReason::BudgetExhausted,
+        }
     }
 }
 
@@ -323,6 +350,10 @@ pub struct WalkReport<V> {
 
 pub fn estimate_read_bytes(fault_delta: u32, touched_bytes: u64) -> u64 {
     (u64::from(fault_delta) * FAULT_READ_BYTES).min(touched_bytes)
+}
+
+pub fn read_share_exceeds(read_bytes: u64, touched_bytes: u64, limit: f64) -> bool {
+    touched_bytes > 0 && read_bytes as f64 / touched_bytes as f64 > limit
 }
 
 /// 하드 폴트 조회 구간의 셈: 앞의 조회 뒤 만진 양과 걸린 시간.
@@ -402,7 +433,7 @@ impl<B: TouchBackend> Walk<'_, B> {
             }
 
             if self.report.est_read_bytes + len > self.opts.read_budget_bytes {
-                self.report.stop = StopReason::BudgetExhausted;
+                self.report.stop = self.opts.read_budget_stop_reason;
                 return false;
             }
         }
@@ -451,12 +482,24 @@ impl<B: TouchBackend> Walk<'_, B> {
             self.meter.since_ms += ms;
             let suspect = ms > SUSPECT_MIN_MS.max(SUSPECT_MS_PER_MIB * len as f64 / MIB as f64);
             self.report.suspect_pieces += u64::from(suspect);
-            let due = self.meter.since_bytes >= FAULT_CHECK_BYTES || (suspect && self.meter.since_bytes >= SUSPECT_CHECK_BYTES && self.meter.since_ms >= SUSPECT_CHECK_MIN_MS);
+            // 한도를 둔 팔은 처음 SUSPECT_CHECK_BYTES 까지만 묶음마다 조회하고(조회마다 수 ms 의 CPU), 그 뒤는 기존 주기로 돌아갑니다.
+            let limited = self.opts.stop_when_cold_share_exceeds.is_some() || self.opts.max_est_read_bytes != u64::MAX;
+            let due = (limited && self.report.touched_bytes <= SUSPECT_CHECK_BYTES)
+                || self.meter.since_bytes >= FAULT_CHECK_BYTES
+                || (suspect && self.meter.since_bytes >= SUSPECT_CHECK_BYTES && self.meter.since_ms >= SUSPECT_CHECK_MIN_MS);
             if due {
                 let outcome = self.meter.check(self.backend, &mut self.report);
                 self.stop.on_read_progress(self.report.est_read_bytes);
                 if let Some(why) = outcome {
                     self.report.stop = why;
+                    break;
+                }
+                if self.opts.stop_when_cold_share_exceeds.is_some_and(|limit| read_share_exceeds(self.report.est_read_bytes, self.report.touched_bytes, limit)) {
+                    self.report.stop = StopReason::ColdPageShareExceeded;
+                    break;
+                }
+                if self.report.est_read_bytes >= self.opts.max_est_read_bytes {
+                    self.report.stop = StopReason::ColdReadCap;
                     break;
                 }
             }
@@ -538,9 +581,18 @@ pub fn walk<B: TouchBackend>(backend: &mut B, windows: &[Window], opts: WalkOpti
     state.report
 }
 
+/// 쥐지 않는 비교 팔은 매핑·만지기 없이 기준선으로 둡니다.
+pub fn walk_start_touch<B: TouchBackend>(arm: Option<Arm>, backend: &mut B, set: &SetData, opts: WalkOptions, stop: &mut dyn StopCheck) -> Option<WalkReport<B::View>> {
+    if arm == Some(Arm::NoHold) {
+        return None;
+    }
+    Some(walk(backend, &plan_windows(set), opts, stop))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constants::KIB;
     use crate::plan::{Range, SetFile, SetSource};
 
     fn file(in_roots: bool) -> SetFile {
@@ -745,6 +797,9 @@ mod tests {
             StopReason::Completed,
             StopReason::GameReadRate,
             StopReason::BudgetExhausted,
+            StopReason::GameBudgetExhausted,
+            StopReason::ColdPageShareExceeded,
+            StopReason::ColdReadCap,
             StopReason::Overlap,
             StopReason::LowMemory,
             StopReason::TouchCap,
@@ -784,6 +839,46 @@ mod tests {
     }
 
     #[test]
+    fn no_hold_arm_does_not_map_touch_or_query_hard_faults() {
+        let set = set(&[(0, 0, 2 * MIB)], vec![file(true)]);
+        let mut mapper = Fake::default();
+        let result = walk_start_touch(Some(Arm::NoHold), &mut mapper, &set, WalkOptions::unlimited(false, u64::MAX), &mut Never);
+        assert!(result.is_none());
+        assert!(mapper.touched.is_empty() && mapper.sections.is_empty() && mapper.views.is_empty());
+        assert_eq!(mapper.fault_queries, 0);
+    }
+
+    #[test]
+    fn hold_arm_stops_after_a_cold_bundle_pushes_the_missing_share_over_ten_percent() {
+        let mut mapper = Fake { fault_plan: vec![0, 4, 0, 0], ..Fake::default() };
+        let options = WalkOptions { keep_views: true, stop_when_cold_share_exceeds: Some(0.10), max_est_read_bytes: 4 * MIB, ..OPTS };
+        let report = walk(&mut mapper, &four_mib(), options, &mut Never);
+        assert_eq!(report.stop, StopReason::ColdPageShareExceeded);
+        assert_eq!((report.touched_bytes, report.est_read_bytes), (2 * MIB, 256 * KIB));
+        assert_eq!(mapper.touched.len(), 2, "새 묶음을 더 시작하지 않음");
+        assert_eq!(report.held.iter().map(|view| view.bytes).sum::<u64>(), 2 * MIB);
+    }
+
+    #[test]
+    fn hold_arm_keeps_touching_a_fully_cached_set_and_the_estimated_read_cap_stays_available() {
+        let mut mapper = Fake::default();
+        let set = set(&[(0, 0, 4 * MIB)], vec![file(true)]);
+        let report =
+            walk_start_touch(Some(Arm::Hold), &mut mapper, &set, WalkOptions { keep_views: true, stop_when_cold_share_exceeds: Some(0.10), max_est_read_bytes: 4 * MIB, ..OPTS }, &mut Never).unwrap();
+        assert_eq!((report.stop, report.touched_bytes, report.est_read_bytes), (StopReason::Completed, 4 * MIB, 0));
+        assert_eq!(report.held.iter().map(|view| view.bytes).sum::<u64>(), 4 * MIB);
+    }
+
+    #[test]
+    fn hold_arm_stops_before_estimated_start_touch_reads_exceed_four_mib() {
+        let mut mapper = Fake { fault_plan: vec![16, 16, 16, 16], ..Fake::default() };
+        let options = WalkOptions { keep_views: true, max_est_read_bytes: 2 * MIB, ..OPTS };
+        let report = walk(&mut mapper, &four_mib(), options, &mut Never);
+        assert_eq!((report.stop, report.est_read_bytes, report.touched_bytes), (StopReason::ColdReadCap, 2 * MIB, 2 * MIB));
+        assert_eq!(mapper.touched.len(), 2);
+    }
+
+    #[test]
     fn r11_the_fault_count_is_queried_every_64_mib_not_every_bundle() {
         let mut b = Fake::default();
         let r = walk(&mut b, &one_file(130), OPTS, &mut Never);
@@ -797,6 +892,15 @@ mod tests {
         let mut b = Fake::default();
         let _ = walk(&mut b, &one_file(2560), OPTS, &mut Never);
         assert!(b.fault_queries <= 2560 / 64 + 2, "{}", b.fault_queries);
+    }
+
+    #[test]
+    fn the_limited_arm_queries_faults_per_bundle_only_for_the_first_8_mib() {
+        let mut b = Fake::default();
+        let options = WalkOptions { keep_views: true, stop_when_cold_share_exceeds: Some(0.10), max_est_read_bytes: 4 * MIB, ..OPTS };
+        let r = walk(&mut b, &one_file(256), options, &mut Never);
+        assert_eq!(r.touched_bytes, 256 * MIB);
+        assert!(b.fault_queries <= 8 + 256 / 64 + 1, "256 MiB 를 만지는 데 조회 {}번", b.fault_queries);
     }
 
     #[test]

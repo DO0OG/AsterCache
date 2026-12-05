@@ -125,6 +125,17 @@ impl Plan {
     pub fn game_index(&self, name: &str) -> Option<usize> {
         self.games.iter().position(|g| g.name == name)
     }
+
+    /// 각 물리 디스크에서 실제로 읽을 수 있는 게임(집합을 가진 게임)의 수를 셉니다: 게임별 몫의 분모.
+    pub fn disk_game_counts(&self) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for game in self.games.iter().filter(|g| g.set.is_some()) {
+            for disk in game.disk_keys() {
+                *counts.entry(disk).or_default() += 1;
+            }
+        }
+        counts
+    }
 }
 
 impl SetData {
@@ -637,6 +648,18 @@ mod tests {
 
     fn parse_value(v: &Value) -> Result<Plan, PlanError> {
         parse(v.to_string().as_bytes())
+    }
+
+    #[test]
+    fn the_per_game_share_counts_only_games_that_have_a_set_on_the_disk() {
+        let mut v = example();
+        let cod = v["games"][0].clone();
+        let mut second = cod.clone();
+        second["name"] = json!("Second");
+        v["games"].as_array_mut().unwrap().push(second); // 한 디스크에 게임 셋: 집합이 있는 둘과 없는 하나(VALORANT)
+        let plan = parse_value(&v).unwrap();
+        assert_eq!(plan.games.len(), 3);
+        assert_eq!(plan.disk_game_counts(), BTreeMap::from([("disk 1".to_string(), 2)]));
     }
 
     #[test]

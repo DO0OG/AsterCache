@@ -2,7 +2,7 @@
 
 # Python research and measurement tools
 
-This document describes the layout and usage of the repository's Python reference implementation (`bench/`, `prefetch/`, `relayout/`, `astercache_v07.py`, and so on). For the final C# version, see [README.md](../README.md) and [csharp/README.md](../csharp/README.md).
+This document describes the layout and usage of the repository's Python reference implementation (`bench/`, `prefetch/`, `relayout/`, `astercache_v07.py`, and so on). For how to use the current release, see the top-level [README.md](../README.md). Development notes for the C# tray and CLI are in [csharp/README.md](../csharp/README.md).
 
 ## Layout
 

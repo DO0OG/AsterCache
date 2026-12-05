@@ -4,7 +4,7 @@
 
 ## What this report covers
 
-This report lists what was checked, how, and what was not. The table in the first dated section is the current state; the sections after it are dated records. The items that were not verified are collected first.
+This report lists what was checked, how, and what was not. The table in the first dated section is the validation summary as of 2026-11-03; the sections after it are dated tests and records of actual use. The items that were not verified are collected first.
 
 ### Not verified or not tested
 
@@ -18,7 +18,7 @@ This report lists what was checked, how, and what was not. The table in the firs
 - **Cold condition.** It was produced by clearing the standby list (with administrator rights); the drive's internal cache was not cleared.
 - **Automatic tracing and relocation.** There are only logs of runs with real games, and no controlled validation. Automatic tracing may miss some of a game's first reads before its session starts.
 - **Effects not measured.** Shared profiles, Windows prefetch boot traces, and engine and whole-folder prewarm.
-- **Python reference cache (Linux container section).** Automatic acceleration of existing game processes is 0% implemented, and the micro-benchmark compares Python API processing times, not HDD or SSD load.
+- **Python reference cache (Linux container section).** The Python reference cache works only when the calling program uses its API. This test measured API processing time, and the micro-benchmark compares Python API processing times, not HDD or SSD load.
 
 The details and the exact wording are in the "Remaining issues", "Remaining limits", and "Unresolved risks and evaluation gates" sections below.
 
@@ -34,12 +34,12 @@ The details and the exact wording are in the "Remaining issues", "Remaining limi
 
 ## Summary as of 2026-11-03
 
-The figures below are the current state. The sections after this one are the record from 2026-11-01 and 2026-11-02.
+The table below is the validation summary as of 2026-11-03. The sections after this one are the record from 2026-11-01 and 2026-11-02.
 
 | Item | Value | Source |
 |---|---:|---|
 | Game loading, cold (HDD, Frostpunk 1.9 GB loading read) | 12.9 s | [README.md](README.md) measured results table |
-| Game loading, after prewarm | 0.48 s | README.md measured results table; section 2026-11-02, B |
+| Frostpunk, replay time of the recorded read pattern, after prewarm | 0.48 s | README.md measured results table; section 2026-11-02, B |
 | Game loading, NVMe SSD cold | 3.8 s | section 2026-11-02, B |
 | Zone prefetch after the full move (E6, median of 3) | 11.93 s | section E6 below |
 | SSD assist storage, cold (warm) | 2.81 s (0.48 s) | README.md measured results table; not measured in this document |

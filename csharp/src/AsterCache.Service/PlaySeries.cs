@@ -508,17 +508,15 @@ internal sealed class PlaySeriesFile(string directory, string gameName, DateTime
     /// 게임 이름에서 충돌 없이 파일 이름에 쓸 키 (규칙은 Core 의 PlaySeriesKeys).
     public static string Key(string name) => PlaySeriesKeys.Key(name);
 
-    /// 설정된 이름을 기억해 옛 키와 새 키가 다른 게임의 파일을 가리키는지 확인합니다.
-    internal static void AddKnownGameNames(IEnumerable<string> names) => PlaySeriesKeys.AddKnownGameNames(names);
-
     public static string Stamp(DateTimeOffset at) => at.ToLocalTime().ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
 
     public static string StemFor(string gameName, DateTimeOffset startedAt) => $"{Key(gameName)}_{Stamp(startedAt)}";
 
     /// 플레이 진단 세 파일을 같은 게임의 실제 플레이 키와 시각으로 묶어 최근 8회만 남깁니다.
-    internal static void PruneDiagnosticFiles(string directory, string gameName)
+    /// knownNames: 설정의 게임 이름 전체 (옛 키 파일이 다른 게임의 것인지 가리는 데 씀). 넘길 수 없으면 null 이고 새 키 파일만 정리합니다.
+    internal static void PruneDiagnosticFiles(string directory, string gameName, IEnumerable<string>? knownNames = null)
     {
-        List<string> keys = PlaySeriesKeys.KeysFor(gameName);
+        List<string> keys = PlaySeriesKeys.KeysFor(gameName, knownNames);
         if (keys.Count == 0)
         {
             return;
@@ -631,7 +629,7 @@ internal sealed class PlaySeriesFile(string directory, string gameName, DateTime
     // 같은 게임 키의 파일 가운데 시작 시각이 가장 늦은 KeepPerGame 개의 기록만 남깁니다 (초 단위 기록과 목록 파일을 같은 한 개로 셈). 지우지 못해도 다음 플레이에서 다시 시도합니다.
     private void Prune()
     {
-        List<string> keys = PlaySeriesKeys.KeysFor(gameName);
+        List<string> keys = PlaySeriesKeys.KeysFor(gameName, null); // 설정의 이름 목록을 받지 않는 경로: 새 키 파일만 정리
         if (keys.Count == 0)
         {
             return;

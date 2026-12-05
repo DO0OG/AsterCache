@@ -234,10 +234,10 @@ public sealed class PlayRecorderTests
         Assert.True(recorder.ObserveStart(game, new ProcessStart(61, game.ExeNames[0], Stopwatch.GetTimestamp()), null));
         await WaitUntil(() => counter.Reads > 3);
 
-        Assert.DoesNotContain(log.Lines, line => line.Contains("tick stage time", StringComparison.Ordinal)); // 게임 중에는 메모리에만 모음
+        Assert.DoesNotContain(log.Lines, line => line.Contains("tick stage wall time", StringComparison.Ordinal)); // 게임 중에는 메모리에만 모음
         recorder.EndSession(game.Name);
 
-        string stageLine = Assert.Single(log.Lines, line => line.Contains("stages: play record tick stage time over", StringComparison.Ordinal));
+        string stageLine = Assert.Single(log.Lines, line => line.Contains("stages: play record tick stage wall time over", StringComparison.Ordinal));
         Assert.Contains("lookup ", stageLine, StringComparison.Ordinal);
         Assert.Contains("decide ", stageLine, StringComparison.Ordinal);
         Assert.Contains("sample ", stageLine, StringComparison.Ordinal);

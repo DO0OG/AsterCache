@@ -38,7 +38,6 @@ public sealed class AutoMode
         Status = status;
         _log = log;
         _settings = settings;
-        PlaySeriesFile.AddKnownGameNames(settings.Games.Select(g => g.Name));
         StopStaleTraceSessions(env, log);
         env.GameRunningOnDisk ??= drive => env.AnyRunning([.. _settings.Games.Where(g => env.SameDisk(drive, g.OriginRoot)).SelectMany(g => g.ExeNames).Distinct(StringComparer.OrdinalIgnoreCase)]); // 회복 표본은 같은 물리 디스크에서 게임이 도는 동안 시작하지 않음
         _registry = new AutoRegistry(editor, env, status, log, () => _settings);
@@ -132,7 +131,6 @@ public sealed class AutoMode
         HashSet<string> liveGames = new(s.Games.Select(g => g.Name), StringComparer.OrdinalIgnoreCase);
         GameSettings[] removed = old.Games.Where(g => !liveGames.Contains(g.Name)).ToArray();
         _settings = s;
-        PlaySeriesFile.AddKnownGameNames(s.Games.Select(g => g.Name));
         SettingsChanged?.Invoke();
         _registry.SettingsReloaded(s, removed);
         _tracer.SettingsReloaded(removed);

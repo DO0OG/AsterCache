@@ -186,7 +186,7 @@ public sealed class AutoEnv
     public static IReadOnlyList<string> TraceSessionNames { get; } = [TraceSessionName];
 
     /// 서비스 시작 때 남은 세션을 끄는 동작. 시험에서는 가짜 함수로 바꿉니다.
-    public Func<string, bool> StopStaleTraceSession { get; set; } = static _ => false;
+    public Func<string, bool> StopStaleTraceSession { get; init; } = static _ => false;
     private const int MinBatteryPercent = 50; // 배터리가 이만큼 남았을 때만 큰 디스크 쓰기를 시작함
 
     public required Func<DateTimeOffset> Now { get; init; }

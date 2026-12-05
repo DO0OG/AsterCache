@@ -481,7 +481,7 @@ public sealed class PlaySeriesTests
             File.WriteAllText(Path.Combine(folder, $"Lone_Game_{stamp}{PlayDiskIoFile.Suffix}"), "old"); // 옛 키: 밑줄을 한 개로 적음
         }
 
-        PlaySeriesFile.PruneDiagnosticFiles(folder, "Lone_Game");
+        PlaySeriesFile.PruneDiagnosticFiles(folder, "Lone_Game", ["Lone_Game"]);
 
         Assert.Equal(8, Directory.GetFiles(folder, "Lone_Game_*").Length);
         Assert.False(File.Exists(Path.Combine(folder, $"Lone_Game_{stamps[0]}{PlayDiskIoFile.Suffix}")));
@@ -493,15 +493,30 @@ public sealed class PlaySeriesTests
         using var dir = new TempDir();
         string folder = dir.Combine("play_series");
         _ = Directory.CreateDirectory(folder);
-        PlaySeriesFile.AddKnownGameNames(["Pair One"]); // 새 키 Pair_One 은 이름이 Pair_One 인 게임의 옛 키와 같음
         for (int i = 0; i < 9; i++)
         {
             File.WriteAllText(Path.Combine(folder, $"Pair_One_{PlaySeriesFile.Stamp(Start.AddDays(i))}{PlayDiskIoFile.Suffix}"), "other game");
         }
 
-        PlaySeriesFile.PruneDiagnosticFiles(folder, "Pair_One");
+        PlaySeriesFile.PruneDiagnosticFiles(folder, "Pair_One", ["Pair One", "Pair_One"]); // 새 키 Pair_One 은 이름이 Pair_One 인 게임의 옛 키와 같음
 
         Assert.Equal(9, Directory.GetFiles(folder, "Pair_One_*").Length);
+    }
+
+    [Fact]
+    public void OldKeyFilesAreNotTouchedWhenTheGameNamesCannotBePassed()
+    {
+        using var dir = new TempDir();
+        string folder = dir.Combine("play_series");
+        _ = Directory.CreateDirectory(folder);
+        for (int i = 0; i < 9; i++)
+        {
+            File.WriteAllText(Path.Combine(folder, $"Lone_Game_{PlaySeriesFile.Stamp(Start.AddDays(i))}{PlayDiskIoFile.Suffix}"), "old");
+        }
+
+        PlaySeriesFile.PruneDiagnosticFiles(folder, "Lone_Game");
+
+        Assert.Equal(9, Directory.GetFiles(folder, "Lone_Game_*").Length); // 이름 목록이 없으면 옛 키가 다른 게임의 것인지 몰라 건드리지 않음
     }
 
     [Fact]

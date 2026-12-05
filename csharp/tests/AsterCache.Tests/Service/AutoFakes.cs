@@ -457,11 +457,15 @@ internal sealed class FakeWorld
 
     public Func<string, string, bool> SameDisk { get; set; } = AutoEnv.SameLetter;
 
+    /// 서비스 시작 때 남은 추적 세션을 끄는 동작 (이름 -> 끈 세션이 있었는가). 기본은 끌 세션 없음.
+    public Func<string, bool> StopStaleTraceSession { get; set; } = _ => false;
+
     /// 있으면 Now 에서 따온 틱 대신 이 틱을 씀 (시스템 시계가 튀어도 세션 경과가 유지되는지 보는 시험).
     public Func<long>? Ticks { get; set; }
 
     public AutoEnv Env() => new()
     {
+        StopStaleTraceSession = StopStaleTraceSession,
         SeriesDirectory = SeriesDirectory,
         DiskRequests = DiskRequests,
         GameDiskNumbers = roots => GameDiskNumbers(roots),

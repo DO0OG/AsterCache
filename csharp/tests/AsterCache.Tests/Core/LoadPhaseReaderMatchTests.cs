@@ -130,13 +130,13 @@ public sealed class LoadPhaseReaderMatchTests : IDisposable
     [Fact]
     public void AGameWithASpaceAndAGameWithAnUnderscoreDoNotReadEachOthersSeries()
     {
-        PlaySeriesKeys.AddKnownGameNames(["Duo One", "Duo_One"]);
         WritePlay(["cache.bin"], [new IoSummaryWindow(0, 360_000_000)], [new("cache.bin", 0, 1, TMs: 100_000)], [Mode("cache.bin", cache: 1)], game: "Duo_One", writeSeries: false);
         WritePlay(["cache.bin"], [new IoSummaryWindow(0, 360_000_000)], [new("cache.bin", 0, 1, TMs: 100_000)], [Mode("cache.bin", cache: 1)], game: "Duo One", writeSeries: false);
         string spaced = WriteSeries(PlaySeriesKeys.Key("Duo One")); // Duo_One_...: 이름에 밑줄이 든 게임의 옛 키와 같음
 
-        Assert.Equal(spaced, ReadSeriesSource("Duo One"));
-        Assert.Equal("none", ReadSeriesSource("Duo_One"));
+        string[] names = ["Duo One", "Duo_One"];
+        Assert.Equal(spaced, ReadSeriesSource("Duo One", names));
+        Assert.Equal("none", ReadSeriesSource("Duo_One", names));
     }
 
     private void WritePlay(string[] names, IReadOnlyList<IoSummaryWindow> windows, IReadOnlyList<TraceEvent> reads,
@@ -173,9 +173,9 @@ public sealed class LoadPhaseReaderMatchTests : IDisposable
     }
 
     // 그 게임의 플레이가 맞춘 초 단위 기록 csv 의 파일 이름 (맞는 csv 가 없으면 "none")
-    private string ReadSeriesSource(string game)
+    private string ReadSeriesSource(string game, string[]? knownNames = null)
     {
-        LoadPhasePlayRecord play = Assert.Single(LoadPhaseReader.Read(_plans, _series, game, 8, new LoadPhasePaths(), []));
+        LoadPhasePlayRecord play = Assert.Single(LoadPhaseReader.Read(_plans, _series, game, 8, new LoadPhasePaths(), [], knownGameNames: knownNames ?? [game]));
         return play.MatchPlayId is { } id ? Path.GetFileName(id) : "none";
     }
 

@@ -199,12 +199,13 @@ internal static class LoadPhasePlans
     /// sessionId 가 있으면 그 세션 (방금 끝난 플레이) 의 구간마다 처음 읽을 때 메모리에 있던 비율 (prewarm-eval 과 같은 계산, 같은 입력 필터) 한 줄도 냅니다.
     /// keepIfEmpty 가 참이면 (이전 판의 집합을 올린 직후 다시 만드는 경우) 구간을 하나도 만들지 못해도 기존 파일을 지우지 않습니다.
     /// cancelled 가 참이 되면 (다른 등록 게임이 시작됨) 읽기를 멈추고 OperationCanceledException 으로 물러납니다: 아무것도 쓰지 않음.
-    public static List<string> Rebuild(GameSettings g, string seriesDirectory, DateTimeOffset now, string? sessionId = null, Func<bool>? cancelled = null, bool keepIfEmpty = false)
+    /// knownGameNames: 설정의 게임 이름 전체 (옛 키의 초 단위 기록이 다른 게임의 것인지 가림). 없으면 새 키 기록만 읽습니다.
+    public static List<string> Rebuild(GameSettings g, string seriesDirectory, DateTimeOffset now, string? sessionId = null, Func<bool>? cancelled = null, bool keepIfEmpty = false, IReadOnlyCollection<string>? knownGameNames = null)
     {
         string raw = AutoTracer.RawTracePath(g);
         var table = new LoadPhasePaths();
         var skipped = new List<(string Id, string Reason)>();
-        List<LoadPhasePlayRecord> plays = LoadPhaseReader.Read(Path.GetDirectoryName(raw) ?? string.Empty, seriesDirectory, g.Name, LoadPhaseRules.ReadPlays, table, skipped, cancelled);
+        List<LoadPhasePlayRecord> plays = LoadPhaseReader.Read(Path.GetDirectoryName(raw) ?? string.Empty, seriesDirectory, g.Name, LoadPhaseRules.ReadPlays, table, skipped, cancelled, knownGameNames);
         string? volatileLine = MarkVolatile(g, plays, table); // 집합을 만들기 전에 표시해야 표시한 파일이 이번 집합에서 빠짐
         HashSet<string> unbuffered = UnbufferedFiles.Excluded(g);
         var sparse = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);

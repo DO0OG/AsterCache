@@ -4341,7 +4341,8 @@ public sealed class AutoTracerTests : IDisposable
         tracer.Step(); // 게임이 아직 도는 중이라 수집만 멈추고 저장은 미룸
         Assert.True(_trace.Stopped);
 
-        _rig.World.RunningExes.Add("blocked.exe"); // 수집이 멈춘 뒤에 금지 게임이 뜸
+        _rig.World.Now += TimeSpan.FromSeconds(30); // 수집이 멈춘 지 10 초가 훨씬 지난 뒤에 금지 게임이 뜸
+        _rig.World.RunningExes.Add("blocked.exe");
         tracer.NoteProcessStart("blocked.exe");
         tracer.Step();
 
@@ -4357,6 +4358,279 @@ public sealed class AutoTracerTests : IDisposable
         Assert.True(File.Exists(Path.Combine(directory, identity.FileStem + LongFrameLog.Suffix)));
         Assert.True(lease.Released);
         Assert.Contains(_rig.Log.Lines, line => line.Contains("disk read log saved", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AStartNoticeWithinTenSecondsAfterTheCollectionStoppedIsTreatedAsOverlappingAndDiscardsTheRecord()
+    {
+        EnableIoSummary();
+        GameSettings blocked = _game with { Name = "blocked", ExeNames = ["blocked.exe"], AntiCheat = "vanguard" };
+        _rig.Settings = _rig.Settings with { Games = [_game, blocked] };
+        _rig.World.SeriesDirectory = Path.Combine(_rig.Dir, "play_series");
+        _trace.IoRequests = IoRequests() with { DiskIo = new DiskIoSeriesSnapshot(_rig.World.Now, true, false, 0, []) };
+        PerReadBufferLease lease = Assert.IsType<PerReadBufferLease>(new PerReadBufferBudget(2).TryAcquire(1));
+        _trace.PerReadDiskReads = PerReadSnapshot(lease);
+        _rig.World.RunningExes.Add("foo.exe");
+        var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0 };
+        Assert.True(tracer.StartDiskReadLog(_game, out _));
+        PlayIdentity identity = _rig.World.PlayIdentities[^1];
+        tracer.EndDiskReadLogForPlay(_game, identity with { EndedAtTick = identity.Origin.StartedTick + System.Diagnostics.Stopwatch.Frequency }, _rig.World.Now.AddSeconds(1));
+        tracer.Step();
+        Assert.True(_trace.Stopped);
+
+        _rig.World.Now += TimeSpan.FromSeconds(5); // 감시기가 늦게 알려도 멈춘 직후의 알림은 겹친 것으로 봄
+        _rig.World.RunningExes.Add("blocked.exe");
+        tracer.NoteProcessStart("blocked.exe");
+        tracer.Step();
+
+        Assert.True(lease.Released);
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("disk read log discarded", StringComparison.Ordinal) && line.Contains("a blocked game started: blocked", StringComparison.Ordinal));
+    }
+
+    private static object[] DeferredDerivedRuns(AutoTracer tracer) =>
+        [.. ((System.Collections.IEnumerable)typeof(AutoTracer).GetField("_derivedDeferred", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(tracer)!).Cast<object>()];
+
+    private static object? RunProperty(object run, string name) =>
+        run.GetType().GetProperty(name, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)!.GetValue(run);
+
+    // 원시 기록과 집계를 게시한 직후에 다른 등록 게임이 떠서 파생 단계를 미룬 상태까지 만듦
+    private void DeferDerivedStepsBehindAnotherGame()
+    {
+        EnableIoSummary();
+        Reads((0, 65536));
+        _trace.IoRequests = IoRequests();
+        _rig.Settings = _rig.Settings with { Games = [_game, OtherGame()] };
+        bool flipped = false;
+        _rig.World.OnAnyRunning = _ =>
+        {
+            if (!flipped && File.Exists(Raw))
+            {
+                flipped = true;
+                _rig.World.RunningExes.Add("other.exe");
+            }
+        };
+        _tracer.Start(_game);
+        EndAfterExitGrace();
+        _rig.World.OnAnyRunning = null;
+        Assert.True(HasLogLine("post-save lists and schedules paused"));
+    }
+
+    [Fact]
+    public void ARunWithDeferredDerivedStepsKeepsOnlyTheSmallStateWhileItWaits()
+    {
+        DeferDerivedStepsBehindAnotherGame();
+
+        object run = Assert.Single(DeferredDerivedRuns(_tracer));
+
+        Assert.Empty((System.Collections.IList)RunProperty(run, "Records")!);
+        Assert.Null(RunProperty(run, "Held"));
+        Assert.Null(RunProperty(run, "IoRequests"));
+        Assert.Null(RunProperty(run, "IoReadLayout"));
+        Assert.Null(RunProperty(run, "Canonical"));
+        var summary = Assert.IsType<IoSummary>(RunProperty(run, "IoSummary"));
+        Assert.Empty(summary.Files);
+        Assert.Empty(summary.Rows);
+        Assert.False(string.IsNullOrEmpty(summary.SessionId)); // 파생 단계를 이어 갈 식별자는 남김
+        Assert.Equal("foo", ((GameSettings)RunProperty(run, "Game")!).Name);
+
+        _rig.World.RunningExes.Clear();
+        _tracer.Step();
+
+        Assert.Single(_rig.Log.Lines, line => line.Contains("load refill list built from", StringComparison.Ordinal) && line.Contains("(resumed after a game)", StringComparison.Ordinal));
+        Assert.Empty(DeferredDerivedRuns(_tracer));
+    }
+
+    [Fact]
+    public void ADeferredDerivedStepDoesNotRunWhileATraceIsOpenEvenAfterTheGameProcessIsGone()
+    {
+        SetRuns(3);
+        DeferDerivedStepsBehindAnotherGame();
+        _rig.World.RunningExes.Clear();
+        _rig.World.Running = true;
+        _tracer.Start(_game);
+        Assert.True(_tracer.Active);
+
+        _rig.World.Running = false; // 프로세스는 없지만 종료 유예 중이라 기록은 열려 있음
+        _tracer.Step();
+
+        Assert.True(_tracer.Active);
+        Assert.False(HasLogLine("load refill list built from")); // 같은 틱의 금지 게임 확인 전에 무거운 단계를 돌리지 않음
+        Assert.Single(DeferredDerivedRuns(_tracer));
+        _tracer.Shutdown();
+    }
+
+    [Fact]
+    public void AShutdownLogsTheCountOfEachKindOfDeferredWorkItDrops()
+    {
+        DeferDerivedStepsBehindAnotherGame();
+
+        _tracer.Shutdown();
+
+        Assert.Single(_rig.Log.Lines, line => line.Contains("deferred post-save steps dropped at service shutdown (1)", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ADeferredPhaseRebuildCancelledByAGameStartIsNotMarkedDoneEvenIfTheGameIsGoneAfterwards()
+    {
+        _rig.Settings = _rig.Settings with { Auto = _rig.Settings.Auto with { LoadPhasePrewarmEnabled = true } };
+        EnableIoSummary();
+        Reads((0, 65536));
+        _trace.IoRequests = IoRequests();
+        _rig.Settings = _rig.Settings with { Games = [_game, OtherGame()] };
+        int rebuilt = 0;
+        _tracer.LoadPhaseRebuilt = _ => rebuilt++;
+        int stage = 0;
+        _rig.World.OnAnyRunning = exes =>
+        {
+            if (exes.Count == 1 && exes.Contains("other.exe") && stage == 0 && HasLogLine("ranked block list built")) // 목록 단계를 마치고 구간 집합을 만들 때의 취소 판정
+            {
+                stage = 1; // 다른 게임이 뜸
+                _rig.World.RunningExes.Add("other.exe");
+            }
+            else if (stage == 1 && exes.Count > 1)
+            {
+                stage = 2; // 곧바로 그 게임이 끝남: 취소를 완료로 보면 안 됨
+                _ = _rig.World.RunningExes.Remove("other.exe");
+            }
+        };
+        _tracer.Start(_game);
+
+        EndAfterExitGrace();
+
+        Assert.True(HasLogLine("load phase sets not rebuilt (a game started)"));
+        Assert.Equal(0, rebuilt);
+        _rig.World.OnAnyRunning = null;
+        _ = _rig.World.RunningExes.Remove("other.exe"); // 그 게임은 이미 끝남
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            _tracer.Step();
+            return rebuilt > 0;
+        }, TimeSpan.FromSeconds(20))); // 취소된 단계는 이어서 끝냄
+    }
+
+    [Fact]
+    public void ATickWithoutAnOpenTraceOrDeferredWorkMakesNoProcessLookup()
+    {
+        int before = _rig.World.ProcessLookups;
+
+        _tracer.Step();
+        _tracer.Step();
+
+        Assert.Equal(before, _rig.World.ProcessLookups);
+    }
+
+    [Fact]
+    public void ATickWithDeferredWorkChecksForRunningGamesFromOneProcessSample()
+    {
+        DeferDerivedStepsBehindAnotherGame();
+        _rig.World.SampledProcesses = [new ProcessUsage(200, "other.exe", 0, 0)];
+        int lookups = _rig.World.ProcessLookups;
+        int samples = _rig.World.ProcessSampleCalls;
+
+        _tracer.Step();
+
+        Assert.Equal(1, _rig.World.ProcessSampleCalls - samples);
+        Assert.Equal(1, _rig.World.ProcessLookups - lookups); // 미룬 단계 판정도 개별 조회 없이 틱 표본을 씀
+        Assert.Single(DeferredDerivedRuns(_tracer)); // 게임이 떠 있으니 계속 미룸
+    }
+
+    [Fact]
+    public void ADeferredWrittenSizeRecordWaitsWhileARegisteredGameRunsThenRecordsTheSamePlay()
+    {
+        WrittenFilesSetup("play1");
+        var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0, WrittenSizesLockWait = TimeSpan.FromMilliseconds(50) };
+        using (DataLock? gate = DataLock.TryAcquire(_game.Plan))
+        {
+            Assert.NotNull(gate);
+            tracer.RecordWrittenSizesAtPlayEnd(_game);
+            Assert.True(SpinWait.SpinUntil(() => HasLogLine("(zone lock busy), retried later"), TimeSpan.FromSeconds(20)));
+        }
+
+        _rig.World.RunningExes.Add("foo.exe");
+        for (int i = 0; i < 5; i++)
+        {
+            tracer.Step();
+            Thread.Sleep(20);
+        }
+
+        Assert.False(File.Exists(WrittenFileHistory.PathFor(Raw))); // 게임이 떠 있는 동안은 다시 하지 않음
+
+        _rig.World.RunningExes.Clear();
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            tracer.Step();
+            return File.Exists(WrittenFileHistory.PathFor(Raw));
+        }, TimeSpan.FromSeconds(20)));
+        WaitForSizeRecords(1);
+        Assert.Equal(["play1"], Assert.Single(WrittenFileHistory.Read(WrittenFileHistory.PathFor(Raw)).Files).Sessions.Select(x => x.Session));
+    }
+
+    [Fact]
+    public void ADeferredWrittenSizeRecordIsDroppedWithALineWhenANewerPlayOfTheGameExists()
+    {
+        WrittenFilesSetup("play1");
+        var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0, WrittenSizesLockWait = TimeSpan.FromMilliseconds(50) };
+        using (DataLock? gate = DataLock.TryAcquire(_game.Plan))
+        {
+            Assert.NotNull(gate);
+            tracer.RecordWrittenSizesAtPlayEnd(_game);
+            Assert.True(SpinWait.SpinUntil(() => HasLogLine("(zone lock busy), retried later"), TimeSpan.FromSeconds(20)));
+        }
+
+        _rig.World.PlayRecords = [.. _rig.World.PlayRecords, new SessionSpan("play2", _rig.World.Now.UtcDateTime.AddMinutes(1), _rig.World.Now.UtcDateTime.AddMinutes(30))]; // 그 사이 더 새 플레이가 끝남
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            tracer.Step();
+            return HasLogLine("deferred written file size record dropped (a newer play of the game exists)");
+        }, TimeSpan.FromSeconds(20)));
+        tracer.Step();
+        Thread.Sleep(50);
+
+        Assert.False(File.Exists(WrittenFileHistory.PathFor(Raw))); // 앞 플레이의 크기를 엉뚱한 플레이로 기록하지 않음
+        Assert.DoesNotContain(_rig.Log.Lines, line => line.Contains("written file sizes recorded at the end of the play", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AChangeJournalReadThatFindsTheJournalGateBusyIsDeferredInsteadOfDropped()
+    {
+        string written = @"D:\Games\Foo\xpak_cache\cache_0_2.xpakdata";
+        string historyPath = WrittenFileHistory.PathFor(Raw);
+        var history = new WrittenFileHistory();
+        history.Record("s1", [(written, 100L << 20, 0)], 0);
+        history.Write(historyPath);
+        DateTime t0 = new(2026, 11, 21, 0, 0, 0, DateTimeKind.Utc);
+        _rig.World.PlayRecords = [new SessionSpan("p1", t0.AddHours(1), t0.AddHours(2))];
+        _rig.World.FileReference = _ => 7UL;
+        _rig.World.ReadUsn = (_, _, _) => new UsnRead(t0, [new UsnEvent(7, t0.AddHours(1.5), UsnReasons.DataExtend)]);
+        object gate = typeof(AutoTracer).GetField("_journalGate", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(_tracer)!;
+        var held = new ManualResetEventSlim();
+        var release = new ManualResetEventSlim();
+        var holder = new Thread(() =>
+        {
+            lock (gate)
+            {
+                held.Set();
+                release.Wait(TimeSpan.FromSeconds(30));
+            }
+        });
+        holder.Start();
+        Assert.True(held.Wait(TimeSpan.FromSeconds(20)));
+
+        _tracer.FillFromJournal(_game, [written]); // 다른 읽기가 진행 중
+
+        Assert.Empty(WrittenFileHistory.Read(historyPath).Files.Single().Journal ?? []);
+        release.Set();
+        holder.Join();
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            _tracer.Step(); // 미룬 읽기를 한 스레드에서 이어서 함
+            return (WrittenFileHistory.Read(historyPath).Files.Single().Journal?.Count ?? 0) == 1;
+        }, TimeSpan.FromSeconds(20)));
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            using DataLock? gateLock = DataLock.TryAcquire(_game.Plan);
+            return gateLock is not null;
+        }, TimeSpan.FromSeconds(20)));
     }
 
     [Fact]

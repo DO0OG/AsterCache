@@ -567,7 +567,7 @@ public sealed class PlayRecorder : IDisposable
                 _log.Info(loadFeed.Summary()); // 이 플레이에서 서비스가 게임 드라이브에서 읽은 양의 경로별 합계 (이미 모은 값을 적을 뿐)
                 if (stages.Summary(session.Game.Name) is { } stageTimes)
                 {
-                    _log.Info(stageTimes); // 초 단위 표본의 단계별 시간 (메모리에 모은 값을 플레이가 끝날 때 한 줄로)
+                    _log.Info(stageTimes); // 초 단위 표본의 단계별 벽시계 시간 (CPU 시간 아님, 메모리에 모은 값을 플레이가 끝날 때 한 줄로)
                 }
             }
 

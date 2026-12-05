@@ -39,6 +39,8 @@ public sealed class AutoTracer
     private readonly List<Run> _derivedDeferred = []; // 원시 기록 저장은 끝났으나 등록 게임 때문에 파생 단계를 미룬 것, _lock 으로 보호
     private readonly List<WrittenSizeWork> _writtenSizesDeferred = [];
     private readonly List<JournalWork> _journalDeferred = [];
+    private const int ShadowFlushTicks = 30; // 그림자 계획을 예약한 뒤 끝난 결과를 옮기려고 틱마다 부를 횟수 (계산 시간 상한 2 초보다 훨씬 김)
+    private int _shadowFlushTicks;
     private readonly Dictionary<string, string> _wantedStartReasons = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _pendingStartPaths = new(StringComparer.OrdinalIgnoreCase);
     private bool _writtenSizeWorkerActive;
@@ -987,6 +989,12 @@ public sealed class AutoTracer
     private bool GameRunningOnDisk(GameSettings game) =>
         _env.GameRunningOnDisk?.Invoke(PlanFile.SplitDrive(game.OriginRoot).ToUpperInvariant()) == true;
 
+    // 감시기의 시작 알림은 늦게 올 수 있어, 수집이 멈춘 뒤 이 시간 안에 온 알림은 겹친 것으로 봅니다 (프로세스를 열어 시작 시각을 읽지 않고 알림이 온 시각만 비교).
+    private static readonly TimeSpan StartNoticeOverlapWindow = TimeSpan.FromSeconds(10);
+
+    private bool StartNoticeOverlapsStoppedCollection(Run run) =>
+        run.SessionStoppedTick is { } stopped && System.Diagnostics.Stopwatch.GetElapsedTime(stopped, _env.Ticks()) <= StartNoticeOverlapWindow;
+
     /// 감시기가 알린 프로세스 시작 (게임 실행 파일이든 아니든 모두). 열려 있는 세션이 있으면 다음 점검에서 금지 게임의 시작인지 봅니다.
     public void NoteProcessStart(string exe)
     {
@@ -999,7 +1007,7 @@ public sealed class AutoTracer
 
             foreach (Run run in _diagnosticRuns)
             {
-                if (run.Session is null)
+                if (run.Session is null && !StartNoticeOverlapsStoppedCollection(run))
                 {
                     continue; // 수집이 멈춘 뒤 시작한 게임은 보류 기록을 버릴 사유가 아님
                 }
@@ -1195,6 +1203,7 @@ public sealed class AutoTracer
                     exits, origin with { StartedAtUtc = origin.StartedAtUtc.ToUniversalTime() }, identity)
                 {
                     Ring = ring,
+                    Ticks = _env.Ticks,
                     ReleaseRing = r => _env.DiskRequests?.Release(identity.SessionId, r),
                     IoSummaryEnabled = true,
                     DiskReadLogOnly = true,
@@ -1412,6 +1421,7 @@ public sealed class AutoTracer
                         traceStartedAt, exits, playOrigin, identity)
                     {
                         Ring = ring,
+                        Ticks = _env.Ticks,
                         ReleaseRing = r => _env.DiskRequests?.Release(ringKey, r),
                         Learn = learn,
                         Number = compactAtPublish ? ExistingRunFiles(g) : LastRunNumber(g, _env.FileExists) + 1, // 게시할 때 가장 오래된 회차가 빠지면 남는 회차 수가 곧 이 회차의 번호
@@ -1551,20 +1561,23 @@ public sealed class AutoTracer
         DiscardBlockedDiskReadLogs();
         FinishStopped(false);
         BuildDeferredIoSummaries();
-        BuildDeferredDerived();
-        BuildDeferredPerReadLogs();
-        TryStartWrittenSizeWorker();
-        BuildDeferredJournalFills();
         Run? run;
+        bool deferredWork;
         lock (_lock)
         {
             run = _run;
+            deferredWork = _derivedDeferred.Count + _perReadDeferred.Count + _writtenSizesDeferred.Count + _journalDeferred.Count > 0 || Volatile.Read(ref _shadowFlushTicks) > 0;
         }
 
-        ProcessSample? tick = run is null ? null : TakeProcessSample(); // 열린 기록이 있는 틱은 금지 게임 확인·읽기 누계·종료 여부가 표본 하나를 나눠 씀
-        if (!AnyRegisteredGameRunning(tick))
+        ProcessSample? tick = run is null && !deferredWork ? null : TakeProcessSample(); // 열린 기록이나 미룬 작업이 있는 틱은 금지 게임 확인·읽기 누계·종료 여부·미룬 작업 판정이 표본 하나를 나눠 씀
+        BuildDeferredDerived(tick);
+        BuildDeferredPerReadLogs(tick);
+        TryStartWrittenSizeWorker(tick);
+        BuildDeferredJournalFills(tick);
+        if (Volatile.Read(ref _shadowFlushTicks) > 0 && !AnyRegisteredGameRunning(tick)) // 그림자 계획을 예약한 뒤에만 (끝난 결과를 상태 파일로 옮기는 일이라 게임 중에는 미룸)
         {
             _shadow.Flush();
+            _ = Interlocked.Decrement(ref _shadowFlushTicks);
         }
 
         if (run is null)
@@ -2139,14 +2152,19 @@ public sealed class AutoTracer
 
         FinishStopped(true);
         Run[] leftovers;
+        Run[] perReadLeft;
         lock (_lock)
         {
-            leftovers = [.. _stopped, .. _ioDeferred, .. _perReadDeferred];
-            if (_perReadDeferred.Count > 0)
-            {
-                _log.Info($"deferred per-read disk logs dropped at service shutdown ({_perReadDeferred.Count})");
-                _perReadDeferred.Clear();
-            }
+            perReadLeft = [.. _perReadDeferred];
+            leftovers = [.. _stopped, .. _ioDeferred, .. perReadLeft];
+            LogDroppedAtShutdown("deferred per-read disk logs", _perReadDeferred.Count);
+            LogDroppedAtShutdown("deferred post-save steps", _derivedDeferred.Count);
+            LogDroppedAtShutdown("deferred written file size records", _writtenSizesDeferred.Count);
+            LogDroppedAtShutdown("deferred change journal reads", _journalDeferred.Count);
+            _perReadDeferred.Clear();
+            _derivedDeferred.Clear();
+            _writtenSizesDeferred.Clear();
+            _journalDeferred.Clear();
         }
 
         foreach (Run left in leftovers)
@@ -2157,6 +2175,19 @@ public sealed class AutoTracer
                 left.Ring?.MarkDiscarded();
                 DiscardDiskReadArtifacts(left);
             }
+        }
+
+        foreach (Run left in perReadLeft.Where(r => r.DiskReadLogOnly))
+        {
+            DropDeferredPerReadLog(left, "service shutdown"); // 결과 줄과 완료 신호를 내고 버림 (기다리는 쪽이 멈추지 않게)
+        }
+    }
+
+    private void LogDroppedAtShutdown(string what, int count)
+    {
+        if (count > 0)
+        {
+            _log.Info($"{what} dropped at service shutdown ({count})");
         }
     }
 
@@ -2766,7 +2797,7 @@ public sealed class AutoTracer
                     published.Add(finals[i]);
                 }
 
-                PlaySeriesFile.PruneDiagnosticFiles(directory, run.Game.Name);
+                PlaySeriesFile.PruneDiagnosticFiles(directory, run.Game.Name, _settings().Games.Select(game => game.Name));
                 success = true;
             }
             finally
@@ -3121,7 +3152,7 @@ public sealed class AutoTracer
                 return;
             }
 
-            if (RebuildLoadPhases(game, logSuffix, sessionId: summary.SessionId) || !AnyRegisteredGameRunning())
+            if (RebuildLoadPhases(game, logSuffix, sessionId: summary.SessionId) != LoadPhaseOutcome.Cancelled)
             {
                 run.LoadPhasesRebuilt = true;
                 complete = true;
@@ -3272,10 +3303,12 @@ public sealed class AutoTracer
         }
 
         LogDiskReadLogResult(run, $"discarded ({reason})");
+        run.SaveFinished.TrySetResult(true);
+        run.SlotReleased.TrySetResult(true);
         run.Finished.TrySetResult(true);
     }
 
-    private void BuildDeferredPerReadLogs()
+    private void BuildDeferredPerReadLogs(ProcessSample? tick)
     {
         lock (_lock)
         {
@@ -3285,7 +3318,7 @@ public sealed class AutoTracer
             }
         }
 
-        if (AnyRegisteredGameRunning())
+        if (AnyRegisteredGameRunning(tick))
         {
             return;
         }
@@ -3513,11 +3546,24 @@ public sealed class AutoTracer
     }
 
     // 미룬 크기 기록을 낮은 우선순위 스레드에서 한 번 더 시도합니다 (잠금을 기다리지 않음: 바쁘면 다음 Step).
-    private void TryStartWrittenSizeWorker()
+    private void TryStartWrittenSizeWorker(ProcessSample? tick)
     {
         lock (_lock)
         {
             if (_writtenSizeWorkerActive || _writtenSizesDeferred.Count == 0 || _shutdown)
+            {
+                return;
+            }
+        }
+
+        if (AnyRegisteredGameRunning(tick)) // 게임이 떠 있는 동안은 건너뜀: 다음 플레이가 파일을 바꾸면 크기가 앞 플레이의 것이 아니게 됨
+        {
+            return;
+        }
+
+        lock (_lock)
+        {
+            if (_writtenSizeWorkerActive)
             {
                 return;
             }
@@ -3537,6 +3583,22 @@ public sealed class AutoTracer
 
                 foreach (WrittenSizeWork item in work)
                 {
+                    if (_env.PlaySessions(item.Game.Name).Select(x => x.Session).LastOrDefault() is { } newest && !string.Equals(newest, item.Session, StringComparison.Ordinal))
+                    {
+                        _log.Info($"{item.Game.Name}: deferred written file size record dropped (a newer play of the game exists)");
+                        lock (_lock)
+                        {
+                            _ = _writtenSizesDeferred.Remove(item);
+                        }
+
+                        continue;
+                    }
+
+                    if (AnyRegisteredGameRunning())
+                    {
+                        break; // 재시도 도중 게임이 시작됨: 남은 것은 다음 기회에
+                    }
+
                     if (!TryRecordWrittenSizes(item.Game, item.Session, item.Traced, TimeSpan.Zero))
                     {
                         continue;
@@ -3641,10 +3703,10 @@ public sealed class AutoTracer
     }
 
     // 원시 기록·집계 저장 뒤의 파생 단계 (목록·순위·구간 집합, ORBIT 예약, 그림자 계획). 등록 게임이 떠 있거나 잠금이 바쁘면 단계 앞에서 멈추고 미룬 목록에 넣어, 끝난 뒤 이어서 함 (끝낸 단계는 표시돼 결과는 끊기지 않은 경우와 같음).
-    private void FinishDerived(Run run, TimeSpan? lockWait)
+    private void FinishDerived(Run run, TimeSpan? lockWait, string logSuffix = "")
     {
         GameSettings g = run.Game;
-        bool done = RebuildIoSummaryArtifacts(run, lockWait);
+        bool done = RebuildIoSummaryArtifacts(run, lockWait, logSuffix);
         if (done && run.TraceSaved && run.Number > 1 && !run.OrbitScheduled)
         {
             if (AnyRegisteredGameRunning())
@@ -3677,6 +3739,7 @@ public sealed class AutoTracer
             else
             {
                 _shadow.Schedule(g.Name, run.Canonical ?? [], _env.TraceBlocker(g), generation); // 병합 뒤 메모리의 이번 회차 읽기로 그림자 계획 (계산은 낮은 우선순위 별도 스레드)
+                Volatile.Write(ref _shadowFlushTicks, ShadowFlushTicks);
                 run.ShadowScheduled = true;
             }
         }
@@ -3696,6 +3759,7 @@ public sealed class AutoTracer
 
         lock (_lock)
         {
+            ReleaseDerivedDeferredBuffers(run);
             if (!_derivedDeferred.Contains(run))
             {
                 _derivedDeferred.Add(run);
@@ -3709,18 +3773,36 @@ public sealed class AutoTracer
         }
     }
 
-    private void BuildDeferredDerived()
+    // 미룬 파생 단계에는 게임·식별자·단계 표시만 필요합니다: 저장이 끝난 기록과 집계 목록, 다른 보관 (_ioDeferred·읽기별 기록) 이 쓰지 않는 요청 표는 놓아 게임이 끝날 때까지 메모리를 쥐지 않게 함. _lock 안에서 부름.
+    private void ReleaseDerivedDeferredBuffers(Run run)
+    {
+        run.Records.Clear();
+        run.Records.TrimExcess();
+        run.Held = null;
+        if (run.IoSummary is { } summary)
+        {
+            run.IoSummary = summary with { RawWindows = [], Files = [], Rows = [], ReadModes = null, TargetStartsUs = null, WriteFiles = null };
+        }
+
+        if (!_ioDeferred.Contains(run) && run.PerReadDiskReads is null && !run.PerReadDiskLogQueued)
+        {
+            run.IoRequests = null;
+            run.IoReadLayout = null;
+        }
+    }
+
+    private void BuildDeferredDerived(ProcessSample? tick)
     {
         Run[] ready;
         lock (_lock)
         {
-            if (_derivedDeferred.Count == 0 || _shutdown)
+            if (_derivedDeferred.Count == 0 || _shutdown || _run is not null)
             {
-                return;
+                return; // 열린 기록 (종료 유예 포함) 이 있으면 이 틱의 금지 게임 확인이 끝나기 전에 무거운 단계를 돌리지 않음
             }
         }
 
-        if (AnyRegisteredGameRunning())
+        if (AnyRegisteredGameRunning(tick))
         {
             return;
         }
@@ -3733,7 +3815,7 @@ public sealed class AutoTracer
 
         foreach (Run run in ready)
         {
-            FinishDerived(run, RetryLockWait);
+            FinishDerived(run, RetryLockWait, " (resumed after a game)");
         }
     }
 
@@ -3742,17 +3824,23 @@ public sealed class AutoTracer
     // 변경 저널 (NTFS USN) 로 플레이마다 게임이 쓰는 파일이 잘라내어지거나 교체됐는지 판정해 크기 기록에 더합니다: 세션 끝의 크기만 보면 줄였다 다시 늘린 것을 놓칩니다.
     // 읽기는 게임 영역 잠금 밖의 낮은 우선순위 스레드에서 돌고 (최대 30 초), 결과를 이력에 반영할 때만 잠급니다. 등록된 게임 중 어느 것이든 실행 중이면 읽지 않고 다음 플레이 끝으로 미룹니다.
     // 구간은 플레이 기록 (play_samples.json) 에 남은 끝난 플레이 전부 (과거 플레이 포함, 트레이스를 켜지 않은 플레이도) 이고, 이미 판정한 플레이는 건너뜁니다. 저널을 못 읽으면 (권한·저널 없음·상한 초과·일부만 읽음) 그 플레이는 저널로 판정되지 않습니다.
-    private void QueueJournalFill(GameSettings g, IReadOnlyList<string> paths)
+    private void QueueJournalFill(GameSettings g, IReadOnlyList<string> paths) => QueueJournalFills([new JournalWork(g, paths)]);
+
+    // 여러 게임의 미룬 읽기는 한 스레드에서 차례로 합니다: 동시에 띄우면 _journalGate 를 못 잡은 쪽이 밀려남.
+    private void QueueJournalFills(JournalWork[] work)
     {
         var thread = new Thread(() =>
         {
-            try
+            foreach (JournalWork item in work)
             {
-                FillFromJournal(g, paths);
-            }
-            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
-            {
-                _log.Warn($"{g.Name}: change journal judgment failed ({e.GetType().Name})"); // 부가 기능: 실패해도 아무것도 건드리지 않음
+                try
+                {
+                    FillFromJournal(item.Game, item.Paths);
+                }
+                catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+                {
+                    _log.Warn($"{item.Game.Name}: change journal judgment failed ({e.GetType().Name})"); // 부가 기능: 실패해도 아무것도 건드리지 않음
+                }
             }
         })
         {
@@ -3784,7 +3872,7 @@ public sealed class AutoTracer
         }
     }
 
-    private void BuildDeferredJournalFills()
+    private void BuildDeferredJournalFills(ProcessSample? tick)
     {
         lock (_lock)
         {
@@ -3794,7 +3882,7 @@ public sealed class AutoTracer
             }
         }
 
-        if (AnyRegisteredGameRunning())
+        if (AnyRegisteredGameRunning(tick))
         {
             return;
         }
@@ -3806,16 +3894,14 @@ public sealed class AutoTracer
             _journalDeferred.Clear();
         }
 
-        foreach (JournalWork item in work)
-        {
-            QueueJournalFill(item.Game, item.Paths);
-        }
+        QueueJournalFills(work);
     }
 
     internal void FillFromJournal(GameSettings g, IReadOnlyList<string> paths)
     {
         if (!Monitor.TryEnter(_journalGate))
         {
+            DeferJournalFill(g, paths); // 다른 읽기가 진행 중: 버리지 않고 다음 Step 에서 다시
             return;
         }
 
@@ -3866,7 +3952,8 @@ public sealed class AutoTracer
             using AsterCache.Core.Apply.DataLock? gate = AsterCache.Core.Apply.DataLock.TryAcquire(g.Plan, TimeSpan.FromSeconds(10));
             if (gate is null)
             {
-                _log.Info($"{g.Name}: change journal result not saved (zone lock busy)");
+                _log.Info($"{g.Name}: change journal result not saved (zone lock busy), retried later");
+                DeferJournalFill(g, paths);
                 return;
             }
 
@@ -3994,7 +4081,7 @@ public sealed class AutoTracer
                     }
                     else if (phaseOld && PhaseSetsLackResidentBlocks(g)) // 잠금을 기다리는 사이 바뀌었을 수 있어 한 번 더 확인
                     {
-                        if (RebuildLoadPhases(g, " (service start)", upgrade: true))
+                        if (RebuildLoadPhases(g, " (service start)", upgrade: true) == LoadPhaseOutcome.Built)
                         {
                             lock (_lock)
                             {
@@ -4041,12 +4128,13 @@ public sealed class AutoTracer
     }
 
     // 구간별 집합 파일 (기록 전용 서비스는 늘, 일반 경로는 auto.load_phase_prewarm_enabled 가 켜졌을 때만): 같은 때 새로 만들고, 마지막 구간마다 그 플레이의 제때 비율 한 줄을 남김. 실패해도 기록 저장은 계속.
-    // upgrade: 이전 판의 집합을 서비스 시작 때 다시 만드는 경우. 그 게임 자신이 떠도 물러나고, 만들 구간이 하나도 없으면 기존 파일을 지우지 않음. 실제로 시도했으면 true (건너뛰었으면 false).
-    private bool RebuildLoadPhases(GameSettings g, string logSuffix = "", string? sessionId = null, bool upgrade = false)
+    // upgrade: 이전 판의 집합을 서비스 시작 때 다시 만드는 경우. 그 게임 자신이 떠도 물러나고, 만들 구간이 하나도 없으면 기존 파일을 지우지 않음.
+    // 반환: 시도했으면 Built, 설정·안티치트 때문에 할 일이 없어 건너뛰었으면 Skipped, 게임이 시작돼 물러났으면 Cancelled (이어서 해야 함).
+    private LoadPhaseOutcome RebuildLoadPhases(GameSettings g, string logSuffix = "", string? sessionId = null, bool upgrade = false)
     {
         if (!(_recordOnly || _settings().Auto.LoadPhasePrewarmEnabled) || _env.AutoTraceBlocker(g) is not null) // 자동 트레이스를 막는 게임은 집합을 만들지 않음 (쓰는 쪽도 같은 게이트)
         {
-            return false;
+            return LoadPhaseOutcome.Skipped;
         }
 
         // 다른 등록 게임이 시작되면 재계산은 물러남 (읽기와 계산이 그 게임과 CPU·디스크를 다투지 않게)
@@ -4057,10 +4145,10 @@ public sealed class AutoTracer
             if (upgrade && Cancelled())
             {
                 _log.Info($"{g.Name}: load phase sets not rebuilt (a game is running){logSuffix}"); // 시계열을 읽기 전에 물러남
-                return false;
+                return LoadPhaseOutcome.Cancelled;
             }
 
-            foreach (string line in LoadPhasePlans.Rebuild(g, _env.SeriesDirectory ?? string.Empty, _env.Now(), sessionId, Cancelled, keepIfEmpty: upgrade))
+            foreach (string line in LoadPhasePlans.Rebuild(g, _env.SeriesDirectory ?? string.Empty, _env.Now(), sessionId, Cancelled, keepIfEmpty: upgrade, knownGameNames: [.. _settings().Games.Select(x => x.Name)]))
             {
                 _log.Info($"{g.Name}: {line}{logSuffix}");
             }
@@ -4070,14 +4158,14 @@ public sealed class AutoTracer
         catch (OperationCanceledException)
         {
             _log.Info($"{g.Name}: load phase sets not rebuilt (a game started){logSuffix}");
-            return false;
+            return LoadPhaseOutcome.Cancelled;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             _log.Warn($"{g.Name}: load phase sets not saved ({e.GetType().Name})");
         }
 
-        return true;
+        return LoadPhaseOutcome.Built;
     }
 
     // 집계가 바뀔 때마다 캐시 없이만 읽히는 파일 목록도 새로 만듦 (부가 정보라 실패해도 기록 저장은 계속).
@@ -4704,6 +4792,8 @@ public sealed class AutoTracer
         _log.Info($"{run.Game.Name}: learn ended, {AutoLearn.Summary(learn.Stats)}");
     }
 
+    private enum LoadPhaseOutcome { Skipped, Cancelled, Built }
+
     private sealed record WrittenSizeWork(GameSettings Game, string Session, bool Traced);
 
     private sealed record JournalWork(GameSettings Game, IReadOnlyList<string> Paths);
@@ -4726,6 +4816,11 @@ public sealed class AutoTracer
             set
             {
                 _session = value;
+                if (value is null)
+                {
+                    SessionStoppedTick ??= Ticks();
+                }
+
                 if (value is null && !_ringReleased && Ring is { } ring)
                 {
                     _ringReleased = true;
@@ -4738,6 +4833,11 @@ public sealed class AutoTracer
         public DiskRequestRing? Ring { get; init; }
 
         public Action<DiskRequestRing>? ReleaseRing { get; init; }
+
+        /// 틱 시계와, 세션을 버려 수집이 멈춘 시각 (멈춘 직후의 금지 게임 시작 알림을 겹친 것으로 보는 기준).
+        public Func<long> Ticks { get; init; } = System.Diagnostics.Stopwatch.GetTimestamp;
+
+        public long? SessionStoppedTick { get; private set; }
 
         public List<TraceRecord> Records { get; } = [];
 

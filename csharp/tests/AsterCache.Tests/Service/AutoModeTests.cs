@@ -34,14 +34,13 @@ public sealed class AutoModeTests : IDisposable
     public void StartingTheServiceStopsLeftoverTraceSessionsOnceAndLogsTheirNames()
     {
         List<string> asked = [];
-        AutoEnv env = _rig.World.Env();
-        env.StopStaleTraceSession = name =>
+        _rig.World.StopStaleTraceSession = name =>
         {
             asked.Add(name);
             return true;
         };
 
-        _ = new AutoMode(_rig.Editor, env, _rig.Status, _rig.Log, _rig.Settings, recordOnly: true);
+        _ = new AutoMode(_rig.Editor, _rig.World.Env(), _rig.Status, _rig.Log, _rig.Settings, recordOnly: true);
 
         Assert.Equal(AutoEnv.TraceSessionNames, asked);
         Assert.Contains(_rig.Log.Lines, line => line.Contains("stale trace sessions stopped") && line.Contains(AutoEnv.TraceSessionName));
@@ -50,10 +49,9 @@ public sealed class AutoModeTests : IDisposable
     [Fact]
     public void AFailureStoppingALeftoverSessionIsLoggedAndDoesNotStopTheStart()
     {
-        AutoEnv env = _rig.World.Env();
-        env.StopStaleTraceSession = _ => throw new InvalidOperationException("denied");
+        _rig.World.StopStaleTraceSession = _ => throw new InvalidOperationException("denied");
 
-        _ = new AutoMode(_rig.Editor, env, _rig.Status, _rig.Log, _rig.Settings, recordOnly: true);
+        _ = new AutoMode(_rig.Editor, _rig.World.Env(), _rig.Status, _rig.Log, _rig.Settings, recordOnly: true);
 
         Assert.Contains(_rig.Log.Lines, line => line.Contains("stale trace session not stopped") && line.Contains("InvalidOperationException"));
         Assert.DoesNotContain(_rig.Log.Lines, line => line.Contains("stale trace sessions stopped"));

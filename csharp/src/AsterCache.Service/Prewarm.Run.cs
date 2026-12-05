@@ -583,8 +583,8 @@ public sealed partial class Prewarmer
                     protectedSeconds += midStream.ProtectedSeconds;
                     _requeued += midStream;
                 });
-            // 읽은 것을 버리지 않아도 될 때만 (오류·순서 바꿈 없음) 마무리로 남기고, 아니면 기존 메모리 취소와 같게 둠. 틈을 메운 계획은 읽은 곳이 앞쪽과 같다고 보장할 수 없어도 마무리하되 호출 쪽이 보수적으로 셈 (GapBytes).
-            bool clean = r.Item1.Bytes > 0 && r.Item1.Errors == 0 && !_streamer.WasPrewarmReordered(game);
+            // 읽은 것을 버리지 않아도 될 때만 (오류 없음) 마무리로 남기고, 아니면 기존 메모리 취소와 같게 둠. 틈을 메운 계획은 읽은 곳이 앞쪽과 같다고 보장할 수 없어도 마무리하되 호출 쪽이 보수적으로 셈 (GapBytes).
+            bool clean = r.Item1.Bytes > 0 && r.Item1.Errors == 0;
             bool limited = fit is { Finished: true } && !stop.IsCancellationRequested && (lease?.IsValid ?? true);
             shortFinish = limited && clean;
             if (limited && !clean)

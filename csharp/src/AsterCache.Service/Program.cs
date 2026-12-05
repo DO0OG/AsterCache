@@ -1,6 +1,5 @@
 using AsterCache.Core.Discovery;
 using AsterCache.Core.Logging;
-using AsterCache.Core.Metrics;
 using AsterCache.Core.Settings;
 using AsterCache.Core.Trace;
 using AsterCache.Service;
@@ -65,20 +64,12 @@ if (!console)
 
 var streamer = new PrefetchStreamer();
 DiskActivity.Start(); // 디스크 처리량 수집을 미리 켬 (첫 호출이 표본 없이 null 을 받는 구간을 줄임)
-PrewarmEnv baseEnv = PrewarmEnv.Create();
 AutoStatus? orbitStatus = canApply ? new AutoStatus(Path.Combine(dataDir, "auto_status.json"), log) : null;
-var coordinator = new DiskReadCoordinator(VolumeDisks.Shared, log); // 서비스와 같은 대여 장부: 장치 표본이 게임 실행·종료 유예를 같은 등록으로 판단함
-// 설정을 다시 읽어도 최신 등록 목록으로 판정 (등록된 같은 디스크 게임이 돌거나 종료 유예 중이면 참)
-Func<GameSettings, bool> gameActiveOnDisk = g => PrewarmEnv.GameActiveOnDisk(settings.Games, baseEnv.SameDisk, other => baseEnv.GameRunning(other) || coordinator.IsRegistered(other.Name))(g);
-OrbitCalibration? orbitCalibration = canApply && !LegacyServiceMode.RecordOnly
-    ? new OrbitCalibration(dataDir, log, OrbitCalibration.UnbufferedRead, () => DateTimeOffset.UtcNow, DiskActivity.IsBusy, gameActiveOnDisk, Random.Shared, diskKey: OrbitCalibration.PhysicalDiskKey)
-    : null;
-OrbitRuntime orbitRuntime = new(dataDir, orbitCalibration, orbitStatus, log, enabled: canApply && !LegacyServiceMode.RecordOnly);
-streamer.Reorder = canApply && !LegacyServiceMode.RecordOnly ? orbitRuntime.Reorder : null; // 스트림 중지 신호를 받는 오버로드
+var coordinator = new DiskReadCoordinator(VolumeDisks.Shared, log); // 서비스와 같은 대여 장부: 게임 실행·종료 유예를 같은 등록으로 판단함
 // 배경 메모리 양보: 상태 파일을 쓰므로 canApply 일 때만 (설정은 매번 최신값으로 읽음). 기록 전용에서는 Worker 가 새 양보를 막고 시작 때 이전 판의 복구만 돌림
 Func<IReadOnlyList<string>> knownGameFolders = () => []; // 자동 모드를 만든 뒤 런처 탐색의 최근 결과로 바꿈
 BackgroundYield? backgroundYield = canApply ? new BackgroundYield(() => settings, BackgroundYieldEnv.Create(Path.Combine(dataDir, "background_yield.json"), () => knownGameFolders()), log) : null;
-PrewarmEnv? prewarmEnv = canApply && !LegacyServiceMode.RecordOnly ? PrewarmEnv.Create(orbitCalibration, orbitRuntime, () => settings.Memory.StandbyLadder) : null;
+PrewarmEnv? prewarmEnv = canApply && !LegacyServiceMode.RecordOnly ? PrewarmEnv.Create(() => settings.Memory.StandbyLadder) : null;
 Prewarmer? prewarm = prewarmEnv is null ? null : new Prewarmer(settings.Games, streamer, prewarmEnv, log, Path.Combine(dataDir, "prewarm_status.json"));
 // 프레임 간격 측정 (play.frame_times): 자동 트레이스를 막는 안티치트 판정과 게임별 추적 정책을 그대로 재사용해, 막히면 ETW 세션을 열지 않음
 var diskRequests = new DiskRequestRegistry(); // 트레이스 세션이 받는 게임 디스크 요청을 긴 프레임 기록 (플레이 기록) 이 찾아 씀
@@ -101,20 +92,6 @@ if (autoEnv is not null)
     autoEnv.PlayIdentityOf = game => playRecorder.SessionIdentity(game);
 }
 
-LoadBoundaryWatch.OrbitApplied = canApply && !LegacyServiceMode.RecordOnly ? streamer.WasPrewarmReordered : _ => false;
-LoadBoundaryWatch.Recorder = canApply && !LegacyServiceMode.RecordOnly ? new BenchmarkRecorder(Path.Combine(dataDir, MetricsJson.SamplesFile), log) : null; // 로딩 표본 기록 (상태 파일과 같은 이유로 canApply 일 때만)
-if (LoadBoundaryWatch.Recorder is { } recorder)
-{
-    // ProbeReadyMs 는 대리 지표이므로 고정 시드 bootstrap 신뢰구간에서 유의한 악화가 확인될 때만 모드 변경 이후 표본으로 강등
-    recorder.GateSince = () => orbitRuntime.ModeChangedAt;
-    recorder.GateEvaluated = (gameName, result) =>
-    {
-        if (result.Verdict == ResultGate.Reject)
-        {
-            _ = orbitRuntime.Demote("result_gate_reject");
-        }
-    };
-}
 // 자동 모드는 기록·추적·학습에 필요하고, 재배치 호출은 기록 전용 모드에서 막습니다.
 AutoMode? auto = canApply ? new AutoMode(new ConfigEditor(dataDir), autoEnv!, orbitStatus!, log, settings, prewarm, recordOnly: LegacyServiceMode.RecordOnly) : null;
 ResidentPlanExporter? residentPlan = canApply ? new ResidentPlanExporter(dataDir, configPath, ReadChecked, log, verdictOf: autoEnv!.DetectAutoTraceVerdictFresh) : null;

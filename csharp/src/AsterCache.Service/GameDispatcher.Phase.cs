@@ -15,7 +15,7 @@ namespace AsterCache.Service;
 public sealed partial class GameDispatcher
 {
     private readonly Dictionary<string, (int Order, DateTimeOffset OpenUntil)> _phase = new(StringComparer.OrdinalIgnoreCase); // 구간 순서와 열어 두는 시각 (집합이 있는 게임, 맡지 않은 구간 포함)
-    private readonly Dictionary<string, DateTimeOffset> _phaseHandled = new(StringComparer.OrdinalIgnoreCase); // 이 경로가 실제로 맡은 구간이 닫히는 시각: 그 안에 뜬 다른 실행 파일만 단계 스트림 없이 흡수
+    private readonly Dictionary<string, DateTimeOffset> _phaseHandled = new(StringComparer.OrdinalIgnoreCase); // 이 경로가 실제로 맡은 구간이 닫히는 시각: 그 안에 뜬 다른 실행 파일만 흡수
 
     /// 게임의 구간별 집합 파일 (대상 게임이 아니거나 꺼졌으면 null). 서비스가 켜짐 설정과 함께 연결합니다.
     internal Func<GameSettings, LoadPhaseSetFile?>? PhaseSets { get; set; }
@@ -41,7 +41,7 @@ public sealed partial class GameDispatcher
                 return false;
             }
 
-            return null; // 이 경로가 맡지 않은 구간 안: 지금 경로 (단계 스트림) 가 그대로
+            return null; // 이 경로가 맡지 않은 구간 안: 지금 경로 (시작 스트림) 가 그대로
         }
 
         int order = LoadPhaseKeys.OrderOf(previous, newPlay);
@@ -149,7 +149,7 @@ public sealed partial class GameDispatcher
             return Skip("the gap budget ran out while sampling");
         }
 
-        StreamOutcome o = RunStream(g, lease, stop, new StreamSpec(ops, null, false, true, null, true, true, ServiceReadPath.PhasePrewarm, true, true, (int)Math.Floor(Remaining()),
+        StreamOutcome o = RunStream(g, lease, stop, new StreamSpec(ops, false, true, true, true, ServiceReadPath.PhasePrewarm, true, true, (int)Math.Floor(Remaining()),
             baseline, resident, key.MaxWsMib, () => LoadPhases?.StateOf(g.Name) == LoadState.NotLoading && _env.Age(start) >= window));
         string reason = o.BulkStopped ? "bulk read started" : o.CapStopped ? "gap budget" : o.OtherStop ?? (o.Cancelled ? "cancelled" : "done");
         double read = o.Stats.Bytes * (1 - resident);

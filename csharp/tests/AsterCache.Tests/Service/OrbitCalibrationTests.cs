@@ -152,7 +152,7 @@ public sealed class OrbitCalibrationTests : IDisposable
     public void SameDiskGameActivityBlocksCalibrationReads()
     {
         GameSettings other = Games.Make("Other", "other.exe") with { OriginRoot = @"D:\Games\Other" };
-        Func<GameSettings, bool> active = PrewarmEnv.GameActiveOnDisk([_game, other], (_, _) => true, g => g.Name == "Other");
+        Func<GameSettings, bool> active = _ => true; // 같은 디스크의 다른 게임이 실행 중
         var cal = new OrbitCalibration(_dir, _log, (path, offset, length, _) =>
         {
             _reads.Add((path, offset, length));

@@ -30,6 +30,7 @@ public static class SettingsStore
     private static readonly string[] RiotKeys = ["champ_select_prewarm", "champ_select_budget_mib"];
     private static readonly string[] GameKeys =
         ["name", "exe_names", "trace", "plan", "origin_root", "allowed_roots", "volume_label", "reapply_interval_minutes", "prewarm", "max_stream_mib", "source", "anticheat", "display_name", "display_names", "mode", "paused", "layout"];
+    // stage_stream_enabled 는 없어진 기능의 옛 키: 설정 파일에 남아 있어도 오류로 보지 않고 값은 무시합니다.
     private static readonly string[] AutoKeys =
     [
         "enabled", "discover", "trace", "relocate", "prewarm_recent", "idle_minutes", "trace_cap_seconds", "trace_cap_mib", "start_stream_cap_seconds", "trace_late_interval_min", "trace_late_window_seconds", "trace_late_windows",
@@ -240,7 +241,6 @@ public static class SettingsStore
             OptInt(o, "max_relocations_per_day", 0, 24, d.MaxRelocationsPerDay), ignore)
         {
             StartStreamEnabled = OptBool(o, "start_stream_enabled", d.StartStreamEnabled),
-            StageStreamEnabled = OptBool(o, "stage_stream_enabled", d.StageStreamEnabled),
             LoadPhasePrewarmEnabled = OptBool(o, "load_phase_prewarm_enabled", d.LoadPhasePrewarmEnabled),
             IoSummaryEnabled = OptBool(o, "io_summary_enabled", d.IoSummaryEnabled),
             RelocateHours = hours,

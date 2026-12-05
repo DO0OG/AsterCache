@@ -38,7 +38,7 @@ public sealed class Worker : BackgroundService
     private readonly Action<CancellationToken>? _cleanTraceArchives;
     private readonly DiskReadCoordinator _coordinator;
     private readonly object _watchLock = new();
-    private readonly QueuedStarts _queuedStarts = new(); // 디스패처 대기열의 게임별 시작 수 (단계 스트림이 다른 게임의 시작이 기다리는지 봄)
+    private readonly QueuedStarts _queuedStarts = new(); // 디스패처 대기열의 게임별 시작 수 (스트림이 다른 게임의 시작이 기다리는지 봄)
     private readonly object _gameStateLock = new();
     private volatile AsterSettings _settings;
     private (IProcessWatcher Primary, IProcessWatcher? Fallback) _watchers;
@@ -122,7 +122,6 @@ public sealed class Worker : BackgroundService
             RestreamCooldownMin = () => _settings.Auto.RestreamCooldownMin,
             StartStreamCapSeconds = () => _settings.Auto.StartStreamCapSeconds,
             StartStreamEnabled = () => _settings.Auto.StartStreamEnabled,
-            StageStreamEnabled = () => _settings.Auto.StageStreamEnabled,
             LoadPhasePrewarmEnabled = () => _settings.Auto.LoadPhasePrewarmEnabled,
             TraceBlocked = g => Detected.Of(g) is not null, // 추적이 금지된 게임 (등록값 또는 폴더 탐지): 집합을 만드는 쪽·쓰는 쪽 모두 같은 게이트
             AutoTraceOnly = g => _auto?.IsAutoTraceScopedKind(g) == true, // 등록값이나 탐지값에 두 종류의 증거가 있으면 더 엄한 증거가 함께 있어도 막음

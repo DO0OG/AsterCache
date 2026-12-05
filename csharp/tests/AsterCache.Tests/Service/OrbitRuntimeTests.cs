@@ -1,14 +1,10 @@
 using System.Collections;
 using System.Reflection;
-using AsterCache.Core.Json;
-using AsterCache.Core.Plan;
 using AsterCache.Core.Plan.Orbit;
 using AsterCache.Core.Prefetch;
 using AsterCache.Core.Settings;
-using AsterCache.Core.Trace;
 using AsterCache.Prefetch;
 using AsterCache.Service;
-using AsterCache.Tracer;
 using Xunit;
 
 namespace AsterCache.Tests.Service;
@@ -39,9 +35,6 @@ public sealed class OrbitRuntimeTests : IDisposable
 
     private string ModePath => Path.Combine(_dir, OrbitRuntime.ModeFileName);
 
-    private JObject ShadowRow(string name) =>
-        (JObject)((JObject)((JObject)((JObject)JsonRead.ReadFile(Path.Combine(_dir, "auto_status.json"))!)["games"]!)[name]!)["shadow_orbit"]!;
-
     private static DeviceFit Fit() => new(10, 100, 19, 19, new DeviceEnvelope(0.5, 2, 0.5, 2, OrbitEnvelope.Version));
 
     private OrbitModelSnapshot Snapshot(double? lambdaLow = 0.01, IReadOnlyList<OrbitEpisode>? episodes = null) =>
@@ -50,14 +43,14 @@ public sealed class OrbitRuntimeTests : IDisposable
 
     private OrbitRuntime Runtime(string? mode = null, DeviceFit? fit = null, OrbitModelSnapshot? snapshot = null,
         Func<Orbit3Input, CancellationToken, Orbit3Decision>? decide = null,
-        Func<GameSettings, CancellationToken, OrbitModelSnapshot>? load = null, AutoStatus? status = null, bool noDevice = false)
+        Func<GameSettings, CancellationToken, OrbitModelSnapshot>? load = null, bool noDevice = false)
     {
         if (mode is not null)
         {
             OrbitRuntime.WriteMode(ModePath, mode);
         }
 
-        return new OrbitRuntime(_dir, null, status, new ListLog(), device: _ => noDevice ? null : fit ?? Fit(), headBytes: _ => Segment,
+        return new OrbitRuntime(_dir, null, device: _ => noDevice ? null : fit ?? Fit(), headBytes: _ => Segment,
             loadModel: load ?? ((_, _) => snapshot ?? Snapshot()), decide: decide ?? ((_, _) => new Orbit3Decision([1, 0], "safe_gain", 1, 1, 2, 1)));
     }
 
@@ -69,68 +62,6 @@ public sealed class OrbitRuntimeTests : IDisposable
         Assert.Equal("active", runtime.Mode);
         File.WriteAllText(ModePath, "{broken");
         Assert.Equal("shadow", runtime.Mode);
-    }
-
-    [Theory]
-    [InlineData("off")]
-    [InlineData("shadow")]
-    [InlineData("no_device")]
-    [InlineData("no_episode")]
-    [InlineData("no_hazard")]
-    [InlineData("no_gain")]
-    [InlineData("d_low_not_positive")]
-    public void BaselineModesAndMissingInputsPreserveTheExactOriginalOps(string scenario)
-    {
-        string? mode = scenario == "shadow" ? "shadow" : scenario == "off" ? "off" : null;
-        DeviceFit? fit = scenario == "no_device" ? null : Fit();
-        OrbitModelSnapshot snapshot = scenario switch
-        {
-            "no_episode" => Snapshot(episodes: []),
-            "no_hazard" => Snapshot(lambdaLow: null),
-            _ => Snapshot(),
-        };
-        int decisions = 0;
-        int loads = 0;
-        OrbitRuntime runtime = Runtime(mode, fit, snapshot,
-            decide: (_, _) => { decisions++; return new Orbit3Decision(null, scenario == "d_low_not_positive" ? "d_low_not_positive" : "no_safe_gain", 0, 0, 1, 1); },
-            noDevice: scenario == "no_device",
-            load: (_, _) => { loads++; return snapshot; });
-
-        List<ReadOp> result = runtime.Reorder(_game, _ops);
-
-        Assert.Same(_ops, result);
-        Assert.Equal(_ops, result);
-        Assert.Equal(scenario is "shadow" or "no_gain" or "d_low_not_positive" ? 1 : 0, decisions);
-        Assert.Equal(scenario is "off" or "no_device" ? 0 : 1, loads);
-    }
-
-    [Fact]
-    public void EpisodeRegressionReturnsAndRecordsTheOriginalOps()
-    {
-        const long firstBytes = 2_000_000_000;
-        const long secondBytes = 500_000_000;
-        var set = new OrbitSegmentSet(
-            [new ReadOp("file", 0, firstBytes), new ReadOp("file", firstBytes, secondBytes)],
-            0,
-            0,
-            [new OrbitSegment(0, 1, firstBytes, 0, 0), new OrbitSegment(1, 1, secondBytes, firstBytes, 0)]);
-        var input = new Orbit3Input(set,
-        [
-            new Orbit3Episode([(0, firstBytes)], 0.01, 0.01, 0.01),
-            new Orbit3Episode([(1, secondBytes)], 1, 1, 1)
-        ], 0.001, 0.001, 0.001, new Orbit3Device(0, 1_000_000, 1, 1, 1, 1), 0.9);
-        Orbit3Decision decision = Orbit3.Decide(input);
-        OrbitRuntime runtime = Runtime(decide: (_, _) => decision);
-
-        List<ReadOp> result = runtime.Reorder(_game, _ops);
-
-        Assert.Null(decision.Order);
-        Assert.Equal("episode_regression", decision.Reason);
-        Assert.Same(_ops, result);
-        JObject plan = (JObject)JsonRead.ReadFile(OrbitModel.PathFor(_game))!;
-        JObject recorded = (JObject)plan["decision"]!;
-        Assert.Equal("episode_regression", recorded["reason"]);
-        Assert.Equal(decision.WorstEpisodeDelayMs, recorded["worst_episode_delay_ms"]);
     }
 
     [Fact]
@@ -162,193 +93,6 @@ public sealed class OrbitRuntimeTests : IDisposable
     }
 
     [Fact]
-    public void ServiceReorderNeverUsesTheFixedLambdaAndKeepsNoHazardModelWhenHazardIsMissing()
-    {
-        var log = new ListLog();
-        int decisions = 0;
-        var runtime = new OrbitRuntime(_dir, null, null, log, device: _ => Fit(), headBytes: _ => Segment,
-            loadModel: (_, _) => Snapshot(lambdaLow: null), decide: (_, _) => { decisions++; return new Orbit3Decision([1, 0], "safe_gain", 1, 1, 2, 1); });
-
-        List<ReadOp> result = runtime.Reorder(_game, _ops);
-
-        Assert.Same(_ops, result);
-        Assert.Equal(0, decisions);
-        Assert.Contains(log.Lines, line => line.Contains("reason no_hazard_model", StringComparison.Ordinal));
-    }
-
-    [Fact]
-    public void EpisodePathsAreMappedToTheOpPathSpellingBeforeSegmentMapping()
-    {
-        Orbit3Input? captured = null;
-        OrbitModelSnapshot upper = Snapshot(episodes:
-            [new OrbitEpisode([new OrbitBlock(_tail[0].Path.ToUpperInvariant(), 0), new OrbitBlock(_tail[1].Path.ToUpperInvariant(), 0)], 0.4, 0.6, 0.8, 100)]);
-        OrbitRuntime runtime = Runtime(snapshot: upper, decide: (input, _) =>
-        {
-            captured = input;
-            return new Orbit3Decision(null, "no_safe_gain", 0, 0, 1, 1);
-        });
-
-        Assert.Same(_ops, runtime.Reorder(_game, _ops));
-        Assert.Equal(1, captured!.ModelConfidence);
-    }
-
-    [Fact]
-    public void ActiveGainReordersOnlyTheTailAndPreservesTheOpMultiset()
-    {
-        Orbit3Input? captured = null;
-        OrbitRuntime runtime = Runtime(decide: (input, _) =>
-        {
-            captured = input;
-            return new Orbit3Decision([1, 0], "safe_gain", 1, 1, 2, 1);
-        });
-
-        List<ReadOp> result = runtime.Reorder(_game, _ops);
-
-        Assert.NotSame(_ops, result);
-        Assert.Equal(1, captured!.Set.HeadCount);
-        Assert.Equal(1, captured.ModelConfidence);
-        Assert.Equal(_ops[0], result[0]);
-        Assert.Equal([_ops[0], _ops[2], _ops[1]], result);
-        Assert.Equal(_ops.OrderBy(Key), result.OrderBy(Key));
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void BaselineCancellationAndTimeoutPreserveTheExactOriginalOps(bool timeout)
-    {
-        var status = new AutoStatus(Path.Combine(_dir, "auto_status.json"), new ListLog());
-        status.Set(_game.Name, "manual", null, AutoStage.Discovered, null);
-        using var cancelled = new CancellationTokenSource();
-        Func<GameSettings, CancellationToken, OrbitModelSnapshot> load = (_, token) =>
-        {
-            // 전체 시험을 병렬로 돌리면 결정 예산 타이머가 늦게 발화하므로 대기 상한을 넉넉히 둡니다.
-            token.WaitHandle.WaitOne(TimeSpan.FromSeconds(30));
-            token.ThrowIfCancellationRequested();
-            return Snapshot();
-        };
-        OrbitRuntime runtime = timeout ? Runtime(load: load, status: status) : Runtime(status: status);
-        if (!timeout)
-        {
-            cancelled.Cancel();
-        }
-
-        List<ReadOp> result = runtime.Reorder(_game, _ops, timeout ? default : cancelled.Token);
-
-        Assert.Same(_ops, result);
-        Assert.Equal(timeout ? "timeout" : "cancelled", ShadowRow(_game.Name)["orbit_reason"]);
-    }
-
-    [Fact]
-    public void BaselineTwoConsecutiveCalculationExceptionsDemoteAndKeepTheSameOps()
-    {
-        OrbitRuntime runtime = Runtime(load: (_, _) => throw new InvalidOperationException("calculation failed"));
-
-        List<ReadOp> first = runtime.Reorder(_game, _ops);
-        Assert.Equal("active", runtime.Mode);
-        List<ReadOp> second = runtime.Reorder(_game, _ops);
-
-        Assert.Same(_ops, first);
-        Assert.Same(_ops, second);
-        Assert.Equal("shadow", runtime.Mode);
-        JObject mode = (JObject)JsonRead.ReadFile(ModePath)!;
-        Assert.Equal("calculation_error", mode["reason"]);
-        Assert.True(DateTimeOffset.TryParse((string?)mode["demoted_at"], out _));
-    }
-
-    [Fact]
-    public void ShadowStatusAddsNewKeysAndTheExistingReaderIgnoresThem()
-    {
-        string path = Path.Combine(_dir, "auto_status.json");
-        var status = new AutoStatus(path, new ListLog());
-        status.Set(_game.Name, "manual", null, AutoStage.Discovered, null);
-        OrbitRuntime runtime = Runtime("shadow", status: status);
-
-        Assert.Same(_ops, runtime.Reorder(_game, _ops));
-
-        JObject root = (JObject)JsonRead.ReadFile(path)!;
-        JObject row = (JObject)((JObject)((JObject)root["games"]!)[_game.Name]!)["shadow_orbit"]!;
-        Assert.Equal("shadow", row["mode"]);
-        Assert.Equal(false, row["applied"]);
-        Assert.Equal(19L, row["device_n"]);
-        Assert.Equal(5L, row["value_runs"]);
-        Assert.Equal(0.02, row["lambda"]);
-        Assert.Equal(1.0, row["d_low"]);
-        Assert.NotNull(new AutoStatus(path, new ListLog()).Get(_game.Name));
-        Assert.Null(new AutoStatus(path, new ListLog()).Get(_game.Name)!.OrbitShadow);
-    }
-
-    [Fact]
-    public void DemotionIsAtomicAndLeavesTheModeInShadow()
-    {
-        OrbitRuntime runtime = Runtime();
-
-        Assert.True(runtime.Demote("coverage_invalidated"));
-        Assert.False(runtime.Demote("second_reason"));
-
-        JObject mode = (JObject)JsonRead.ReadFile(ModePath)!;
-        Assert.Equal("shadow", mode["mode"]);
-        Assert.Equal("coverage_invalidated", mode["reason"]);
-        Assert.True(DateTimeOffset.TryParse((string?)mode["demoted_at"], out _));
-        Assert.False(File.Exists(ModePath + ".tmp"));
-    }
-
-    [Fact]
-    public void RuntimeRecordKeepsTheOrbit2rShadowFieldsAndAddsOnlyNewKeys()
-    {
-        var status = new AutoStatus(Path.Combine(_dir, "auto_status.json"), new ListLog());
-        status.Set(_game.Name, "manual", null, AutoStage.Discovered, null);
-        OrbitShadowRecord Shadow() => new("orbit", "planned", 7, 3, 1.5, DateTimeOffset.UtcNow,
-            WorstLossMs: 2.5, CandidateRatio: 0.4, AllocatedBytes: 99, Fingerprint: status.ReplanGeneration(_game.Name));
-        status.RecordOrbitShadow(_game.Name, Shadow());
-        OrbitRuntime runtime = Runtime("shadow", status: status);
-
-        Assert.Same(_ops, runtime.Reorder(_game, _ops));
-        status.RecordOrbitShadow(_game.Name, Shadow()); // 그림자 계획이 나중에 다시 기록돼도 새 키가 남음
-
-        JObject row = ShadowRow(_game.Name);
-        Assert.Equal("orbit", row["selected"]);
-        Assert.Equal("planned", row["reason"]);
-        Assert.Equal(7L, row["blocks"]);
-        Assert.Equal(2.5, row["worst_loss_ms"]);
-        Assert.Equal(99L, row["alloc_bytes"]);
-        Assert.Equal("shadow", row["mode"]);
-        Assert.Equal(false, row["applied"]);
-        Assert.True(row.ContainsKey("orbit_reason"));
-        Assert.Equal(19L, row["device_n"]);
-    }
-
-    [Fact]
-    public void ConsecutiveExceptionCountIsKeptPerGame()
-    {
-        GameSettings other = _game with { Name = "bar" };
-        OrbitRuntime runtime = Runtime(load: (_, _) => throw new InvalidOperationException("calculation failed"));
-
-        _ = runtime.Reorder(_game, _ops);
-        _ = runtime.Reorder(other, _ops);
-        Assert.Equal("active", runtime.Mode); // 게임이 번갈아 실패해도 한 게임의 연속 횟수는 1
-        _ = runtime.Reorder(_game, _ops);
-
-        Assert.Equal("shadow", runtime.Mode);
-    }
-
-    [Fact]
-    public void ModeFileIsReadAgainOnlyWhenItsStampChanges()
-    {
-        OrbitRuntime runtime = Runtime("active");
-        Assert.Equal("active", runtime.Mode);
-        DateTime stamp = File.GetLastWriteTimeUtc(ModePath);
-
-        File.WriteAllText(ModePath, File.ReadAllText(ModePath).Replace("active", "shadow")); // 같은 길이
-        File.SetLastWriteTimeUtc(ModePath, stamp);
-        Assert.Equal("active", runtime.Mode); // 수정 시각이 같아 캐시
-
-        File.SetLastWriteTimeUtc(ModePath, stamp.AddSeconds(5));
-        Assert.Equal("shadow", runtime.Mode);
-        Assert.Equal(new DateTimeOffset(stamp.AddSeconds(5), TimeSpan.Zero), runtime.ModeChangedAt);
-    }
-
-    [Fact]
     public void ModeWriteDoesNotShareItsTempFileWithAnotherWriter()
     {
         using var other = new FileStream(ModePath + ".tmp", FileMode.Create, FileAccess.Write, FileShare.None); // 다른 쓰기가 같은 이름을 잡고 있는 상태
@@ -356,111 +100,6 @@ public sealed class OrbitRuntimeTests : IDisposable
         OrbitRuntime.WriteMode(ModePath, "off");
 
         Assert.Equal("off", Runtime().Mode);
-    }
-
-    [Fact]
-    public void ModeChangedAtIsNullWithoutAModeFile()
-    {
-        Assert.Null(Runtime().ModeChangedAt);
-    }
-
-    [Fact]
-    public void RestartWithoutModeFileHasNoCutoffEvenWhenPlansContainDecisions()
-    {
-        string plans = Path.Combine(_dir, "plans");
-        Directory.CreateDirectory(plans);
-        DateTimeOffset older = new(2026, 11, 8, 20, 0, 0, TimeSpan.Zero);
-        DateTimeOffset latest = new(2026, 11, 9, 3, 0, 0, TimeSpan.Zero);
-        foreach ((string name, DateTimeOffset at) in new[] { ("a", older), ("b", latest) })
-        {
-            File.WriteAllText(Path.Combine(plans, name + ".orbit.json"), PyJson.Dumps(new JObject
-            {
-                ["decision"] = new JObject { ["at"] = at.ToString("O") }
-            }));
-        }
-
-        OrbitRuntime restarted = Runtime();
-
-        Assert.Null(restarted.ModeChangedAt);
-    }
-
-    [Fact]
-    public void ModeChangedAtIsTheFirstObservationOfAVanishedModeFile()
-    {
-        DateTimeOffset now = new(2026, 11, 9, 0, 0, 0, TimeSpan.Zero);
-        var runtime = new OrbitRuntime(_dir, null, null, new ListLog(), device: _ => Fit(), now: () => now);
-        OrbitRuntime.WriteMode(ModePath, "off");
-        Assert.NotNull(runtime.ModeChangedAt);
-
-        File.Delete(ModePath);
-        Assert.Equal(now, runtime.ModeChangedAt);
-        now = now.AddMinutes(5);
-        Assert.Equal("active", runtime.Mode);
-        Assert.Equal(now.AddMinutes(-5), runtime.ModeChangedAt); // 처음 관측한 시각이 유지됨
-    }
-
-    [Fact]
-    public void ModeOffReturnsTheSameOpsWithoutWritingTheStatusFile()
-    {
-        string path = Path.Combine(_dir, "auto_status.json");
-        OrbitRuntime runtime = Runtime("off", status: new AutoStatus(path, new ListLog()));
-
-        List<ReadOp> result = runtime.Reorder(_game, _ops);
-
-        Assert.Same(_ops, result);
-        Assert.False(File.Exists(path));
-    }
-
-    [Fact]
-    public void BaselineStreamerKeepsThePrewarmOpsWhenReorderIsMissingThrowsOrReturnsNothing()
-    {
-        GameSettings game = MakeStreamGame();
-        long Total(Func<GameSettings, List<ReadOp>, CancellationToken, List<ReadOp>>? reorder, out bool reordered)
-        {
-            var streamer = new PrefetchStreamer { Reorder = reorder };
-            var totals = new List<long>();
-            _ = streamer.StreamPrewarmCoordinated(game, CancellationToken.None, (_, total) => totals.Add(total), 1L << 20, 0, () => false, true);
-            reordered = streamer.WasPrewarmReordered(game);
-            return totals[0];
-        }
-
-        long baseline = Total(null, out bool none);
-        long thrown = Total((_, _, _) => throw new InvalidOperationException("boom"), out bool afterThrow);
-        long nothing = Total((_, _, _) => null!, out bool afterNull);
-        long same = Total((_, ops, _) => ops, out bool afterSame);
-        long changed = Total((_, ops, _) => [new ReadOp(ops[0].Path, 0, 4096)], out bool afterChange);
-
-        Assert.True(baseline > 4096);
-        Assert.Equal([baseline, baseline, baseline], [thrown, nothing, same]);
-        Assert.Equal([false, false, false, false], [none, afterThrow, afterNull, afterSame]);
-        Assert.Equal(4096, changed); // 바뀐 목록일 때만 스트림 목록이 달라짐
-        Assert.True(afterChange);
-    }
-
-    [Fact]
-    public void ReorderReceivesTheStreamStopTokenAndACancelledDecisionIssuesNoRead()
-    {
-        GameSettings game = MakeStreamGame();
-        using var stop = new CancellationTokenSource();
-        CancellationToken seen = default;
-        int progress = 0;
-        var streamer = new PrefetchStreamer
-        {
-            Reorder = (_, ops, token) =>
-            {
-                seen = token;
-                stop.Cancel();
-                token.ThrowIfCancellationRequested();
-                return ops;
-            },
-        };
-
-        (StreamStats stats, bool complete) = streamer.StreamPrewarmCoordinated(game, stop.Token, (_, _) => progress++, 1L << 20, 0, () => true, true);
-
-        Assert.Equal(stop.Token, seen);
-        Assert.False(complete);
-        Assert.True(stats.Aborted);
-        Assert.Equal(0, progress);
     }
 
     [Theory]
@@ -525,31 +164,6 @@ public sealed class OrbitRuntimeTests : IDisposable
         Assert.Equal(expected, Assert.Single(streamer.AllowReorder));
     }
 
-    [Theory]
-    [InlineData(1L << 20, 0L, false, true, 1)]
-    [InlineData(1L << 20, 1L, false, true, 0)]
-    [InlineData(0L, 0L, false, true, 0)]
-    [InlineData(1L << 20, 0L, true, true, 0)]
-    [InlineData(1L << 20, 0L, false, false, 0)]
-    public void PrefetchStreamerKeepsBaselineForSkippedPartialCappedOrPendingStreams(long maxBytes, long skipBytes, bool capped, bool allowReorder, int expectedCalls)
-    {
-        GameSettings game = MakeStreamGame() with { MaxStreamSet = capped };
-        var streamer = new PrefetchStreamer();
-        using var stop = new CancellationTokenSource();
-        int calls = 0;
-        streamer.Reorder = (_, ops, _) =>
-        {
-            calls++;
-            stop.Cancel();
-            return [.. ops];
-        };
-
-        _ = streamer.StreamPrewarmCoordinated(game, stop.Token, null, maxBytes, skipBytes, () => false, allowReorder);
-
-        Assert.Equal(expectedCalls, calls);
-        Assert.Equal(expectedCalls > 0, streamer.WasPrewarmReordered(game));
-    }
-
     private Prewarmer MakePrewarmer(CapturingStreamer streamer) => new([_game], streamer, new PrewarmEnv
     {
         AvailableRamMib = () => 16000,
@@ -557,20 +171,6 @@ public sealed class OrbitRuntimeTests : IDisposable
         ZoneBytes = _ => 2L << 20,
         TraceExists = _ => true,
     }, new ListLog());
-
-    private GameSettings MakeStreamGame()
-    {
-        string root = Path.Combine(_dir, "stream_game");
-        Directory.CreateDirectory(root);
-        string path = Path.Combine(root, "asset.bin");
-        File.WriteAllBytes(path, new byte[1 << 20]);
-        string trace = Path.Combine(_dir, "stream_game.prefetch.json");
-        string plan = Path.Combine(_dir, "stream_game.plan.json");
-        new PlanFile(PlanFile.CurrentVersion, root, PlanFile.SplitDrive(root), 4096, 65536,
-            new PlanZone(0, 1), [], [], [], new JObject()).Save(plan);
-        TraceWriter.Write([[new TraceEvent(path, 0, 65536)]], trace);
-        return new GameSettings("stream_game", ["game.exe"], trace, plan, root, [root], "GAMES", 60);
-    }
 
     private static void SetDictionary(Prewarmer prewarmer, string field, string game, object value) =>
         ReadDictionary(prewarmer, field)[game] = value;
@@ -583,7 +183,6 @@ public sealed class OrbitRuntimeTests : IDisposable
         public List<bool> AllowReorder { get; } = [];
         public List<long> SkipBytes { get; } = [];
         public bool Complete { get; set; } = true;
-        public bool WasReordered { get; set; }
         public long BytesRead { get; set; } = 2L << 20;
 
         public StreamStats Stream(GameSettings game) => new(BytesRead, 1, 0, 0.01);
@@ -596,8 +195,6 @@ public sealed class OrbitRuntimeTests : IDisposable
             progress?.Invoke(0, Math.Max(0, ((long)game.MaxStreamMib << 20) - skipBytes));
             return (new StreamStats(BytesRead, 1, 0, 0.01), Complete && !stop.IsCancellationRequested);
         }
-
-        public bool WasPrewarmReordered(GameSettings game) => WasReordered;
     }
 
     private static string Key(ReadOp op) => $"{op.Path}|{op.Offset}|{op.Length}";

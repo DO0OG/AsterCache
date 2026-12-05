@@ -986,7 +986,7 @@ public sealed class WarmStreamTests
     }
 
     [Fact]
-    public void PrewarmStreamCoreRecordsRealPlanOrbitAndStreamTimesAsNonZero()
+    public void PrewarmStreamCoreRecordsRealPlanAndStreamTimesAsNonZero()
     {
         string temp = Directory.CreateTempSubdirectory("aster-phase-core-").FullName;
         try
@@ -1001,7 +1001,7 @@ public sealed class WarmStreamTests
             new PlanFile(PlanFile.CurrentVersion, root, PlanFile.SplitDrive(root), 4096, 65536,
                 new PlanZone(0, 2048), [], [], [], new JObject()).Save(planPath);
             PlanOutput.SavePrefetch(trace, [new TraceEvent(path, 0, 8 * Mib)], []);
-            var streamer = new PrefetchStreamer { Reorder = (_, ops, _) => { Thread.Sleep(30); return [.. ops]; } };
+            var streamer = new PrefetchStreamer();
 
             using PrewarmRun run = PrewarmRun.Begin();
             (StreamStats stats, bool complete) = streamer.StreamPrewarm(game, CancellationToken.None, null, 1L << 30);
@@ -1010,7 +1010,6 @@ public sealed class WarmStreamTests
             Assert.True(complete);
             Assert.True(stats.Bytes > 0);
             Assert.True(e.Plan > 0);
-            Assert.InRange(e.Orbit, 0.025, 5); // 실제 Reorder 호출 시간
             Assert.True(e.Stream > 0);
             Assert.Equal(e.Total, e.Plan + e.Calibration + e.Common + e.Orbit + e.Stream + e.Other, 6);
         }

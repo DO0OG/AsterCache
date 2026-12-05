@@ -2,7 +2,6 @@ using AsterCache.Core;
 using AsterCache.Core.Apply;
 using AsterCache.Core.Json;
 using AsterCache.Core.Plan;
-using AsterCache.Core.Plan.Orbit;
 using AsterCache.Core.Prefetch;
 using AsterCache.Core.Profiles;
 using AsterCache.Core.Settings;
@@ -184,10 +183,7 @@ public sealed class PrewarmEnv
     /// 게임의 예열 목록·순위 목록이 바뀌었는지 가리는 입력 파일의 표지 (같으면 목록이 같음, 읽지 못하면 null → 매번 다시 계산). 시험 기본값은 항상 같음.
     public Func<GameSettings, string?> ListStamp { get; init; } = _ => string.Empty;
 
-    public static Func<GameSettings, bool> GameActiveOnDisk(IReadOnlyList<GameSettings> games,
-        Func<string, string, bool> sameDisk, Func<GameSettings, bool> gameRunning) => OrbitRuntime.GameActiveOnDisk(games, sameDisk, gameRunning);
-
-    public static PrewarmEnv Create(OrbitCalibration? orbitCalibration = null, OrbitRuntime? orbitRuntime = null, Func<bool>? standbyLadder = null)
+    public static PrewarmEnv Create(Func<bool>? standbyLadder = null)
     {
         Func<GameSettings, bool> gameRunning = DispatchEnv.IsGameRunning;
         Func<string, string, bool> sameDisk = VolumeDisks.SameDisk;
@@ -211,24 +207,6 @@ public sealed class PrewarmEnv
             RankedRows = g => LoadRefillPlans.RankedRows(g),
             PlayRankedRows = g => LoadRefillPlans.PlayRankedRows(g),
             IsSparse = p => FileGuards.IsSparse(p),
-            DeviceCalibrationEnabled = orbitRuntime is null ? null : () => orbitRuntime.Mode != "off",
-            DeviceCalibration = orbitCalibration is null ? null : (g, ops, antiCheat, lease, ct, limit) =>
-            {
-                string disk = orbitCalibration.KeyOf(g);
-                DeviceFit? before = orbitCalibration.Envelope(disk);
-                orbitCalibration.Sample(g, ops, antiCheat, lease, ct, limit);
-                if (before is not null && orbitCalibration.Envelope(disk) is null)
-                {
-                    _ = orbitRuntime?.Demote("coverage_invalidated");
-                }
-            },
-            OrbitExposure = orbitRuntime is null ? null : (g, seconds, interrupted) =>
-            {
-                if (orbitRuntime.Mode != "off")
-                {
-                    OrbitModel.NoteExposure(g, seconds, interrupted);
-                }
-            },
             CommonFirstOps = (g, maxBytes, skip) =>
             {
                 if (TracePhases.CommonOf(g) is not { } common)

@@ -57,8 +57,6 @@ public interface IGameStreamer
         Action<IReadOnlyList<ReadOp>>? afterBatch) =>
         StreamPrewarmCoordinated(game, stop, progress, maxBytes, skipBytes, canIssue, allowReorder, noteIssue);
 
-    bool WasPrewarmReordered(GameSettings game) => false;
-
     /// 예열이 읽는 목록 (틈 메우기 제외, 부분 예열 뒤 표본을 고르는 것과 같은 기준: game 의 MaxStreamMib 로 잘린 읽은 범위), 모르면 null. 캐시를 디스크 읽기 없이 다시 만지는 사다리 (Solar) 의 대상입니다.
     IReadOnlyList<ReadOp>? PlannedPrewarmReads(GameSettings game) => null;
 
@@ -89,18 +87,6 @@ public interface IGameStreamer
 
     /// 로딩 앞부분의 바이트 (원시 트레이스에 t_ms 가 있어 경계를 계산했을 때), 아니면 null.
     long? LoadHeadBytes(GameSettings game) => null;
-
-    /// 단계 스트림: 첫 실행 파일이 흘릴 목록 (앞부분 + 첫 단계 블록), 단계 정보가 없으면 null (지금처럼 시작 목록 전체).
-    IReadOnlyList<ReadOp>? PlanFirstStage(GameSettings game, CancellationToken stop) => null;
-
-    /// 단계 스트림이 켜졌을 때 단계 정보 없는 첫 스트림이 흘릴 시작 목록 (메모리 게이트를 위해 잘라 흘림), 모르면 null (StreamCoordinated 가 스스로 만듦).
-    IReadOnlyList<ReadOp>? StartOps(GameSettings game, CancellationToken stop) => null;
-
-    /// 단계 스트림: 이후 실행 파일이 읽을 목록 (그 단계의 블록, 단계를 모르면 시작 목록 전체). 기본은 읽을 것 없음.
-    StageLaterPlan PlanLaterStage(GameSettings game, string exe, CancellationToken stop) => new([], false, 0);
-
-    /// 앞선 플레이의 로드 구간 블록 목록 (capBytes 이하, 디스크 위치 순). 목록이 없거나 쓸 블록이 없으면 null (이후 실행 파일은 지금 동작 그대로).
-    LoadRefillPlan? PlanLoadRefill(GameSettings game, long capBytes, CancellationToken stop) => null;
 
     /// 구간별 집합 파일의 한 열쇠 (구간) 가 읽을 목록 (디스크 위치 순, 지금 파일 상태로 거른 것). 쓸 블록이 없으면 null (그 구간은 지금 동작 그대로).
     IReadOnlyList<ReadOp>? PlanLoadPhase(GameSettings game, LoadPhaseSetFile set, LoadPhaseKeySet key, CancellationToken stop) => null;
@@ -149,8 +135,6 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         }
     }
 
-    private readonly ConcurrentDictionary<string, bool> _reordered = new(StringComparer.OrdinalIgnoreCase);
-
     /// 켜진 대상 게임의 예열 목록을 로딩 구간별 집합으로 바꾸는 연결 (기본 null = 지금 동작 그대로). PhaseRows 는 구간 순서대로 이은 읽기 행, PhaseMark 는 그 입력의 서명으로
     /// 둘 다 대상이 아닌 게임·꺼짐이면 null 입니다. 예열 목록 (withWarmOnly) 과 그 예산 추정만 바꾸고 시작 스트림·만지기·붙들기가 쓰는 시작 목록은 그대로입니다.
     internal static Func<GameSettings, List<TraceEvent>?>? PhaseRows { get; set; }
@@ -168,13 +152,6 @@ public sealed partial class PrefetchStreamer : IGameStreamer
             return null;
         }
     }
-
-    /// 예열 목록을 정한 뒤 원래 순서를 바꿀 수 있습니다 (마지막 인자는 스트림 중지 신호). 기본은 기존 순서입니다.
-    public Func<GameSettings, List<ReadOp>, CancellationToken, List<ReadOp>>? Reorder { get; set; }
-
-    public bool WasPrewarmReordered(GameSettings game) => _reordered.GetValueOrDefault(game.Name);
-
-    public bool WasPrewarmReordered(string game) => _reordered.GetValueOrDefault(game);
 
     /// 계획의 존 크기 (바이트). 계획 파일이 없거나 읽을 수 없으면 null, 존이 비어 있으면 0.
     /// 잔여 재계획은 Zone 이 새로 옮길 구간뿐이라 (전부 제자리면 0), 핫셋 전체인 task 합계를 돌려줍니다.
@@ -362,22 +339,22 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         StreamPrewarm(game, stop, progress, maxBytes, 0);
 
     public (StreamStats Stats, bool Complete) StreamPrewarm(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes)
-        => StreamPrewarmCore(game, stop, progress, maxBytes, skipBytes, null, true);
+        => StreamPrewarmCore(game, stop, progress, maxBytes, skipBytes, null);
 
     public (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue)
-        => StreamPrewarmCore(game, stop, progress, maxBytes, skipBytes, canIssue, true);
+        => StreamPrewarmCore(game, stop, progress, maxBytes, skipBytes, canIssue);
 
     public (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue, bool allowReorder)
-        => StreamPrewarmCore(game, stop, progress, maxBytes, skipBytes, canIssue, allowReorder, null);
+        => StreamPrewarmCore(game, stop, progress, maxBytes, skipBytes, canIssue, null);
 
     public (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue, bool allowReorder, Action<string, long, bool>? noteIssue)
-        => StreamPrewarmCore(game, stop, progress, maxBytes, skipBytes, canIssue, allowReorder, noteIssue);
+        => StreamPrewarmCore(game, stop, progress, maxBytes, skipBytes, canIssue, noteIssue);
 
     public (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue, bool allowReorder, Action<string, long, bool>? noteIssue,
         Action<IReadOnlyList<ReadOp>>? afterBatch)
-        => StreamPrewarmCore(game, stop, progress, maxBytes, skipBytes, canIssue, allowReorder, noteIssue, afterBatch);
+        => StreamPrewarmCore(game, stop, progress, maxBytes, skipBytes, canIssue, noteIssue, afterBatch);
 
-    private (StreamStats Stats, bool Complete) StreamPrewarmCore(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool>? canIssue, bool allowReorder, Action<string, long, bool>? noteIssue = null,
+    private (StreamStats Stats, bool Complete) StreamPrewarmCore(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool>? canIssue, Action<string, long, bool>? noteIssue = null,
         Action<IReadOnlyList<ReadOp>>? afterBatch = null)
     {
         List<ReadOp> all;
@@ -391,37 +368,12 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         {
             return (new StreamStats(0, 0, 0, 0, Aborted: true), false);
         }
-        _reordered[game.Name] = false;
         if (!fitsBudget || stop.IsCancellationRequested)
         {
             return (new StreamStats(0, 0, 0, 0, Aborted: true), false);
         }
 
-        List<ReadOp> stream = all;
-        if (allowReorder && maxBytes > 0 && skipBytes == 0 && !game.MaxStreamSet && Reorder is { } reorder)
-        {
-            try
-            {
-                using var orbitTimer = PrewarmRun.Time(PrewarmPhase.Orbit);
-                List<ReadOp> candidate = reorder(game, all, stop);
-                if (candidate is not null && !ReferenceEquals(candidate, all))
-                {
-                    stream = candidate;
-                    _reordered[game.Name] = true;
-                }
-            }
-            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
-            {
-                stream = all;
-            }
-
-            if (stop.IsCancellationRequested)
-            {
-                return (new StreamStats(0, 0, 0, 0, Aborted: true), false); // 결정 중 게임이 시작되면 읽기를 내지 않음
-            }
-        }
-
-        List<ReadOp> ops = skipBytes > 0 ? Tail(stream, skipBytes) : stream; // 갱신 읽기 (Refresh) 는 원래 목록 앞쪽을 씁니다
+        List<ReadOp> ops = skipBytes > 0 ? Tail(all, skipBytes) : all; // 갱신 읽기 (Refresh) 는 원래 목록 앞쪽을 씁니다
 
         progress?.Invoke(0, ops.Sum(op => op.Length));
         if (stop.IsCancellationRequested)
@@ -1492,10 +1444,7 @@ public sealed record DispatchEnv
     /// auto.start_stream_enabled: 거짓이면 게임 시작 스트림을 하지 않습니다 (다른 예열은 그대로).
     public Func<bool> StartStreamEnabled { get; init; } = () => AutoSettings.Default.StartStreamEnabled;
 
-    /// auto.stage_stream_enabled: 거짓이면 이후 실행 파일의 단계 스트림과 첫 스트림의 단계 구분을 하지 않음 (지금 동작 그대로).
-    public Func<bool> StageStreamEnabled { get; init; } = () => AutoSettings.Default.StageStreamEnabled;
-
-    /// auto.load_phase_prewarm_enabled: 참이면 구간별 집합이 있는 게임의 실행 파일이 뜰 때 시작·단계 스트림 대신 그 구간의 집합을 다시 참조하고 빠진 것만 채움 (기본 거짓).
+    /// auto.load_phase_prewarm_enabled: 참이면 구간별 집합이 있는 게임의 실행 파일이 뜰 때 시작 스트림 대신 그 구간의 집합을 다시 참조하고 빠진 것만 채움 (기본 거짓).
     public Func<bool> LoadPhasePrewarmEnabled { get; init; } = () => false;
 
     /// 구간별 집합 (순서대로 이은 읽기 목록) 의 표본 16곳을 4 KiB 씩 버퍼드로 읽어 (표본 수, 디스크에서 읽힌 느린 표본 수) 를 돌려줌 (상주 여부만 묻는 조회는 없어 표본이 디스크를 읽을 수 있고, 호출한 쪽이 그 읽기를 계상함).
@@ -1514,10 +1463,7 @@ public sealed record DispatchEnv
     /// 물리 메모리 (MiB): 구간 읽기의 예산 상한과 게임이 더 가져갈 양의 추정에 씀.
     public Func<double> PhysicalRamMib { get; init; } = () => 16384;
 
-    /// 이름까지 아는 읽기 카운터 (이후 실행 파일의 단계 스트림이 새 프로세스를 가려냄).
-    public Func<IReadOnlyCollection<string>, IReadOnlyList<(int Pid, string ExeName, long ReadBytes)>> ReadCountersWithExeNames { get; init; } = ProcessSnapshot.ReadCountersWithExeNames;
-
-    /// 가용 메모리 (MiB): 단계 스트림과 시작 스트림의 메모리 게이트. 기본은 게이트 없음.
+    /// 가용 메모리 (MiB): 시작 스트림의 메모리 게이트. 기본은 게이트 없음.
     public Func<long> AvailableMib { get; init; } = () => long.MaxValue;
 
     /// 메모리 목록 (여유 = 빈 + 0 으로 채운 + 대기 우선순위 0~4): 스트림이 묶음마다 여유를 봅니다 (StreamHeadroom). 기본은 여유 무한, null 은 조회 실패.
@@ -1528,10 +1474,10 @@ public sealed record DispatchEnv
 
     public Func<long> Timestamp { get; init; } = Stopwatch.GetTimestamp;
 
-    /// 증거 대기용 잠. 취소되면 곧바로 돌아옵니다.
+    /// 스트림의 메모리 여유 대기용 잠. 취소되면 곧바로 돌아옵니다.
     public Action<TimeSpan, CancellationToken> Sleep { get; init; } = (span, ct) => _ = ct.WaitHandle.WaitOne(span);
 
-    /// 이 게임이 아닌 다른 게임의 시작이 디스패처 대기열에 있는가 (게임 이름을 받음): 있으면 증거 대기를 끝냄.
+    /// 이 게임이 아닌 다른 게임의 시작이 디스패처 대기열에 있는가 (게임 이름을 받음): 있으면 긴 목록 스트림을 끝냄.
     public Func<string, bool> OtherGameQueued { get; init; } = _ => false;
 
     /// 짧은 종료 뒤 서비스가 물러나는 실행인가 (게임 이름 기준, QuickExitGuard).
@@ -1790,15 +1736,10 @@ public sealed partial class GameDispatcher
 
         if (HandlePhase(g, start, stop) is { } phaseHandled)
         {
-            return phaseHandled; // 켜진 대상 게임의 구간: 시작 스트림·단계 스트림 대신 구간별 집합 경로가 맡음
+            return phaseHandled; // 켜진 대상 게임의 구간: 시작 스트림 대신 구간별 집합 경로가 맡음
         }
 
         DateTimeOffset now = _now();
-        if (IsLaterStart(g, start))
-        {
-            return HandleLater(g, start, now, stop);
-        }
-
         if (_last.TryGetValue(g.Name, out DateTimeOffset prev) && now - prev < Cooldown)
         {
             ReportStream(start, "skipped", "start stream cooldown", null, null, null);

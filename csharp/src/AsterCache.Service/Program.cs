@@ -69,8 +69,7 @@ var coordinator = new DiskReadCoordinator(VolumeDisks.Shared, log); // 서비스
 // 이전 판이 낮춰 둔 우선순위 복구: 상태 파일을 쓰므로 canApply 일 때만 (Worker 가 시작 때 한 번 돌림, 새로 낮추지는 않음)
 Func<IReadOnlyList<string>> knownGameFolders = () => []; // 자동 모드를 만든 뒤 런처 탐색의 최근 결과로 바꿈
 BackgroundYield? backgroundYield = canApply ? new BackgroundYield(() => settings, BackgroundYieldEnv.Create(Path.Combine(dataDir, "background_yield.json"), () => knownGameFolders()), log) : null;
-PrewarmEnv? prewarmEnv = canApply && !LegacyServiceMode.RecordOnly ? PrewarmEnv.Create(() => settings.Memory.StandbyLadder) : null;
-Prewarmer? prewarm = prewarmEnv is null ? null : new Prewarmer(settings.Games, streamer, prewarmEnv, log, Path.Combine(dataDir, "prewarm_status.json"));
+// 기록 전용 서비스는 예열기를 만들지 않음 (자동 모드와 작업 루프에도 넘기지 않음)
 // 프레임 간격 측정 (play.frame_times): 자동 트레이스를 막는 안티치트 판정과 게임별 추적 정책을 그대로 재사용해, 막히면 ETW 세션을 열지 않음
 var diskRequests = new DiskRequestRegistry(); // 트레이스 세션이 받는 게임 디스크 요청을 긴 프레임 기록 (플레이 기록) 이 찾아 씀
 AutoEnv? autoEnv = canApply ? AutoEnv.Create(journalDir, log, diskRequests) : null;
@@ -94,7 +93,7 @@ if (autoEnv is not null)
 }
 
 // 자동 모드는 기록·추적·학습에 필요하고, 재배치 호출은 기록 전용 모드에서 막습니다.
-AutoMode? auto = canApply ? new AutoMode(new ConfigEditor(dataDir), autoEnv!, orbitStatus!, log, settings, prewarm, recordOnly: LegacyServiceMode.RecordOnly) : null;
+AutoMode? auto = canApply ? new AutoMode(new ConfigEditor(dataDir), autoEnv!, orbitStatus!, log, settings, recordOnly: LegacyServiceMode.RecordOnly) : null;
 ResidentPlanExporter? residentPlan = canApply ? new ResidentPlanExporter(dataDir, configPath, ReadChecked, log, verdictOf: autoEnv!.DetectAutoTraceVerdictFresh) : null;
 if (auto is not null && residentPlan is { } exporter)
 {
@@ -121,7 +120,7 @@ if (auto is not null)
 QuickExitGuard? quickExit = canApply ? new QuickExitGuard(QuickExitEnv.Create(Path.Combine(dataDir, "quick_exit.json"), () => settings.Auto.QuickExitSeconds, auto?.Status), log) : null;
 var reloader = new SettingsReloader(() => SettingsReloader.StampOf(configPath), LoadChecked, s => Worker.ChooseWatchers(s, admin), log, configStamp);
 Action<CancellationToken>? cleanTraceArchives = autoEnv is null ? null : ct => AutoRelocator.CleanTraceArchives(autoEnv, () => settings, log, ct); // 시작 때 한 번 (트레이스 보관본 정리)
-builder.Services.AddHostedService(_ => LegacyServiceMode.CreateWorker(settings, log, primary, fallback, streamer, checker, prewarm, auto, reloader, DispatchEnv.Create(), coordinator, playRecorder, backgroundYield, quickExit, residentPlan, cleanTraceArchives));
+builder.Services.AddHostedService(_ => LegacyServiceMode.CreateWorker(settings, log, primary, fallback, streamer, checker, auto, reloader, DispatchEnv.Create(), coordinator, playRecorder, backgroundYield, quickExit, residentPlan, cleanTraceArchives));
 await builder.Build().RunAsync();
 DiskActivity.StopSampling();
 return 0;

@@ -27,7 +27,15 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
-      - run: cargo build --release --locked
+      - name: Build release with a test version
+        shell: pwsh
+        env:
+          ASTERCACHE_VERSION: 0.0.0-ci+${{ github.sha }}
+        run: |
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
+          $actual = (Get-Item target/release/astercache-resident.exe).VersionInfo.ProductVersion
+          if ($actual -ne $env:ASTERCACHE_VERSION) { throw "ProductVersion '$actual' is not '$env:ASTERCACHE_VERSION'" }
       - name: Print executable size
         shell: pwsh
         run: |

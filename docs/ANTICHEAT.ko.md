@@ -19,7 +19,7 @@
 - Windows 프리페치 기록(`C:\Windows\Prefetch\*.pf`)을 읽기 전용으로 읽고, 공유 프로필 zip 을 주 1회 HTTPS 로 내려받습니다. 둘 다 게임 프로세스에는 손대지 않습니다.
 - 게임이 완전히 종료된 뒤에만 NTFS 조각 모음 API(`FSCTL_MOVE_FILE`)로 클러스터 위치를 옮깁니다. 파일 내용·크기·수정 시각은 바뀌지 않으며, 옮기기 전에 계획의 지문(크기와 수정 시각)을 확인합니다.
 - 시스템 전체 Windows 통계 두 가지를 `NtQuerySystemInformation` 으로 조회합니다. 대기 목록 수치(메모리 목록)와 시스템이 디스크에서 읽어 들인 페이지 수의 누계입니다. 둘 다 시스템 전체 값이고 프로세스를 열지 않습니다. 앞의 것은 서비스가 스스로 켜는 권한(`SeProfileSingleProcessPrivilege`)이 필요합니다.
-- 다른 프로그램이 같은 디스크를 읽는 동안 예열이 자기 읽기 스레드의 I/O 우선순위를 낮춥니다(서비스 자기 스레드에 `NtSetInformationThread`). 다른 프로세스에는 아무것도 바꾸지 않습니다.
+- 다른 프로그램이 같은 디스크를 읽는 동안 예열이 자기 읽기 스레드의 I/O 우선순위를 낮춥니다(서비스 자기 스레드에 `NtSetInformationThread`). 다른 프로세스에는 아무것도 바꾸지 않습니다. 이전 C# 예열기 경로의 동작이며 설치 서비스는 실행하지 않습니다.
 - 시작 스트림(게임 시작 직후 기록된 시작 데이터를 순서대로 읽는 동작, [자동 모드](AUTO_MODE.ko.md#6-게임-실행-중) 참고)은 서비스 자기 프로세스에서 게임 파일을 읽습니다. 읽기 증거와 로딩 경계를 판단하려고 조회 전용 핸들(`PROCESS_QUERY_LIMITED_INFORMATION`)로 게임 프로세스의 I/O 카운터를 읽으며, 그 밖의 프로세스 접근은 더하지 않습니다. 보호된 프로세스가 그것마저 거부하면 그 프로세스는 카운터에서 빠질 뿐입니다. 프로세스의 메모리를 읽거나 바꾸지 않습니다. Easy Anti-Cheat·BattlEye 게임에서는 시작 스트림이 시작되지 않습니다.
 - 서비스는 게임 파일을 매핑하거나 읽기 전에 Windows 에 그 파일의 속성(`GetFileAttributesW`)을 물어 스파스 파일인지 봅니다. 속성을 읽기만 하고 바꾸지 않으며, 판정은 속성만으로 하고 게임 이름이나 파일 확장자는 보지 않습니다. 스파스 파일은 매핑 대신 서비스 자기 프로세스에서 일반 버퍼드 읽기로 읽습니다.
 - 게임이 실행 직후 꺼지면, 서비스는 마지막 정상 실행 뒤 새로 올라온 드라이버를 보여 주려고 올라와 있는 커널 드라이버 목록(`EnumDeviceDrivers`, `GetDeviceDriverBaseName`, `GetDeviceDriverFileName`)을 게임이 시작될 때마다, 그리고 짧은 종료가 두 번 연속 기록될 때 한 번 더 조회합니다. 읽기 전용의 시스템 전체 목록이며 프로세스를 열지 않고 드라이버를 건드리지도 않습니다. 게임이 꺼지는 것을 막지 않고 프로그램 이름을 지목하지도 않습니다.
@@ -35,22 +35,22 @@
 ## 건너뛰거나 표시하는 파일
 
 - 게임이 배타적으로 연 파일은 건너뜁니다.
-- 자동 발견 때 설치 폴더 아래 깊이 4까지의 파일·폴더 이름만 봅니다. EasyAntiCheat, BattlEye, Vanguard(`vgc`, `vgk`), Ricochet 는 인식하고, 아래 표의 마지막 여덟 행(BlackCipher 부터 FACEIT 까지)의 정확한 이름은 `kernel` 로 표시하며, 그 밖에 anticheat, anti-cheat, xigncode, nprotect, gameguard 가 들어간 이름은 `unknown` 으로 표시합니다. 그런 이름이 있는 게임은 게임 탭과 `anticheat` 설정에 표시되고 로그 한 줄이 남습니다. 표시된 종류는 안티치트 게이트에도 쓰여 그 게임의 자동 트레이스·고정·실행 중 붙들기·SSD 보조 저장 허용 여부를 정합니다(아래 표, `unknown` 은 금지로 봅니다). 예를 들어 `aster discover` 에서 Steam 게임 The Outlast Trials 가 `eac` 로 표시되었습니다.
+- 자동 발견 때 설치 폴더 아래 깊이 4까지의 파일·폴더 이름만 봅니다. EasyAntiCheat, BattlEye, Vanguard(`vgc`, `vgk`), Ricochet 는 인식하고, 아래 표의 마지막 여덟 행(BlackCipher 부터 FACEIT 까지)의 정확한 이름은 `kernel` 로 표시하며, 그 밖에 anticheat, anti-cheat, xigncode, nprotect, gameguard 가 들어간 이름은 `unknown` 으로 표시합니다. 그런 이름이 있는 게임은 게임 탭과 `anticheat` 설정에 표시되고 로그 한 줄이 남습니다. 표시된 종류는 안티치트 게이트에도 쓰여 그 게임의 자동 트레이스·고정·상주 서비스의 매핑 유지(이전 붙들기는 삭제)·SSD 보조 저장 허용 여부를 정합니다(아래 표, `unknown` 은 금지로 봅니다). 예를 들어 `aster discover` 에서 Steam 게임 The Outlast Trials 가 `eac` 로 표시되었습니다.
 
 | 안티치트 | 마커 | 정책 |
 |---|---|---|
 | Easy Anti-Cheat | `EasyAntiCheat` 로 시작하는 `.exe`, `EasyAntiCheat_EOS`, `start_protected_game.exe` | 자동 디스크 기록과 상주 시작 시 접근·읽기 전용 매핑 유지 허용. 수동 ETW 기록, 고정, 프레임 기록, SSD 보조 저장은 계속 금지하며 예열·재배치는 정책상 허용(이 빌드는 자동 재배치를 실행하지 않음) |
 | BattlEye | `BattlEye`, `BEService*.exe`, `BEClient*.dll` | 자동 디스크 기록과 상주 시작 시 접근·읽기 전용 매핑 유지 허용. 수동 ETW 기록, 고정, 프레임 기록, SSD 보조 저장은 계속 금지하며 예열·재배치는 정책상 허용(이 빌드는 자동 재배치를 실행하지 않음) |
-| Vanguard | `vgc*`, `vgk*` (`.exe`·`.sys`), `Riot Vanguard` | ETW 트레이스(자동·수동)·고정·실행 중 붙들기·SSD 보조 저장 금지, 예열·재배치 허용 |
-| Ricochet | `ricochet` 이름, `randgrid.sys` | 자동 트레이스 허용, 고정 금지, 실행 중 붙들기 허용, SSD 보조 저장 금지, 예열·재배치 허용 |
-| BlackCipher | `BlackCipher` 폴더, `BlackCall64.aes` | ETW 트레이스(자동·수동)·고정·실행 중 붙들기·SSD 보조 저장 금지, 예열·재배치 허용 |
-| nProtect GameGuard | `GameGuard` 폴더, `npgg*.dll`, `GameMon.des` | ETW 트레이스(자동·수동)·고정·실행 중 붙들기·SSD 보조 저장 금지, 예열·재배치 허용 |
-| XIGNCODE3 | `xigncode`·`XIGNCODE3` 폴더, `x3.xem`, `xcorona*` | ETW 트레이스(자동·수동)·고정·실행 중 붙들기·SSD 보조 저장 금지, 예열·재배치 허용 |
-| Wellbia | `uncheater.exe`, `wellbia` | ETW 트레이스(자동·수동)·고정·실행 중 붙들기·SSD 보조 저장 금지, 예열·재배치 허용 |
-| HackShield | `HShield` 폴더 | ETW 트레이스(자동·수동)·고정·실행 중 붙들기·SSD 보조 저장 금지, 예열·재배치 허용 |
-| HoYoverse mhyprot | `mhyprot2.sys`, `mhyprot3.sys` | ETW 트레이스(자동·수동)·고정·실행 중 붙들기·SSD 보조 저장 금지, 예열·재배치 허용 |
-| Denuvo Anti-Cheat | `denuvo-anti-cheat*` | ETW 트레이스(자동·수동)·고정·실행 중 붙들기·SSD 보조 저장 금지, 예열·재배치 허용 |
-| FACEIT | `faceit*` | ETW 트레이스(자동·수동)·고정·실행 중 붙들기·SSD 보조 저장 금지, 예열·재배치 허용 |
+| Vanguard | `vgc*`, `vgk*` (`.exe`·`.sys`), `Riot Vanguard` | ETW 트레이스(자동·수동)·고정·상주 서비스의 매핑 유지(이전 붙들기는 삭제)·SSD 보조 저장 금지, 예열·재배치 허용 |
+| Ricochet | `ricochet` 이름, `randgrid.sys` | 자동 트레이스 허용, 고정 금지, 상주 서비스의 매핑 유지(이전 붙들기는 삭제) 허용, SSD 보조 저장 금지, 예열·재배치 허용 |
+| BlackCipher | `BlackCipher` 폴더, `BlackCall64.aes` | ETW 트레이스(자동·수동)·고정·상주 서비스의 매핑 유지(이전 붙들기는 삭제)·SSD 보조 저장 금지, 예열·재배치 허용 |
+| nProtect GameGuard | `GameGuard` 폴더, `npgg*.dll`, `GameMon.des` | ETW 트레이스(자동·수동)·고정·상주 서비스의 매핑 유지(이전 붙들기는 삭제)·SSD 보조 저장 금지, 예열·재배치 허용 |
+| XIGNCODE3 | `xigncode`·`XIGNCODE3` 폴더, `x3.xem`, `xcorona*` | ETW 트레이스(자동·수동)·고정·상주 서비스의 매핑 유지(이전 붙들기는 삭제)·SSD 보조 저장 금지, 예열·재배치 허용 |
+| Wellbia | `uncheater.exe`, `wellbia` | ETW 트레이스(자동·수동)·고정·상주 서비스의 매핑 유지(이전 붙들기는 삭제)·SSD 보조 저장 금지, 예열·재배치 허용 |
+| HackShield | `HShield` 폴더 | ETW 트레이스(자동·수동)·고정·상주 서비스의 매핑 유지(이전 붙들기는 삭제)·SSD 보조 저장 금지, 예열·재배치 허용 |
+| HoYoverse mhyprot | `mhyprot2.sys`, `mhyprot3.sys` | ETW 트레이스(자동·수동)·고정·상주 서비스의 매핑 유지(이전 붙들기는 삭제)·SSD 보조 저장 금지, 예열·재배치 허용 |
+| Denuvo Anti-Cheat | `denuvo-anti-cheat*` | ETW 트레이스(자동·수동)·고정·상주 서비스의 매핑 유지(이전 붙들기는 삭제)·SSD 보조 저장 금지, 예열·재배치 허용 |
+| FACEIT | `faceit*` | ETW 트레이스(자동·수동)·고정·상주 서비스의 매핑 유지(이전 붙들기는 삭제)·SSD 보조 저장 금지, 예열·재배치 허용 |
 
 표의 첫 두 행에 추가한 허용은 자동 디스크 기록과 상주 계획 파일의 `allow.start_touch`·`allow.hold` 에만 적용합니다. 공통 트레이스 게이트와 다른 안티치트 판정은 그대로입니다. 따라서 CLI `trace --live`, `learn`, `prewarm-eval`, `relocation-estimate`, 옛 C# 선행 읽기·로딩 경계 읽기, `play.frame_times` 는 새로 허용되지 않습니다.
 

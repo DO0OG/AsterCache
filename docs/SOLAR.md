@@ -5,7 +5,7 @@
 
 > Details that continue from [How it works](../README.md#how-it-works) in the README. SOLAR stands for Standby Order LAdder & Refresh.
 
-> **The installed service in this build does not run SOLAR.** Of what this page used to describe, holding while a game runs (`memory.keep_hold`), keeping the blocks of sparse files (`memory.keep_sparse`), and the first ladder and the second touch at priority 1 right after a prewarm were deleted from the code. The setting keys `memory.keep_hold` and `memory.keep_sparse` are read and ignored. The current resident service's file reading, read-only mapping retention, and rereading are a separate execution path (see the [README](../README.md)).
+> **The installed service in this build does not run SOLAR.** Of what this page used to describe, holding while a game runs (`memory.keep_hold`), keeping the blocks of sparse files (`memory.keep_sparse`), and the first ladder and the second re-reference at priority 1 right after a prewarm were deleted from the code. The setting keys `memory.keep_hold` and `memory.keep_sparse` are read and ignored. The current resident service's file reading, read-only mapping retention, and rereading are a separate execution path (see the [README](../README.md)).
 
 SOLAR was a method that touched prewarmed data again in memory, in the reverse of the read order (reading pages already in the cache read-only, which sends them to the back of the standby list), so that the data a load needs first is the last to be evicted. "Why it exists" below is the background, and the measurement record holds values measured with the feature as it was then.
 
@@ -16,11 +16,11 @@ Prewarmed data is ordinary file cache. Windows keeps cache pages that no program
 - **The cache goes cold.** Reads and memory use of other programs push cache pages out. A prewarmed page that has been pushed out of memory in this way, in part or whole, is called cold in this document and in the logs, and a page still in memory is called warm. In the service log of the test PC, the median time from a complete prewarm to the first re-prewarm check that found the cache cold was 29.0 minutes for League of Legends and 71.5 minutes for Call of Duty. Checks run about every 10 minutes, so these are upper bounds on when the cache cooled. Since 2026-11-11, 47% (League of Legends) and 71% (Call of Duty) of the re-prewarm checks found the cache at least partly cold. A cold cache is read from the HDD again.
 - **The most important data goes first.** Prewarm reads the data every load needs (the common blocks and the loading head, the blocks read first in a load) first. Pages read first enter the list first, so the most important data is also the first to be reused when memory runs short.
 
-SOLAR answers both without reading the disk on purpose. It touches the cache again in the reverse of the read order, so the most important data enters the list last and leaves it last, and it does this again before the pages that Windows reuses before them have been used up.
+SOLAR tried to answer both without reading the disk on purpose. It touched the cache again in the reverse of the read order, so the most important data entered the list last and left it last, and it did this again before the pages that Windows reuses before them had been used up.
 
 ## What was deleted and what remains
 
-- **Deleted.** Holding while a game runs and keeping sparse-file blocks, the first ladder and the second touch at priority 1 right after a prewarm, and their log lines (`ladder ...`, `cache kept while playing ...`). The installed service has run record-only, so these never ran; the code was removed. The history is in the [changes](CHANGES.md).
+- **Deleted.** Holding while a game runs and keeping sparse-file blocks, the first ladder and the second re-reference at priority 1 right after a prewarm, and their log lines (`ladder ...`, `cache kept while playing ...`). The installed service has run record-only, so these never ran; the code was removed. The history is in the [changes](CHANGES.md).
 - **Remaining.** `memory.standby_ladder` stays as an input when the block ranking list is built: turned off, the ranking list leaves out the blocks of sparse files. `memory.keep_hold_written_files` decides whether files the game writes go into the ranking list, and `memory.hold_floor_mib` is the resident service's mapping-release floor ([Configuration](CONFIGURATION.md)).
 - **Prior art and the measurement record** are kept below as they were.
 

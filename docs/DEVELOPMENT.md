@@ -56,6 +56,8 @@ cargo build --release --locked
 
 - Rename the output `rust\target\release\astercache-resident.exe` to `AsterCache.Resident.exe` and put it in the gui publish folder (`csharp\publish\gui`). The installer takes its files from that folder (`AppDir`).
 - The release workflow runs the same build with Rust 1.81.0 (`.github/workflows/csharp-release.yml`). Cargo does not accept a dot in a target name, so the build name and the shipped name differ.
+- The product version of the resident service executable is set by the environment variable `ASTERCACHE_VERSION` (`version+commit`), and `rust/resident/build.rs` writes it as a version resource. When it is unset, the package version plus the current commit is used. Rust CI (`0.0.0-ci+<commit>`) and the release workflow check `ProductVersion`, `FileVersion`, and `ProductName`.
+- The shared cases for the volatile-file judgment are in `testdata/volatile_file_cases.json`, and the test in the resident service's `rust/resident/src/os/watch.rs` checks the Rust cases in it. The C# judgment does not follow the same rule yet (issue #462).
 
 ## Projects
 

@@ -100,11 +100,6 @@ public sealed class PrewarmEnv
 
     public Func<GameSettings, Func<bool>, ProbeResult?>? ProbePartialReadMsChecked { get; init; }
 
-    /// 끊긴 보충 예열을 이어 읽기 전에: 부분 예열 목록 (MaxStreamMib 로 잘린 것) 의 스케줄 앞쪽 bytes 에서 고른 표본을 읽어 잰 결과. 없거나 읽을 수 없으면 null (이어 읽지 않고 처음부터).
-    public Func<GameSettings, long, ProbeResult?>? ProbeDone { get; init; }
-
-    public Func<GameSettings, long, Func<bool>, ProbeResult?>? ProbeDoneChecked { get; init; }
-
     /// 원시 트레이스 (자동 트레이스 결과) 나 boot 트레이스 (가져온 프로필) 가 있는가. 기록 없는 게임의 통째·프로필 예열은 이 파일과 TraceExists 가 모두 없을 때만 합니다.
     public Func<GameSettings, bool> RawTraceExists { get; init; } = _ => false;
 
@@ -308,8 +303,6 @@ public sealed class PrewarmEnv
             },
             ProbePartialReadMs = g => File.Exists(g.Trace) ? PrefetchStreamer.ProbePartialReadMs(g) : null,
             ProbePartialReadMsChecked = (g, canIssue) => File.Exists(g.Trace) ? PrefetchStreamer.ProbePartialReadMs(g, canIssue) : null,
-            ProbeDone = (g, bytes) => File.Exists(g.Trace) ? PrefetchStreamer.ProbeScheduledHead(g, bytes) : null,
-            ProbeDoneChecked = (g, bytes, canIssue) => File.Exists(g.Trace) ? PrefetchStreamer.ProbeScheduledHead(g, bytes, canIssue) : null,
             ProbeReadMs = g => File.Exists(g.Trace) ? PrefetchStreamer.ProbeReadMs(g) : null, // 기록 없이 예열한 게임은 비교할 핫 집합이 없음
             ProbeReadMsChecked = (g, canIssue) => File.Exists(g.Trace) ? PrefetchStreamer.ProbeReadMs(g, canIssue) : null,
             ProbeSamplesChecked = (samples, canIssue) => CacheProbe.Probe(samples, canIssue: canIssue),

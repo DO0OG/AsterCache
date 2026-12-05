@@ -102,22 +102,7 @@ public sealed partial class Prewarmer
 
     internal bool AfterExitCheckPending(string game) => _rewarm.AfterExitPending(game);
 
-    private void DropPendingWarm(string game)
-    {
-        lock (_gate)
-        {
-            if (_pendingWarm.TryGetValue(game, out PendingWarm? pending) && pending.TriggerExe is not null)
-            {
-                return; // 당겨 둔 트리거 재시도 표시는 보충 경로가 지우지 않음 (RetryPendingWarmTick 이 먼저 처리)
-            }
-
-            _pendingWarm.Remove(game);
-            _idleSince.Remove(game);
-            _pendingWarmBudgetSkipped.Remove(game);
-        }
-    }
-
-    private void RetryPendingWarmTick(CancellationToken ct, IReadOnlySet<string>? pendingPartial = null)
+    private void RetryPendingWarmTick(CancellationToken ct)
     {
         string[] pending;
         DateTimeOffset now = _now();
@@ -149,11 +134,6 @@ public sealed partial class Prewarmer
             if (TryRunTriggerRetry(game, ct))
             {
                 continue; // 막던 게임이 사라지면 부분 상태 게임도 보충 유휴를 기다리지 않고 트리거 재시도를 먼저 함 (게임 실행·디스크 대여 판정은 Run 이 그대로 함)
-            }
-
-            if (pendingPartial?.Contains(name) == true)
-            {
-                continue; // 이 틱에 보충 경로가 맡은 게임은 부분 읽기와 재시도를 겹치지 않음
             }
 
             RetryPendingWarmWhenIdle(game, ct);

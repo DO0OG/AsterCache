@@ -46,13 +46,11 @@ public sealed partial class Prewarmer
         _last.Remove(game);
         _pendingWarm.Remove(game);
         _idleSince.Remove(game);
-        _profileMiss.Remove(game);
         _residencyProbes.Remove(game);
         _refusedLogged.Remove(game);
         _policyLogged.Remove(game);
         _delayLogged.Remove(game);
         _relocHoldLogged.Remove(game);
-        _supplementNothingNew.Remove(game);
         _memoryStopAt.Remove(game);
         _pendingWarmBudgetSkipped.Remove(game);
         _readSample.Remove(game);
@@ -61,8 +59,6 @@ public sealed partial class Prewarmer
         _coldSamples.Remove(game);
         _coldReduced.Remove(game);
         _resume.Remove(game);
-        _supplementReadProgress.Remove(game);
-        _supplementRetry.Remove(game);
         foreach (string key in _skipLogged.Keys.Where(k => k.StartsWith(game + "|", StringComparison.OrdinalIgnoreCase)).ToList())
         {
             _skipLogged.Remove(key);
@@ -148,7 +144,7 @@ public sealed partial class Prewarmer
             }
 
             _removedGames.RemoveWhere(live.Contains);
-            foreach (string stale in _resume.Keys.Concat(_supplementRetry.Keys).Concat(_supplementReadProgress.Keys).Distinct(StringComparer.OrdinalIgnoreCase).ToList())
+            foreach (string stale in _resume.Keys.ToList())
             {
                 GameSettings? now = games.FirstOrDefault(g => string.Equals(g.Name, stale, StringComparison.OrdinalIgnoreCase));
                 GameSettings? was = before.FirstOrDefault(g => string.Equals(g.Name, stale, StringComparison.OrdinalIgnoreCase));
@@ -157,8 +153,6 @@ public sealed partial class Prewarmer
                 if (changed || removed && !_activeWork.ContainsKey(stale) && !_relocStarted.Contains(stale))
                 {
                     _resume.Remove(stale); // 빠진 게임, 또는 설정 (읽을 목록) 이 바뀐 게임의 이어 읽기 위치는 낡음
-                    _supplementRetry.Remove(stale);
-                    _supplementReadProgress.Remove(stale);
                 }
             }
 
@@ -177,14 +171,11 @@ public sealed partial class Prewarmer
                     continue;
                 }
 
-                // 예열이 금지된 게임의 대기 상태 (대기 예열, 보충 재시도, 이어 읽기 위치) 는 낡은 채 엉뚱한 읽기를 하지 않게 정리. 이력 (_last·_partial·상태 파일) 은 보존.
+                // 예열이 금지된 게임의 대기 상태 (대기 예열, 이어 읽기 위치) 는 낡은 채 엉뚱한 읽기를 하지 않게 정리. 이력 (_last·_partial·상태 파일) 은 보존.
                 _pendingWarm.Remove(g.Name);
                 _idleSince.Remove(g.Name);
                 _pendingWarmBudgetSkipped.Remove(g.Name);
                 _resume.Remove(g.Name);
-                _supplementRetry.Remove(g.Name);
-                _supplementReadProgress.Remove(g.Name);
-                _supplementNothingNew.Remove(g.Name);
                 if (_policyLogged.Add(g.Name))
                 {
                     _log.Info($"{g.Name}: prewarm, supplement and pin stopped (game policy: {PolicyText(g)})");
@@ -228,9 +219,6 @@ public sealed partial class Prewarmer
         }
     }
 
-    /// 재예열 점검이 보충을 부르기 전후에 불러, 점검 자체의 시간이 보충 하위 단계에 섞이지 않게 함 (틱 밖이면 무시).
-    internal void MarkTick(string stage) => _tickProfile.Mark(stage);
-
     /// 주기 점검 (재적용 틱마다): 가용 RAM 이 모자라면 고정 해제, 예열 유지 주기가 되면 식은 게임을 다시 예열. ct 가 취소되면 (게임 시작) 시작하지 않은 예열은 하지 않습니다.
     public void Tick(AutoSettings auto, CancellationToken ct = default)
     {
@@ -240,8 +228,8 @@ public sealed partial class Prewarmer
         _tickProfile.Mark("pins");
         SampleDriveGames();
         _tickProfile.Mark("drive games");
-        SupplementTick(ct);
-        _tickProfile.Mark("supplement");
+        RetryPendingWarmTick(ct);
+        _tickProfile.Mark("pending warm retry");
         _rewarm.Tick(auto, ct);
         _tickProfile.Mark("rewarm check");
         _rewarm.LadderTick(auto, ct);

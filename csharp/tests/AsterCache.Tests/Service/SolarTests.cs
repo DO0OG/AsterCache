@@ -722,7 +722,6 @@ public sealed class SolarTests
     private readonly HashSet<string> _coldGames = []; // 이 게임들의 표본은 식음 (나머지는 _probe)
     private IReadOnlyList<ReadOp> _common = [];
     private int _probeReads; // 표본 읽기 호출 수
-    private bool _resumeProbe; // 참이면 끊긴 보충이 이어 읽을 위치를 확인하는 표본 훅이 있음 (warm)
     private bool _commonProgress; // 참이면 공통 블록 읽기가 op 하나마다 진행을 알림 (실제 서비스의 묶음 진행처럼), 아니면 진행 없는 읽기
 
     private Action<TimeSpan, CancellationToken>? _sleep; // 실행 중 캐시 유지의 쉼 (주기 사이, 만지는 속도 제한) 을 가로채는 훅
@@ -761,7 +760,6 @@ public sealed class SolarTests
             DiskBytesPerSecond = _ => _diskUnknown ? null : _diskBusy ? 1e9 : 0,
             CommonFirstOps = (_, _, _) => (_common, _common.Sum(o => o.Length)),
             ColdRead = (ops, _) => (new StreamStats(ops.Sum(o => o.Length), 1, 0, 0.01), true),
-            ProbeDone = _resumeProbe ? (_, _) => _probe : null,
             ColdReadWithIssue = _commonProgress ? ReadCommonWithProgress : null,
             StandbyLadderEnabled = env.StandbyLadderEnabled,
             Lists = () =>
@@ -986,99 +984,6 @@ public sealed class SolarTests
         {
             Assert.Equal([_common[i]], _touched[i]); // 읽은 양으로 자른 새로 읽은 만큼만, 읽은 순서대로
         }
-    }
-
-    // 이어 읽기 (끊긴 보충이 읽은 앞부분 1000 MiB 를 건너뜀) 를 시작할 수 있는 상태.
-    private Prewarmer ResumableSupplement(ReadOp[] all)
-    {
-        _resumeProbe = true;
-        Prewarmer p = ShortFinishedAndWaiting(all, waitForMemory: false);
-        _touched.Clear();
-        return p;
-    }
-
-    [Fact]
-    public void AResumedSupplementTouchesTheSkippedFrontBeforeReadingTheTailAndTheDoneLineShowsIt()
-    {
-        ReadOp[] all = HotSet(50);
-        Prewarmer p = ResumableSupplement(all);
-        int logBefore = _log.Lines.Count;
-        _streamer.Batches.Add([.. all.Skip(10).Take(20)]); // 꼬리를 읽는 묶음
-        _streamer.Batches.Add([.. all.Skip(30)]);
-        int touchesWhenTheTailIsRead = -1;
-        _streamer.BetweenProgressAndTouch = i =>
-        {
-            if (i == 0)
-            {
-                touchesWhenTheTailIsRead = _touched.Count;
-            }
-        };
-
-        Assert.True(p.SupplementWhenIdle(Game("a"), CancellationToken.None));
-
-        Assert.Equal(1, touchesWhenTheTailIsRead); // 첫 꼬리 묶음을 읽을 때 건너뛴 앞부분은 이미 만짐
-        Assert.Equal([.. all.Take(10)], _touched[0]); // 건너뛴 앞 1000 MiB, 목록 순서
-        Assert.Equal([.. all.Skip(10).Take(20)], _touched[1]);
-        Assert.Equal([.. all.Skip(30)], _touched[2]);
-        Assert.Equal(4, _touched.Count); // 앞부분 + 묶음 2개 + 사다리
-        Assert.Contains(_log.Lines.Skip(logBefore), l => l.Contains("a: supplement prewarm read the first") && l.EndsWith("errors), requeued 300 MiB in 1.2 s, the partial window remains pending", StringComparison.Ordinal)); // 앞부분 + 꼬리 묶음 2개
-    }
-
-    [Fact]
-    public void ASkippedFrontTouchThatStopsOnDiskReadsEndsOnlyItselfAndTheTailStillRunsAndIsTouched()
-    {
-        ReadOp[] all = HotSet(50);
-        Prewarmer p = ResumableSupplement(all);
-        int logBefore = _log.Lines.Count;
-        _streamer.Batches.Add([.. all.Skip(10)]);
-        int touch = 0;
-        _onTouch = () =>
-        {
-            touch++;
-            _result = _result with { End = touch == 1 ? TouchEnd.NeedsDiskReads : TouchEnd.Completed, DiskBytes = touch == 1 ? 40 * Mib : 0 };
-        };
-
-        Assert.True(p.SupplementWhenIdle(Game("a"), CancellationToken.None));
-
-        Assert.Equal([.. all.Take(10)], _touched[0]); // 앞부분 만지기가 디스크 읽기로 멈춤
-        Assert.Equal([.. all.Skip(10)], _touched[1]); // 그래도 꼬리 묶음은 만짐
-        Assert.Contains(_log.Lines.Skip(logBefore), l => l.Contains("a: supplement prewarm read the first") && l.Contains(", requeued 200 MiB in 0.8 s, requeue stopped by disk reads, the partial window", StringComparison.Ordinal)); // 앞부분 만지기만 멈춤: 꼬리 묶음은 만짐 (앞부분 100 MiB + 꼬리 묶음 100 MiB)
-    }
-
-    [Fact]
-    public void TheSupplementDoneLineShowsWhatWasRequeuedWhileReading()
-    {
-        ReadOp[] all = HotSet(50);
-        (_streamer.All, _streamer.ZoneMib) = (all, 5000);
-        _common = [all[0]];
-        _avail = 7000; // 앞부분만 읽음
-        Prewarmer p = MakePrewarmer(Game("a"));
-        Assert.True(p.Run(Game("a"), "service start").Ran);
-        _streamer.Batches.Add([.. all.Take(25)]);
-        _streamer.Batches.Add([.. all.Skip(25)]);
-        _touched.Clear();
-        _avail = 20000;
-        Assert.False(p.SupplementWhenIdle(Game("a"), CancellationToken.None));
-        _now += TimeSpan.FromSeconds(61);
-
-        Assert.True(p.SupplementWhenIdle(Game("a"), CancellationToken.None));
-
-        Assert.False(p.SupplementPending("a"));
-        Assert.Contains(_log.Lines, l => l.Contains("a: supplement prewarm done") && l.EndsWith(", requeued 300 MiB in 1.2 s", StringComparison.Ordinal)); // 공통 블록 + 묶음 2개
-    }
-
-    [Fact]
-    public void ASkippedFrontIsNotTouchedWhenTheSettingIsOff()
-    {
-        ReadOp[] all = HotSet(50);
-        Prewarmer p = ResumableSupplement(all);
-        _enabled = false;
-        int callsBefore = _streamer.Calls.Count;
-
-        Assert.True(p.SupplementWhenIdle(Game("a"), CancellationToken.None));
-
-        Assert.Equal(callsBefore + 1, _streamer.Calls.Count); // 이어 읽기는 했고
-        Assert.Empty(_touched); // 만지기는 없음
     }
 
     [Fact]
@@ -1581,60 +1486,7 @@ public sealed class SolarTests
         Assert.Equal(["b", "a", "c"], refreshed); // 가장 오래 전에 예열한 b 부터, 가장 최근 c 가 마지막
     }
 
-    [Fact]
-    public void AGameWithoutAMarkGetsItsFirstLadderWhenTheRewarmCheckFindsItWarm()
-    {
-        GrowReuse(1000);
-        _enabled = false; // 서비스를 다시 시작한 뒤처럼 예열 직후 사다리가 없었음
-        Prewarmer p = MakePrewarmer(Game("a"));
-        _ = p.Run(Game("a"), "service start");
-        _enabled = true;
-        Assert.Empty(_touched);
-        Assert.False(p.Solar.HasMark("a"));
-
-        AutoSettings auto = Auto();
-        p.Tick(auto); // 첫 틱은 다음 점검 시각만 정함
-        _now += TimeSpan.FromMinutes(10.5);
-        p.Tick(auto); // 점검: 표본이 warm -> 첫 사다리
-
-        Assert.Equal(3, _touched.Single().Count);
-        Assert.True(p.Solar.HasMark("a"));
-    }
-
     private static ReadOp[] HotSet(int files) => [.. Enumerable.Range(0, files).Select(i => new ReadOp($@"D:\a\f{i}.bin", 0, 100 * Mib))];
-
-    [Fact]
-    public void AfterAPartialPrewarmIsSuppliedTheLadderCoversTheWholeHotSetWithTheCommonBlockLast()
-    {
-        ReadOp[] all = HotSet(50);
-        _streamer.All = all;
-        _streamer.ZoneMib = 5000;
-        _common = [all[0]];
-        _avail = 7000; // 핫 집합 5000 MiB + 예비 4096 MiB 가 다 들어가지 않아 앞부분만 읽음
-        Prewarmer p = MakePrewarmer(Game("a"));
-        Assert.True(p.Run(Game("a"), "service start").Ran);
-        Assert.True(p.SupplementPending("a"));
-
-        Assert.Equal(2, _touched.Count); // 공통 블록의 다시 만지기 한 번, 그리고 사다리 한 번
-        Assert.Equal(_common, _touched[0]);
-        ReadOp[] partial = [.. _touched[1]];
-        Assert.DoesNotContain(all[49], partial); // 읽은 앞부분까지만
-        Assert.Equal(_common[0], partial[^1]);
-        Assert.True(partial.Length < 51);
-        _touched.Clear();
-
-        _avail = 20000;
-        Assert.False(p.SupplementWhenIdle(Game("a"), CancellationToken.None));
-        _now += TimeSpan.FromSeconds(61);
-        Assert.True(p.SupplementWhenIdle(Game("a"), CancellationToken.None));
-
-        Assert.False(p.SupplementPending("a"));
-        Assert.Equal(2, _touched.Count); // 공통 블록의 다시 만지기, 사다리 한 번 (이어 읽을 위치를 확인하는 표본 훅이 없어 처음부터 읽으므로 건너뛴 앞부분은 없음)
-        ReadOp[] ladder = [.. _touched[^1]];
-        Assert.Equal([.. Reversed([.. _common, .. all])], ladder); // 보충분의 뒤쪽 -> ... -> 앞부분 -> 공통 블록
-        Assert.Equal(all[49], ladder[0]);
-        Assert.Equal(_common[0], ladder[^1]);
-    }
 
     [Fact]
     public void AStreamFinishedShortAtTheMemoryLimitLaddersTheRangeItReadAndNotTheRestOfTheWindow()
@@ -1658,31 +1510,6 @@ public sealed class SolarTests
     }
 
     [Fact]
-    public void ASupplementFinishedShortAtTheMemoryLimitLaddersTheRangeItReadToo()
-    {
-        ReadOp[] all = HotSet(50);
-        (_streamer.All, _streamer.ZoneMib) = (all, 5000);
-        _avail = 4096 + 256 + 3000;
-        Prewarmer p = MakePrewarmer(Game("a"));
-        Assert.True(p.Run(Game("a"), "service start").Ran); // 창 3000 을 끝까지 읽음
-        _touched.Clear();
-        _avail = 4096 + 256 + 4300; // 보충 창 4300
-        _streamer.ReadMib = 3300;
-        _streamer.OnProgress = progress =>
-        {
-            _avail = 4096 + 3300;
-            progress(3300 * Mib, 4300 * Mib);
-        };
-
-        Assert.False(p.SupplementWhenIdle(Game("a"), CancellationToken.None));
-        _now += TimeSpan.FromSeconds(61);
-        Assert.True(p.SupplementWhenIdle(Game("a"), CancellationToken.None));
-
-        Assert.Equal((3300L, 5000L), p.PartialInfo("a"));
-        Assert.Equal(Reversed(all.Take(33)), _touched.Single()); // 보충 창 (4300 MiB) 의 목록 중 읽은 앞 3300 MiB 만
-    }
-
-    [Fact]
     public void AStreamStoppedByMemoryBeforeReadingAnythingIsNotTouched()
     {
         ReadOp[] all = HotSet(50);
@@ -1700,92 +1527,6 @@ public sealed class SolarTests
 
         Assert.Empty(_touched);
         Assert.False(p.Solar.HasMark("a"));
-    }
-
-    // 한도로 마무리한 일반 예열 (읽은 1000 MiB, 창 3000) 뒤 보충 시도가 메모리 부족으로 막힌 상태를 만듦.
-    private Prewarmer ShortFinishedAndWaiting(ReadOp[] all, bool waitForMemory)
-    {
-        (_streamer.All, _streamer.ZoneMib) = (all, 5000);
-        _avail = 4096 + 256 + 3000; // 창 3000
-        _streamer.ReadMib = 1000;
-        _streamer.OnProgress = progress =>
-        {
-            _avail = 4096 + 800; // 읽는 도중 들어가는 범위가 800 으로 줄어 읽은 1000 이 이미 넘음: 마무리
-            progress(1000 * Mib, 3000 * Mib);
-        };
-        GrowReuse(1000);
-        Prewarmer p = MakePrewarmer(Game("a"));
-        Assert.True(p.Run(Game("a"), "service start").Ran);
-        Assert.Equal(Reversed(all.Take(10)), _touched.Single()); // 마무리한 스트림도 끝난 직후 읽은 범위의 사다리를 만듦 (아래 시나리오는 사다리가 없는 상태에서 시작하므로 표식을 지움)
-        p.Solar.Forget("a");
-        _touched.Clear();
-        _streamer.OnProgress = null;
-        _avail = waitForMemory ? 4096 + 256 + 1100 : 20000; // 대기: 들어가는 범위 1100 은 읽은 1000 보다 256 이상 크지 않음 / 아니면 곧 더 읽을 수 있음
-        _now += TimeSpan.FromSeconds(30);
-        Assert.False(p.SupplementWhenIdle(Game("a"), CancellationToken.None)); // 한가함을 막 보기 시작
-        _now += TimeSpan.FromSeconds(61);
-        return p;
-    }
-
-    [Fact]
-    public void AGameWhoseSupplementWaitsForMemoryGetsItsFirstLadderOverTheRangeItReadWhenTheRewarmCheckFindsItWarm()
-    {
-        ReadOp[] all = HotSet(50);
-        Prewarmer p = ShortFinishedAndWaiting(all, waitForMemory: true);
-        Assert.False(p.SupplementWhenIdle(Game("a"), CancellationToken.None)); // 보충: 읽은 양보다 의미 있게 더 들어가지 않아 읽지 않음
-        Assert.Empty(_touched);
-
-        AutoSettings auto = Auto();
-        p.Tick(auto); // 첫 틱은 다음 점검 시각만 정함
-        _now += TimeSpan.FromMinutes(10.5);
-        p.Tick(auto); // 점검: 표본이 warm, 보충은 메모리를 기다리는 중 -> 첫 사다리
-
-        Assert.Equal([.. Reversed(all.Take(10))], _touched.Single()); // 창 3000 의 목록 중 실제로 읽은 앞 1000 MiB (파일 10 개) 만
-        Assert.True(p.Solar.HasMark("a"));
-    }
-
-    [Fact]
-    public void AGameWhoseSupplementCanSoonReadMoreHasNoWaitingLadderTarget()
-    {
-        ReadOp[] all = HotSet(50);
-        Prewarmer p = ShortFinishedAndWaiting(all, waitForMemory: false); // 메모리는 충분해 곧 더 읽을 수 있음 (메모리를 기다리는 상태가 아님)
-
-        Assert.Null(p.WaitingSupplementLadderReads(Game("a"))); // 재예열 점검은 사다리를 만들지 않고 보충에 맡김
-    }
-
-    [Fact]
-    public void TheWaitingLadderTargetIsTheFrontOfTheReadWindowNotAReplannedList()
-    {
-        ReadOp[] all = HotSet(50);
-        Prewarmer p = ShortFinishedAndWaiting(all, waitForMemory: true);
-        Assert.False(p.SupplementWhenIdle(Game("a"), CancellationToken.None)); // 메모리를 기다리는 상태가 됨
-
-        Assert.Equal(all.Take(10), p.WaitingSupplementLadderReads(Game("a"))); // 읽은 창 (3000 MiB) 목록의 앞 1000 MiB
-    }
-
-    [Fact]
-    public void AWaitingSupplementLadderThatFindsDataMissingLeavesTheRefillMarkAndIsNotRepeatedNorRefilledWhileTheSupplementIsPending()
-    {
-        ReadOp[] all = HotSet(50);
-        Prewarmer p = ShortFinishedAndWaiting(all, waitForMemory: true);
-        Assert.False(p.SupplementWhenIdle(Game("a"), CancellationToken.None));
-        _result = _result with { SlowPieces = 4, End = TouchEnd.NeedsDiskReads, DiskBytes = 40 * Mib }; // 사다리가 캐시에 없는 부분을 만남
-        AutoSettings auto = Auto();
-        p.Tick(auto);
-        _now += TimeSpan.FromMinutes(10.5);
-
-        p.Tick(auto); // 점검: 보충이 메모리를 기다리는 게임의 첫 사다리가 디스크 읽기를 감지해 멈춤
-
-        Assert.Single(_touched);
-        Assert.True(p.Solar.HasMissing("a")); // 표식을 지우고 다시 채움 표시를 세움
-        Assert.False(p.Solar.HasMark("a"));
-        int callsBefore = _streamer.Calls.Count;
-        _now += TimeSpan.FromMinutes(10.5);
-
-        p.Tick(auto); // 다음 점검
-
-        Assert.Single(_touched); // 표시가 있는 게임은 다시 만들지 않음
-        Assert.Equal(callsBefore, _streamer.Calls.Count); // 보충이 대기 중이라 표시로 인한 재예열도 읽지 못하고 건너뛰기를 되풀이하지 않음 (읽기 호출 없음)
     }
 
     // ---- 묶음 새로 고침과 스트림 앞의 보호 ----
@@ -1880,27 +1621,6 @@ public sealed class SolarTests
 
     // 예산 순위 (WarmRank) 에서 a 가 1순위, b 가 그다음 (둘 다 표식이 있고 a 가 더 오래전 예열)
     private static void PlayOrderIsAThenB(Prewarmer p) => p.WarmRank = list => list.OrderBy(g => g.Name, StringComparer.Ordinal);
-
-    [Fact]
-    public void AStreamTouchesTheFirstPlayPriorityGameOnceMoreAfterItsLadderAndNothingChangesWithoutABudgetRank()
-    {
-        Prewarmer p = TwoMarkedGames();
-        PlayOrderIsAThenB(p);
-        int logged = _log.Lines.Count;
-
-        Assert.True(p.Run(Game("c"), "service start").Ran);
-
-        Assert.Equal(6, _touched.Count); // 앞의 보호 2 + 사다리 직전의 보호 2 + c 의 사다리 + 플레이 1순위 a 를 한 번 더
-        string[] lines = [.. _log.Lines.Skip(logged)];
-        int ladder = Array.FindIndex(lines, l => l.Contains("c: ladder ordered 100 MiB"));
-        int again = Array.FindIndex(lines, l => l.Contains("c: ladder ordered, a touched again after it as the first play priority"));
-        Assert.True(ladder >= 0 && again > ladder);
-        Assert.Contains("a: cache refreshed in memory", lines[again - 1]); // 그 한 번이 a 를 c 의 사다리 뒤에 만듦
-
-        Prewarmer plain = TwoMarkedGames(); // 예산 순위를 모르면 5 번 그대로
-        Assert.True(plain.Run(Game("c"), "service start").Ran);
-        Assert.Equal(5, _touched.Count);
-    }
 
     [Fact]
     public void AColdFirstPlayPriorityGameBringsTheNextRewarmCheckForwardAndAnotherGameDoesNot()
@@ -2150,48 +1870,6 @@ public sealed class SolarTests
         Assert.True(p.Run(Game("c"), "rewarm", ignoreCooldown: true).Ran);
 
         Assert.Equal(2, touchesAtStream); // 재예열: a, b 를 이미 만졌음
-
-        ReadOp[] all = HotSet(50);
-        (_streamer.All, _streamer.ZoneMib) = (all, 5000);
-        _avail = 7000; // 핫 집합 5000 MiB + 예비 4096 MiB 가 다 들어가지 않아 앞부분만 읽음
-        Prewarmer partial = TwoMarkedGames();
-        Assert.True(partial.Run(Game("c"), "service start").Ran);
-        Assert.True(partial.SupplementPending("c"));
-        _touched.Clear();
-        _avail = 20000;
-        touchesAtStream = -1;
-        Assert.False(partial.SupplementWhenIdle(Game("c"), CancellationToken.None));
-        _now += TimeSpan.FromSeconds(61);
-
-        Assert.True(partial.SupplementWhenIdle(Game("c"), CancellationToken.None));
-
-        Assert.Equal(2, touchesAtStream); // 보충: 읽기 전에 a, b 를 만졌음
-        Assert.Contains(_log.Lines, l => l.Contains("c: supplement prewarm done") && l.Contains(", protected 2 games ("));
-    }
-
-    [Fact]
-    public void ASupplementThatReadAFullPlanAndFinishedShortAtTheMemoryLimitDoesNotLadderItsReadRange()
-    {
-        ReadOp[] all = HotSet(50);
-        (_streamer.All, _streamer.ZoneMib) = (all, 5000);
-        _avail = 4096 + 256 + 3000;
-        Prewarmer p = MakePrewarmer(Game("a"));
-        Assert.True(p.Run(Game("a"), "service start").Ran); // 창 3000 을 끝까지 읽음
-        _touched.Clear();
-        _avail = 4096 + 256 + 6000; // 이번에는 전체가 들어감: 틈 메우기 예산이 있는 전체 경로 (창 없음)
-        _streamer.ReadMib = 3300;
-        _streamer.OnProgress = progress =>
-        {
-            _avail = 4096 + 3300;
-            progress(3300 * Mib, 5000 * Mib);
-        };
-
-        Assert.False(p.SupplementWhenIdle(Game("a"), CancellationToken.None));
-        _now += TimeSpan.FromSeconds(61);
-        Assert.True(p.SupplementWhenIdle(Game("a"), CancellationToken.None));
-
-        Assert.Equal((3300L, 5000L), p.PartialInfo("a"));
-        Assert.Empty(_touched); // 예산이 있는 계획으로 읽은 범위는 창으로 다시 계획한 목록과 같다고 알 수 없어 만지지 않음 (재예열 점검의 첫 사다리가 받침)
     }
 
     // ---- 새로 고침이 필요한 때에 돌게 ----
@@ -2469,53 +2147,6 @@ public sealed class SolarTests
         Assert.Equal(", protected 2 games (3 MiB in 0.1 s)", new RequeueTally(0, 0, false, 0, 2, 3 * Mib, 0.1, 1).Note());
         Assert.Equal(", protected 2 games (3 MiB in 0.1 s), 3 times", new RequeueTally(0, 0, false, 0, 2, 3 * Mib, 0.1, 3).Note());
         Assert.Equal(", protected 2 games (4 MiB in 0.3 s), 2 times", (new RequeueTally(0, 0, false, 0, 2, 3 * Mib, 0.1, 1) + new RequeueTally(0, 0, false, 0, 0, 1 * Mib, 0.2, 1)).Note());
-    }
-
-    [Fact]
-    public void AGameTheServiceStartSkippedAsAlreadyWarmGetsItsLadderAtOnceWithoutReadingTheSamplesAgain()
-    {
-        GrowReuse(1000);
-        Prewarmer p = MakePrewarmer(Game("a"));
-
-        PrewarmResult result = Assert.Single(p.RunServiceStart([Game("a")]));
-
-        Assert.False(result.Ran);
-        Assert.Equal("already warm", result.SkipReason);
-        Assert.True(p.Solar.HasMark("a"));
-        Assert.Equal(Reversed(Reads), _touched.Single());
-        Assert.Equal(1, _probeReads); // 건너뛸 때의 표본 판정 한 번뿐
-        Assert.Empty(_streamer.Calls);
-    }
-
-    [Fact]
-    public void SeveralGamesSkippedAtServiceStartAreLadderedLowestRankFirstAndTheMarksAreWrittenAsAGroup()
-    {
-        Prewarmer p = MakePrewarmer(Game("a"), Game("b"));
-        _lists = new MemoryLists(0, 1000 * Mib, 8000 * Mib);
-
-        Assert.Equal(2, p.RunServiceStart([Game("a"), Game("b")]).Count);
-
-        Assert.Equal(2, _touched.Count);
-        string[] ordered = [.. _log.Lines.Where(l => l.Contains("ladder ordered")).Select(l => l.Split(':')[1].Trim())];
-        Assert.Equal(["b", "a"], ordered); // 순위가 낮은 b 먼저
-        _ = p.Solar.Refresh(Game("b"), CancellationToken.None);
-        Assert.Contains("(0 MiB repurposed of 7800 MiB ahead)", _log.Lines.Last()); // 8000 - (b 100 + a 100)
-        _ = p.Solar.Refresh(Game("a"), CancellationToken.None);
-        Assert.Contains("(0 MiB repurposed of 7900 MiB ahead)", _log.Lines.Last()); // 8000 - a 100
-    }
-
-    [Fact]
-    public void AGameWhoseSupplementWaitsForMemoryIsLadderedOverTheRangeItReadAtServiceStartToo()
-    {
-        ReadOp[] all = HotSet(50);
-        Prewarmer p = ShortFinishedAndWaiting(all, waitForMemory: true);
-        Assert.False(p.SupplementWhenIdle(Game("a"), CancellationToken.None));
-        Assert.Empty(_touched);
-
-        _ = p.RunServiceStart([Game("a")]);
-
-        Assert.Equal([.. Reversed(all.Take(10))], _touched.Single()); // 읽은 앞 1000 MiB 만 (재예열 점검의 LadderWaitingSupplement 와 같은 대상)
-        Assert.True(p.Solar.HasMark("a"));
     }
 
     [Fact]
@@ -2859,31 +2490,6 @@ public sealed class SolarTests
 
         Assert.DoesNotContain(_log.Lines.Skip(logged), l => l.Contains("c: ladder ordered") || l.Contains("c: ladder stopped"));
         Assert.False(waiting.Solar.HasMark("c"));
-    }
-
-    [Fact]
-    public void ASupplementThatReadItsWindowToTheEndProtectsTheOtherMarkedGamesRightBeforeItsLadder()
-    {
-        ReadOp[] all = HotSet(50);
-        (_streamer.All, _streamer.ZoneMib) = (all, 5000);
-        _avail = 7000; // 핫 집합 5000 MiB + 예비 4096 MiB 가 다 들어가지 않아 앞부분만 읽음
-        Prewarmer p = TwoMarkedGames();
-        Assert.True(p.Run(Game("c"), "service start").Ran);
-        Assert.True(p.SupplementPending("c"));
-        _touched.Clear();
-        _avail = 20000;
-        Assert.False(p.SupplementWhenIdle(Game("c"), CancellationToken.None));
-        _now += TimeSpan.FromSeconds(61);
-        int logged = _log.Lines.Count;
-
-        Assert.True(p.SupplementWhenIdle(Game("c"), CancellationToken.None));
-
-        string[] lines = [.. _log.Lines.Skip(logged)];
-        int a = Array.FindLastIndex(lines, l => l.Contains("a: cache refreshed in memory"));
-        int b = Array.FindLastIndex(lines, l => l.Contains("b: cache refreshed in memory"));
-        int ladder = Array.FindIndex(lines, l => l.Contains("c: ladder ordered"));
-        Assert.True(a >= 0 && a < b && b < ladder); // 사다리 직전의 보호 (a, b) 가 이 게임의 사다리보다 먼저
-        Assert.Contains(_log.Lines.Skip(logged), l => l.Contains("c: supplement prewarm done") && l.Contains(", protected 2 games (") && l.EndsWith(" s), 2 times"));
     }
 
     [Theory]
@@ -3677,34 +3283,6 @@ public sealed class SolarTests
     }
 
     [Fact]
-    public void TheRewarmCheckIntervalOfAGameGrowsOnlyWhenWhatWasReadAgainGoesColdAgainAndGoesBackWhenItStaysWarm()
-    {
-        Prewarmer p = ColdChecksFixture(out AutoSettings auto);
-
-        Assert.True(CheckedAfter(p, auto, 10.5)); // 첫 식음: 다시 읽음, 간격은 그대로
-        Assert.DoesNotContain(_log.Lines, l => l.Contains("interval raised"));
-        Assert.True(CheckedAfter(p, auto, 10.5)); // 다시 읽은 것이 또 식음 -> 20 분
-        Assert.Contains(_log.Lines, l => l.EndsWith("a: rewarm check interval raised to 20 min: the cache went cold again right after it was read", StringComparison.Ordinal));
-        Assert.False(CheckedAfter(p, auto, 10)); // 10 분이 지났지만 아직
-        Assert.True(CheckedAfter(p, auto, 10.5)); // 20 분 지남 -> 40 분
-        Assert.Contains(_log.Lines, l => l.Contains("interval raised to 40 min"));
-        Assert.False(CheckedAfter(p, auto, 10.5));
-        Assert.False(CheckedAfter(p, auto, 10.5));
-        Assert.False(CheckedAfter(p, auto, 10.5));
-        Assert.True(CheckedAfter(p, auto, 10.5)); // 40 분 지남 -> 60 분 (상한)
-        Assert.Contains(_log.Lines, l => l.Contains("interval raised to 60 min"));
-        Assert.True(CheckedAfter(p, auto, 61)); // 상한에 있으면 더 늘지 않고 로그도 없음
-        Assert.Single(_log.Lines, l => l.Contains("interval raised to 60 min"));
-
-        _coldGames.Clear(); // 조용해짐: 한 점검 주기 동안 식지 않고 유지됨
-        Assert.False(CheckedAfter(p, auto, 61)); // 표본이 warm 이라 읽지 않음
-        Assert.Contains(_log.Lines, l => l.EndsWith("a: rewarm check interval back to 10 min: the cache stayed warm for a whole check period", StringComparison.Ordinal));
-        _coldGames.Add("a");
-        Assert.True(CheckedAfter(p, auto, 10.5)); // 이제 10 분마다, 첫 식음이라 늘지 않음
-        Assert.Single(_log.Lines, l => l.Contains("interval raised to 60 min"));
-    }
-
-    [Fact]
     public void ARewarmThatCouldNotReadAnythingDoesNotRaiseTheInterval()
     {
         Prewarmer p = ColdChecksFixture(out AutoSettings auto);
@@ -3716,40 +3294,6 @@ public sealed class SolarTests
         }
 
         Assert.DoesNotContain(_log.Lines, l => l.Contains("interval raised"));
-    }
-
-    [Fact]
-    public void AGameThatKeepsGoingColdDoesNotHoldTheOtherGamesToItsLongerIntervalAndTheirWarmResultsDoNotResetIt()
-    {
-        Prewarmer p = ColdChecksFixture(out AutoSettings auto, "a", "b");
-        Assert.True(CheckedAfter(p, auto, 10.5)); // a 를 다시 읽음 (b 는 warm)
-        Assert.True(CheckedAfter(p, auto, 10.5)); // a 가 또 식음 -> 20 분 (b 는 warm 이었지만 a 의 간격은 그대로)
-        Assert.Contains(_log.Lines, l => l.Contains("a: rewarm check interval raised to 20 min"));
-        _coldGames.Add("b");
-        int before = _streamer.Calls.Count;
-
-        _now += TimeSpan.FromMinutes(10.5);
-        p.Tick(auto); // a 는 아직 간격 안, b 는 제 간격대로 점검
-
-        Assert.Equal(["b"], _streamer.Calls.Skip(before).Select(c => c.Game));
-    }
-
-    [Fact]
-    public void TheRepeatedRefillOfAGameTheLadderFoundIncompleteCountsTowardTheSameInterval()
-    {
-        Prewarmer p = FlaggedGame(out AutoSettings auto);
-
-        _now += TimeSpan.FromMinutes(10.5);
-        p.Tick(auto); // 빠짐 표시로 다시 읽음, 사다리가 또 빠짐을 만나 표시가 다시 섬
-        Assert.Single(_streamer.Calls);
-        _now += TimeSpan.FromMinutes(10.5);
-        p.Tick(auto); // 또 다시 읽음 -> 같은 규칙으로 20 분
-        Assert.Equal(2, _streamer.Calls.Count);
-        Assert.Contains(_log.Lines, l => l.Contains("a: rewarm check interval raised to 20 min"));
-
-        _now += TimeSpan.FromMinutes(10.5);
-        p.Tick(auto);
-        Assert.Equal(2, _streamer.Calls.Count); // 늘어난 간격 안에서는 읽지 않음
     }
 
     [Fact]
@@ -3783,23 +3327,6 @@ public sealed class SolarTests
 
         Assert.Equal(2, _touched.Count); // 앞의 보호는 없고, 끝의 보호 (a) 와 b 의 사다리
         Assert.Contains(_log.Lines.Skip(logged), l => l.Contains("b: prewarm done (rewarm)") && l.Contains(", protected 1 games ("));
-    }
-
-    [Fact]
-    public void AfterASmallStreamTheFirstPlayPriorityGameIsStillTouchedAgainBehindTheLadderItJustMade()
-    {
-        GrowReuse(1000);
-        Prewarmer p = MakePrewarmer(Game("a"), Game("b"));
-        PlayOrderIsAThenB(p);
-        Assert.True(p.Run(Game("a"), "service start").Ran);
-        _now += TimeSpan.FromMinutes(5);
-        _touched.Clear();
-        int logged = _log.Lines.Count;
-
-        Assert.True(p.Run(Game("b"), "rewarm", ignoreCooldown: true).Ran); // 작은 스트림: 앞·사다리 직전의 보호는 없음
-
-        Assert.Equal(2, _touched.Count); // b 의 사다리, 그 뒤 1순위 a 를 한 번 더
-        Assert.Contains(_log.Lines.Skip(logged), l => l.Contains("b: ladder ordered, a touched again after it as the first play priority"));
     }
 
     // ---- 밀려날 위험이 가까울 때 2% 대신 5% 상한 (이슈 #358) ----

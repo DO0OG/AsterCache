@@ -104,16 +104,6 @@ public sealed class PrewarmTests : IDisposable
     }
 
     [Fact]
-    public void SupplementAndGeneralLowMemoryLinesUseDifferentSuppressionKeys()
-    {
-        string general = Prewarmer.SkipLogKey("g", "low memory (available 100 MiB, reserve 4096 MiB)");
-        string supplement = Prewarmer.SkipLogKey("g", "supplement low memory (available 5 MiB, reserve 4096 MiB)");
-
-        Assert.NotEqual(general, supplement);
-        Assert.Equal(supplement, Prewarmer.SkipLogKey("g", "supplement low memory (available 9999 MiB, reserve 1 MiB)")); // 숫자는 키에 들어가지 않음
-    }
-
-    [Fact]
     public void ARemovalHeldBackByARelocationIsPrunedWhenTheRelocationEnds()
     {
         GameSettings g = Game("g");
@@ -261,43 +251,6 @@ public sealed class PrewarmTests : IDisposable
         Assert.Equal("ok", a["result"]);
         Assert.Equal(100L, a["bytes"]);
         Assert.False(status.ContainsKey("b"));
-    }
-
-    [Fact]
-    public void PartialSupplementDoesNoWorkWhenTheGameRestartsDuringPostExitGrace()
-    {
-        GameSettings game = Game("a");
-        bool running = false;
-        _streamer.BytesOf = _ => 1L << 20;
-        var p = new Prewarmer([game], _streamer, new PrewarmEnv
-        {
-            AvailableRamMib = () => AvailableMib,
-            GameRunning = _ => running,
-            ZoneBytes = _ => 2L << 20,
-            TraceExists = _ => TraceExists,
-            DiskBytesPerSecond = _ => 0,
-        }, _log, StatusPath, () => _now);
-        AutoSettings auto = AutoSettings.Default with { StartupWarmMaxMib = 1, RewarmAfterExitMin = 3, RewarmMinutes = 0 };
-        p.SetAuto(auto);
-        _ = p.RunServiceStart();
-        Assert.True(p.SupplementPending("a"));
-
-        Assert.False(p.SupplementWhenIdle(game, default)); // idle streak begins before exit
-        var exits = new GameExitTracker(() => _now);
-        exits.ObserveStarted(game);
-        _ = exits.Poll([game], new HashSet<string>(StringComparer.OrdinalIgnoreCase));
-        p.SetGameExitTracker(exits);
-        _now += GameExitTracker.Grace;
-        Assert.Single(exits.Poll([game], new HashSet<string>(StringComparer.OrdinalIgnoreCase)));
-        p.Tick(auto);
-        Assert.Single(_streamer.Calls); // 3 minute shared grace still blocks supplementation
-
-        _now += TimeSpan.FromSeconds(1);
-        running = true;
-        Assert.Empty(exits.Poll([game], new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "a.exe" }));
-        p.Tick(auto);
-
-        Assert.Single(_streamer.Calls); // 재기동 뒤에도 무거운 작업은 시작하지 않음
     }
 
     [Fact]
@@ -650,16 +603,4 @@ public sealed class PrewarmTests : IDisposable
         Assert.Equal(expected, PrewarmPolicy.AtMemoryLimit(doneMib << 20, totalMib << 20, fitMib, Prewarmer.MinPartialMib));
     }
 
-    [Theory]
-    [InlineData(556L, 300L, 8000L, true)] // 256 MiB 더 들어감
-    [InlineData(555L, 300L, 8000L, false)]
-    [InlineData(8400L, 8000L, 20000L, true)] // 읽은 양의 5% (400) 가 256 보다 큼
-    [InlineData(8399L, 8000L, 20000L, false)]
-    [InlineData(11444L, 11300L, 11444L, true)] // 남은 구간 (144) 이 기준보다 작으면 그 전부가 들어갈 때 마지막 조각을 읽음
-    [InlineData(11443L, 11300L, 11444L, false)]
-    [InlineData(5000L, 8000L, 8000L, false)] // 들어가는 범위가 읽은 양보다 작음
-    public void ASupplementStartsOnlyWhenTheRoomIsMeaningfullyLargerThanWhatWasRead(long fitMib, long readMib, long hotMib, bool expected)
-    {
-        Assert.Equal(expected, PrewarmPolicy.SupplementHasRoom(fitMib, readMib, hotMib, Prewarmer.MinPartialMib));
-    }
 }

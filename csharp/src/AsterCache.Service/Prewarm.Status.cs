@@ -44,11 +44,6 @@ public sealed partial class Prewarmer
 
                 _status[name] = o;
                 LoadPartialRewarm(name, o); // 식은 앞부분 다시 읽은 횟수와 쉬는 시각은 재시작에도 이어짐
-                if (o.TryGetValue("profile_miss_key", out object? miss) && miss is string missKey)
-                {
-                    _profileMiss[name] = missKey; // 프로필 미일치 판정은 설치 폴더 mtime 이 같은 동안 다시 열거하지 않음 (재시작 뒤에도 이어짐)
-                }
-
                 DateTimeOffset? okAt = LastOkAt(o);
                 if (okAt is { } earlier && earlier <= boot)
                 {
@@ -282,11 +277,6 @@ public sealed partial class Prewarmer
 
     private static string StableSkipReason(string reason)
     {
-        if (reason.StartsWith("supplement cancelled ", StringComparison.Ordinal))
-        {
-            return "supplement-cancelled|" + StableSkipReason(reason[21..]);
-        }
-
         if (reason.StartsWith("prewarm cancelled ", StringComparison.Ordinal))
         {
             return "prewarm-cancelled|" + StableSkipReason(reason[18..]);
@@ -295,11 +285,6 @@ public sealed partial class Prewarmer
         if (reason.StartsWith("head cancelled ", StringComparison.Ordinal))
         {
             return "head-cancelled|" + StableSkipReason(reason[15..]);
-        }
-
-        if (reason.StartsWith("supplement low memory", StringComparison.Ordinal))
-        {
-            return "supplement-low-memory";
         }
 
         if (reason.StartsWith("low memory", StringComparison.Ordinal))
@@ -320,22 +305,6 @@ public sealed partial class Prewarmer
         return reason.StartsWith("cooldown (", StringComparison.Ordinal) ? "cooldown" : reason;
     }
 
-    private void LogSupplementNothingNew(string game, long capMib, long warmedMib, long hotMib)
-    {
-        var state = (Reason: "supplement nothing new", WarmedMib: warmedMib, HotMib: hotMib); // cap 은 가용 메모리에 따라 계속 흔들리므로 키에 넣지 않음
-        lock (_gate)
-        {
-            if (_supplementNothingNew.TryGetValue(game, out var previous) && previous == state)
-            {
-                return;
-            }
-
-            _supplementNothingNew[game] = state;
-        }
-
-        _log.Info($"{game}: supplement prewarm skipped (the {capMib} MiB that fits is already read: {warmedMib} of {hotMib} MiB{WindowNote(game, warmedMib)})");
-    }
-
     private PrewarmResult Record(GameSettings game, DateTimeOffset now, PrewarmResult r, double mbps)
     {
         TrackPendingWarm(game, r, now);
@@ -351,13 +320,6 @@ public sealed partial class Prewarmer
             { "hint_mb_per_s", r.Stats is null ? null : Math.Round(mbps, 1) },
             { "last_ok_at", okAt },
         };
-        lock (_gate)
-        {
-            if (_profileMiss.TryGetValue(game.Name, out string? miss))
-            {
-                entry["profile_miss_key"] = miss;
-            }
-        }
         if (r.Ran && r.Mode is null && _streamer.LoadHeadBytes(game) is { } head)
         {
             entry["head_mib"] = head >> 20; // 로딩 앞부분 (관리 창 상태 탭)

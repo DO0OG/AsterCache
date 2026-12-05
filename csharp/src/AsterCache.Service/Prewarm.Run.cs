@@ -246,7 +246,6 @@ public sealed partial class Prewarmer
                 // 스트림이 끝났다는 알림이 나가기 전에 부분 예열 상태를 확정합니다 (자동 상태가 옛 상태를 보고 표시를 만들지 않게). 읽은 양은 설정한 상한이 아니라 실제 스트림 통계.
                 void Settle(StreamStats stats, bool shortFinish)
                 {
-                    string? inputs = PrewarmRun.InputStamp(game);
                     lock (_gate)
                     {
                         _memoryRunning.Remove(game.Name);
@@ -256,12 +255,11 @@ public sealed partial class Prewarmer
                             return; // 아무것도 읽지 못함: 성공이 아니므로 부분 상태도 만들지 않음
                         }
 
-                        _supplementNothingNew.Remove(game.Name);
-                        _resume.Remove(game.Name); // 일반 예열이 부분 상태를 교체함: 보충의 옛 이어 읽기 위치는 낡음
+                        _resume.Remove(game.Name); // 일반 예열이 부분 상태를 교체함: 옛 이어 읽기 위치는 낡음
 
                         if (memoryPartial is { } planned)
                         {
-                            SetMemoryPartialLocked(game, stats, planned.WarmedMib, planned.HotMib, inputs, listEnded: !shortFinish);
+                            SetMemoryPartialLocked(game, stats, planned.WarmedMib, planned.HotMib, listEnded: !shortFinish);
                             if (shortFinish && stats.GapBytes == 0)
                             {
                                 _resume[game.Name] = (planned.WarmedMib, stats.Bytes); // 한도로 마무리: 틈 없는 창 읽기라 보충이 그 창의 이 위치부터 이어 읽고, 사다리도 읽은 범위를 정확히 앎
@@ -273,8 +271,6 @@ public sealed partial class Prewarmer
                             if (_games.FirstOrDefault(x => string.Equals(x.Name, game.Name, StringComparison.OrdinalIgnoreCase))?.MaxStreamMib == game.MaxStreamMib)
                             {
                                 _partial.Remove(game.Name); // 설정 상한 그대로 읽었으면 남은 구간이 없음 (서비스 시작 상한으로 줄인 사본은 다름)
-                                _supplementReadProgress.Remove(game.Name);
-                                _supplementRetry.Remove(game.Name);
                             }
                         }
                     }

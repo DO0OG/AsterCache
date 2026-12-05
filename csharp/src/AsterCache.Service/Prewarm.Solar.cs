@@ -170,13 +170,6 @@ public sealed partial class Prewarmer
             }
 
             _ = _solar.Order(game, ladder, stop, protectedFirst: protectedFirst);
-            // 플레이 1순위 게임이 방금 스트림한 게임이 아니면 그 게임을 맨 뒤에 한 번 더 만져 가장 늦게 밀려나게 함 (표본이 식었으면 새로 고침이 재예열 점검을 앞당김). 작은 스트림도 건너뛰지 않음: 방금 만든 사다리가 1순위 게임의 뒤에 서 버림
-            if (!trigger && CanProtectOthers(game, stop) && FirstPlayPriority() is { } first && !string.Equals(first.Name, game.Name, StringComparison.OrdinalIgnoreCase)
-                && _solar.Marked([first]).Count > 0)
-            {
-                _requeued += TouchOthers(game, stop, readYield, () => _solar.Marked([first]));
-                _log.Info($"{game.Name}: ladder ordered, {first.Name} touched again after it as the first play priority");
-            }
         }
         catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException or StackOverflowException))
         {

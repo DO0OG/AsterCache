@@ -550,24 +550,6 @@ public sealed class OrbitRuntimeTests : IDisposable
         Assert.Equal(expectedCalls > 0, streamer.WasPrewarmReordered(game));
     }
 
-    [Fact]
-    public void InterruptedReorderedStreamDoesNotSaveOrReuseAResumeOffset()
-    {
-        var streamer = new CapturingStreamer { WasReordered = true, Complete = false, BytesRead = 3L << 19 }; // 이전 진전 (1 MiB) 보다 더 읽고 끊김: 진전 없는 끊김은 재시도 기한까지 미뤄지므로
-        var prewarmer = MakePrewarmer(streamer);
-        SetDictionary(prewarmer, "_partial", _game.Name, (1L, 2L));
-
-        Assert.False(prewarmer.Supplement(_game, CancellationToken.None));
-        Assert.Empty(ReadDictionary(prewarmer, "_resume"));
-        streamer.Complete = true;
-        streamer.BytesRead = 2L << 20;
-
-        Assert.True(prewarmer.Supplement(_game, CancellationToken.None));
-
-        Assert.Equal(new long[] { 0, 0 }, streamer.SkipBytes);
-        Assert.Empty(ReadDictionary(prewarmer, "_resume"));
-    }
-
     private Prewarmer MakePrewarmer(CapturingStreamer streamer) => new([_game], streamer, new PrewarmEnv
     {
         AvailableRamMib = () => 16000,

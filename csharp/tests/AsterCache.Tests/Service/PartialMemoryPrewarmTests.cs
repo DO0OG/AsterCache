@@ -236,97 +236,6 @@ public sealed class PartialMemoryPrewarmTests : IDisposable
     }
 
     [Fact]
-    public void AMemoryLimitHitWhileReadingFinishesWithWhatWasReadAsPartialAndTheNextSupplementReadsPastIt()
-    {
-        _avail = 6000;
-        _streamer.ReadMib = 300;
-        Prewarmer p = Make(Game());
-        _streamer.OnProgress = progress =>
-        {
-            _avail = 4096; // 300 MiB 읽은 뒤 메모리 압박: 들어가는 범위 0 이라 읽은 양이 이미 넘음
-            progress(300 * Mib, 1648 * Mib);
-        };
-
-        PrewarmResult r = p.Run(Game(), "test");
-
-        Assert.True(r.Ran); // 취소·실패가 아니라 읽은 데까지로 마무리한 부분 예열
-        Assert.Equal((300L, _hotMib), p.PartialInfo("g")); // 읽은 데까지가 부분 상태 (설정한 창 1648 이 아니라)
-        Assert.Contains(_log.Lines, l => l.Contains("prewarm read the first 300 of 8000 MiB, the rest does not fit in memory (available 4096 MiB, reserve 4096 MiB) [test]", StringComparison.Ordinal));
-        Assert.DoesNotContain(_log.Lines, l => l.Contains("prewarm cancelled", StringComparison.Ordinal));
-        Assert.Equal((300L, _hotMib, true), ((long)Status()["warmed_mib"]!, (long)Status()["hot_mib"]!, (bool)Status()["partial"]!));
-        Assert.Equal(300, p.WarmedPart(Game()).MaxStreamMib); // 재예열 점검의 표본도 읽은 앞부분에서만
-        _streamer.OnProgress = null;
-        _streamer.ReadMib = null;
-        _avail = 20000;
-        _now += TimeSpan.FromMinutes(3);
-
-        Assert.True(p.Supplement(Game(), CancellationToken.None));
-
-        Assert.Equal(2, _streamer.Calls.Count);
-        Assert.True(_streamer.Calls[1].MaxStreamMib > 300);
-    }
-
-    [Fact]
-    public void ASupplementDoesNotTakeTheLockWhileATriggerPrewarmIsWaiting()
-    {
-        _avail = 6000;
-        _streamer.ReadMib = 300;
-        Prewarmer p = Make(Game());
-        _streamer.OnProgress = progress =>
-        {
-            _avail = 4096;
-            progress(300 * Mib, 1648 * Mib);
-        };
-        Assert.True(p.Run(Game(), "test").Ran);
-        _streamer.OnProgress = null;
-        _streamer.ReadMib = null;
-        _avail = 20000;
-        _now += TimeSpan.FromMinutes(3);
-        IDisposable mark = p.BeginTriggerWait([Games.Make("o", "o.exe")]);
-
-        Assert.False(p.Supplement(Game(), CancellationToken.None));
-
-        Assert.Single(_streamer.Calls); // 읽지 않고 다음 틱으로 넘김
-        mark.Dispose();
-        Assert.True(p.Supplement(Game(), CancellationToken.None));
-        Assert.Equal(2, _streamer.Calls.Count);
-    }
-
-    [Fact]
-    public void ASupplementStoppedForATriggerPrewarmIsNotDeferredAndContinuesLater()
-    {
-        GameSettings other = Games.Make("o", "o.exe");
-        _avail = 6000;
-        _streamer.ReadMib = 300;
-        Prewarmer p = Make(Game(), other);
-        _streamer.OnProgress = progress =>
-        {
-            _avail = 4096;
-            progress(300 * Mib, 1648 * Mib);
-        };
-        Assert.True(p.Run(Game(), "test").Ran); // 300 MiB 만 읽고 마무리한 부분 예열
-        _avail = 20000;
-        _now += TimeSpan.FromMinutes(3);
-        _streamer.ReadMib = 0;
-        IDisposable? mark = null;
-        _streamer.OnProgress = progress =>
-        {
-            mark = p.BeginTriggerWait([other]); // 이 스트림이 도는 중 같은 디스크의 다른 게임의 트리거 예열이 옴
-            progress(10 * Mib, 1648 * Mib);
-        };
-
-        Assert.False(p.Supplement(Game(), CancellationToken.None));
-
-        mark?.Dispose();
-        Assert.Contains(_log.Lines, l => l.Contains("supplement prewarm cancelled after 0 MiB (preempted by trigger prewarm)", StringComparison.Ordinal));
-        Assert.DoesNotContain(_log.Lines, l => l.Contains("supplement prewarm deferred", StringComparison.Ordinal)); // 진전이 없어도 10 분 보류를 걸지 않음
-        _streamer.OnProgress = null;
-        _streamer.ReadMib = null;
-        _now += TimeSpan.FromSeconds(30);
-        Assert.True(p.Supplement(Game(), CancellationToken.None));
-    }
-
-    [Fact]
     public void AMemoryStopThatCannotBeKeptAsPartialStillRespectsTheRetryFloor()
     {
         _avail = 6000;
@@ -344,34 +253,6 @@ public sealed class PartialMemoryPrewarmTests : IDisposable
         _avail = 20000; // 메모리는 넉넉해졌지만 멈춘 지 2 분 전
         Assert.Equal("memory retry floor", p.Run(Game(), "rewarm", ignoreCooldown: true).SkipReason); // 재시도 성격의 예열은 하한을 지킴
         Assert.Single(_streamer.Calls);
-    }
-
-    [Fact]
-    public void ASupplementAfterAMemoryLimitFinishWaitsUntilTheRoomGrowsPastTheThresholdThenReadsPastIt()
-    {
-        _avail = 6000;
-        _streamer.ReadMib = 300;
-        Prewarmer p = Make(Game());
-        _streamer.OnProgress = progress =>
-        {
-            _avail = 4096;
-            progress(300 * Mib, 1648 * Mib);
-        };
-        Assert.True(p.Run(Game(), "test").Ran);
-        _streamer.OnProgress = null;
-        _streamer.ReadMib = null;
-        _now += TimeSpan.FromMinutes(3);
-
-        _avail = 4096 + Prewarmer.FinalShrinkHeadroomMib + 300 + 255; // 들어가는 범위 555: 읽은 양 300 보다 255 만 큼 (기준 256 미만): 읽지 않음
-        Assert.False(p.Supplement(Game(), CancellationToken.None));
-        Assert.False(p.Supplement(Game(), CancellationToken.None));
-        Assert.Single(_streamer.Calls);
-        Assert.Single(_log.Lines, l => l.Contains("g: supplement waits for memory (read 300 MiB, room for 555 MiB)", StringComparison.Ordinal)); // 같은 상태는 한 줄만
-
-        _avail += 1; // 256 MiB 커짐: 시작
-        Assert.True(p.Supplement(Game(), CancellationToken.None));
-        Assert.Equal(2, _streamer.Calls.Count);
-        Assert.Equal(556, _streamer.Calls[1].MaxStreamMib);
     }
 
     [Fact]
@@ -798,23 +679,6 @@ public sealed class PartialMemoryPrewarmTests : IDisposable
         Assert.True(second.MemoryPartialPending("g"));
         Assert.Equal(1904, second.WarmedPart(Game()).MaxStreamMib);
         Assert.Equal((1904L, 8000L), second.PartialInfo("g"));
-    }
-
-    [Fact]
-    public void ASuccessfulSupplementClearsThePartialMarkAndTheMemoryState()
-    {
-        _avail = 6000;
-        Prewarmer p = Make(Game());
-        Assert.True(p.Run(Game(), "test").Ran);
-        _avail = 20000; // 이제 전체가 들어감
-
-        Assert.True(p.Supplement(Game(), CancellationToken.None));
-
-        JObject s = Status();
-        Assert.Equal((8000L, 8000L, false), ((long)s["warmed_mib"]!, (long)s["hot_mib"]!, (bool)s["partial"]!));
-        Assert.False(p.MemoryPartialPending("g"));
-        Assert.Null(p.PartialInfo("g"));
-        Assert.Equal(Game().MaxStreamMib, p.WarmedPart(Game()).MaxStreamMib);
     }
 
     [Fact]

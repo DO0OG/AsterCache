@@ -5,7 +5,7 @@ using WarmBudgetInfo = (System.Collections.Generic.HashSet<string> In, long CapM
 
 namespace AsterCache.Service;
 
-/// Rewarmer 의 사다리 (Solar) 유지: 30초 틱마다 표식이 있는 게임 중 하나라도 시점이 되면 묶음 전체의 캐시를 디스크 읽기 없이 새로 고치고, 서비스를 다시 시작한 뒤 표식이 없는 게임은 서비스 시작 예열이 이미 warm 이라 건너뛴 직후나 재예열 점검이 warm 으로 판정할 때 첫 사다리를 만듭니다.
+/// Rewarmer 의 사다리 (Solar) 유지: 30초 틱마다 표식이 있는 게임 중 하나라도 시점이 되면 묶음 전체의 캐시를 디스크 읽기 없이 새로 고칩니다.
 /// 게이트는 재예열 점검과 같은 함수 (ReadBlock) 를 쓰되 다른 프로세스의 드라이브 사용량은 보지 않습니다 (만지기는 디스크를 읽지 않으므로): 재배치 중이 아니고, 같은 디스크의 게임이 돌지 않고, 게임 종료 직후 유예가 지났고, 예산 안의 게임일 때만 만집니다.
 /// 여기서는 재예열을 직접 부르지 않습니다: 디스크에서 다시 읽을지는 재예열 점검 (rewarm_minutes 주기, 표본으로 cold 확인 또는 사다리가 남긴 다시 채움 표시, 자체 게이트) 만 정하므로 HDD 를 다시 읽는 빈도는 늘지 않습니다.
 /// 사다리를 새로 고치는 일 자체 (메모리 안에서만 만지기) 는 자동 모드·rewarm_minutes 와 무관하게 memory.standby_ladder 로만 켜고 끕니다.
@@ -114,71 +114,6 @@ public sealed partial class Rewarmer
 
         Run(g, ct, token => solar.Refresh(g, token, touched), "cache refresh");
         return false;
-    }
-
-    // 재예열 점검이 warm 으로 판정한 게임에 표식이 없으면 (서비스를 다시 시작한 뒤) 읽은 범위 전체의 역순으로 첫 사다리를 만듭니다 (표본은 방금 점검에서 읽음).
-    private void LadderUnmarked(GameSettings g, CancellationToken ct, Action<long>? made = null)
-    {
-        Solar solar = _prewarm.Solar;
-        if (solar.Enabled && !solar.HasMark(g.Name) && !solar.HasMissing(g.Name) && !solar.HasNothingToTouch(g.Name) && !_prewarm.TriggerWaitPending() && _prewarm.LadderReads(_prewarm.CoveredPart(g)) is { Count: > 0 } reads)
-        {
-            Run(g, ct, token => solar.Order(g, reads, token, made), "cache ladder");
-        }
-    }
-
-    // 보충이 메모리를 기다리는 중인 게임 (매번 한도로 끝나 읽기를 끝내는 회가 없음) 의 첫 사다리: 읽은 범위 (이어 읽을 위치까지) 의 역순으로 만듭니다. 대상 판정은 Prewarmer 가 함 (WaitingSupplementLadderReads).
-    private void LadderWaitingSupplement(GameSettings g, CancellationToken ct, Action<long>? made = null)
-    {
-        Solar solar = _prewarm.Solar;
-        if (solar.Enabled && !solar.HasMark(g.Name) && !solar.HasMissing(g.Name) && !solar.HasNothingToTouch(g.Name) && !_prewarm.TriggerWaitPending() && _prewarm.WaitingSupplementLadderReads(g) is { Count: > 0 } reads)
-        {
-            Run(g, ct, token => solar.Order(g, reads, token, made), "cache ladder");
-        }
-    }
-
-    /// 서비스 시작 예열이 이미 warm 이라 건너뛴 게임들 (순위가 높은 것부터) 의 첫 사다리: 표본은 그 판정을 그대로 쓰고 (다시 읽지 않음), 재예열 점검의 첫 사다리와 같은 조건·함수로 순위가 낮은 게임부터 만든 뒤 묶음 규칙으로 표식을 정리합니다.
-    /// 시작 예열이 서비스를 다시 시작한 뒤 첫 재예열 점검 (rewarm_minutes 뒤) 까지 표식이 없던 공백을 메웁니다. 유지 틱의 묶음 새로 고침과 겹치면 (_groupLock) 건너뛰고 재예열 점검이 받침.
-    internal void LadderAfterStartSkip(IReadOnlyList<GameSettings> skipped, AutoSettings auto, CancellationToken ct)
-    {
-        Solar solar = _prewarm.Solar;
-        if (skipped.Count == 0 || !solar.Enabled || !Monitor.TryEnter(_groupLock))
-        {
-            return;
-        }
-
-        List<(string Game, long Bytes, LadderMark? Previous)> made = [];
-        try
-        {
-            DateTimeOffset now = _now();
-            WarmBudgetInfo? budget = _prewarm.WarmBudget();
-            foreach (GameSettings g in Enumerable.Reverse(skipped))
-            {
-                if (ct.IsCancellationRequested || _prewarm.Games.Any(x => _prewarm.Relocating(x.Name)))
-                {
-                    break;
-                }
-
-                if (ReadBlock(g, now, auto, budget, ignoreDriveLoad: true) is not null)
-                {
-                    continue;
-                }
-
-                void Made(long bytes) => made.Add((g.Name, bytes, null));
-                if (_prewarm.SupplementPending(g.Name))
-                {
-                    LadderWaitingSupplement(g, ct, Made);
-                }
-                else
-                {
-                    LadderUnmarked(g, ct, Made);
-                }
-            }
-        }
-        finally
-        {
-            solar.Regroup(made);
-            Monitor.Exit(_groupLock);
-        }
     }
 
     // 디스크 대여 안에서 만집니다 (거절되면 만지지 않음). 실패해도 점검·틱은 계속합니다.

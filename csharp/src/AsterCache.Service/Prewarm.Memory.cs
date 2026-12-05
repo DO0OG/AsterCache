@@ -428,9 +428,9 @@ public sealed partial class Prewarmer
         }
     }
 
-    // 메모리 부분 예열 상태를 실제 읽은 양으로 확정 (_gate 안에서 부름): 완전 예열로 기록하지 않고, 나머지는 메모리가 날 때 보충 예열이 읽고, 재예열 점검은 읽은 앞부분만 잼.
+    // 메모리 부분 예열 상태를 실제 읽은 양으로 확정 (_gate 안에서 부름): 완전 예열로 기록하지 않고, 재예열 점검은 읽은 앞부분만 잼.
     // listEnded: 계획 목록을 끝까지 읽었음 (메모리로 멈추거나 한도로 마무리해 창 앞쪽만 읽은 것이 아님). 이때 창보다 적게 읽었으면 목록이 창보다 짧은 것이라 창 크기를 남김.
-    private void SetMemoryPartialLocked(GameSettings game, StreamStats stats, long windowMib, long hotMib, string? inputs, bool listEnded = false)
+    private void SetMemoryPartialLocked(GameSettings game, StreamStats stats, long windowMib, long hotMib, bool listEnded = false)
     {
         (long WarmedMib, long HotMib) actual = (ActualMib(stats, windowMib), hotMib);
         if (listEnded && windowMib > actual.WarmedMib)
@@ -445,17 +445,14 @@ public sealed partial class Prewarmer
         _ = listEnded ? _rangeUnknown.Remove(game.Name) : _rangeUnknown.Add(game.Name); // 메모리로 멈추거나 한도로 마무리하면 읽은 범위는 창 앞쪽이라 같은 창으로 다시 만든 목록과 다름
 
         (_memoryPartial[game.Name], _partial[game.Name]) = (actual, actual);
-        _supplementReadProgress[game.Name] = new(stats.Bytes, inputs, game);
-        _supplementRetry.Remove(game.Name);
     }
 
     // 읽는 도중 메모리 판정으로 멈춘 예열: 멈춘 시각을 기억하고, 줄여 읽던 창 (plan) 이 틈·오류·순서 바꿈 없이 읽은 만큼을 부분 예열로 남김. 남긴 양 (MiB), 안 남겼으면 null.
-    // 전체 계획 경로 (plan 없음) 와 0 MiB 는 남기지 않음: 읽은 곳이 목록 앞쪽과 같다고 보장할 수 없음 (보충의 NoteProgress 규칙과 같게).
+    // 전체 계획 경로 (plan 없음) 와 0 MiB 는 남기지 않음: 읽은 곳이 목록 앞쪽과 같다고 보장할 수 없음.
     // shortcut: 위치는 창 스케줄 기준의 근사 (접근 순서 head 를 넘는 구간은 물리 순서라 목록 앞쪽과 다를 수 있음), 어긋난 구간은 재예열 점검의 표본이 식은 것으로 잡아 다시 읽음.
     private long? NoteMemoryStop(GameSettings game, StreamStats stats, (long WarmedMib, long HotMib)? plan)
     {
         bool positional = plan is not null && stats.Bytes > 0 && stats.GapBytes == 0 && stats.Errors == 0 && !_streamer.WasPrewarmReordered(game);
-        string? inputs = positional ? PrewarmRun.InputStamp(game) : null;
         lock (_gate)
         {
             _memoryStopAt[game.Name] = _now();
@@ -471,9 +468,8 @@ public sealed partial class Prewarmer
                 return null;
             }
 
-            _supplementNothingNew.Remove(game.Name);
-            _resume.Remove(game.Name); // 부분 상태를 새로 정함: 보충의 옛 이어 읽기 위치는 낡음
-            SetMemoryPartialLocked(game, stats, windowMib, hotMib, inputs);
+            _resume.Remove(game.Name); // 부분 상태를 새로 정함: 옛 이어 읽기 위치는 낡음
+            SetMemoryPartialLocked(game, stats, windowMib, hotMib);
             return warmedMib;
         }
     }
@@ -488,14 +484,6 @@ public sealed partial class Prewarmer
             {
                 _pendingWarm[game] = pending with { RetryAt = soon };
             }
-        }
-    }
-
-    private bool HasMemoryStop(string game)
-    {
-        lock (_gate)
-        {
-            return _memoryStopAt.ContainsKey(game);
         }
     }
 

@@ -52,6 +52,6 @@ public sealed class AutoProgressTests
         ], dir.Path);
 
         Assert.Equal(new AutoProgress(5, 3, 2, 2, 66), p);
-        Assert.Equal("Auto progress: 5 games found → 3 bootstrap planned → 2 relocated → 2 prewarmed → avg hit rate 66%", p.Line("en"));
+        Assert.Equal("Auto progress: 5 games found → 3 with an initial layout plan → 2 relocated → 2 prewarmed → avg hit rate 66%", p.Line("en"));
     }
 }

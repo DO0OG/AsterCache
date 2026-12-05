@@ -322,22 +322,22 @@ This bench is for the method described in [ORBIT: prewarm order adjustment](ORBI
 <details>
 <summary>Details: tables and records</summary>
 
-- **What was measured.** The reads the resident service makes while no game runs (one overlapped handle per file, an RWH oplock on it, 64 KiB reads through the file cache, no mapping), run with the real service code on cold test files on the test PC's hard disk (D:). No game was running and no game file was read.
+- **What was measured.** The reads the resident service makes while no game runs (one asynchronous-I/O file handle per file, an RWH oplock on it, 64 KiB reads through the file cache, no mapping), run with the real service code on cold test files on the test PC's hard disk (D:). No game was running and no game file was read.
 - **Other process during a read.** On a cold 64 MiB file, another process did one operation when 16 MiB had been read, 8 times per operation. The nine operations were shrinking the file, opening it with overwrite (two ways), deleting it, replacing it by moving another file over it, renaming a parent folder, opening without sharing, opening for reading, and opening for attributes. Result: 72 runs, 0 failures; the wait of the other process was 0.15 to 1.62 ms (median per operation) and 83 ms at most. (This and the stop signal below were measured before the review fixes listed further down.)
 - **Stop signal.** From the stop signal to the return of the read: median 0.33 ms (0.26 to 0.41 ms, 10 runs).
-- **Counted bytes.** The ratio of the drive's disk read count to the counted bytes was 0.997 to 1.0005 (8 runs: five full reads of a cold 512 MiB file and three reads of 4 MiB with 4 MiB skipped), so the daily read budget counts the bytes as counted, with no multiplier. When the thread's I/O priority was lowered instead of using the file-handle hint, the counted bytes were 0 for the same 512 MiB.
+- **Bytes classified as cache misses.** The ratio of the drive's disk read count to the bytes classified as cache misses was 0.997 to 1.0005 (8 runs: five full reads of a cold 512 MiB file and three reads of 4 MiB with 4 MiB skipped), so the daily read budget counts the bytes as counted, with no multiplier. When the thread's I/O priority was lowered instead of using the file-handle hint, the bytes classified as cache misses were 0 for the same 512 MiB.
 - **Idle cost.** Over 5 minutes of idling, the average CPU was 0.57% of one core and the working set was about 6.7 MiB.
 - **How to read it.** These are values on test files, with the service code and a separate process doing the operations. They are not game plays, and no loading time or frame interval was measured. While the service holds mapped views after a game starts (at most 300 seconds), another program that shrinks the file or opens it for overwriting can still fail, and on a busy disk another program's file operation can wait up to several hundred milliseconds (a read in progress is not cancelled).
 - **Gap between opening and the oplock request.** The example `oplock_gap` put a 300 ms gap between opening and the RWH request, and another process opened the file without sharing in that gap. With an ordinary open (`CreateFileW`), 12 of 12 attempts failed with a sharing violation; `CreateFileW` with the flag behaved the same (the flag is ignored); `CreateFile2` with `FILE_FLAG_OPEN_REQUIRING_OPLOCK` succeeded 8 of 8 times after waiting about 300.7 ms (median), which is the gap. For a file another process had already opened, the open succeeded and the oplock request failed with error 300 (3 of 3, same as an ordinary open). Right after the oplock was granted, another process tried to open without sharing 2,677 times every 0.2 ms: 0 failures, wait median 0.083 ms, p99 0.238 ms, at most 0.65 ms.
 - **Cache hit rule.** A 64 KiB read counts as served from the cache when it is not pending at return and took under 1 ms. On cached data (2,048 reads, 3 runs) every read returned without pending, and all but one took under 0.2 ms (that one took 0.5 to 1 ms); on a cold 512 MiB file (8,192 reads, 3 runs) every read was pending. With four busy processes on one core, 16 cold reads in one run were not pending but took 1 ms or more; counting by the pending status alone would have counted them as hits.
-- **Another program using the disk.** While 512 MiB was being lifted, the lift stops when the disk reads minus its own reads, plus the disk writes, reach 2 MiB per second over a 0.5 to 1 second window (the counters are read every 100 ms). Alone: 0 false stops in 20 lifts, the other-program rate at most 0.45 MiB/s. After another program started at 1.5 s, the lift stopped after a median 0.41 s and at most 0.93 s for 64 KiB random reads (10 runs), a median 0.09 s and at most 0.15 s for 1 MiB sequential reads (10 runs), and a median 0.59 s and at most 0.93 s for writes (10 runs).
+- **Another program using the disk.** While 512 MiB was being read into the file cache, the lift stops when the disk reads minus its own reads, plus the disk writes, reach 2 MiB per second over a 0.5 to 1 second window (the counters are read every 100 ms). Alone: 0 false stops in 20 lifts, the other-program rate at most 0.45 MiB/s. After another program started at 1.5 s, the lift stopped after a median 0.41 s and at most 0.93 s for 64 KiB random reads (10 runs), a median 0.09 s and at most 0.15 s for 1 MiB sequential reads (10 runs), and a median 0.59 s and at most 0.93 s for writes (10 runs).
 - **Nine operations on a busy disk.** While another process read a large cold file at normal priority in 64 KiB random reads, the nine operations were done on a 32 MiB file being read (6 or 7 runs each, 56 in all, limited by the 12 GiB write limit of the test): 0 failures; the wait was 0.12 to 37.4 ms (median per operation) and at most 520 ms.
-- **I/O priority.** While the 512 MiB was lifted, another process read a large cold file at normal priority. Sequential reads by that process were 121.7 MiB/s alone and 44.9, 45.0, and 45.3 MiB/s with no priority set, with the file-handle hint only (the service), and with a low thread priority plus the hint; its 64 KiB random reads were 4.48 MiB/s alone and 1.90, 2.02, and 1.89 MiB/s (median of 3 runs each). On this disk the I/O priority does not make the lift yield; yielding is done by the detection above. Cache hit counting held in all three cases.
+- **I/O priority.** While the 512 MiB was read into the file cache, another process read a large cold file at normal priority. Sequential reads by that process were 121.7 MiB/s alone and 44.9, 45.0, and 45.3 MiB/s with no priority set, with the file-handle hint only (the service), and with a low thread priority plus the hint; its 64 KiB random reads were 4.48 MiB/s alone and 1.90, 2.02, and 1.89 MiB/s (median of 3 runs each). On this disk the I/O priority does not make the lift yield; yielding is done by the detection above. Cache hit counting held in all three cases.
 - Reproduce the reads with the examples `guard_lab` and `oplock_gap` in `rust/resident/examples` (measurement tools, not product commands); the operations of the other process and the disk counters are driven by a separate script.
 
 </details>
 
-### Resident service holding and release (2026-12)
+### Resident service mapping retention and staged release (2026-12)
 
 <details>
 <summary>Details: tables and records</summary>
@@ -419,12 +419,12 @@ This is a tally of the log the service wrote on one PC. It is not a controlled b
 <details>
 <summary>Details: tables and records</summary>
 
-Every prewarm completion line (`<game>: prewarm done (<reason>): ...`) was read. The line format is `N MiB requested, X MiB gaps filled in S s = R hint MB/s, Q requests, E errors`, with `partial A/B MiB, the rest does not fit in memory:` in front for a partial prewarm. `hint MB/s` is the requested MiB divided by the elapsed seconds.
+Every prewarm completion line (`<game>: prewarm done (<reason>): ...`) was read. The line format is `N MiB requested, X MiB gaps filled in S s = R hint MB/s, Q requests, E errors`, with `partial A/B MiB, the rest does not fit in memory:` in front for a partial prewarm. `hint MB/s` is the requested amount converted to MiB and divided by the elapsed time; it is a request throughput in MiB/s that includes cache hits.
 Requesting data that is already cached gives a figure faster than the disk. Across all 147 lines (League of Legends 68, Call of Duty 79) the error count is 0.
 
 **Late period (2026-11-08 to 2026-11-10).**
 
-| Game | Kind | n | Requested (MiB) | Time (s) min / median / max | hint MB/s min / median / max |
+| Game | Kind | n | Requested (MiB) | Time (s) min / median / max | Request throughput (MiB/s) min / median / max (log label `hint MB/s`; not the real disk transfer rate) |
 |---|---|---|---|---|---|
 | League of Legends | Service start (head part) | 5 | 970 to 1,023 | 11.53 / 21.38 / 22.28 | 46 / 48 / 84 |
 | League of Legends | Riot client launch, partial 8,173 / 8,182 MiB | 1 | 8,173 | 48.43 | 169 |
@@ -434,7 +434,7 @@ Requesting data that is already cached gives a figure faster than the disk. Acro
 | Call of Duty | Partial 4,481 and 4,881 / 8,948 MiB (early 2026-11-08) | 2 | 4,481 to 4,881 | 50.66 / 79.02 / 107.38 | 42 / 69 / 96 |
 
 - **Service-start prewarm.** When the service starts, it reads only the head part, up to `auto.startup_warm_max_mib` (default 1,024). The 970 to 1,023 MiB in the table is that value.
-- **Spread of the 7 whole-hot-set runs.** Even the 4 runs of the same 10,217 MiB range from 128.12 to 249.77 s (41 to 80 hint MB/s). The log does not show why.
+- **Spread of the 7 whole-hot-set runs.** Even the 4 runs of the same 10,217 MiB range from 128.12 to 249.77 s (request throughput 41 to 80 MiB/s, log label `hint MB/s`). The log does not show why.
 - **Prewarm phase times.** There are only 2 `prewarm phases` lines. Call of Duty service start: plan 0.89, calibration 0.06, common 0.93, ORBIT 0.00, stream 44.57, other 0.47, total 46.92 s. League of Legends client launch: plan 0.53, calibration 4.82, common 0.00, ORBIT 0.00, stream 61.55, other 0.26, total 67.17 s.
   The `prewarm done` lines of the same rounds say 39.84 s and 48.43 s, so the two lines define time differently. The reason for the gap was not checked.
 - **Early period (2026-11-02 to 2026-11-07).** League of Legends 62 lines, Call of Duty 64. The prewarm target kept changing during that time (requested League of Legends 0 to 8,166 MiB, Call of Duty 681 to 7,227 MiB). League of Legends has 26 lines and Call of Duty 11 lines above 1,000 hint MB/s, with a maximum of 16,482.
@@ -522,7 +522,7 @@ No tally script is kept in the repository. Reading the line formats above with r
 
 ## Anti-cheat policy update (2026-12-03; not a measurement)
 
-The automatic disk-trace gate and the resident plan's start-touch/hold (hold: keeping read-only mappings of game files open) gate now allow Easy Anti-Cheat and BattlEye. The automatic trace read cap uses the system-wide process-I/O snapshot; the resident service maps game files from its own process. Manual trace, frame-time recording, pinning, `memory.keep_hold`, and SSD assist storage remain on their existing gates. Vanguard, kernel, unknown, mixed prohibited evidence, and incomplete detection remain blocked. No live Easy Anti-Cheat or BattlEye game was tested for this change, and anti-cheat vendor reactions are unknown. This section records a policy implementation, not a measured result.
+The automatic disk-trace gate and the resident plan's access at game start and read-only mapping retention gate now allow Easy Anti-Cheat and BattlEye. The automatic trace read cap uses the system-wide process-I/O snapshot; the resident service maps game files from its own process. Manual trace, frame-time recording, pinning, `memory.keep_hold`, and SSD assist storage remain on their existing gates. Vanguard, kernel, unknown, mixed prohibited evidence, and incomplete detection remain blocked. No live Easy Anti-Cheat or BattlEye game was tested for this change, and anti-cheat vendor reactions are unknown. This section records a policy implementation, not a measured result.
 
 ## References
 

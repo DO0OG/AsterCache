@@ -49,6 +49,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
           $actual = (Get-Item -LiteralPath target/release/astercache-resident.exe).VersionInfo.ProductVersion
           if ($actual -ne $env:ASTERCACHE_VERSION) { throw "ProductVersion '$actual' is not '$env:ASTERCACHE_VERSION'" }
+          $info = (Get-Item -LiteralPath target/release/astercache-resident.exe).VersionInfo
+          $expectedFile = (($env:ASTERCACHE_VERSION -split '[-+]')[0]) + '.0'
+          if ($info.FileVersion -ne $expectedFile) { throw "FileVersion '$($info.FileVersion)' is not '$expectedFile'" }
+          if ($info.ProductName -ne 'AsterCache.Resident') { throw "ProductName '$($info.ProductName)' is not 'AsterCache.Resident'" }
           Copy-Item -LiteralPath target/release/astercache-resident.exe -Destination ../artifacts/gui/AsterCache.Resident.exe
       - name: Add third-party license notices (zip and installer both carry artifacts/gui)
         shell: pwsh

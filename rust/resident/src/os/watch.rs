@@ -12,7 +12,7 @@ use crate::stop::PublishGate;
 use std::collections::{HashMap, HashSet};
 use std::mem::zeroed;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -54,7 +54,7 @@ impl DirWatcher {
     /// `root` 아래를 지켜봅니다. `files` 는 정규화한 집합 파일 경로 (`plan::normalize_path`). 폴더를 열지 못하거나 사건·스레드를 만들지 못하면 None.
     /// 핸들은 만들자마자 소유 타입에 담아, 어느 단계에서 실패해도 먼저 만든 핸들이 닫힙니다.
     /// 감시 스레드가 첫 `ReadDirectoryChangesW` 를 건 뒤에 돌아오므로, 돌아온 다음의 변경은 놓치지 않습니다.
-    /// 첫 요청이 실패하거나 `READY_TIMEOUT` 안에 걸리지 않으면 None (이때 `DirWatcher` 를 놓아 스레드를 멈춤).
+    /// 첫 요청이 실패하면 (감시 실패 알림을 보낸 뒤) None, `READY_TIMEOUT` 안에 걸리지 않으면 스레드를 떼어 멈춤 사건만 켜고 None.
     pub fn spawn(game: String, root: &str, files: Arc<HashSet<String>>, tx: Sender<Notice>, publish_gate: Arc<PublishGate>) -> Option<DirWatcher> {
         let path = wide(root);
         // SAFETY: path 는 NUL 로 끝나는 UTF-16. 폴더를 목록 읽기 권한과 모든 공유 모드로 엶 (게임·런처의 파일 접근을 막지 않음).
@@ -81,8 +81,15 @@ impl DirWatcher {
         let thread_stop = Arc::clone(&stop_event);
         let (ready_tx, ready_rx) = channel();
         let thread = std::thread::Builder::new().name("dir-watch".into()).spawn(move || watch(game, root, files, tx, dir, io_event, thread_stop, publish_gate, ready_tx)).ok()?;
-        let watcher = DirWatcher { stop_event, thread: Some(thread) };
-        ready_rx.recv_timeout(READY_TIMEOUT).ok().map(|()| watcher)
+        let mut watcher = DirWatcher { stop_event, thread: Some(thread) };
+        match ready_rx.recv_timeout(READY_TIMEOUT) {
+            Ok(()) => Some(watcher),
+            Err(RecvTimeoutError::Timeout) => {
+                watcher.thread = None; // 핸들을 떼어 join 하지 않음: 스레드가 모든 핸들을 소유하고 멈춤 사건으로 스스로 끝남
+                None
+            }
+            Err(RecvTimeoutError::Disconnected) => None, // 첫 요청 실패: 스레드가 끝나는 중이라 Drop 의 join 이 짧음
+        }
     }
 }
 
@@ -118,7 +125,7 @@ fn watch(
 ) {
     let mut ready = Some(ready);
     let (dir, io, stop) = (dir.as_raw_handle() as HANDLE, io_event.as_raw_handle() as HANDLE, stop_event.as_raw_handle() as HANDLE);
-    let index = SetIndex::new(&files);
+    let mut index: Option<SetIndex> = None; // 첫 감시 요청을 건 뒤에 만듦 (색인 만들기가 `spawn` 의 기다림에 들지 않게)
     let mut buffer = vec![0u32; 16 * 1024]; // 64 KiB, DWORD 정렬
     let waits = [io, stop];
     loop {
@@ -141,10 +148,7 @@ fn watch(
         } != 0
             || unsafe { GetLastError() } == ERROR_IO_PENDING;
         if !started {
-            if ready.is_some() {
-                return; // 첫 요청의 실패는 `spawn` 이 None 으로 알림 (WatchFailed 를 따로 보내지 않음)
-            }
-
+            // 첫 요청이 실패해도 알림을 보냄 (쥔 뷰를 풂). 준비 신호는 스레드가 끝나며 끊겨 `spawn` 이 None 을 돌려줌
             publish_gate.block();
             let _ = tx.send(Notice::WatchFailed(game));
             return;
@@ -171,13 +175,14 @@ fn watch(
             return;
         }
 
+        let index = index.get_or_insert_with(|| SetIndex::new(&files));
         // SAFETY: 완료된 요청의 결과를 읽음.
         let ok = unsafe { GetOverlappedResult(dir, &overlapped, &mut bytes, 0) } != 0;
         // 0 바이트는 알림 버퍼가 넘친 것: 어느 파일이 바뀌었는지 모르므로 경로 없이 알림 (게임 전체가 쉼)
         let changed = if !ok || bytes == 0 {
             Some(Vec::new())
         } else {
-            let (files, dir_changed) = changed_files(&buffer, bytes as usize, &root, &index);
+            let (files, dir_changed) = changed_files(&buffer, bytes as usize, &root, index);
             // 집합 파일이 든 폴더가 바뀌면 어느 파일인지 정할 수 없으므로 경로를 비워 게임 전체로 알림
             if dir_changed {
                 Some(Vec::new())
@@ -251,7 +256,7 @@ const ACTION_ADDED: u32 = 1;
 const ACTION_REMOVED: u32 = 2;
 const ACTION_RENAMED_OLD: u32 = 4;
 const ACTION_RENAMED_NEW: u32 = 5;
-/// 알림 버퍼가 넘쳐 목록을 잃었음을 나타내는 가짜 동작 값 (실제 FILE_NOTIFY_INFORMATION 에는 없는 `0`).
+/// 알림 버퍼가 넘쳐 목록을 잃었음을 나타내는 가짜 동작 값 (실제 FILE_NOTIFY_INFORMATION 에는 없는 `0`). 사례 대조용 값이고, 실제 유실 분기는 `bytes == 0`.
 const ACTION_OVERFLOW: u32 = 0;
 
 /// 집합 파일이 바뀌었다고 본 근거: 추정(원 경로의 변경이나 접미사 이웃의 알림)과 확인된 교체 (같은 목록에서 `renamed_old` 바로 뒤의 `renamed_new` 가 그 파일).
@@ -440,6 +445,11 @@ mod tests {
                 })
                 .collect();
             let judged = judge(&records, &SetIndex::new(&known));
+            if !judged.game && case.get("known").is_none() {
+                // 이웃 집합 파일이 없는 사례는 쉬는 파일이 `input.path` 하나뿐이거나 없어야 함 (`known` 사례는 이웃이 쉬는 것이 기대라 제외)
+                assert!(judged.files.iter().all(|(f, _)| *f == path), "{id}: {:?}", judged.files);
+            }
+
             let mine = judged.files.iter().find(|(f, _)| *f == path).map(|(_, kind)| *kind);
             let (pause, kind) = match (judged.game, mine) {
                 (true, _) => ("game", "none"),

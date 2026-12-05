@@ -1,5 +1,6 @@
 //! 상주 서비스 실행 파일에 제품 버전 리소스(VS_VERSIONINFO)를 넣습니다. 새 의존성 없이 `.res` 파일을 직접 써서 MSVC 링커에 넘깁니다.
 //! 값은 환경 변수 `ASTERCACHE_VERSION` (`버전+커밋`, 예 `1.0.7-dev.24+<커밋>`) 이고, 없으면 `CARGO_PKG_VERSION` 에 `git rev-parse HEAD` 를 붙입니다 (git 이 실패하면 커밋 없이).
+//! 환경 변수가 없을 때는 HEAD 파일과 그 ref 파일이 바뀌면 다시 빌드합니다 (묶음 ref 만 바뀐 경우는 제외).
 //! `FileVersion` 은 `-`·`+` 앞의 `a.b.c` 에 `.0` 을 붙인 값이고, `ProductVersion` 은 값 그대로입니다 (C# 실행 파일과 같은 꼴).
 
 use std::path::Path;
@@ -27,10 +28,31 @@ fn main() {
 /// 환경 변수가 없을 때의 값: 패키지 버전과 작업 트리의 HEAD 커밋.
 fn fallback_version() -> String {
     let version = std::env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
+    watch_head();
     let commit = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR")).output().ok().filter(|o| o.status.success());
     match commit.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()) {
         Some(c) if !c.is_empty() => format!("{version}+{c}"),
         _ => version,
+    }
+}
+
+/// HEAD 파일과 그것이 가리키는 ref 파일이 바뀌면 다시 빌드하게 함 (작업 트리·worktree 모두 `git rev-parse --git-path` 가 알려 주는 경로).
+/// 한계: 묶음 ref(`packed-refs`)만 바뀐 경우는 따라가지 않음.
+fn watch_head() {
+    let dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    let git_path = |name: &str| {
+        let out = Command::new("git").args(["rev-parse", "--git-path", name]).current_dir(&dir).output().ok().filter(|o| o.status.success())?;
+        Some(Path::new(&dir).join(String::from_utf8_lossy(&out.stdout).trim()))
+    };
+    let Some(head) = git_path("HEAD") else { return };
+    if let Some(target) = std::fs::read_to_string(&head).ok().and_then(|t| t.trim().strip_prefix("ref: ").map(str::to_string)) {
+        if let Some(r) = git_path(&target).filter(|r| r.exists()) {
+            println!("cargo:rerun-if-changed={}", r.display());
+        }
+    }
+
+    if head.exists() {
+        println!("cargo:rerun-if-changed={}", head.display());
     }
 }
 

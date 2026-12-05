@@ -2,6 +2,53 @@ using AsterCache.Windows;
 
 namespace AsterCache.Service;
 
+/// 되돌리기 결과의 집계 (로그 한 줄을 만드는 데만 씁니다). 쓰기에 실패한 것은 사유별로 같은 칸에 셉니다.
+internal sealed class YieldTally
+{
+    public int Denied; // 쓰기 실패 사유: 접근 거부
+    public int Ended; // 그 사이 끝났거나 번호를 다른 프로세스가 이어받아 쓰지 않은 것
+    public int Other; // 그 밖의 쓰기 실패
+    public int Pending; // 되돌리지 못하고 기록에 남겨 다시 시도할 항목 (조회 불명·접근 거부 등)
+    public int Changed; // 되돌릴 때 현재 값이 서비스가 적용한 값이 아니라 (프로그램이 스스로 바꿈) 건드리지 않은 수
+
+    public int Failed => Denied + Ended + Other;
+
+    private readonly SortedSet<string> _otherCodes = []; // "그 밖" 실패의 오류 번호 (같은 번호는 한 번만)
+
+    public string FailureText => $"{Failed} failed ({Denied} access denied, {Ended} ended, {Other} other{(_otherCodes.Count == 0 ? string.Empty : ": " + string.Join(", ", _otherCodes))})";
+
+    /// 되돌리기 한 줄에 덧붙일 말 (할 말이 없으면 빈 문자열).
+    public string RestoreText => Failed + Pending + Changed == 0 ? string.Empty : $", {Pending} left pending for a retry, {Changed} left alone because the program changed them, {FailureText}";
+
+    public void Count(ProcessWriteOutcome outcome)
+    {
+        Count(outcome.Result);
+        if (outcome.Result == WriteResult.Failed && outcome.Error.CodeText.Length > 0)
+        {
+            _ = _otherCodes.Add(outcome.Error.CodeText);
+        }
+    }
+
+    public void Count(WriteResult result)
+    {
+        switch (result)
+        {
+            case WriteResult.Denied:
+                Denied++;
+                break;
+            case WriteResult.Ended:
+                Ended++;
+                break;
+            case WriteResult.Failed:
+                Other++;
+                break;
+            case WriteResult.Changed:
+                Changed++;
+                break;
+        }
+    }
+}
+
 /// BackgroundYield 의 되돌리기: 상태 파일에서 읽은 낮춘 프로세스를 원래 값으로 되돌립니다.
 public sealed partial class BackgroundYield
 {
@@ -60,9 +107,9 @@ public sealed partial class BackgroundYield
             bool memoryKeep = false;
             bool ioKeep = false;
             bool cpuKeep = false;
-            bool memoryDone = memory && RestorePart(RestoreMemory(p.Pid, p.Created, p.Priority), tally, out memoryKeep);
-            bool ioDone = io && RestorePart(RestoreIo(p.Pid, p.Created, p.Io), tally, out ioKeep);
-            bool cpuDone = cpu && RestorePart(RestoreCpu(p.Pid, p.Created, p.Cpu), tally, out cpuKeep);
+            bool memoryDone = memory && RestorePart(env.RestoreMemoryPriority(p.Pid, p.Created, p.Priority), tally, out memoryKeep);
+            bool ioDone = io && RestorePart(env.RestoreIoPriority(p.Pid, p.Created, p.Io), tally, out ioKeep);
+            bool cpuDone = cpu && RestorePart(env.RestoreCpuClass(p.Pid, p.Created, p.Cpu), tally, out cpuKeep);
             restored += memoryDone ? 1 : 0;
             inherited += memoryDone && p.Inherited ? 1 : 0;
             ioRestored += ioDone ? 1 : 0;

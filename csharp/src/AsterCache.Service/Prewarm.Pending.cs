@@ -133,7 +133,7 @@ public sealed partial class Prewarmer
 
             if (TryRunTriggerRetry(game, ct))
             {
-                continue; // 막던 게임이 사라지면 부분 상태 게임도 보충 유휴를 기다리지 않고 트리거 재시도를 먼저 함 (게임 실행·디스크 대여 판정은 Run 이 그대로 함)
+                continue; // 막던 게임이 사라지면 트리거 재시도를 먼저 함 (게임 실행·디스크 대여 판정은 Run 이 그대로 함)
             }
 
             RetryPendingWarmWhenIdle(game, ct);

@@ -1,9 +1,6 @@
-using System.Collections;
-using System.Reflection;
 using AsterCache.Core.Plan.Orbit;
 using AsterCache.Core.Prefetch;
 using AsterCache.Core.Settings;
-using AsterCache.Prefetch;
 using AsterCache.Service;
 using Xunit;
 
@@ -102,35 +99,6 @@ public sealed class OrbitRuntimeTests : IDisposable
         Assert.Equal("off", Runtime().Mode);
     }
 
-    [Theory]
-    [InlineData(false, false, 0)]
-    [InlineData(true, false, 0)]
-    [InlineData(true, true, 1)]
-    public void BaselineMetadataIsReadForCalibrationOnlyWhenTheHookIsEnabled(bool hook, bool enabled, int expected)
-    {
-        int antiCheatCalls = 0;
-        int hookCalls = 0;
-        var prewarmer = new Prewarmer([_game], new CapturingStreamer(), new PrewarmEnv
-        {
-            AvailableRamMib = () => 16000,
-            GameRunning = _ => false,
-            ZoneBytes = _ => 2L << 20,
-            TraceExists = _ => true,
-            AntiCheatOf = _ =>
-            {
-                antiCheatCalls++;
-                return null;
-            },
-            DeviceCalibration = hook ? (_, _, _, _, _, _) => hookCalls++ : null,
-            DeviceCalibrationEnabled = enabled ? null : () => false,
-        }, new ListLog());
-
-        _ = prewarmer.Run(_game, "test");
-
-        Assert.Equal(expected, antiCheatCalls);
-        Assert.Equal(expected, hookCalls);
-    }
-
     [Fact]
     public void OrbitModelSidecarIsNotEnumeratedAsAPlan()
     {
@@ -139,62 +107,6 @@ public sealed class OrbitRuntimeTests : IDisposable
         File.WriteAllText(Path.Combine(_dir, "foo.orbit.json"), "{}");
 
         Assert.Equal(new[] { plan }, Directory.EnumerateFiles(_dir, "*.plan.json"));
-    }
-
-    [Theory]
-    [InlineData("none", true)]
-    [InlineData("memory_partial", false)]
-    [InlineData("resume", false)]
-    public void PrewarmerAllowsReorderOnlyWithoutPendingPartialState(string state, bool expected)
-    {
-        var streamer = new CapturingStreamer();
-        var prewarmer = MakePrewarmer(streamer);
-        if (state == "memory_partial")
-        {
-            SetDictionary(prewarmer, "_partial", _game.Name, (1L, 2L));
-            SetDictionary(prewarmer, "_memoryPartial", _game.Name, (1L, 2L));
-        }
-        else if (state == "resume")
-        {
-            SetDictionary(prewarmer, "_resume", _game.Name, (2L, 1L << 20));
-        }
-
-        _ = prewarmer.Run(_game, "test");
-
-        Assert.Equal(expected, Assert.Single(streamer.AllowReorder));
-    }
-
-    private Prewarmer MakePrewarmer(CapturingStreamer streamer) => new([_game], streamer, new PrewarmEnv
-    {
-        AvailableRamMib = () => 16000,
-        GameRunning = _ => false,
-        ZoneBytes = _ => 2L << 20,
-        TraceExists = _ => true,
-    }, new ListLog());
-
-    private static void SetDictionary(Prewarmer prewarmer, string field, string game, object value) =>
-        ReadDictionary(prewarmer, field)[game] = value;
-
-    private static IDictionary ReadDictionary(Prewarmer prewarmer, string field) =>
-        (IDictionary)typeof(Prewarmer).GetField(field, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(prewarmer)!;
-
-    private sealed class CapturingStreamer : IGameStreamer
-    {
-        public List<bool> AllowReorder { get; } = [];
-        public List<long> SkipBytes { get; } = [];
-        public bool Complete { get; set; } = true;
-        public long BytesRead { get; set; } = 2L << 20;
-
-        public StreamStats Stream(GameSettings game) => new(BytesRead, 1, 0, 0.01);
-
-        public (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress,
-            long maxBytes, long skipBytes, Func<bool> canIssue, bool allowReorder)
-        {
-            AllowReorder.Add(allowReorder);
-            SkipBytes.Add(skipBytes);
-            progress?.Invoke(0, Math.Max(0, ((long)game.MaxStreamMib << 20) - skipBytes));
-            return (new StreamStats(BytesRead, 1, 0, 0.01), Complete && !stop.IsCancellationRequested);
-        }
     }
 
     private static string Key(ReadOp op) => $"{op.Path}|{op.Offset}|{op.Length}";

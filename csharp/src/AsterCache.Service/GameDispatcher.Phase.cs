@@ -149,7 +149,7 @@ public sealed partial class GameDispatcher
             return Skip("the gap budget ran out while sampling");
         }
 
-        StreamOutcome o = RunStream(g, lease, stop, new StreamSpec(ops, false, true, true, true, ServiceReadPath.PhasePrewarm, true, true, (int)Math.Floor(Remaining()),
+        StreamOutcome o = RunStream(g, lease, stop, new StreamSpec(ops, true, true, true, ServiceReadPath.PhasePrewarm, true, true, (int)Math.Floor(Remaining()),
             baseline, resident, key.MaxWsMib, () => LoadPhases?.StateOf(g.Name) == LoadState.NotLoading && _env.Age(start) >= window));
         string reason = o.BulkStopped ? "bulk read started" : o.CapStopped ? "gap budget" : o.OtherStop ?? (o.Cancelled ? "cancelled" : "done");
         double read = o.Stats.Bytes * (1 - resident);

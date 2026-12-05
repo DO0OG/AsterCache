@@ -55,7 +55,7 @@ public sealed partial class Prewarmer
                     _last[name] = when;
                     if (o.TryGetValue("warmed_mib", out object? warmed) && warmed is long w && o.TryGetValue("hot_mib", out object? hot) && hot is long h && w < h)
                     {
-                        _partial[name] = (w, h); // 부분 예열 뒤 서비스만 다시 시작해도 보충이 이어짐
+                        _partial[name] = (w, h); // 부분 예열 상태는 서비스만 다시 시작해도 남아 표시와 표본 제한에 쓰임
                         if (o.TryGetValue("window_mib", out object? window) && window is long windowMib && windowMib > w && windowMib <= h)
                         {
                             _partialWindowMib[name] = windowMib;
@@ -335,7 +335,7 @@ public sealed partial class Prewarmer
             if (r.Ran && r.Mode is null && _startupTrim.TryGetValue(game.Name, out (long WarmedMib, long HotMib) trim) && game.MaxStreamMib == trim.WarmedMib)
             {
                 long actualMib = ActualMib(r.Stats, trim.WarmedMib);
-                entry["warmed_mib"] = actualMib; // 서비스 시작 상한으로 앞부분만 읽음 (실제 읽은 양) (보충 예열이 끝나면 둘이 같아짐)
+                entry["warmed_mib"] = actualMib; // 서비스 시작 상한으로 앞부분만 읽음 (실제 읽은 양)
                 entry["hot_mib"] = trim.HotMib;
                 if (trim.WarmedMib > actualMib)
                 {
@@ -356,7 +356,7 @@ public sealed partial class Prewarmer
 
             if (r.Mode is null && _partial.TryGetValue(game.Name, out (long WarmedMib, long HotMib) part))
             {
-                // 부분 예열 상태는 건너뜀·취소·실패 기록이 덮어쓰지 않음 (재시작 뒤에도 보충·표본 제한이 이어지게). 지우는 것은 완전 성공이나 보충 성공뿐.
+                // 부분 예열 상태는 건너뜀·취소·실패 기록이 덮어쓰지 않음 (재시작 뒤에도 표본 제한이 이어지게). 지우는 것은 완전 성공뿐.
                 bool memory = _memoryPartial.TryGetValue(game.Name, out (long WarmedMib, long HotMib) mem);
                 if (memory)
                 {
@@ -407,14 +407,6 @@ public sealed partial class Prewarmer
         lock (_gate)
         {
             return _memoryPartial.ContainsKey(game) && _partial.ContainsKey(game);
-        }
-    }
-
-    private bool HasPartialState(string game)
-    {
-        lock (_gate)
-        {
-            return _partial.ContainsKey(game) || _memoryPartial.ContainsKey(game) || _resume.ContainsKey(game);
         }
     }
 

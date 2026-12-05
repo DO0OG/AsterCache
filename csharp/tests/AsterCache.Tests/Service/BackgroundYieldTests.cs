@@ -105,7 +105,7 @@ internal sealed class YieldWorld
             return false;
         }
 
-        list.AddRange(Procs.Select(p => new ProcessUsage(p.Key, p.Value.Exe, 0, 0, 0, 0, p.Value.Created, false, p.Value.Parent)));
+        list.AddRange(Procs.Select(p => new ProcessUsage(p.Key, p.Value.Exe, 0, 0, 0, 0, p.Value.Created, p.Value.Parent)));
         return true;
     }
 
@@ -178,12 +178,9 @@ internal sealed class YieldWorld
     public BackgroundYieldEnv Env() => new()
     {
         ProcessesChecked = () => ListThrows ? throw new InvalidOperationException("enumeration failed") : ([.. Snapshot().Where(p => !HiddenFromEnumeration.Contains(p.Pid))], HiddenFromEnumeration.Count == 0),
-        RestoreMemoryPriority = RestoreMemory,
-        RestoreMemoryPriorityDetailed = (pid, created, original) => WithError(RestoreMemory(pid, created, original)),
-        RestoreIoPriority = RestoreIo,
-        RestoreIoPriorityDetailed = (pid, created, original) => WithError(RestoreIo(pid, created, original)),
-        RestoreCpuClass = RestoreCpu,
-        RestoreCpuClassDetailed = (pid, created, original) => WithError(RestoreCpu(pid, created, original)),
+        RestoreMemoryPriority = (pid, created, original) => WithError(RestoreMemory(pid, created, original)),
+        RestoreIoPriority = (pid, created, original) => WithError(RestoreIo(pid, created, original)),
+        RestoreCpuClass = (pid, created, original) => WithError(RestoreCpu(pid, created, original)),
         Processes = () =>
         {
             ProcessListCalls++;

@@ -46,16 +46,13 @@ public interface IGameStreamer
     (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue) =>
         canIssue() ? StreamPrewarm(game, stop, progress, maxBytes, skipBytes) : (new StreamStats(0, 0, 0, 0, Aborted: true), false);
 
-    (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue, bool allowReorder) =>
+    (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue, Action<string, long, bool>? noteIssue) =>
         StreamPrewarmCoordinated(game, stop, progress, maxBytes, skipBytes, canIssue);
 
-    (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue, bool allowReorder, Action<string, long, bool>? noteIssue) =>
-        StreamPrewarmCoordinated(game, stop, progress, maxBytes, skipBytes, canIssue, allowReorder);
-
     /// afterBatch: 묶음 하나를 읽고 진행 알림을 낸 직후, 그 묶음이 요청한 읽기 목록으로 부름 (읽은 범위를 호출부가 곧바로 다시 만지게 함). 묶음을 모르는 스트리머는 부르지 않습니다.
-    (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue, bool allowReorder, Action<string, long, bool>? noteIssue,
+    (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue, Action<string, long, bool>? noteIssue,
         Action<IReadOnlyList<ReadOp>>? afterBatch) =>
-        StreamPrewarmCoordinated(game, stop, progress, maxBytes, skipBytes, canIssue, allowReorder, noteIssue);
+        StreamPrewarmCoordinated(game, stop, progress, maxBytes, skipBytes, canIssue, noteIssue);
 
     /// 예열이 읽는 목록 (틈 메우기 제외, 부분 예열 뒤 표본을 고르는 것과 같은 기준: game 의 MaxStreamMib 로 잘린 읽은 범위), 모르면 null. 캐시를 디스크 읽기 없이 다시 만지는 사다리 (Solar) 의 대상입니다.
     IReadOnlyList<ReadOp>? PlannedPrewarmReads(GameSettings game) => null;
@@ -87,6 +84,9 @@ public interface IGameStreamer
 
     /// 로딩 앞부분의 바이트 (원시 트레이스에 t_ms 가 있어 경계를 계산했을 때), 아니면 null.
     long? LoadHeadBytes(GameSettings game) => null;
+
+    /// 시작 스트림이 메모리 게이트 아래에서 흘릴 시작 목록 (게이트를 위해 잘라 흘림), 모르면 null (StreamCoordinated 가 스스로 만듦).
+    IReadOnlyList<ReadOp>? StartOps(GameSettings game, CancellationToken stop) => null;
 
     /// 구간별 집합 파일의 한 열쇠 (구간) 가 읽을 목록 (디스크 위치 순, 지금 파일 상태로 거른 것). 쓸 블록이 없으면 null (그 구간은 지금 동작 그대로).
     IReadOnlyList<ReadOp>? PlanLoadPhase(GameSettings game, LoadPhaseSetFile set, LoadPhaseKeySet key, CancellationToken stop) => null;
@@ -344,13 +344,10 @@ public sealed partial class PrefetchStreamer : IGameStreamer
     public (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue)
         => StreamPrewarmCore(game, stop, progress, maxBytes, skipBytes, canIssue);
 
-    public (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue, bool allowReorder)
-        => StreamPrewarmCore(game, stop, progress, maxBytes, skipBytes, canIssue, null);
-
-    public (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue, bool allowReorder, Action<string, long, bool>? noteIssue)
+    public (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue, Action<string, long, bool>? noteIssue)
         => StreamPrewarmCore(game, stop, progress, maxBytes, skipBytes, canIssue, noteIssue);
 
-    public (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue, bool allowReorder, Action<string, long, bool>? noteIssue,
+    public (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue, Action<string, long, bool>? noteIssue,
         Action<IReadOnlyList<ReadOp>>? afterBatch)
         => StreamPrewarmCore(game, stop, progress, maxBytes, skipBytes, canIssue, noteIssue, afterBatch);
 

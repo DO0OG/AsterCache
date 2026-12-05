@@ -73,6 +73,8 @@ public sealed partial class AutoRelocator
     private static bool ArchivesMayBeCleaned(AutoEnv env, GameSettings g) =>
         GamePolicy.AllowsTracking(g) && env.TraceBlocker(g) is null && env.FileExists(AutoTracer.RawTracePath(g)) && !env.AnyRunning(g.ExeNames);
 
+    // 만료는 파일 수정 시각 기준입니다. 업데이트가 트레이스를 옮길 때 (File.Move) 원본 수정 시각이 남아, 치워진 직후에도 14 일이 지난 것으로 보일 수 있습니다.
+    // 그래도 대상은 원시 트레이스가 새로 생긴 (트레이스가 허용된) 게임뿐이라, 보관본을 읽는 금지 게임의 복구 (RestoreStaleTraces) 와 겹치지 않습니다.
     private static bool ArchiveExpired(AutoEnv env, string path) =>
         env.FileExists(path) && env.FileWriteTime(path) is { } written && env.Now() - written >= TraceArchiveKeep;
 

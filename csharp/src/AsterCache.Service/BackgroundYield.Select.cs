@@ -3,7 +3,7 @@ using AsterCache.Windows;
 
 namespace AsterCache.Service;
 
-/// BackgroundYield 의 대상 선택과 물려받은 자식 찾기.
+/// BackgroundYield 의 대상 선택과 물려받은 자식 찾기, 그리고 시스템 프로세스 조회 (부모 번호와 생성 시각을 프로세스를 열지 않고 읽어, 물려받은 자식의 부모가 낮춘 기록의 같은 프로세스인지 확인하는 데 씀).
 public sealed partial class BackgroundYield
 {
     // 순서가 중요: 이름·세션 단계는 프로세스를 열지 않고, 조회 권한 (0x1000) 으로 경로까지 확인한 것만 대상입니다. 제외 대상은 쓰기 권한으로 열지 않음.
@@ -119,5 +119,44 @@ public sealed partial class BackgroundYield
         }
 
         return found;
+    }
+
+    private readonly List<ProcessUsage> _scan = []; // 한 번 읽은 시스템 조회 결과 (부모 번호와 생성 시각 포함, 프로세스를 열지 않음)
+    private Dictionary<int, ProcessUsage>? _scanByPid;
+    private bool _scanRead;
+    private bool _scanOk; // 읽은 조회가 성공했는가
+
+    private bool ReadScan()
+    {
+        if (!_scanRead)
+        {
+            _scanRead = true;
+            _scanByPid = null;
+            _scanOk = env.Usage(_scan);
+        }
+
+        return _scanOk;
+    }
+
+    // 번호별 색인은 필요할 때만 만듭니다: 조회를 읽은 뒤 대상을 열기까지의 간격에 색인 만들기가 들어가지 않게.
+    private Dictionary<int, ProcessUsage>? ScanByPid()
+    {
+        if (!ReadScan())
+        {
+            return null;
+        }
+
+        if (_scanByPid is null)
+        {
+            Dictionary<int, ProcessUsage> byPid = [];
+            foreach (ProcessUsage u in _scan)
+            {
+                _ = byPid.TryAdd(u.Pid, u);
+            }
+
+            _scanByPid = byPid;
+        }
+
+        return _scanByPid;
     }
 }

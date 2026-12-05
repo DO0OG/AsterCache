@@ -30,17 +30,11 @@ public sealed class BackgroundYieldEnv
     public Func<int, int?> CpuClass { get; init; } = _ => null;
 
     /// 되돌리기: 쓰는 핸들에서 현재 값을 다시 읽어 서비스가 설정한 값일 때만 원래 값을 씁니다 (그 밖에는 Changed·Unreadable 로 쓰지 않음). 생성 시각은 낮춘 때 기록해 둔 값으로, 같은 프로세스일 때만 씁니다.
-    public required Func<int, long, int, WriteResult> RestoreMemoryPriority { get; init; }
+    public required Func<int, long, int, ProcessWriteOutcome> RestoreMemoryPriority { get; init; }
 
-    public Func<int, long, int, ProcessWriteOutcome>? RestoreMemoryPriorityDetailed { get; init; }
+    public Func<int, long, int, ProcessWriteOutcome> RestoreIoPriority { get; init; } = (_, _, _) => new ProcessWriteOutcome(WriteResult.Failed);
 
-    public Func<int, long, int, WriteResult> RestoreIoPriority { get; init; } = (_, _, _) => WriteResult.Failed;
-
-    public Func<int, long, int, ProcessWriteOutcome>? RestoreIoPriorityDetailed { get; init; }
-
-    public Func<int, long, int, WriteResult> RestoreCpuClass { get; init; } = (_, _, _) => WriteResult.Failed;
-
-    public Func<int, long, int, ProcessWriteOutcome>? RestoreCpuClassDetailed { get; init; }
+    public Func<int, long, int, ProcessWriteOutcome> RestoreCpuClass { get; init; } = (_, _, _) => new ProcessWriteOutcome(WriteResult.Failed);
 
     /// 모든 프로세스의 부모 번호·생성 시각 표본 (프로세스를 열지 않는 조회, 못 읽으면 false). 기본값은 조회 불가라 낮춘 부모를 확인하지 못해 물려받은 자식을 찾지 않습니다.
     public Func<List<ProcessUsage>, bool> Usage { get; init; } = _ => false;
@@ -71,20 +65,17 @@ public sealed class BackgroundYieldEnv
         MemoryPriority = ProcessMemory.MemoryPriority,
         IoPriority = ProcessMemory.IoPriority,
         CpuClass = ProcessMemory.CpuPriorityClass,
-        RestoreMemoryPriority = ProcessMemory.RestoreMemoryPriority,
-        RestoreMemoryPriorityDetailed = (pid, created, original) =>
+        RestoreMemoryPriority = (pid, created, original) =>
         {
             WriteResult result = ProcessMemory.RestoreMemoryPriority(pid, created, original, out ProcessWriteError error);
             return new ProcessWriteOutcome(result, error);
         },
-        RestoreIoPriority = ProcessMemory.RestoreIoPriority,
-        RestoreIoPriorityDetailed = (pid, created, original) =>
+        RestoreIoPriority = (pid, created, original) =>
         {
             WriteResult result = ProcessMemory.RestoreIoPriority(pid, created, original, out ProcessWriteError error);
             return new ProcessWriteOutcome(result, error);
         },
-        RestoreCpuClass = ProcessMemory.RestoreCpuPriorityClass,
-        RestoreCpuClassDetailed = (pid, created, original) =>
+        RestoreCpuClass = (pid, created, original) =>
         {
             WriteResult result = ProcessMemory.RestoreCpuPriorityClass(pid, created, original, out ProcessWriteError error);
             return new ProcessWriteOutcome(result, error);
@@ -112,12 +103,6 @@ public sealed class BackgroundYieldEnv
 public sealed partial class BackgroundYield(Func<AsterSettings> settings, BackgroundYieldEnv env, ILog log)
 {
     internal const int NotLowered = -1; // 그쪽 우선순위는 낮추지 않았음 (되돌릴 것 없음)
-
-    private ProcessWriteOutcome RestoreMemory(int pid, long created, int value) => env.RestoreMemoryPriorityDetailed?.Invoke(pid, created, value) ?? new ProcessWriteOutcome(env.RestoreMemoryPriority(pid, created, value));
-
-    private ProcessWriteOutcome RestoreIo(int pid, long created, int value) => env.RestoreIoPriorityDetailed?.Invoke(pid, created, value) ?? new ProcessWriteOutcome(env.RestoreIoPriority(pid, created, value));
-
-    private ProcessWriteOutcome RestoreCpu(int pid, long created, int value) => env.RestoreCpuClassDetailed?.Invoke(pid, created, value) ?? new ProcessWriteOutcome(env.RestoreCpuClass(pid, created, value));
 
     private readonly object _lock = new(); // 상태는 모두 이 락 아래
     private readonly Dictionary<int, YieldTarget> _targets = []; // 자식을 찾을 때 고른 프로세스 (경로 검사까지 통과한 것)

@@ -17,8 +17,10 @@ public sealed partial class GameDispatcher
     internal LoadPhaseBoard? LoadPhases { get; set; }
 
     /// 스트림 한 번의 구성. Ops 가 null 이면 시작 목록 전체 (IGameStreamer.StreamCoordinated).
-    private sealed record StreamSpec(IReadOnlyList<ReadOp>? Ops, bool StartLow, bool MemoryGate, bool IgnoreBoundary = false, bool YieldToQueuedGame = false, ServiceReadPath ReadPath = ServiceReadPath.StartStream,
-        bool PhaseBudget = false, bool BulkStop = false, int? CapSeconds = null, IReadOnlyList<(int Pid, long ReadBytes, long WorkingSetBytes)>? Baseline = null, double ResidentShare = 0, double? MaxWsMib = null, Func<bool>? PhaseOver = null);
+    /// Planner: 시작 목록을 시계·표본·상한 취소가 돌기 시작한 뒤에 만들도록 넘김 (null 을 돌려주면 스트리머가 스스로 목록을 만듦).
+    private sealed record StreamSpec(IReadOnlyList<ReadOp>? Ops, bool MemoryGate, bool IgnoreBoundary = false, bool YieldToQueuedGame = false, ServiceReadPath ReadPath = ServiceReadPath.StartStream,
+        bool PhaseBudget = false, bool BulkStop = false, int? CapSeconds = null, IReadOnlyList<(int Pid, long ReadBytes, long WorkingSetBytes)>? Baseline = null, double ResidentShare = 0, double? MaxWsMib = null, Func<bool>? PhaseOver = null,
+        Func<CancellationToken, IReadOnlyList<ReadOp>?>? Planner = null);
 
     private const string PhaseUsageUnavailable = "phase usage unavailable";
 
@@ -30,10 +32,10 @@ public sealed partial class GameDispatcher
 
     private static string MiB(long bytes) => (bytes / 1_048_576d).ToString("F0", CultureInfo.CurrentCulture);
 
-    // 시작 스트림: 시작 목록 전체를 흘립니다.
+    // 시작 스트림: 시작 목록을 메모리 게이트 아래에서 흘립니다 (예비 메모리에 닿으면 멈춤).
     private bool StreamFirst(GameSettings g, ProcessStart start, DiskReadCoordinator.Lease? lease, CancellationToken stop)
     {
-        StreamOutcome o = RunStream(g, lease, stop, new StreamSpec(null, false, false));
+        StreamOutcome o = RunStream(g, lease, stop, new StreamSpec(null, true, Planner: token => _streamer.StartOps(g, token)));
         double mbPerSecond = o.MbPerSecond;
         if (o.BoundaryStopped)
         {
@@ -92,12 +94,8 @@ public sealed partial class GameDispatcher
         var bulkWindow = new Queue<(long Timestamp, long Bytes)>(); // 큰 읽기 시작 판정: 최근 5초의 게임 읽기 전송
         int capStopped = 0;
         string? otherStop = null;
-        int wantLow = spec.StartLow ? 1 : 0;
-        bool low = spec.StartLow;
-        DateTimeOffset? quietSince = null;
         IReadOnlyList<ReadOp>? streamOps = spec.Ops is null ? null : StageStreamPlans.Split(spec.Ops); // 한 묶음이 64 MiB 를 크게 넘지 않게 잘라, 우선순위 전환과 메모리 게이트가 묶음마다 듣게 함
         long remainingBytes = streamOps is null ? long.MaxValue : streamOps.Sum(o => o.Length);
-        ReadYield? readYield = spec.StartLow ? new ReadYield(_env.SetReadIoLow, true) : null;
         object sampleLock = new();
         ServiceReadCounts? counts = LoadPhases?.ServiceReads.CountsOf(g.Name); // 시작 때 한 번 얻음: 묶음·조각마다는 원자적 더하기만
         DiskTally tallyBefore = LoadPhases?.TallyOf(g.Name) ?? default;
@@ -203,11 +201,6 @@ public sealed partial class GameDispatcher
                             shouldCancel = true;
                         }
 
-                        if (readYield is not null)
-                        {
-                            (low, quietSince) = StageStreamRule.NextPriority(low, quietSince, StageStreamRule.WantLow(gameDelta, Stopwatch.GetElapsedTime(lastSampleAt, timestamp).TotalSeconds), _now());
-                            Volatile.Write(ref wantLow, low ? 1 : 0);
-                        }
                     }
                     catch (InvalidOperationException e) when (spec.PhaseBudget && e.Message == PhaseUsageUnavailable)
                     {
@@ -306,7 +299,6 @@ public sealed partial class GameDispatcher
                 return false;
             }
 
-            _ = readYield?.Apply(Volatile.Read(ref wantLow) != 0, _now()); // 읽는 스레드에서만 부름
             return true;
         }
 
@@ -317,7 +309,7 @@ public sealed partial class GameDispatcher
             if (held && headroom.LookupFailed && !lookupFailedLogged)
             {
                 lookupFailedLogged = true;
-                _log.Warn($"{g.Name}: {(spec.ReadPath == ServiceReadPath.StageStream ? "stage" : "start")} stream memory lists unavailable, no batch is issued until they can be read");
+                _log.Warn($"{g.Name}: start stream memory lists unavailable, no batch is issued until they can be read");
             }
 
             return held;
@@ -418,56 +410,56 @@ public sealed partial class GameDispatcher
         {
             try
             {
-                try
+                void Progress(long done, long total)
                 {
-                    void Progress(long done, long total)
-                    {
-                        Interlocked.Exchange(ref progressBytes, done);
-                        Interlocked.Exchange(ref remainingBytes, Math.Max(0, total - done));
-                    }
+                    Interlocked.Exchange(ref progressBytes, done);
+                    Interlocked.Exchange(ref remainingBytes, Math.Max(0, total - done));
+                }
 
-                    (r, complete) = streamOps is null
-                        ? _streamer.StreamCoordinated(g, issueStop.Token, Progress, CanIssue, Noted, spec.MemoryGate ? Admit : null)
-                        : _streamer.StreamOpsCoordinated(g, streamOps, issueStop.Token, Progress, CanIssue, Noted, spec.MemoryGate ? Admit : null);
-                }
-                catch (OperationCanceledException) when (Volatile.Read(ref boundaryStopped) != 0 || Volatile.Read(ref bulkStopped) != 0 || Volatile.Read(ref capStopped) != 0 || Volatile.Read(ref otherStop) is not null)
+                if (spec.Planner is { } planner)
                 {
-                    r = new StreamStats(Interlocked.Read(ref progressBytes), 0, 0, Stopwatch.GetElapsedTime(startedAt, _env.Timestamp()).TotalSeconds, Aborted: true);
-                    complete = false;
+                    IReadOnlyList<ReadOp>? planned = planner(issueStop.Token); // 시계·표본·상한 취소가 돌기 시작한 뒤에 목록을 만듦
+                    streamOps = planned is null ? null : StageStreamPlans.Split(planned);
+                    Interlocked.Exchange(ref remainingBytes, streamOps is null ? long.MaxValue : streamOps.Sum(o => o.Length));
                 }
-            }
-            finally
-            {
-                sampleStop.Cancel(); // 원본처럼 표본 작업을 멈추고 합류한 뒤에 플래그를 읽어 종료 사유를 정함 (진행 중이던 표본이 경계·상한을 세울 수 있음)
-                try
-                {
-                    sampleTask.GetAwaiter().GetResult();
-                }
-                catch (OperationCanceledException)
-                {
-                    // 표본 추출은 스트림과 함께 멈췄습니다.
-                }
-            }
 
-            elapsedSeconds = Stopwatch.GetElapsedTime(startedAt, _env.Timestamp()).TotalSeconds;
-            (boundaryA, capA, otherA) = (Volatile.Read(ref boundaryStopped) != 0, Volatile.Read(ref capStopped) != 0, Volatile.Read(ref otherStop)); // 경계·상한 플래그를 먼저 읽고 취소를 판정
-            if (!boundaryA && !capA && otherA is null)
+                (r, complete) = streamOps is null
+                    ? _streamer.StreamCoordinated(g, issueStop.Token, Progress, CanIssue, Noted, spec.MemoryGate ? Admit : null)
+                    : _streamer.StreamOpsCoordinated(g, streamOps, issueStop.Token, Progress, CanIssue, Noted, spec.MemoryGate ? Admit : null);
+            }
+            catch (OperationCanceledException) when (Volatile.Read(ref boundaryStopped) != 0 || Volatile.Read(ref bulkStopped) != 0 || Volatile.Read(ref capStopped) != 0 || Volatile.Read(ref otherStop) is not null)
             {
-                cancelled = !complete || r.Aborted || streamStop.IsCancellationRequested || !CanIssue();
-                otherA = Volatile.Read(ref otherStop); // 마지막 확인 중 메모리 게이트가 닫혔으면 사유만 덧붙임
+                r = new StreamStats(Interlocked.Read(ref progressBytes), 0, 0, Stopwatch.GetElapsedTime(startedAt, _env.Timestamp()).TotalSeconds, Aborted: true);
+                complete = false;
             }
         }
         finally
         {
-            _ = readYield?.Finish(_now()); // 낮음이 남지 않게 보통으로 되돌림 (읽는 스레드)
+            sampleStop.Cancel(); // 원본처럼 표본 작업을 멈추고 합류한 뒤에 플래그를 읽어 종료 사유를 정함 (진행 중이던 표본이 경계·상한을 세울 수 있음)
+            try
+            {
+                sampleTask.GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException)
+            {
+                // 표본 추출은 스트림과 함께 멈췄습니다.
+            }
+        }
+
+        elapsedSeconds = Stopwatch.GetElapsedTime(startedAt, _env.Timestamp()).TotalSeconds;
+        (boundaryA, capA, otherA) = (Volatile.Read(ref boundaryStopped) != 0, Volatile.Read(ref capStopped) != 0, Volatile.Read(ref otherStop)); // 경계·상한 플래그를 먼저 읽고 취소를 판정
+        if (!boundaryA && !capA && otherA is null)
+        {
+            cancelled = !complete || r.Aborted || streamStop.IsCancellationRequested || !CanIssue();
+            otherA = Volatile.Read(ref otherStop); // 마지막 확인 중 메모리 게이트가 닫혔으면 사유만 덧붙임
         }
 
         double mbPerSecond = elapsedSeconds > 0 ? r.Bytes / (1_000_000d * elapsedSeconds) : 0;
         if (LoadPhases is { } board)
         {
-            _log.Info(StreamReadsLine(g.Name, spec.ReadPath, Interlocked.Read(ref batches), Interlocked.Read(ref requestedBytes), Interlocked.Read(ref acceptedBytes), Interlocked.Read(ref sparseBytes), elapsedSeconds, readYield?.Seconds ?? 0, board.TallyOf(g.Name).Since(tallyBefore), headroom));
+            _log.Info(StreamReadsLine(g.Name, spec.ReadPath, Interlocked.Read(ref batches), Interlocked.Read(ref requestedBytes), Interlocked.Read(ref acceptedBytes), Interlocked.Read(ref sparseBytes), elapsedSeconds, 0, board.TallyOf(g.Name).Since(tallyBefore), headroom));
         }
 
-        return new StreamOutcome(r, elapsedSeconds, mbPerSecond, boundaryA, capA, otherA, cancelled && Volatile.Read(ref bulkStopped) == 0, readYield?.Seconds ?? 0, boundary, Volatile.Read(ref bulkStopped) != 0, bulkAt);
+        return new StreamOutcome(r, elapsedSeconds, mbPerSecond, boundaryA, capA, otherA, cancelled && Volatile.Read(ref bulkStopped) == 0, 0, boundary, Volatile.Read(ref bulkStopped) != 0, bulkAt);
     }
 }

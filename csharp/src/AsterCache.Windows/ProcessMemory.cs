@@ -126,8 +126,6 @@ public static unsafe class ProcessMemory
     }
 
     /// 되돌리기: 쓰는 핸들에서 현재 값을 다시 읽어 서비스가 설정한 값 (메모리 우선순위는 IsServiceMemoryPriority) 일 때만 원래 값을 씁니다. 읽기와 쓰기 사이에 프로그램이 값을 바꾸는 틈은 남습니다 (같은 핸들의 두 호출 사이).
-    public static WriteResult RestoreMemoryPriority(int pid, long created, int original) => RestoreMemoryPriority(pid, created, original, out _);
-
     public static WriteResult RestoreMemoryPriority(int pid, long created, int original, out ProcessWriteError error)
     {
         WriteResult opened = OpenSame(pid, created, Win32.ProcessSetInformation, out SafeProcessHandle h, out error);
@@ -156,8 +154,6 @@ public static unsafe class ProcessMemory
     }
 
     /// 되돌리기 (I/O): 현재 값이 서비스가 설정한 낮음일 때만 원래 값을 씁니다.
-    public static WriteResult RestoreIoPriority(int pid, long created, int original) => RestoreIoPriority(pid, created, original, out _);
-
     public static WriteResult RestoreIoPriority(int pid, long created, int original, out ProcessWriteError error)
     {
         WriteResult opened = OpenSame(pid, created, Win32.ProcessSetInformation, out SafeProcessHandle h, out error);
@@ -185,8 +181,6 @@ public static unsafe class ProcessMemory
     }
 
     /// 되돌리기 (CPU): 현재 등급이 서비스가 설정한 보통보다 낮음일 때만 원래 등급을 씁니다.
-    public static WriteResult RestoreCpuPriorityClass(int pid, long created, int original) => RestoreCpuPriorityClass(pid, created, original, out _);
-
     public static WriteResult RestoreCpuPriorityClass(int pid, long created, int original, out ProcessWriteError error)
     {
         WriteResult opened = OpenSame(pid, created, Win32.ProcessSetInformation, out SafeProcessHandle h, out error);
@@ -228,9 +222,6 @@ public static unsafe class ProcessMemory
     }
 
     // 쓰기용으로 열고 같은 핸들에서 생성 시각을 읽어 고른 때와 같은 프로세스인지 대조합니다. Done 이 아니면 핸들은 쓰지 않고 (호출자가 닫음): 열기 오류 5 는 접근 거부, 87 은 그 번호의 프로세스가 없음.
-    private static WriteResult OpenSame(int pid, long created, uint access, out SafeProcessHandle h)
-        => OpenSame(pid, created, access, out h, out _);
-
     private static WriteResult OpenSame(int pid, long created, uint access, out SafeProcessHandle h, out ProcessWriteError error)
     {
         error = default;

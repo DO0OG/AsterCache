@@ -150,15 +150,6 @@ public sealed class PrewarmEnv
     /// 유지 회차·붙들기 목록이 쓰는 경기 가중 중요도 순서의 행 (없으면 null → RankedRows 순서 그대로). 사다리·시작 만지기는 이 값을 쓰지 않고 RankedRows 순서를 따릅니다. 기본은 없음 (시험용), Create 는 저장된 순위 목록.
     public Func<GameSettings, PlayRankedRows?> PlayRankedRows { get; init; } = _ => null;
 
-    /// 핫 집합 스트림 직전에 원래 op 목록으로 장치 표본을 모읍니다.
-    public Action<GameSettings, IReadOnlyList<ReadOp>, string?, DiskReadCoordinator.Lease?, CancellationToken, CancellationToken>? DeviceCalibration { get; init; }
-
-    /// 장치 표본 훅을 부를지 (모드가 off 면 거짓): 거짓이면 훅 인자를 만드는 메타데이터 읽기도 하지 않습니다. null 이면 훅이 있을 때 항상 부릅니다.
-    public Func<bool>? DeviceCalibrationEnabled { get; init; }
-
-    /// 스트림 노출과 같은 디스크 게임 시작을 예열 스레드에서 동기로 기록합니다.
-    public Action<GameSettings, double, bool>? OrbitExposure { get; init; }
-
     /// 현재 스레드의 읽기 I/O 우선순위를 낮음 (true) 또는 보통 (false) 으로 바꿈, 바꾸지 못하면 false. 핫 집합 스트림이 다른 읽기에 양보할 때 읽는 스레드에서 부릅니다. 시험 기본값은 항상 성공 (실제 호출 없음).
     public Func<bool, bool> SetReadIoLow { get; init; } = _ => true;
 

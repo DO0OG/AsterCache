@@ -126,7 +126,7 @@ public sealed class Worker : BackgroundService
         }, coordinator: _coordinator, streamResult: _playRecorder is null ? null : (start, result) => _playRecorder.RecordStartStream(start, result)); // 설정을 다시 읽어도 최신 값
         Func<bool> phaseEnabled = () => _settings.Auto.LoadPhasePrewarmEnabled;
         Func<GameSettings, bool> traceBlocked = g => Detected.Of(g) is not null;
-        LoadPhasePlans.Connect(phaseEnabled, traceBlocked); // 예열 목록 (런처 신호 예열·재예열 점검·보충 예열) 을 구간별 집합으로 바꿈: 꺼짐·추적 금지 게임이면 집합 파일을 조회하지 않음
+        LoadPhasePlans.Connect(phaseEnabled, traceBlocked); // 예열 목록 (런처 신호 예열·재예열 점검) 을 구간별 집합으로 바꿈: 꺼짐·추적 금지 게임이면 집합 파일을 조회하지 않음
         _dispatcher.PhaseSets = g => LoadPhasePlans.SetsOf(g, phaseEnabled, traceBlocked);
         _dispatcher.LoadPhases = playRecorder?.LoadPhases; // 스트림의 읽기와 종료 로그를 플레이 기록이 이미 모은 디스크 값과 이음
         _checker = checker;
@@ -355,7 +355,7 @@ public sealed class Worker : BackgroundService
     {
         _riot?.NoteProcessStart(s.ExeName); // 리그 오브 레전드 게임 exe 가 뜨면 챔피언 선택 선읽기를 바로 멈춤
         GameSettings? game;
-        bool backOff = false; // 짧은 종료 뒤 물러나는 실행: 시작 스트림·배경 양보·자동 추적·그 게임의 트리거 예열을 하지 않음
+        bool backOff = false; // 짧은 종료 뒤 물러나는 실행: 시작 스트림·자동 추적·그 게임의 트리거 예열을 하지 않음
         bool newSession = false; // 그 게임이 실행 중이 아니었을 때의 시작 = 세션의 시작 (런처 → 본체 전환은 새 세션이 아님)
         bool finishPrevious = false;
         bool splitSession = false;

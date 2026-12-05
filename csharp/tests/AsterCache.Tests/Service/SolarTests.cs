@@ -666,7 +666,7 @@ public sealed class SolarTests
 
         public StreamStats Stream(GameSettings game) => throw new NotSupportedException();
 
-        public (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue, bool allowReorder,
+        public (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue,
             Action<string, long, bool>? noteIssue, Action<IReadOnlyList<ReadOp>>? afterBatch)
         {
             if (Batches.Count == 0)

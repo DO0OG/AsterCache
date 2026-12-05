@@ -8,7 +8,7 @@ using Xunit;
 
 namespace AsterCache.Tests.Service;
 
-/// 시작 스트림 디스패처: 가짜 시계·가짜 읽기 카운터·가짜 스트리머로 시작 스트림의 상한·양보 가드·쿨다운·기록을 시험합니다.
+/// 시작 스트림 디스패처: 가짜 시계·가짜 읽기 카운터·가짜 스트리머로 시작 스트림의 메모리 게이트·상한·양보 가드·쿨다운·기록을 시험합니다.
 public sealed class StageStreamDispatchTests
 {
     private static readonly GameSettings Game = Games.Make("cod", "cod.exe", "sp26-cod.exe", "Battle.net.exe");
@@ -96,18 +96,6 @@ public sealed class StageStreamDispatchTests
     }
 
     [Fact]
-    public void DisabledSettingKeepsTheOldBehaviorWithoutAnyMemoryGate()
-    {
-        RunningFirst();
-        _available = 100; // 게이트가 있으면 멈췄을 값
-
-        Assert.True(Dispatcher().Handle(Start(5, "cod.exe")));
-
-        Assert.Equal(["all"], _streamer.Phases);
-        Assert.DoesNotContain(_log.Lines, l => l.Contains("memory reserve", StringComparison.Ordinal));
-    }
-
-    [Fact]
     public void DisabledSettingStillSkipsALaterExeAsAlreadyRunning()
     {
         RunningFirst();
@@ -120,6 +108,60 @@ public sealed class StageStreamDispatchTests
 
         Assert.Contains(_log.Lines, l => l.Contains("start stream skipped (game already running: cod.exe(5))", StringComparison.Ordinal));
         Assert.DoesNotContain(_log.Lines, l => l.Contains("stage stream", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void MemoryGateStopsTheFirstStreamAndNeverTouchesTheReserve()
+    {
+        RunningFirst();
+        _available = 4096 + 10; // 예비량 4,096 MiB 를 빼면 10 MiB: 다음 묶음 (64 MiB) 보다 작음
+        _streamer.OnBatch = (_, _) => _sec += 2;
+
+        Assert.False(Dispatcher().Handle(Start(5, "cod.exe")));
+
+        Assert.Contains(_log.Lines, l => l.Contains("start stream stopped at memory reserve after ", StringComparison.Ordinal));
+        Assert.Empty(_streamer.BatchCount);
+    }
+
+    [Fact]
+    public void FirstStreamWithTheGateReadsTheCutStartListAndStopsMidwayOnMemory()
+    {
+        RunningFirst();
+        ReadOp big = new(@"D:\Games\codig.bin", 0, 384L << 20);
+        _streamer.StartOpsList = [big];
+        _streamer.OnBatch = (_, index) =>
+        {
+            _sec += 2;
+            if (index == 2)
+            {
+                _available = 4096 + 10;
+            }
+        };
+
+        Assert.False(Dispatcher().Handle(Start(5, "cod.exe")));
+
+        Assert.Equal(3, _streamer.BatchCount[big.Path]);
+        Assert.Contains(_log.Lines, l => l.Contains("start stream stopped at memory reserve after ", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void PlanningTimeCountsTowardsTheCapAndTheLoggedTimeLikeInTheOriginalOrder()
+    {
+        RunningFirst();
+        _streamer.StartOpsList = [A];
+        _streamer.OnStartOps = _ => _sec += 130; // 계획이 상한 (120 초) 을 넘김
+        Assert.False(Dispatcher().Handle(Start(5, "cod.exe")));
+        Assert.Contains(_log.Lines, l => l.Contains("start stream stopped at cap after ", StringComparison.Ordinal));
+        Assert.Empty(_streamer.BatchCount);
+        Assert.True(_streamer.StartOpsToken.CanBeCanceled); // 상한 취소에 연결된 토큰으로 계획을 만듦
+
+        var other = new StageStreamDispatchTests();
+        other.RunningFirst();
+        other._streamer.StartOpsList = [A];
+        other._streamer.OnStartOps = _ => other._sec += 5;
+        other._streamer.OnBatch = (_, _) => other._sec += 2;
+        Assert.True(other.Dispatcher().Handle(other.Start(5, "cod.exe")));
+        Assert.Contains(other._log.Lines, l => l.Contains(", 11.000 s (", StringComparison.Ordinal)); // 계획 5 초 + 묶음 6 초
     }
 
     [Fact]
@@ -193,17 +235,6 @@ public sealed class StageStreamDispatchTests
     }
 
     [Fact]
-    public void DisabledFirstStreamIgnoresTheCutStartListAndTheGate()
-    {
-        RunningFirst();
-        _available = 10;
-
-        Assert.True(Dispatcher().Handle(Start(5, "cod.exe")));
-
-        Assert.Equal(["all"], _streamer.Phases); // 시작 스트림은 메모리 게이트 없이 시작 목록 전체를 지금 경로 그대로
-    }
-
-    [Fact]
     public void SameStartGroupDoesNotBecomeALaterExeWhenTheFirstStreamRunsLong()
     {
         RunningFirst();
@@ -257,31 +288,27 @@ public sealed class StageStreamDispatchTests
         Assert.DoesNotContain(_log.Lines, l => l.Contains("stopped at cap", StringComparison.Ordinal));
     }
 
-    [Fact]
-    public void DisabledSettingNeverLooksAtTheMemoryLists()
-    {
-        RunningFirst();
-        _lists = null; // 조회가 되면 막혔을 값
-        GameDispatcher d = Dispatcher();
-        d.LoadPhases = new LoadPhaseBoard(_log);
-
-        Assert.True(d.Handle(Start(5, "cod.exe")));
-
-        Assert.Equal(["all"], _streamer.Phases);
-        Assert.EndsWith("; memory headroom held 0 batches 0.0 s, min none", EndLine(), StringComparison.Ordinal);
-    }
-
     private string EndLine() => _log.Lines.Single(l => l.Contains("stream reads: ", StringComparison.Ordinal));
 
     private sealed class StageFakeStreamer : IGameStreamer
     {
         public Action<string, int>? OnBatch { get; set; }
+        public IReadOnlyList<ReadOp>? StartOpsList { get; set; }
+        public Action<CancellationToken>? OnStartOps { get; set; }
+        public CancellationToken StartOpsToken { get; private set; }
         public List<string> Phases { get; } = [];
         public Dictionary<string, int> BatchCount { get; } = [];
         public bool FinalCheck { get; set; } = true;
         public int CanIssueCalls { get; private set; }
 
         public StreamStats Stream(GameSettings game) => new(0, 0, 0, 0);
+
+        public IReadOnlyList<ReadOp>? StartOps(GameSettings game, CancellationToken stop)
+        {
+            StartOpsToken = stop;
+            OnStartOps?.Invoke(stop);
+            return StartOpsList;
+        }
 
         public (StreamStats Stats, bool Complete) StreamCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, Func<bool> canIssue, Action<string, long, bool>? noteIssue) =>
             Run("all", 192L << 20, progress, canIssue, null);

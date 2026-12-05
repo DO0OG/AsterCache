@@ -66,13 +66,9 @@ public sealed partial class Prewarmer
                             _partialWindowMib[name] = windowMib;
                         }
 
-                        if (o.TryGetValue("sparse_out", out object? sparse) && sparse is bool sparseOut)
+                        if (!(o.TryGetValue("sparse_out", out object? sparse) && sparse is false))
                         {
-                            _ = sparseOut ? _sparseOut.Add(name) : _sparseOut.Remove(name); // 처음 예열이 스파스를 뺐는지도 이어짐 (같은 범위를 다시 읽으려고)
-                        }
-                        else
-                        {
-                            _ = _rangeUnknown.Add(name); // 옛 형식: 처음 읽은 범위를 모름
+                            _ = _rangeUnknown.Add(name); // 옛 형식이거나 옛 판이 스파스를 뺀 예열: 처음 읽은 범위를 같은 방식으로 다시 만들 수 없음
                         }
 
                         if (o.TryGetValue("partial", out object? memoryFlag) && memoryFlag is true && w > 0 && w <= int.MaxValue)
@@ -166,7 +162,7 @@ public sealed partial class Prewarmer
         entry.TryGetValue(key, out object? value) ? value switch { long number => number, int number => number, _ => null } : null;
 
     // 부분 상태의 읽은 범위를 상태 파일 항목에 함께 씁니다 (_gate 안에서 부름): 목록이 창보다 짧으면 창 크기, 처음 예열이 스파스를 뺐는지.
-    // 범위를 다시 만들 수 없는 상태 (_rangeUnknown) 는 sparse_out 을 쓰지 않아 재시작 뒤에도 모르는 상태로 남음.
+    // 범위를 다시 만들 수 없는 상태 (_rangeUnknown) 는 sparse_out 을 쓰지 않아 재시작 뒤에도 모르는 상태로 남음 (스파스를 빼는 예열은 없어졌으므로 쓰는 값은 항상 false).
     private void WriteRangeFields(string game, JObject entry, long warmedMib)
     {
         if (_partialWindowMib.TryGetValue(game, out long windowMib) && windowMib > warmedMib)
@@ -184,7 +180,7 @@ public sealed partial class Prewarmer
         }
         else
         {
-            entry["sparse_out"] = _sparseOut.Contains(game);
+            entry["sparse_out"] = false;
         }
     }
 
@@ -384,7 +380,7 @@ public sealed partial class Prewarmer
                     entry["window_mib"] = trim.WarmedMib; // 목록이 상한 창보다 짧음: 다시 읽을 때 같은 창을 씀
                 }
 
-                entry["sparse_out"] = _sparseOut.Contains(game.Name);
+                entry["sparse_out"] = false;
             }
         }
 

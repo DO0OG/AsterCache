@@ -248,7 +248,7 @@ public sealed partial class Prewarmer
         }
 
         // 스파스 표시는 사본에 실어 넘기고 (예열이 이미 스파스를 뺀 사본의 표시를 지우지 않음) 공유 표시는 건드리지 않음
-        GameSettings front = WithSparseMark(game) with { MaxStreamMib = (int)Math.Min(windowMib, int.MaxValue), MaxStreamSet = true };
+        GameSettings front = game with { MaxStreamMib = (int)Math.Min(windowMib, int.MaxValue), MaxStreamSet = true };
         PrewarmResult result = RewarmGame(front, ct, roomMib is { } room ? Math.Min(room, windowMib) : windowMib);
         if (!result.Ran && result.Stats is not { Bytes: > 0 })
         {

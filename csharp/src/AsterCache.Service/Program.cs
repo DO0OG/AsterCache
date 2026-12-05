@@ -78,7 +78,7 @@ streamer.Reorder = canApply && !LegacyServiceMode.RecordOnly ? orbitRuntime.Reor
 // 배경 메모리 양보: 상태 파일을 쓰므로 canApply 일 때만 (설정은 매번 최신값으로 읽음). 기록 전용에서는 Worker 가 새 양보를 막고 시작 때 이전 판의 복구만 돌림
 Func<IReadOnlyList<string>> knownGameFolders = () => []; // 자동 모드를 만든 뒤 런처 탐색의 최근 결과로 바꿈
 BackgroundYield? backgroundYield = canApply ? new BackgroundYield(() => settings, BackgroundYieldEnv.Create(Path.Combine(dataDir, "background_yield.json"), () => knownGameFolders()), log) : null;
-PrewarmEnv? prewarmEnv = canApply && !LegacyServiceMode.RecordOnly ? PrewarmEnv.Create(orbitCalibration, orbitRuntime, () => settings.Memory.StandbyLadder, () => settings.Memory.KeepHold, () => settings.Memory.KeepHoldWrittenFiles, game => PlaySessionList.Read(Path.Combine(dataDir, "play_samples.json"), game), () => settings.Memory.KeepSparse) : null;
+PrewarmEnv? prewarmEnv = canApply && !LegacyServiceMode.RecordOnly ? PrewarmEnv.Create(orbitCalibration, orbitRuntime, () => settings.Memory.StandbyLadder) : null;
 Prewarmer? prewarm = prewarmEnv is null ? null : new Prewarmer(settings.Games, streamer, prewarmEnv, log, Path.Combine(dataDir, "prewarm_status.json"));
 // 프레임 간격 측정 (play.frame_times): 자동 트레이스를 막는 안티치트 판정과 게임별 추적 정책을 그대로 재사용해, 막히면 ETW 세션을 열지 않음
 var diskRequests = new DiskRequestRegistry(); // 트레이스 세션이 받는 게임 디스크 요청을 긴 프레임 기록 (플레이 기록) 이 찾아 씀
@@ -89,7 +89,6 @@ if (canApply)
 }
 
 var playRecorder = new PlayRecorder(canApply ? Path.Combine(dataDir, "play_samples.json") : null, log,
-    availableRamMib: () => SystemMemory.AvailableMib() + (prewarm?.KeepHeldMib ?? 0), // 붙든 양을 더해 기록: 붙들어서 줄어 보인 가용 메모리가 게임의 몫 (시작 가용 - 최소 가용) 에 섞여 다음 예열 예산이 줄지 않게
     openFrames: canApply ? FrameTimeSession.Open : null, frameEnabled: () => settings.Play.FrameTimes,
     frameBlocker: g => !GamePolicy.AllowsTracking(g) ? "policy" : autoEnv?.TraceBlocker(g) ?? (autoEnv is null ? "unknown" : null),
     openSystem: PlayRecorder.WindowsPlaySystemProbe.Open,

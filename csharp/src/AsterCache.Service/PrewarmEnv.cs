@@ -186,32 +186,13 @@ public sealed class PrewarmEnv
     /// 유지 목록을 중요한 순서로 걸으며 메모리에 있는 범위를 찾고 빠진 조각은 건너뜀 (범위, 디스크 읽기 상한, 취소, 읽은 양이 쌓일 때 부르는 알림): 시험은 가짜로 바꿉니다.
     public Func<IReadOnlyList<ReadOp>, long, CancellationToken, Action<long, double>, FindResult> FindResident { get; init; } = (ops, cap, ct, onGroup) => ResidentFinder.Find(ops, cap, ct, onGroup);
 
-    /// 설정 memory.keep_hold (게임 실행 중 유지 목록을 매핑 뷰로 붙들어 둠) 가 켜져 있는가. 시험 기본값은 꺼짐 (실제 호출 없음).
-    public Func<bool> KeepHoldEnabled { get; init; } = () => false;
-
-    /// 붙들 뷰 묶음을 엽니다 (게임 하나의 한 플레이에 하나). null 이면 붙들지 못함. 시험은 가짜로 바꿉니다.
-    public Func<IKeepHold>? OpenHold { get; init; }
-
-    /// 설정 memory.keep_sparse (게임 실행 중 예열에 든 스파스 파일 블록을 버퍼드 읽기로 다시 읽어 유지) 가 켜져 있는가. 시험 기본값은 꺼짐 (실제 호출 없음).
-    public Func<bool> KeepSparseEnabled { get; init; } = () => false;
-
-    /// 스파스 블록을 읽는 도구 (버퍼드 읽기만, 매핑 없음) 를 엽니다 (회차마다 하나). null 이면 읽지 못함. 시험은 가짜로 바꿉니다.
-    public Func<IBlockReader>? OpenBlockReader { get; init; }
-
-    /// 서비스 프로세스의 지금 작업 집합 (바이트): 붙든 양을 플레이 기록에 더할 때 붙들기 전 값과의 차이로 상한을 둡니다 (메모리 관리자가 줄여 간 만큼은 이미 가용에 들어 있음). 시험은 가짜로 바꿉니다.
-    public Func<long> WorkingSetBytes { get; init; } = () => Environment.WorkingSet;
-
-    /// 붙들면 안 되는 파일의 판정 (경로 → 사유, 붙들 수 있으면 null): 가변 파일 표시와 순위 목록을 만든 뒤 바뀐 파일, 게임이 쓰는 파일 중 조건 (크기 기록·업데이트 판정) 을 채우지 못한 것.
-    /// 판정할 정보가 없는 게임 (원시 트레이스가 한 번도 없어 가변 파일을 가려 본 적이 없음) 이면 null 이고 그 게임은 붙들지 않습니다.
-    public Func<GameSettings, HoldFileRules?> HoldExclusion { get; init; } = _ => new HoldFileRules(_ => null);
-
     /// 게임의 예열 목록·순위 목록이 바뀌었는지 가리는 입력 파일의 표지 (같으면 목록이 같음, 읽지 못하면 null → 매번 다시 계산). 시험 기본값은 항상 같음.
     public Func<GameSettings, string?> ListStamp { get; init; } = _ => string.Empty;
 
     public static Func<GameSettings, bool> GameActiveOnDisk(IReadOnlyList<GameSettings> games,
         Func<string, string, bool> sameDisk, Func<GameSettings, bool> gameRunning) => OrbitRuntime.GameActiveOnDisk(games, sameDisk, gameRunning);
 
-    public static PrewarmEnv Create(OrbitCalibration? orbitCalibration = null, OrbitRuntime? orbitRuntime = null, Func<bool>? standbyLadder = null, Func<bool>? keepHold = null, Func<bool>? keepHoldWritten = null, Func<string, IReadOnlyList<AsterCache.Core.Trace.SessionSpan>>? playSessions = null, Func<bool>? keepSparse = null)
+    public static PrewarmEnv Create(OrbitCalibration? orbitCalibration = null, OrbitRuntime? orbitRuntime = null, Func<bool>? standbyLadder = null)
     {
         Func<GameSettings, bool> gameRunning = DispatchEnv.IsGameRunning;
         Func<string, string, bool> sameDisk = VolumeDisks.SameDisk;
@@ -228,15 +209,6 @@ public sealed class PrewarmEnv
             SameDisk = sameDisk,
             SetReadIoLow = low => ThreadIoPriority.TrySet(low ? IoPriority.Low : IoPriority.Normal),
             StandbyLadderEnabled = standbyLadder ?? (() => false),
-            KeepHoldEnabled = keepHold ?? (() => false),
-            OpenHold = () => new ViewHold(),
-            KeepSparseEnabled = keepSparse ?? (() => false),
-            OpenBlockReader = () => new BufferedBlockReader(),
-            HoldExclusion = g =>
-            {
-                IReadOnlyList<AsterCache.Core.Trace.SessionSpan> plays = playSessions?.Invoke(g.Name) ?? [];
-                return HoldRules(g, keepHoldWritten?.Invoke() == true, GameUpdated, [.. plays.Select(s => s.Session)], plays.Count > 0 ? plays[^1].EndUtc : null);
-            },
             Lists = MemoryListInfo.Query,
             TouchRanges = StandbyTouch.Run,
             KeepProbeSamples = StandbyTouch.Probe,

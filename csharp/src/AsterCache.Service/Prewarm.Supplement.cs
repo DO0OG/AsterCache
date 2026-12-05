@@ -537,7 +537,6 @@ public sealed partial class Prewarmer
     /// 읽는 동안 게임 시작·재배치 시작은 StreamHot 의 기존 규칙으로 멈춥니다 (멈추면 남겨 두고 다음 유휴 때 다시).
     internal bool Supplement(GameSettings game, CancellationToken ct, long? allocatedMib = null)
     {
-        game = WithSparseMark(game); // 스파스를 뺀 예열이면 보충도 같은 목록에서 이어 읽음
         (long WarmedMib, long HotMib) p;
         lock (_gate)
         {

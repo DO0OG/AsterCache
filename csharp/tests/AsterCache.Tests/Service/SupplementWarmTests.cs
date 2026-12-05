@@ -472,7 +472,7 @@ public sealed class SupplementWarmTests : IDisposable
     }
 
     [Fact]
-    public void AColdShortSupplementListIsReadAgainFromTheSameWindowWithTheSameSparseMarkAndNeverShrinks()
+    public void AColdShortSupplementListIsReadAgainFromTheSameWindowAndNeverShrinks()
     {
         _zoneMib = 1000;
         GameSettings g = Game();
@@ -483,7 +483,6 @@ public sealed class SupplementWarmTests : IDisposable
         (_streamer.ReadMib, _streamer.RequestedMib) = (100, 100);
         Assert.True(p.Supplement(g, CancellationToken.None)); // 500 MiB 창의 계획 목록은 100 MiB 에서 끝납니다.
         Assert.Equal((100L, 500L), ((long)Status("g")["warmed_mib"]!, (long)Status("g")["window_mib"]!));
-        p.SetSparseOut("g", true); // 처음 예열이 스파스 범위를 뺐음
         _probe = new ProbeResult(8, 8, 120.0);
 
         _disk = 50 << 20;
@@ -493,20 +492,18 @@ public sealed class SupplementWarmTests : IDisposable
         Ticks(p, 1, On); // 유휴 판정이 새로 시작돼 보충은 기다리고, 식은 앞부분을 같은 범위로 재예열합니다.
 
         Assert.Equal(3, _streamer.Seen.Count);
-        Assert.Equal((500, true), (_streamer.Seen[2].MaxStreamMib, _streamer.Seen[2].SkipSparse)); // 읽은 양 (100) 이 아니라 처음 목록을 만든 창, 스파스 표시도 그대로
-        Assert.True(p.WithSparseMark(g).SkipSparse); // 재예열이 표시를 지우지 않음
+        Assert.Equal(500, _streamer.Seen[2].MaxStreamMib); // 읽은 양 (100) 이 아니라 처음 목록을 만든 창
         Assert.True(p.SupplementPending("g"));
 
         _streamer.ReadMib = 80; // 다음에는 목록이 더 짧게 읽혀도 읽은 양이 줄지 않음
         _now += TimeSpan.FromHours(3);
         Ticks(p, 1, On);
         Assert.Equal(4, _streamer.Seen.Count);
-        Assert.Equal((500, true), (_streamer.Seen[3].MaxStreamMib, _streamer.Seen[3].SkipSparse));
+        Assert.Equal(500, _streamer.Seen[3].MaxStreamMib);
         Assert.Equal((100L, 500L), ((long)Status("g")["warmed_mib"]!, (long)Status("g")["window_mib"]!));
-        Assert.True(p.WithSparseMark(g).SkipSparse);
     }
 
-    // 500 MiB 창의 계획 목록이 100 MiB 에서 끝난 보충 뒤의 부분 상태를 만듭니다 (처음 예열이 스파스를 뺀 표시를 켠 채).
+    // 500 MiB 창의 계획 목록이 100 MiB 에서 끝난 보충 뒤의 부분 상태를 만듭니다.
     private Prewarmer StartWithShortListedWindow(GameSettings g)
     {
         _zoneMib = 1000;
@@ -515,23 +512,21 @@ public sealed class SupplementWarmTests : IDisposable
         Assert.True(Assert.Single(p.RunServiceStart()).Ran);
         _avail = 4096 + 500 + Prewarmer.FinalShrinkHeadroomMib;
         (_streamer.ReadMib, _streamer.RequestedMib) = (100, 100);
-        p.SetSparseOut("g", true);
         Assert.True(p.Supplement(g, CancellationToken.None));
         _probe = new ProbeResult(8, 8, 120.0);
         return p;
     }
 
     [Fact]
-    public void AfterARestartTheColdPartialIsReadAgainFromTheSameWindowWithTheSameSparseMark()
+    public void AfterARestartTheColdPartialIsReadAgainFromTheSameWindow()
     {
         GameSettings g = Game();
         _ = StartWithShortListedWindow(g);
-        Assert.True((bool)Status("g")["sparse_out"]!); // 상태 파일에 처음 예열이 스파스를 뺐다는 표시가 남음
+        Assert.False((bool)Status("g")["sparse_out"]!); // 상태 파일에 읽은 범위를 다시 만들 수 있다는 표시 (스파스를 빼는 예열은 없어 항상 false) 가 남음
         Assert.Equal(500L, (long)Status("g")["window_mib"]!);
 
-        Prewarmer second = Make(g); // 서비스를 다시 시작하면 메모리의 스파스 표시는 사라짐
+        Prewarmer second = Make(g); // 서비스를 다시 시작하면 메모리의 상태는 사라짐
         Assert.True(second.SupplementPending("g"));
-        Assert.True(second.WithSparseMark(g).SkipSparse); // 상태 파일에서 되살아남
 
         _disk = 50 << 20;
         Ticks(second, 1, On);
@@ -541,8 +536,7 @@ public sealed class SupplementWarmTests : IDisposable
 
         GameSettings reread = _streamer.Seen[^1];
         Assert.Equal(3, _streamer.Seen.Count);
-        Assert.Equal((500, true), (reread.MaxStreamMib, reread.SkipSparse));
-        Assert.True(second.WithSparseMark(g).SkipSparse); // 읽은 뒤에도 표시가 그대로
+        Assert.Equal(500, reread.MaxStreamMib);
     }
 
     [Fact]

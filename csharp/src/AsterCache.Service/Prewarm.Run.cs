@@ -174,28 +174,6 @@ public sealed partial class Prewarmer
                 long? room = footprintMib is null ? roomMib : AvailableCap(game, WindowAvailableMib(availableRamMib), roomMib ?? long.MaxValue, footprintMib);
                 bool lowMemory = skip?.StartsWith("low memory", StringComparison.Ordinal) == true;
                 bool overBudget = skip is null && room is { } limit && hotMib > limit;
-                bool sparseOut = game.SkipSparse; // 이미 스파스를 뺀 사본 (식은 앞부분 다시 읽기) 은 표시를 지우지 않고 같은 범위를 읽음
-                if ((lowMemory || overBudget) && SparseMib(game with { SkipSparse = false }) is > 0 and long sparseMib)
-                {
-                    // 스파스 파일 범위는 사다리가 만지지 못해 가장 오래된 페이지로 남아 먼저 밀려남: 상한이 모자라면 메모리 예열에서 먼저 뺌 (존 배치는 그대로).
-                    // 표시는 이 게임의 사본에 실어 읽기 목록·표본·고정 목록이 같은 범위를 보게 하고, 게임별로 기억해 재예열·사다리 표본도 읽지 않은 범위를 재지 않게 함.
-                    sparseOut = true;
-                    game = game with { SkipSparse = true };
-                    warm = game;
-                    hotMib = Math.Max(0, hotMib - sparseMib);
-                    originalMib = Math.Max(0, originalMib - sparseMib);
-                    originalHotMib = originalMib;
-                    skip = Skip(hotMib << 20);
-                    lowMemory = skip?.StartsWith("low memory", StringComparison.Ordinal) == true;
-                    overBudget = skip is null && room is { } limitAfter && hotMib > limitAfter;
-                    _log.Info($"{game.Name}: {sparseMib} MiB in sparse files left out of the memory prewarm, the ladder cannot touch them");
-                }
-
-                if (skip is null || lowMemory)
-                {
-                    SetSparseOut(game.Name, sparseOut); // 이번 판정이 정함: 필요할 때만 켬
-                }
-
                 if (lowMemory || overBudget)
                 {
                     if (PartialCapMib(game, hotMib, WindowAvailableMib(availableRamMib), PhysCapMib(), roomMib ?? long.MaxValue, footprintMib) is { } capMib)

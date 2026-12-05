@@ -317,19 +317,9 @@ public sealed class GameFootprintTests
     }
 
     [Fact]
-    public void SparseRangesAreLeftOutOfAMemoryPrewarmThatDoesNotFitAndKeptWhenItDoes()
+    public void OnlyACopyMarkedToSkipSparseLosesTheSparseRanges()
     {
-        _footprint = (9551, 3);
         GameSettings game = Game("sparsegame");
-        _streamer.Planned = [new ReadOp(@"D:\Games\sparsegame\s.bin", 0, 3000 * Mib), new ReadOp(@"D:\Games\sparsegame\n.bin", 0, 10653 * Mib)];
-        _isSparse = path => path.EndsWith("s.bin", StringComparison.Ordinal);
-        Prewarmer p = Make(game);
-
-        Assert.True(p.Run(game, "service start").Ran);
-
-        Assert.Equal(8952, Assert.Single(_streamer.Calls).MaxStreamMib); // 상한은 그대로, 일반 파일 범위에 씀
-        Assert.Contains(_log.Lines, l => l.Contains("sparsegame: 3000 MiB in sparse files left out of the memory prewarm", StringComparison.Ordinal));
-        Assert.True(_streamer.Games.Single().SkipSparse);
         using var tmp = new TempDir();
         string sparse = tmp.Combine("s.bin");
         string normal = tmp.Combine("n.bin");
@@ -342,36 +332,6 @@ public sealed class GameFootprintTests
         List<ReadOp> ops = [new(sparse, 0, 10), new(normal, 0, 10)];
         Assert.Equal([normal], SparseWarmExclusion.Without(game with { SkipSparse = true }, ops).Select(o => o.Path)); // 표시가 있는 사본만 스파스 구간이 빠짐
         Assert.Equal(2, SparseWarmExclusion.Without(game, ops).Count); // 다른 게임·표시 없는 계획은 영향이 없음
-
-        _footprint = null; // 몫이 없으면 전부 들어가므로 표시가 풀림
-        _streamer.Calls.Clear();
-        _streamer.Games.Clear();
-        _now += TimeSpan.FromHours(1);
-        Assert.True(p.Run(game, "rewarm", ignoreCooldown: true).Ran);
-        Assert.False(_streamer.Games.Single().SkipSparse);
-    }
-
-    [Fact]
-    public void WhenTheListFitsOnceSparseRangesAreLeftOutTheRewarmSamplesAreNotTakenFromThem()
-    {
-        _footprint = (9551, 3);
-        GameSettings game = Game("sparsefit");
-        _streamer.Planned = [new ReadOp(@"D:\Games\sparsefit\s.bin", 0, 6000 * Mib), new ReadOp(@"D:\Games\sparsefit\n.bin", 0, 7653 * Mib)];
-        _isSparse = path => path.EndsWith("s.bin", StringComparison.Ordinal);
-        Prewarmer p = Make(game);
-
-        Assert.True(p.Run(game, "service start").Ran);
-
-        // 13,653 > 상한 8,952 이지만 스파스 6,000 을 빼면 7,653 이라 전체가 들어감: 부분 예열이 아니라 제한 없이 읽음
-        Assert.Equal(game.MaxStreamMib, Assert.Single(_streamer.Calls).MaxStreamMib);
-        Assert.True(_streamer.Games.Single().SkipSparse);
-        Assert.Null(p.PartialInfo("sparsefit"));
-
-        _ = p.ProbeFront(game); // 재예열·사다리 표본 (표시 없는 등록 게임을 넘겨도 표시가 붙음)
-        Assert.Equal([true], _probedSparse);
-
-        Assert.True(p.WithSparseMark(game).SkipSparse);
-        Assert.False(p.WithSparseMark(Game("other")).SkipSparse); // 게임별 상태
     }
 
     [Fact]

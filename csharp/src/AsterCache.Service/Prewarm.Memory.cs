@@ -373,45 +373,6 @@ public sealed partial class Prewarmer
         return (inBudget, cap, used, alloc);
     }
 
-    private readonly HashSet<string> _sparseOut = new(StringComparer.OrdinalIgnoreCase); // 마지막 예열 판정이 스파스 범위를 뺀 게임, _gate 로 보호
-
-    internal void SetSparseOut(string game, bool on)
-    {
-        lock (_gate)
-        {
-            _ = on ? _sparseOut.Add(game) : _sparseOut.Remove(game);
-        }
-    }
-
-    // 마지막 예열 판정이 스파스 범위를 뺐으면 그 표시를 단 사본, 아니면 그대로: 재예열·사다리 표본, 보충, 고정이 예열이 읽은 목록과 같은 범위를 보게 함.
-    internal GameSettings WithSparseMark(GameSettings g)
-    {
-        lock (_gate)
-        {
-            return !g.SkipSparse && _sparseOut.Contains(g.Name) ? g with { SkipSparse = true } : g;
-        }
-    }
-
-    // 계획한 예열 목록에서 스파스 파일이 차지하는 양 (MiB): 사다리가 만지지 못하는 범위. 목록을 계획할 수 없으면 0.
-    private long SparseMib(GameSettings game)
-    {
-        try
-        {
-            if (_streamer.PlannedPrewarmReads(game) is not { Count: > 0 } planned)
-            {
-                return 0;
-            }
-
-            var sparse = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-            long bytes = planned.Where(op => sparse.TryGetValue(op.Path, out bool s) ? s : sparse[op.Path] = _env.IsSparse(op.Path)).Sum(op => op.Length);
-            return bytes >> 20;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or PlanRejectedException or PyValueException or Win32Exception)
-        {
-            return 0;
-        }
-    }
-
     /// 예산 안에서 이 게임이 읽어도 되는 양 (MiB), 제한 없으면 null: 재배치 뒤 예열처럼 묶음 예산 없이 도는 예열이 다른 게임의 몫을 잠식하지 않게 재예열·보충과 같은 배정 (WarmBudget) 을 받습니다.
     /// 순위가 없으면 (예산을 나누지 않는 설정) 제한 없음. 예산에 든 게임은 배정량 (0 은 크기를 모르는 게임이라 제한 없음), 든 적 없는 게임은 남은 예산.
     internal long? BudgetRoomMib(GameSettings game)

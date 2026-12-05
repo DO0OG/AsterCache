@@ -227,7 +227,6 @@ public sealed partial class Prewarmer
     /// 지금까지 읽은 범위를 나타내는 게임: 부분 예열 (메모리·시작 상한) 이면 읽은 앞부분까지로 줄인 사본, 아니면 그대로.
     internal GameSettings CoveredPart(GameSettings g)
     {
-        g = WithSparseMark(g);
         lock (_gate)
         {
             return _partial.TryGetValue(g.Name, out (long WarmedMib, long HotMib) part) ? g with { MaxStreamMib = (int)Math.Min(part.WarmedMib, int.MaxValue), MaxStreamSet = true } : g;

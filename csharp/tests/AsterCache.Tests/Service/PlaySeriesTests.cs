@@ -520,6 +520,43 @@ public sealed class PlaySeriesTests
     }
 
     [Fact]
+    public void OldKeySeriesCsvFilesAreKeptToTheLimitWhenNoOtherGameSharesTheKey()
+    {
+        using var dir = new TempDir();
+        string folder = dir.Combine("play_series");
+        _ = Directory.CreateDirectory(folder);
+        string[] stamps = [.. Enumerable.Range(0, 9).Select(i => PlaySeriesFile.Stamp(Start.AddDays(i)))];
+        foreach (string stamp in stamps)
+        {
+            File.WriteAllText(Path.Combine(folder, $"Lone_Game_{stamp}.csv"), "old"); // 옛 키: 밑줄을 한 개로 적음
+            File.WriteAllText(Path.Combine(folder, $"Lone_Game_{stamp}.lists.csv"), "old");
+        }
+
+        PlaySeriesFile.PruneSeriesFiles(folder, "Lone_Game", ["Lone_Game"]);
+
+        Assert.Equal(16, Directory.GetFiles(folder, "Lone_Game_*").Length);
+        Assert.False(File.Exists(Path.Combine(folder, $"Lone_Game_{stamps[0]}.csv")));
+        Assert.False(File.Exists(Path.Combine(folder, $"Lone_Game_{stamps[0]}.lists.csv")));
+    }
+
+    [Fact]
+    public void OldKeySeriesCsvFilesAreLeftAloneWhenAnotherKnownGameOwnsThatKeyOrNamesAreMissing()
+    {
+        using var dir = new TempDir();
+        string folder = dir.Combine("play_series");
+        _ = Directory.CreateDirectory(folder);
+        for (int i = 0; i < 9; i++)
+        {
+            File.WriteAllText(Path.Combine(folder, $"Pair_One_{PlaySeriesFile.Stamp(Start.AddDays(i))}.csv"), "other game");
+        }
+
+        PlaySeriesFile.PruneSeriesFiles(folder, "Pair_One", ["Pair One", "Pair_One"]);
+        PlaySeriesFile.PruneSeriesFiles(folder, "Pair_One", null);
+
+        Assert.Equal(9, Directory.GetFiles(folder, "Pair_One_*").Length);
+    }
+
+    [Fact]
     public void TheSystemWideValuesAreReadSeparatelyAndAFailureThereLeavesTheOtherValuesAndEmptiesOnlyThose()
     {
         using var dir = new TempDir();

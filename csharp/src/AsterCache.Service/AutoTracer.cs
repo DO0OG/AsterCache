@@ -2797,7 +2797,9 @@ public sealed class AutoTracer
                     published.Add(finals[i]);
                 }
 
-                PlaySeriesFile.PruneDiagnosticFiles(directory, run.Game.Name, _settings().Games.Select(game => game.Name));
+                IEnumerable<string> gameNames = _settings().Games.Select(game => game.Name);
+                PlaySeriesFile.PruneDiagnosticFiles(directory, run.Game.Name, gameNames);
+                PlaySeriesFile.PruneSeriesFiles(directory, run.Game.Name, gameNames); // 옛 키 플레이 기록 csv 도 같은 시점에 정리
                 success = true;
             }
             finally

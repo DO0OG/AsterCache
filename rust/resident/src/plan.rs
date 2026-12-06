@@ -138,6 +138,11 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// 실제로 지키는 가용 메모리 하한(MiB): 계획 파일의 하한과 `AVAILABLE_FLOOR_MIB` 가운데 큰 값.
+    pub fn available_floor_mib(&self) -> u64 {
+        self.hold_floor_mib.max(crate::constants::AVAILABLE_FLOOR_MIB)
+    }
+
     pub fn game_index(&self, name: &str) -> Option<usize> {
         self.games.iter().position(|g| g.name == name)
     }

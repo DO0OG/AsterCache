@@ -397,7 +397,7 @@ pub fn probe_with_budget_stop<B: GuardedReadBackend>(backend: &mut B, samples: &
     report
 }
 
-// ---- 걷기 단계가 함께 쓰는 공용 타입 (옛 `touch_walk` 에서 옮김) ----
+// ---- 단계가 함께 쓰는 공용 타입 (옛 `touch_walk` 에서 옮김) ----
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SkipReason {

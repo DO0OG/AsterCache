@@ -115,6 +115,10 @@ pub struct Engine<'a> {
     play: Option<PlayState>,
     watchers: Vec<DirWatcher>,
     reread_gates: HashMap<String, Arc<PublishGate>>,
+    /// 이번 실행에서 게임이 실행되기 전에 예열이 끝까지 간 범위: 게임 → 파일 번호 → 구간. 다시 읽기는 여기에 든 범위만 읽습니다.
+    prewarmed: HashMap<String, HashMap<u64, BTreeMap<u64, u64>>>,
+    /// 제어 코드 128 이 게임별로 마지막에 받아들여진 시각 (60초에 한 번만 받음).
+    prewarm_requested_at_ms: HashMap<String, u64>,
     changes_tx: Sender<Notice>,
     pause_until_ms: HashMap<String, u64>,
     /// 게임별로 바뀐 범위 목록 파일(정규화한 경로)만 일시 중지하는 시각: 예열·캐시 점검·게임 시작 시 접근에서 그 파일만 뺍니다 (이슈 #456).
@@ -192,7 +196,11 @@ struct RereadPlayState {
     open_errors: u32,
     open_failures: u32,
     misses: u32,
+    /// 캐시 적중으로 확인되지 않은 요청 수.
+    unconfirmed: u32,
     miss_request_bytes: u64,
+    /// 게임 시작 때 가져온, 이번 실행에서 예열이 끝난 범위 (파일 번호 → 구간).
+    prewarmed: HashMap<u64, BTreeMap<u64, u64>>,
 }
 
 impl RereadPlayState {
@@ -288,7 +296,7 @@ impl World {
         self.started.elapsed().as_millis() as u64
     }
 
-    /// 직전 표본 뒤 `min_gap_ms` 가 지났으면 표본을 떠 추적기에 반영하고 사건을 쌓습니다. 새 표본을 반영했으면 게임 프로세스의 읽기 증가량과 간격을 돌려줍니다.
+    /// 직전 표본 뒤 `min_gap_ms` 가 지났으면 표본을 수집해 추적기에 반영하고 사건을 쌓습니다. 새 표본을 반영했으면 게임 프로세스의 읽기 증가량과 간격을 돌려줍니다.
     /// 표본이 실패하거나 비어 있으면 상태를 그대로 두고 `Unavailable` 로 기록합니다 ("게임이 없음" 이 아니라 "모름").
     fn poll(&mut self, plan: &Plan, min_gap_ms: u64) -> Option<(u64, u64)> {
         let now_ms = self.now_ms();
@@ -404,6 +412,8 @@ impl<'a> Engine<'a> {
             play: None,
             watchers: Vec::new(),
             reread_gates: HashMap::new(),
+            prewarmed: HashMap::new(),
+            prewarm_requested_at_ms: HashMap::new(),
             changes_tx,
             pause_until_ms: HashMap::new(),
             pause_files_until_ms: HashMap::new(),
@@ -543,9 +553,18 @@ impl<'a> Engine<'a> {
             return;
         };
         let name = game.name.clone();
-        self.lift_no_gain_until_ms.remove(&name);
-        self.enqueue_warm(Some(name.clone()), now_ms);
-        self.log(&format!("{name}: prewarm requested by control 128"));
+        // 같은 게임의 요청은 60초에 한 번만 받고, 이미 대기 중인 요청의 재시도 시각이나 효과 없는 예열 뒤의 쉼은 건드리지 않습니다.
+        if self.prewarm_requested_at_ms.get(&name).is_some_and(|&last| now_ms.saturating_sub(last) < PREWARM_REQUEST_MIN_GAP_MS) {
+            self.log(&format!("{name}: prewarm request (control 128) ignored: another one was accepted in the last 60 s"));
+            return;
+        }
+        self.prewarm_requested_at_ms.insert(name.clone(), now_ms);
+        if self.warm_requests.iter().any(|request| request.game.as_deref() == Some(name.as_str())) {
+            self.log(&format!("{name}: prewarm request (control 128) merged into the waiting request"));
+        } else {
+            self.enqueue_warm(Some(name.clone()), now_ms);
+            self.log(&format!("{name}: prewarm requested by control 128"));
+        }
     }
 
     /// 날이 바뀌어 하루 읽기 예산이 돌아오면, 예산이 없어 지워졌던 일반 예열 요청을 다시 만들고 캐시 점검 회차를 바로 시작합니다.
@@ -627,7 +646,7 @@ impl<'a> Engine<'a> {
         self.world.watch_epoch += 1;
         self.reread_gates.clear();
         self.world.unwatched.clear();
-        for game in plan.games.iter().filter(|g| g.set.is_some() && (g.allow.idle_warm || g.allow.start_touch || g.allow.hold)) {
+        for game in plan.games.iter().filter(|g| g.set.is_some() && g.allow.idle_warm) {
             let Some(set) = &game.set else { continue };
             let publish_gate = Arc::new(PublishGate::new());
             self.reread_gates.insert(game.name.clone(), Arc::clone(&publish_gate));
@@ -704,6 +723,7 @@ impl<'a> Engine<'a> {
     /// 경로를 알 수 없는 알림과 감시 실패(`ChangeScope::Game`)는 게임 전체를 30분 일시 중지합니다.
     fn on_files_may_change(&mut self, game: &str, now_ms: u64, scope: &ChangeScope, why: &str) {
         let until = now_ms + UPDATE_PAUSE_MS;
+        self.prewarmed.remove(game); // 바뀐 파일이 있으면 예열한 내용을 믿을 수 없으므로 다시 예열할 때까지 다시 읽지 않음
         if let Some(gate) = self.reread_gates.get(game) {
             gate.block();
         }
@@ -842,6 +862,7 @@ impl<'a> Engine<'a> {
         play.reread.started = true;
         play.reread.started_at = Some(Instant::now());
         play.reread.disks = game.disk_keys();
+        play.reread.prewarmed = self.prewarmed.get(&game.name).cloned().unwrap_or_default();
         play.record.reread_started = Some(true);
         self.log(&format!("{}: R4 started (cache-only re-read)", game.name));
         play.low_memory = LowMemoryNotice::create();
@@ -1106,6 +1127,9 @@ impl<'a> Engine<'a> {
 
     /// 이번 회차를 건너뛸 사유 (없으면 None).
     fn reread_pressure(&self, now_ms: u64, notice: Option<&LowMemoryNotice>) -> Option<&'static str> {
+        if below_available_floor(available_mib()) {
+            return Some("available_memory_below_floor");
+        }
         reread_pressure_reason(notice.and_then(LowMemoryNotice::is_low), memory_status().map(|status| status.commit_headroom_mib), &self.pagefile_samples, now_ms)
     }
 
@@ -1328,7 +1352,7 @@ impl<'a> Engine<'a> {
         }
 
         let available = available_mib();
-        let allowance = warm_allowance(set.bytes, available, plan.hold_floor_mib, room);
+        let allowance = warm_allowance(set.bytes, available, plan.available_floor_mib(), room);
         if allowance == 0 {
             let reason = if available.is_some() { WaitReason::MemoryLow } else { WaitReason::MemoryUnknown };
             self.defer_warm_request(&request_game, &game_name, reason, now_ms, NO_MEMORY_RETRY_MS);
@@ -1381,13 +1405,27 @@ impl<'a> Engine<'a> {
             self.lift_no_gain_until_ms.remove(&game_name);
         }
         match report.stop {
-            StopReason::Completed => self.finish_lifted_requests(plan, target, &request_game, stopped_at_ms),
+            StopReason::Completed => {
+                self.note_prewarmed(&game_name, set, &report);
+                self.finish_lifted_requests(plan, target, &request_game, stopped_at_ms)
+            }
             StopReason::BudgetExhausted | StopReason::GameBudgetExhausted => self.finish_warm_request(&request_game, &game_name),
             StopReason::DiskBusy => self.defer_warm_request(&request_game, &game_name, WaitReason::DiskBusy(busy_cause.unwrap_or(BusyCause::Observation)), stopped_at_ms, BUSY_RETRY_MS),
             StopReason::LowMemory => self.defer_warm_request(&request_game, &game_name, WaitReason::MemoryLow, stopped_at_ms, NO_MEMORY_RETRY_MS),
             StopReason::MemoryUnknown => self.defer_warm_request(&request_game, &game_name, WaitReason::MemoryUnknown, stopped_at_ms, NO_MEMORY_RETRY_MS),
             _ => {} // 게임이 실행되거나 멈춤·변경: 일시 중지가 끝나거나 게임이 끝난 뒤 이어서
         }
+    }
+
+    /// 예열이 끝까지 간 범위를 기록합니다: 열기에 실패해 건너뛴 파일(공유 위반 등)은 뺍니다. 중간에 멈춘 예열은 어느 범위까지 갔는지 알 수 없으므로 기록하지 않습니다.
+    fn note_prewarmed(&mut self, game: &str, set: &SetData, report: &GuardedReport) {
+        let mut done: HashMap<u64, BTreeMap<u64, u64>> = HashMap::new();
+        for range in &set.ranges {
+            let Some(file) = set.files.get(range.file).filter(|file| file.in_roots && !report.skipped.contains_key(&range.file)) else { continue };
+            let Some(end) = range.offset.checked_add(range.length).filter(|end| range.length > 0 && *end > range.offset) else { continue };
+            insert_interval(done.entry(file.file_ref).or_default(), range.offset, end);
+        }
+        self.prewarmed.insert(game.to_string(), done);
     }
 
     fn defer_warm_request(&mut self, request_game: &Option<String>, game: &str, reason: WaitReason, now_ms: u64, delay_ms: u64) {
@@ -1689,7 +1727,7 @@ impl WalkCheck<'_> {
             game_active: w.tracker.game_active(),
             files_changed: w.changed.contains_key(game) || w.unwatched.contains(game),
             plan_changed: w.plan_dirty,
-            memory_low: include_memory && available.is_some() && !may_prewarm(available, next_bundle_bytes, self.plan.hold_floor_mib),
+            memory_low: include_memory && available.is_some() && !may_prewarm(available, next_bundle_bytes, self.plan.available_floor_mib()),
             memory_unknown: include_memory && available.is_none(),
         };
         stop_reason(&signals)
@@ -1783,6 +1821,11 @@ impl StopCheck for WalkCheck<'_> {
 
 /// 다시 읽기 회차를 건너뛸 사유 (없으면 None): 메모리 부족 알림이 켜졌거나 알 수 없음, 커밋 여유가 `REREAD_COMMIT_HEADROOM_MIN_MIB` 아래이거나 알 수 없음,
 /// 최근 `REREAD_PAGEFILE_WINDOW_MS` 동안 페이지 파일에 `REREAD_PAGEFILE_WRITE_MIN_BYTES` 이상 쓰임, 또는 창을 판정할 표본이 모자람.
+/// 가용 메모리가 하한(4,096 MiB) 아래이거나 알 수 없으면 true: 게임 중에는 디스크로 갈 수 있는 읽기(표본 포함)를 하지 않습니다.
+fn below_available_floor(available_mib: Option<u64>) -> bool {
+    available_mib.map_or(true, |available| available < AVAILABLE_FLOOR_MIB)
+}
+
 fn reread_pressure_reason(low_memory_notice: Option<bool>, commit_headroom_mib: Option<u64>, pagefile_samples: &VecDeque<(u64, Option<u64>)>, now_ms: u64) -> Option<&'static str> {
     if low_memory_notice != Some(false) {
         return Some("low_memory_notice");
@@ -1862,13 +1905,14 @@ fn reread_candidates(play: &PlayState, set: &SetData) -> Vec<RereadCandidate> {
     }
     let mut first_load_blocked = blocked.clone();
     let mut output = Vec::new();
-    append_reread_candidates(&mut output, &mut first_load_blocked, set, &set.ranges, CandidateCohort::FirstLoad, &excluded_file_refs);
+    let prewarmed = &play.reread.prewarmed;
+    append_reread_candidates(&mut output, &mut first_load_blocked, set, &set.ranges, CandidateCohort::FirstLoad, &excluded_file_refs, prewarmed);
     // 같은 바이트는 한 부분에만 둡니다: 경기 중 로딩 범위는 첫 로딩 범위가 이미 가진 구간을 뺍니다.
     for candidate in &output {
         let Some(file) = set.files.get(candidate.range.file) else { continue };
         insert_interval(match_blocked.entry(file.file_ref).or_default(), candidate.range.offset, candidate.range.offset + candidate.range.length);
     }
-    append_reread_candidates(&mut output, &mut match_blocked, set, &set.match_ranges, CandidateCohort::Match, &excluded_file_refs);
+    append_reread_candidates(&mut output, &mut match_blocked, set, &set.match_ranges, CandidateCohort::Match, &excluded_file_refs, prewarmed);
     prioritize_resume_candidates(output, &play.reread.resume_ranges, &set.files)
 }
 
@@ -1879,6 +1923,7 @@ fn append_reread_candidates(
     ranges: &[Range],
     cohort: CandidateCohort,
     excluded_file_refs: &HashSet<u64>,
+    prewarmed: &HashMap<u64, BTreeMap<u64, u64>>,
 ) {
     for range in ranges {
         let Some(file) = set.files.get(range.file).filter(|file| file.in_roots && !excluded_file_refs.contains(&file.file_ref)) else { continue };
@@ -1886,7 +1931,9 @@ fn append_reread_candidates(
         let blocked_file = blocked.entry(file.file_ref).or_default();
         let pieces = unblocked_pieces(blocked_file, range.offset, end);
         insert_interval(blocked_file, range.offset, end);
-        for (start, end) in pieces.into_iter().filter(|(start, end)| start < end) {
+        // 이번 실행에서 예열이 끝난 구간과 겹치는 부분만 후보로 둡니다.
+        let pieces = pieces.into_iter().flat_map(|(start, end)| overlap_with(prewarmed.get(&file.file_ref), start, end));
+        for (start, end) in pieces.filter(|(start, end)| start < end) {
             let piece = Range { file: range.file, offset: start, length: end - start, grade: range.grade };
             output.push(RereadCandidate { range: piece, cohort, resume: false });
         }
@@ -1929,6 +1976,12 @@ fn unselected_resume_ranges(pending: &[Range], selected: &[Range], files: &[crat
         remaining.extend(pieces.into_iter().filter(|(start, end)| start < end).map(|(start, end)| Range { file: range.file, offset: start, length: end - start, grade: range.grade }));
     }
     remaining
+}
+
+/// `[start, end)` 가운데 `spans` 와 겹치는 구간들 (`spans` 가 없으면 빈 목록).
+fn overlap_with(spans: Option<&BTreeMap<u64, u64>>, start: u64, end: u64) -> Vec<(u64, u64)> {
+    let Some(spans) = spans else { return Vec::new() };
+    spans.range(..end).filter(|(_, &span_end)| span_end > start).map(|(&span_start, &span_end)| (span_start.max(start), span_end.min(end))).collect()
 }
 
 fn unblocked_pieces(spans: &BTreeMap<u64, u64>, start: u64, end: u64) -> Vec<(u64, u64)> {
@@ -2096,6 +2149,7 @@ fn sync_reread_record(play: &mut PlayState) {
     record.reread_open_errors = Some(play.reread.open_errors);
     record.reread_open_failures = Some(play.reread.open_failures);
     record.reread_misses = Some(play.reread.misses);
+    record.reread_unconfirmed_requests = Some(play.reread.unconfirmed);
     record.reread_miss_request_bytes = Some(play.reread.miss_request_bytes);
     let in_flight = play.reread.ticket.as_ref().map_or(0, |ticket| ticket.requested_bytes.load(std::sync::atomic::Ordering::Acquire));
     record.reread_requested_bytes = Some(play.reread.requested_done.saturating_add(in_flight));
@@ -2117,6 +2171,7 @@ fn absorb_reread_outcome(play: &mut PlayState, outcome: &RereadOutcome, _now_ms:
     play.reread.open_errors = play.reread.open_errors.saturating_add(outcome.open_errors);
     play.reread.open_failures = play.reread.open_failures.saturating_add(outcome.open_failures);
     play.reread.misses = play.reread.misses.saturating_add(outcome.misses);
+    play.reread.unconfirmed = play.reread.unconfirmed.saturating_add(outcome.unconfirmed_requests);
     play.reread.cache_hit_bytes = play.reread.cache_hit_bytes.saturating_add(outcome.cache_hits);
     play.reread.miss_request_bytes = play.reread.miss_request_bytes.saturating_add(outcome.miss_bytes);
     if outcome.had_miss {
@@ -2250,6 +2305,7 @@ mod tests {
             fingerprint: 0,
         };
         let mut play = bare_play("g");
+        allow_all(&mut play, &set);
         play.reread.excluded_ranges.push(Range { file: 0, offset: 0, length: MIB / 2, grade: 4 });
 
         let candidates = reread_candidates(&play, &set);
@@ -2281,6 +2337,7 @@ mod tests {
             fingerprint: 0,
         };
         let mut play = bare_play("g");
+        allow_all(&mut play, &set);
         // 첫 로딩 [0, 1 MiB) 와 경기 [0, 2 MiB) 가 겹침: 겹치는 바이트는 첫 로딩 부분에만 두고 경기 부분은 나머지 [1, 2 MiB)
         let candidates = reread_candidates(&play, &set);
         assert_eq!(cohort_bytes(&candidates), [3 * MIB, 0, MIB], "a, b, c 의 첫 로딩 3 MiB, 경기 1 MiB");
@@ -2627,6 +2684,15 @@ mod tests {
     }
 
     /// 아직 아무것도 하지 않은 플레이 (그 게임 이름으로).
+    /// 계획의 모든 범위를 이번 실행에서 예열한 것으로 둡니다.
+    fn allow_all(play: &mut PlayState, set: &SetData) {
+        for range in set.ranges.iter().chain(&set.match_ranges) {
+            if let Some(file) = set.files.get(range.file) {
+                insert_interval(play.reread.prewarmed.entry(file.file_ref).or_default(), 0, file.length);
+            }
+        }
+    }
+
     fn bare_play(game: &str) -> PlayState {
         PlayState {
             game: game.into(),
@@ -3152,6 +3218,59 @@ mod tests {
         assert_eq!(engine.warm_requests.len(), 1);
         assert_eq!(engine.warm_requests[0].game.as_deref(), Some("VALORANT"));
         assert!(log_text(&engine).contains("VALORANT: prewarm requested by control 128"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r4_only_ranges_prewarmed_to_the_end_in_this_run_are_candidates() {
+        let files = vec![crate::plan::SetFile { path: "a".into(), file_ref: 10, length: 8 * MIB, mtime_filetime: 0, in_roots: true, hold: false, change_time: None }];
+        let set = SetData {
+            source: crate::plan::SetSource::LoadPhases,
+            built_at_filetime: 0,
+            plays: 0,
+            cap_bytes: 8 * MIB,
+            bytes: 4 * MIB,
+            files,
+            ranges: vec![Range { file: 0, offset: 0, length: 4 * MIB, grade: 4 }],
+            match_ranges: Vec::new(),
+            match_ranges_problem: None,
+            idle: Default::default(),
+            fingerprint: 0,
+        };
+        let mut play = bare_play("g");
+        assert!(reread_candidates(&play, &set).is_empty(), "예열 기록이 없으면 후보가 없음");
+        insert_interval(play.reread.prewarmed.entry(10).or_default(), MIB, 3 * MIB);
+        let candidates = reread_candidates(&play, &set);
+        assert_eq!(candidates.iter().map(|c| (c.range.offset, c.range.length)).collect::<Vec<_>>(), [(MIB, 2 * MIB)], "예열한 구간과 겹치는 부분만");
+    }
+
+    #[test]
+    fn the_available_memory_floor_is_never_below_4096_mib_and_blocks_reads_below_it() {
+        let mut plan = (*example_plan()).clone();
+        plan.hold_floor_mib = 1024;
+        assert_eq!(plan.available_floor_mib(), 4096);
+        plan.hold_floor_mib = 8192;
+        assert_eq!(plan.available_floor_mib(), 8192);
+        assert!(!may_prewarm(Some(4096 + AVAIL_MARGIN_MIB), MIB, 4096), "하한 + 묶음 + 여유 아래에서는 예열하지 않음");
+        assert!(below_available_floor(Some(4095)) && below_available_floor(None) && !below_available_floor(Some(4096)));
+    }
+
+    #[test]
+    fn control_128_is_accepted_once_per_minute_per_game_and_does_not_reset_a_waiting_request() {
+        let dir = temp_dir("control_128_gap");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = two_game_plan();
+        engine.warm_requests.clear();
+        engine.request_prewarm_of_latest_game(&plan, 1_000);
+        assert_eq!(engine.warm_requests.len(), 1);
+        engine.warm_requests[0].retry_at_ms = 99_000; // 재시도 대기 중
+        engine.request_prewarm_of_latest_game(&plan, 30_000);
+        assert_eq!((engine.warm_requests.len(), engine.warm_requests[0].retry_at_ms), (1, 99_000), "60초 안의 반복 요청은 무시");
+        assert!(log_text(&engine).contains("another one was accepted in the last 60 s"));
+        engine.request_prewarm_of_latest_game(&plan, 61_000);
+        assert_eq!((engine.warm_requests.len(), engine.warm_requests[0].retry_at_ms), (1, 99_000), "대기 중인 요청의 재시도 시각을 앞당기지 않음");
+        assert!(log_text(&engine).contains("merged into the waiting request"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -41,6 +41,10 @@ pub const STALE_EXIT_CHECKS: u32 = 3;
 
 // ---- 메모리 (5.6) ----
 // 하한(가용 메모리가 이 아래로 내려가면 예열하지 않음)은 계획 파일 헤더의 `limits.hold_floor_mib` 입니다 (1,024~16,384 MiB).
+/// 제어 코드 128 로 같은 게임의 예열을 다시 받아들이기까지의 최소 간격.
+pub const PREWARM_REQUEST_MIN_GAP_MS: u64 = 60_000;
+/// 가용 메모리 하한의 최저값(MiB): 계획 파일의 하한이 더 낮아도 서비스는 가용 메모리를 이 값 아래로 낮추지 않습니다.
+pub const AVAILABLE_FLOOR_MIB: u64 = 4096;
 /// 예열 묶음마다 `가용 >= 하한 + 묶음 + 이 여유` 를 확인합니다.
 pub const AVAIL_MARGIN_MIB: u64 = 1024;
 

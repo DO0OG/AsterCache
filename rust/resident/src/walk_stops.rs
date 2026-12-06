@@ -36,7 +36,7 @@ pub fn stop_label(stop: StopReason, cause: Option<BusyCause>) -> String {
 /// 이번 확인에서 프로세스 표본이 어떠했는가.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SampleState {
-    /// 표본을 뜰 때가 아님: 가장 최근의 완전한 표본이 기준.
+    /// 표본을 수집할 때가 아님: 가장 최근의 완전한 표본이 기준.
     #[default]
     NotDue,
     /// 방금 완전한 표본을 받음.
@@ -283,7 +283,7 @@ mod tests {
         assert_eq!(stop_reason(&Signals { game_active: true, ..calm() }), Some(StopReason::GameStarted));
         assert_eq!(stop_reason(&Signals { memory_low: true, ..calm() }), Some(StopReason::LowMemory));
         assert_eq!(stop_reason(&Signals { memory_unknown: true, memory_low: true, ..calm() }), Some(StopReason::MemoryUnknown));
-        // 표본을 뜰 때가 아니면 가장 최근의 완전한 표본이 기준: 새 신호가 없으면 계속
+        // 표본을 수집할 때가 아니면 가장 최근의 완전한 표본이 기준: 새 신호가 없으면 계속
         assert_eq!(stop_reason(&Signals::default()), None);
     }
 

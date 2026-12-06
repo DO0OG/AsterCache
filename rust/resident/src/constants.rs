@@ -93,9 +93,12 @@ pub const REREAD_SYNC_MISS_MS: f64 = CACHE_HIT_MAX_MS;
 pub const REREAD_CANCEL_MAX_MS: u64 = 100;
 /// 플레이당 열기 실패와 oplock 거절 합계 상한.
 pub const REREAD_PLAY_OPEN_FAILURE_CAP: u32 = 64;
-/// 최근 페이지 파일 쓰기 창, 커밋 여유 하한.
-pub const REREAD_PAGEFILE_WINDOW_MS: u64 = 30_000;
-pub const REREAD_COMMIT_HEADROOM_MIN_MIB: u64 = 3 * 1024;
+/// 최근 페이지 파일 쓰기 창과 그 창에서 쓰인 양의 문턱: 창 안에 이만큼 이상 쓰였으면 회차를 건너뜁니다.
+/// 12-03·12-04 세 플레이의 첫 긴 로딩에서 "30초 안에 1바이트라도 쓰임" 규칙은 로딩의 48~101초를 건너뛰었고 그 사이 대기 페이지 1,453~5,650 MiB 가 다시 쓰였습니다.
+/// 같은 기록에 5초·16 MiB 규칙을 적용하면 건너뛰는 구간이 12~15초, 그 사이 다시 쓰인 양이 0~1,027 MiB 였습니다.
+/// 다시 읽기는 커밋을 쓰지 않으므로(복사 버퍼 1 MiB) 커밋 여유는 이 판정에 넣지 않습니다.
+pub const REREAD_PAGEFILE_WINDOW_MS: u64 = 5_000;
+pub const REREAD_PAGEFILE_WRITE_MIN_BYTES: u64 = 16 * MIB;
 /// 한 회차에서 버퍼 복사용으로 하나만 둡니다.
 pub const REREAD_COPY_BUFFER_BYTES: u64 = MIB;
 /// `ReadFile` 호출부터 `OVERLAPPED.Internal` 을 읽은 직후까지 이 시간 이상 걸렸으면, 펜딩이 아니어도 디스크 읽기로 셉니다 (읽는 스레드가 밀린 사이에 끝난 읽기를 적중으로 세지 않음).
@@ -179,8 +182,8 @@ pub const EXE_GRACE_MS: u64 = 20_000;
 pub const FAST_EXIT_MS: u64 = 60_000;
 pub const FAST_EXIT_LIMIT: u32 = 2;
 pub const UPDATE_PAUSE_MS: u64 = 30 * 60_000;
-/// 쥐지 않는 팔의 무작위 배정을 끝낼 때까지 필요한 플레이 수.
-pub const NO_HOLD_PLAY_LIMIT: u32 = 4;
+/// 쥐지 않는 비교 플레이를 게임마다 이 판까지만 하고, 그 뒤에는 항상 쥡니다.
+pub const NO_HOLD_PLAY_LIMIT: u32 = 2;
 
 // ---- R-11 자원 ----
 /// 프로세스 표본 주기 (한 번에 약 수 ms 의 CPU 가 들어 1 초면 한 코어의 1% 미만이고, 로딩 중 0.16 코어 목표 안에서 게임이 뜬 것을 1 초 안에 알아챔).

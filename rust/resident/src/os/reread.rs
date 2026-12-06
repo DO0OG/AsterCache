@@ -33,9 +33,11 @@ struct RereadJob {
     files: Vec<(usize, SetFile)>,
     ranges: Vec<Range>,
     requested_bytes: Arc<AtomicU64>,
+    /// 디스크로 간 것으로 분류한 요청의 바이트: 하루 디스크 읽기 예산에 청구하는 양입니다.
+    disk_bytes: Arc<AtomicU64>,
     publish_gate: Arc<PublishGate>,
     round_gate: Arc<PublishGate>,
-    daily_request_budget: u64,
+    daily_disk_budget: u64,
     miss_bytes_used: u64,
     open_failures_used: u32,
 }
@@ -70,7 +72,6 @@ pub struct RereadWorker {
     generation: Arc<AtomicU64>,
     cancelled: Option<Arc<AtomicBool>>,
     requested_bytes: Option<Arc<AtomicU64>>,
-    current_gate: Option<Arc<PublishGate>>,
     current_round_gate: Option<Arc<PublishGate>>,
     sampling: Arc<AtomicBool>,
     sample_generation: Arc<AtomicU64>,
@@ -83,6 +84,9 @@ pub struct RereadWorker {
 pub struct RereadTicket {
     pub generation: u64,
     pub requested_bytes: Arc<AtomicU64>,
+    /// 디스크로 간 요청의 바이트 (회차 도중에도 늘어남).
+    pub disk_bytes: Arc<AtomicU64>,
+    /// 그 가운데 하루 예산에 이미 청구한 바이트.
     pub billed_bytes: Arc<AtomicU64>,
 }
 
@@ -150,7 +154,6 @@ impl RereadWorker {
             generation,
             cancelled: None,
             requested_bytes: None,
-            current_gate: None,
             current_round_gate: None,
             sampling,
             sample_generation,
@@ -196,7 +199,7 @@ impl RereadWorker {
         roots: Vec<String>,
         files: Vec<(usize, SetFile)>,
         ranges: Vec<Range>,
-        daily_request_budget: u64,
+        daily_disk_budget: u64,
         miss_bytes_used: u64,
         open_failures_used: u32,
         publish_gate: Arc<PublishGate>,
@@ -207,6 +210,7 @@ impl RereadWorker {
         let generation = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let cancelled = Arc::new(AtomicBool::new(false));
         let requested_bytes = Arc::new(AtomicU64::new(0));
+        let disk_bytes = Arc::new(AtomicU64::new(0));
         let billed_bytes = Arc::new(AtomicU64::new(0));
         let round_gate = Arc::new(PublishGate::new());
         let job = RereadJob {
@@ -217,9 +221,10 @@ impl RereadWorker {
             files,
             ranges,
             requested_bytes: Arc::clone(&requested_bytes),
-            publish_gate: Arc::clone(&publish_gate),
+            disk_bytes: Arc::clone(&disk_bytes),
+            publish_gate,
             round_gate: Arc::clone(&round_gate),
-            daily_request_budget,
+            daily_disk_budget,
             miss_bytes_used,
             open_failures_used,
         };
@@ -227,9 +232,8 @@ impl RereadWorker {
             Ok(()) => {
                 self.cancelled = Some(cancelled);
                 self.requested_bytes = Some(Arc::clone(&requested_bytes));
-                self.current_gate = Some(publish_gate);
                 self.current_round_gate = Some(round_gate);
-                Some(RereadTicket { generation, requested_bytes, billed_bytes })
+                Some(RereadTicket { generation, requested_bytes, disk_bytes, billed_bytes })
             }
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
                 self.generation.fetch_add(1, Ordering::AcqRel);
@@ -246,10 +250,9 @@ impl RereadWorker {
         self.cancelled.is_some()
     }
 
+    /// 진행 중인 회차를 취소합니다. 게임의 파일 감시 게이트(발행 게이트)는 닫지 않습니다: 그 게이트는 같은 게임의 다음 플레이도 쓰며,
+    /// 파일 변경 알림과 서비스 멈춤만 닫습니다. 이 회차의 발행은 회차 게이트로 막습니다.
     pub fn invalidate(&mut self) {
-        if let Some(gate) = self.current_gate.as_ref() {
-            gate.block();
-        }
         if let Some(gate) = self.current_round_gate.as_ref() {
             gate.block();
         }
@@ -274,7 +277,6 @@ impl RereadWorker {
             Ok(outcome) => {
                 self.cancelled = None;
                 self.requested_bytes = None;
-                self.current_gate = None;
                 self.current_round_gate = None;
                 Some(outcome)
             }
@@ -360,7 +362,7 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
         grouped[index].1.push(range);
     }
 
-    let mut daily_remaining = job.daily_request_budget;
+    let mut daily_remaining = job.daily_disk_budget;
     let mut round_remaining = REREAD_ROUND_CAP_BYTES;
     let mut miss_bytes_used = job.miss_bytes_used;
     let mut open_failures_used = job.open_failures_used;
@@ -374,10 +376,6 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
         if open_failures_used >= REREAD_PLAY_OPEN_FAILURE_CAP {
             outcome.stopped_reason = Some("play_open_failure_limit");
             outcome.stop_play = true;
-            break;
-        }
-        if daily_remaining == 0 {
-            outcome.stopped_reason = Some("daily_read_budget");
             break;
         }
         let next_request = ranges.first().map_or(0, |range| range.length.min(GUARDED_READ_BYTES));
@@ -467,10 +465,6 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
                     outcome.resume_ranges.extend(grouped.iter().skip(group_index + 1).flat_map(|(file, ranges)| ranges.iter().map(|range| Range { file: *file, ..*range })));
                     break;
                 }
-                if daily_remaining == 0 {
-                    outcome.stopped_reason = Some("daily_read_budget");
-                    break;
-                }
                 if round_remaining == 0 {
                     outcome.stopped_reason = Some("round_read_limit");
                     outcome.resume_ranges.push(Range { file: file_index, offset, length: end - offset, grade: range.grade });
@@ -478,14 +472,13 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
                     outcome.resume_ranges.extend(grouped.iter().skip(group_index + 1).flat_map(|(file, ranges)| ranges.iter().map(|range| Range { file: *file, ..*range })));
                     break;
                 }
-                let length = GUARDED_READ_BYTES.min(end - offset).min(round_remaining).min(daily_remaining);
+                let length = GUARDED_READ_BYTES.min(end - offset).min(round_remaining);
                 if miss_bytes_used.saturating_add(length) > REREAD_PLAY_REQUEST_CAP_BYTES {
                     outcome.stopped_reason = Some("play_miss_budget");
                     outcome.stop_play = true;
                     break;
                 }
                 // 발행 요청 바이트를 센 값입니다. 취소 전에 장치가 처리한 읽기와 동기 완료의 실제 장치 I/O 양은 이 수치로 제한할 수 없습니다.
-                daily_remaining -= length;
                 round_remaining -= length;
                 let mut stop = RereadStopCheck {
                     generation: job.generation,
@@ -499,7 +492,6 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
                 let result = reader.read_at_reread(offset, length as u32, outcome.requested_bytes, &mut stop);
                 outcome.requested_bytes = outcome.requested_bytes.saturating_add(stop.issued_bytes);
                 if stop.issued_bytes == 0 {
-                    daily_remaining = daily_remaining.saturating_add(length);
                     round_remaining = round_remaining.saturating_add(length);
                 }
                 let (observation, broken) = match result {
@@ -519,6 +511,11 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
                         outcome.misses = outcome.misses.saturating_add(1);
                         outcome.miss_bytes = outcome.miss_bytes.saturating_add(length);
                         miss_bytes_used = miss_bytes_used.saturating_add(length);
+                        job.disk_bytes.fetch_add(length, Ordering::AcqRel);
+                        // 하루 예산은 디스크로 간 요청에만 청구합니다: 청구할 예산이 없는 요청이 나오면 그때 멈춥니다 (캐시에서 끝난 요청은 예산과 무관).
+                        if charge_disk_request(&mut daily_remaining, length) && outcome.stopped_reason.is_none() {
+                            outcome.stopped_reason = Some("daily_read_budget");
+                        }
                         outcome.had_miss = true;
                         outcome.excluded_ranges.push(Range { file: file_index, offset, length: end - offset, grade: range.grade });
                         if observation.cancel_wait_ms > REREAD_CANCEL_MAX_MS as f64 {
@@ -549,7 +546,6 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
                 }
                 if outcome.stop_play
                     || outcome.stopped_reason == Some("generation_invalidated")
-                    || outcome.stopped_reason == Some("daily_read_budget")
                     || outcome.stopped_reason == Some("round_cpu_limit")
                     || outcome.stopped_reason == Some("round_read_limit")
                 {
@@ -584,6 +580,13 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
         outcome.stop_play = true;
     }
     finish(outcome, started, cpu_end.map(|end| end.saturating_sub(cpu_start)))
+}
+
+/// 디스크로 간 요청 하나를 하루 예산에서 청구합니다. 남은 예산이 모자라면 true: 그 요청은 이미 디스크를 읽었으므로 예산은 0 까지 내리고 회차를 멈춥니다.
+fn charge_disk_request(remaining: &mut u64, length: u64) -> bool {
+    let short = length > *remaining;
+    *remaining = remaining.saturating_sub(length);
+    short
 }
 
 fn is_current(job: &RereadJob) -> bool {
@@ -654,6 +657,78 @@ mod tests {
         assert!(!read_called);
         assert_eq!(requested_bytes.load(Ordering::Acquire), 0);
         assert_eq!(stop.issued_bytes, 0);
+    }
+
+    #[test]
+    fn r4_only_a_disk_request_without_budget_left_stops_the_round() {
+        let mut remaining = 2 * GUARDED_READ_BYTES;
+        assert!(!charge_disk_request(&mut remaining, GUARDED_READ_BYTES));
+        assert!(!charge_disk_request(&mut remaining, GUARDED_READ_BYTES), "예산을 딱 다 쓰는 요청은 멈추지 않음");
+        assert_eq!(remaining, 0);
+        assert!(charge_disk_request(&mut remaining, GUARDED_READ_BYTES), "예산이 없는데 디스크로 가는 요청이 나옴");
+        assert_eq!(remaining, 0);
+        let mut small = 1000;
+        assert!(charge_disk_request(&mut small, GUARDED_READ_BYTES), "남은 예산보다 큰 요청");
+        assert_eq!(small, 0);
+    }
+
+    fn wait_outcome(worker: &mut RereadWorker) -> RereadOutcome {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(outcome) = worker.try_outcome() {
+                return outcome;
+            }
+            assert!(Instant::now() < deadline, "회차가 끝나지 않음");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn r4_a_round_with_no_daily_budget_keeps_going_while_requests_end_in_the_cache() {
+        let dir = std::env::temp_dir().join(format!("astercache_reread_budget_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.bin");
+        let length = 4 * GUARDED_READ_BYTES;
+        std::fs::write(&path, vec![3u8; length as usize]).unwrap();
+        let (file_ref, file_length, mtime_filetime) = super::super::mapping::file_identity(&std::fs::File::open(&path).unwrap()).unwrap();
+        let file = SetFile { path: path.to_string_lossy().into_owned(), file_ref, length: file_length, mtime_filetime, in_roots: true, hold: true };
+        let roots = vec![crate::plan::normalize_path(&dir.to_string_lossy())];
+
+        let mut worker = RereadWorker::spawn(Instant::now()).unwrap();
+        let ranges = vec![Range { file: 0, offset: 0, length, grade: 0 }];
+        let ticket = worker.start_round(roots, vec![(0, file)], ranges, 0, 0, 0, Arc::new(PublishGate::new())).expect("회차를 시작함");
+        let outcome = wait_outcome(&mut worker);
+        if outcome.opened_files == 1 && outcome.misses == 0 {
+            // 방금 쓴 파일은 캐시에 있어 요청이 캐시에서 끝납니다: 예산 0 이어도 끝까지 읽고 청구할 것이 없음
+            assert_eq!(outcome.cache_hits, length);
+            assert_eq!(outcome.stopped_reason, None);
+            assert_eq!(ticket.disk_bytes.load(Ordering::Acquire), 0);
+            assert_eq!(ticket.requested_bytes.load(Ordering::Acquire), length);
+        } else if outcome.misses > 0 {
+            // 이 PC 에서 캐시에 없었다면 디스크로 간 요청에서 멈추고 그 바이트만 청구 대상
+            assert_eq!(outcome.stopped_reason, Some("daily_read_budget"));
+            assert_eq!(ticket.disk_bytes.load(Ordering::Acquire), outcome.miss_bytes);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn r4_cancelling_a_round_at_play_end_leaves_the_game_file_watch_gate_open_for_the_next_play() {
+        let mut worker = RereadWorker::spawn(Instant::now()).unwrap();
+        let game_gate = Arc::new(PublishGate::new());
+        worker.start_round(Vec::new(), Vec::new(), Vec::new(), 0, 0, 0, Arc::clone(&game_gate)).expect("첫 플레이의 회차");
+        worker.invalidate(); // 회차 도중 게임이 끝남
+        assert!(!game_gate.is_blocked(), "플레이 취소가 게임의 파일 감시 게이트를 닫으면 같은 게임의 다음 플레이가 막힘");
+        wait_outcome(&mut worker);
+
+        // 같은 게임의 다음 플레이: 같은 게이트로 새 회차를 시작할 수 있음
+        assert!(worker.start_round(Vec::new(), Vec::new(), Vec::new(), 0, 0, 0, Arc::clone(&game_gate)).is_some());
+        wait_outcome(&mut worker);
+
+        // 파일 변경 알림이 닫은 게이트는 여전히 새 회차를 막음
+        game_gate.block();
+        assert!(worker.start_round(Vec::new(), Vec::new(), Vec::new(), 0, 0, 0, game_gate).is_none());
     }
 
     #[test]

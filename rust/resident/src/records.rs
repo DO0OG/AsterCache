@@ -102,10 +102,18 @@ pub struct PlayRecord {
     pub reread_open_failures: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_misses: Option<u32>,
+    /// 디스크로 간 것으로 분류한 요청의 바이트 합: 하루 디스크 읽기 예산에 청구한 양과 같습니다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_miss_request_bytes: Option<u64>,
+    /// 발행한 요청 바이트의 합: 캐시에서 끝난 것과 디스크로 간 것(`reread_miss_request_bytes`)을 함께 셉니다. 하루 디스크 읽기 예산에는 디스크로 간 것만 청구합니다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_requested_bytes: Option<u64>,
+    /// 다시 읽기가 켜져 있던 시간(초): 켠 때부터 멈춘 때(멈추지 않았으면 기록한 때)까지.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_active_seconds: Option<f64>,
+    /// 회차를 건너뛰거나 취소한 까닭별 횟수 (메모리 부족 알림, 페이지 파일 쓰기, 대기 목록 표본 없음·낡음).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reread_skipped_reasons: BTreeMap<String, u32>,
 }
 
 impl PlayRecord {
@@ -199,6 +207,8 @@ mod tests {
             reread_reused_bytes_last: Some(60),
             reread_open_failures: Some(2),
             reread_requested_bytes: Some(64 * 1024),
+            reread_active_seconds: Some(12.5),
+            reread_skipped_reasons: BTreeMap::from([("pagefile_write".to_string(), 3)]),
             ..PlayRecord::default()
         };
         let value: serde_json::Value = serde_json::from_str(&record.to_line()).unwrap();
@@ -213,6 +223,9 @@ mod tests {
         assert_eq!(value["reread_reused_bytes_last"], 60);
         assert_eq!(value["reread_open_failures"], 2);
         assert_eq!(value["reread_requested_bytes"], 64 * 1024);
+        assert_eq!(value["reread_active_seconds"], 12.5);
+        assert_eq!(value["reread_skipped_reasons"]["pagefile_write"], 3);
+        assert!(!PlayRecord::default().to_line().contains("reread_skipped_reasons"), "비어 있으면 줄에 넣지 않음");
     }
 
     #[test]

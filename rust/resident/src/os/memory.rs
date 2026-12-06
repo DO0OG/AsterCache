@@ -1,22 +1,16 @@
 //! 메모리 값 읽기: 가용 물리 메모리·커밋 여유, 시스템의 메모리 부족 알림, 페이지 파일 쓰기 누계.
-//! 모두 프로세스를 열지 않는 시스템 통계입니다.
+//! 모두 프로세스를 열지 않는 시스템 통계이고 문서화된 호출(`GlobalMemoryStatusEx`, 성능 카운터)만 씁니다.
 
-use super::ntdll::{NtQuerySystemInformation, SYSTEM_PERFORMANCE_INFORMATION};
-use crate::constants::{MIB, REREAD_PRIORITY_FIRST, REREAD_PRIORITY_LAST};
+use super::pdh::PdhQuery;
+use crate::constants::MIB;
 use crate::reread_rules::StandbySample;
 use std::mem::{size_of, zeroed};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::Mutex;
 use windows_sys::Win32::System::Memory::{CreateMemoryResourceNotification, LowMemoryResourceNotification, QueryMemoryResourceNotification};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
 const PAGE: u64 = 4096;
-// SYSTEM_PERFORMANCE_INFORMATION.DirtyPagesWriteCount: 수정된 페이지를 페이지 파일에 쓴 쪽 수 (SystemPageReads.cs 와 같음)
-const PAGEFILE_WRITE_COUNT: usize = 96;
-const SYSTEM_MEMORY_LIST_INFORMATION: i32 = 80;
-const MEMORY_LIST_VALUE_COUNT: usize = 22;
-const PAGE_COUNT_BY_PRIORITY: usize = 5;
-const REPURPOSED_BY_PRIORITY: usize = 13;
-
 /// 가용 물리 메모리와 커밋 여유 (MiB).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryStatus {
@@ -60,30 +54,36 @@ impl LowMemoryNotice {
         ok.then_some(state != 0)
     }
 }
-/// 시스템이 지금까지 페이지 파일에 쓴 바이트 (매핑을 유지하는 동안의 증가분을 기록하는 데 씀).
+/// 시스템이 지금까지 디스크로 내보낸 페이지의 바이트 (`\Memory\Pages Output/sec` 의 누계, 다시 읽기의 압박 판정에 증가분을 씀).
 pub fn pagefile_written_bytes() -> Option<u64> {
-    let mut buf = [0u8; 512];
-    // SAFETY: 버퍼 길이를 바이트로 정확히 넘김.
-    let status = unsafe { NtQuerySystemInformation(SYSTEM_PERFORMANCE_INFORMATION, buf.as_mut_ptr().cast(), buf.len() as u32, std::ptr::null_mut()) };
-    (status >= 0).then(|| u64::from(u32::from_le_bytes(buf[PAGEFILE_WRITE_COUNT..PAGEFILE_WRITE_COUNT + 4].try_into().unwrap_or([0; 4]))) * PAGE)
+    static QUERY: Mutex<Option<PdhQuery>> = Mutex::new(None);
+    let values = raw_values(&QUERY, &[r"\Memory\Pages Output/sec"])?;
+    u64::try_from(values[0]).ok()?.checked_mul(PAGE)
 }
 
-/// 우선순위 0~7 대기 페이지와 재사용 누계의 합 (C# `MemoryListInfo` 와 같은 22 SIZE_T 해석).
+/// 대기 목록 전체 페이지와 재사용 누계 (`\Memory\Standby Cache *` 세 값의 합, `\Memory\Transition Pages RePurposed/sec` 의 누계).
 /// 조회 실패는 None 이며, 새 권한을 켜거나 다른 프로세스를 열지 않습니다.
 pub fn standby_sample(at_ms: u64) -> Option<StandbySample> {
-    let mut values = [0usize; MEMORY_LIST_VALUE_COUNT];
-    // SAFETY: 클래스 80 은 22 SIZE_T 를 채우며 버퍼는 정확히 그 크기입니다.
-    let status = unsafe { NtQuerySystemInformation(SYSTEM_MEMORY_LIST_INFORMATION, values.as_mut_ptr().cast(), std::mem::size_of_val(&values) as u32, std::ptr::null_mut()) };
-    if status < 0 {
-        return None;
-    }
-    Some(StandbySample { at_ms, standby_pages: sum_priority_pages(&values, PAGE_COUNT_BY_PRIORITY)?, repurposed_pages: sum_priority_pages(&values, REPURPOSED_BY_PRIORITY)? })
+    static QUERY: Mutex<Option<PdhQuery>> = Mutex::new(None);
+    let values =
+        raw_values(&QUERY, &[r"\Memory\Standby Cache Reserve Bytes", r"\Memory\Standby Cache Normal Priority Bytes", r"\Memory\Standby Cache Core Bytes", r"\Memory\Transition Pages RePurposed/sec"])?;
+    standby_from_counters(at_ms, &values)
 }
 
-fn sum_priority_pages(values: &[usize], start: usize) -> Option<u64> {
-    let end = start.checked_add(REREAD_PRIORITY_LAST + 1)?;
-    let counts = values.get(start + REREAD_PRIORITY_FIRST..end)?;
-    counts.iter().try_fold(0u64, |total, pages| total.checked_add(*pages as u64))
+/// 카운터 질의를 처음 쓸 때 만들고 원시 값을 읽습니다 (질의는 한 번에 한 스레드만 씀).
+fn raw_values(query: &Mutex<Option<PdhQuery>>, paths: &[&str]) -> Option<Vec<i64>> {
+    let mut guard = query.lock().ok()?;
+    if guard.is_none() {
+        *guard = PdhQuery::open(paths);
+    }
+    guard.as_ref()?.raw_values()
+}
+
+/// 대기 목록 바이트 세 값과 재사용 누계를 페이지 수로 바꿉니다. 음수 값이나 모자란 값이면 None.
+fn standby_from_counters(at_ms: u64, values: &[i64]) -> Option<StandbySample> {
+    let [reserve, normal, core, repurposed] = <[i64; 4]>::try_from(values).ok()?;
+    let bytes = u64::try_from(reserve).ok()?.checked_add(u64::try_from(normal).ok()?)?.checked_add(u64::try_from(core).ok()?)?;
+    Some(StandbySample { at_ms, standby_pages: bytes / PAGE, repurposed_pages: u64::try_from(repurposed).ok()? })
 }
 
 #[cfg(test)]
@@ -91,15 +91,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn priority_lists_sum_priorities_zero_through_seven_and_reject_short_results() {
-        let mut values = [0usize; MEMORY_LIST_VALUE_COUNT];
-        for priority in 0..8 {
-            values[PAGE_COUNT_BY_PRIORITY + priority] = priority + 1;
-            values[REPURPOSED_BY_PRIORITY + priority] = (priority + 1) * 2;
-        }
-        assert_eq!(sum_priority_pages(&values, PAGE_COUNT_BY_PRIORITY), Some(36));
-        assert_eq!(sum_priority_pages(&values, REPURPOSED_BY_PRIORITY), Some(72));
-        assert_eq!(sum_priority_pages(&values[..20], REPURPOSED_BY_PRIORITY), None);
+    fn standby_counters_become_pages_and_reject_short_or_negative_values() {
+        let sample = standby_from_counters(5, &[4096 * 10, 4096 * 20, 4096 * 30, 7]).unwrap();
+        assert_eq!((sample.at_ms, sample.standby_pages, sample.repurposed_pages), (5, 60, 7));
+        assert!(standby_from_counters(0, &[1, 2, 3]).is_none());
+        assert!(standby_from_counters(0, &[1, -2, 3, 4]).is_none());
     }
 
     #[test]

@@ -14,7 +14,7 @@
   <a href="https://github.com/DO0OG/AsterCache/actions/workflows/kernel-build.yml"><img alt="Kernel Build" src="https://github.com/DO0OG/AsterCache/actions/workflows/kernel-build.yml/badge.svg"></a>
 </p>
 
-> **Read before use.** AsterCache physically moves file data, so back up drives that hold important data before using it. Validation covers one SMR drive (WD20EZAZ) and one real game (Frostpunk); CMR drives have not been tested. Anti-cheat games have only usage records from one PC and no controlled validation ([Anti-cheat compatibility](docs/ANTICHEAT.md)).
+> **Read before use.** AsterCache physically moves file data, so back up drives that hold important data before using it. Validation covers one SMR drive (WD20EZAZ) and one real game (Frostpunk); CMR drives have not been tested. Anti-cheat games have only usage records from one PC and no controlled validation ([Anti-cheat compatibility](docs/ANTICHEAT.md)). For what is recorded while a game runs and the caution about game publishers' terms of service, read [What is recorded and terms-of-service caution](docs/ANTICHEAT.md#what-is-recorded-and-terms-of-service-caution).
 
 ## What it does
 
@@ -43,6 +43,7 @@ Before you start a game, it reads file ranges chosen from the earlier plays of t
 - The effect figures are a calculation and an estimate from 4 to 5 plays of one game, Call of Duty. They are not values confirmed by playing with this method. The effect on other games is unknown.
 - Reads that were not recorded (another level or mode, texture streaming during play) are not helped.
 - Games with anti-cheat: no guarantee is made about account sanctions. Read [Anti-cheat compatibility](docs/ANTICHEAT.md) first.
+- While a game runs, file I/O information, the frame interval, and the game process's per-second network bytes are recorded on this PC (the content is not recorded, and nothing is sent anywhere). The terms of service of some game publishers forbid unauthorized third-party programs that collect game information, and how each publisher views these records has not been checked. If it is judged a violation of the terms, the account can be sanctioned, and the responsibility is the user's. How to turn it off and the details are in [What is recorded and terms-of-service caution](docs/ANTICHEAT.md#what-is-recorded-and-terms-of-service-caution); this is not legal advice.
 - Automatic disk trace is allowed for Easy Anti-Cheat and BattlEye. The read cap for automatic tracing is decided from a system-wide process-I/O sample. The resident service no longer maps game files or accesses them at game start; it only reads through the file cache. Neither path opens a game, launcher, or anti-cheat process. Manual trace, frame recording, pinning, and SSD assist storage keep their existing gates. Anti-cheat vendor reactions are unverified. Disable automatic trace with `auto.trace: false`; use `games[].mode: "relocate_only"` to keep trace but disable resident prewarm actions, or `mode: "off"`/`paused: true` to stop new work for one game.
 
 ## Getting started

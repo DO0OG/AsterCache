@@ -138,6 +138,11 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// 실제로 지키는 가용 메모리 하한(MiB): 계획 파일의 하한과 `AVAILABLE_FLOOR_MIB` 가운데 큰 값.
+    pub fn available_floor_mib(&self) -> u64 {
+        self.hold_floor_mib.max(crate::constants::AVAILABLE_FLOOR_MIB)
+    }
+
     pub fn game_index(&self, name: &str) -> Option<usize> {
         self.games.iter().position(|g| g.name == name)
     }
@@ -823,6 +828,20 @@ mod tests {
         let mut v = example();
         v["generation"] = json!("7");
         assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))));
+    }
+
+    #[test]
+    fn r1_unknown_optional_keys_in_a_version_3_plan_are_ignored() {
+        let base = parse_value(&example()).unwrap();
+        let mut v = example();
+        v["games"][0]["set"]["range_details"] = json!([{"p": 0.5, "tau": 12, "grade": 1, "cache_share": 1.0, "device_ms": 2.5, "game_shares_read": true, "disk_position": 7}]);
+        v["games"][0]["set"]["files"][0]["layout_key"] = json!(123);
+        v["games"][0]["unknown_option"] = json!("x");
+        v["unknown_header_option"] = json!(1);
+        let plan = parse_value(&v).unwrap();
+        assert_eq!(plan.generation, base.generation);
+        let (a, b) = (plan.games[0].set.as_ref().unwrap(), base.games[0].set.as_ref().unwrap());
+        assert_eq!((a.ranges.clone(), a.files.len(), a.fingerprint), (b.ranges.clone(), b.files.len(), b.fingerprint), "모르는 키는 범위·파일·지문에 영향을 주지 않음");
     }
 
     #[test]

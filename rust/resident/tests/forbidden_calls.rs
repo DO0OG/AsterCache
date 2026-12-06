@@ -23,6 +23,16 @@ const BANNED: &[&str] = &[
     "NtSuspendProcess",
     "NtResumeProcess",
     "NtSetInformationProcess",
+    // 게임 파일 이동·매핑·이미지 적재 호출: 서비스는 파일 캐시만 채웁니다.
+    "FSCTL_MOVE_FILE",
+    "FSCTL_MARK_HANDLE",
+    "CreateFileMappingW",
+    "MapViewOfFile",
+    "PrefetchVirtualMemory",
+    "LoadLibraryExW",
+    // 문서화되지 않은 스레드 정보 호출 (입출력 우선순위는 핸들 힌트만 씀).
+    "NtSetInformationThread",
+    "NtQueryInformationThread",
 ];
 
 fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {

@@ -4,6 +4,7 @@ use super::wide;
 use crate::constants::SERVICE_NAME;
 use crate::stop::StopSignal;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR};
 use windows_sys::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT};
@@ -12,12 +13,21 @@ use windows_sys::Win32::System::Services::{
     SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 
+/// 사용자 정의 제어 코드 128: 가장 최근에 플레이한 등록 게임을 지금 예열해 달라는 요청 (트레이의 "게임 준비").
+pub const CONTROL_PREWARM_NOW: u32 = 128;
+
 static STOP: StopSignal = StopSignal::new();
+static PREWARM_REQUESTED: AtomicBool = AtomicBool::new(false);
 static STATUS_HANDLE: OnceLock<usize> = OnceLock::new();
 /// 서비스 본체: 초기화가 끝나면 `ready` 를 불러 `RUNNING` 을 알리게 하고, 멈춤 신호가 오거나 스스로 끝날 때 돌아옵니다. 0 이 아닌 값은 초기화 실패 등의 종료 코드.
 pub type ServiceMain = fn(&StopSignal, &dyn Fn()) -> u32;
 
 static MAIN: OnceLock<ServiceMain> = OnceLock::new();
+
+/// 제어 코드 128 이 왔으면 true 를 한 번만 돌려줍니다 (한 단계 루프가 부름).
+pub fn take_prewarm_request() -> bool {
+    PREWARM_REQUESTED.swap(false, Ordering::AcqRel)
+}
 
 /// 콘솔 개발 모드: Ctrl+C·창 닫기를 멈춤 신호로 바꿉니다. 그 신호를 돌려줍니다.
 pub fn console_stop_signal() -> &'static StopSignal {
@@ -72,6 +82,11 @@ unsafe extern "system" fn control_handler(control: u32, _event: u32, _data: *mut
             NO_ERROR
         }
         SERVICE_CONTROL_INTERROGATE => NO_ERROR,
+        // 제어 처리기는 서비스 제어 관리자의 스레드에서 빨리 돌아와야 하므로 표시만 하고 일은 한 단계 루프가 합니다.
+        CONTROL_PREWARM_NOW => {
+            PREWARM_REQUESTED.store(true, Ordering::Release);
+            NO_ERROR
+        }
         _ => windows_sys::Win32::Foundation::ERROR_CALL_NOT_IMPLEMENTED,
     }
 }
@@ -90,4 +105,22 @@ fn report(state: u32, accepted: u32, wait_hint_ms: u32, exit_code: u32) {
     };
     // SAFETY: 핸들은 등록 때 받은 것이고 구조체는 올바른 크기.
     unsafe { SetServiceStatus(handle as SERVICE_STATUS_HANDLE, &status) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_code_128_marks_one_prewarm_request_and_other_controls_do_not() {
+        assert!(!take_prewarm_request());
+        // SAFETY: 처리기는 컨텍스트 포인터를 쓰지 않으므로 널 포인터를 넘겨도 됩니다.
+        let unknown = unsafe { control_handler(129, 0, std::ptr::null_mut(), std::ptr::null_mut()) };
+        assert_eq!(unknown, windows_sys::Win32::Foundation::ERROR_CALL_NOT_IMPLEMENTED);
+        assert!(!take_prewarm_request(), "다른 제어 코드는 요청을 만들지 않음");
+        // SAFETY: 위와 같음.
+        assert_eq!(unsafe { control_handler(CONTROL_PREWARM_NOW, 0, std::ptr::null_mut(), std::ptr::null_mut()) }, NO_ERROR);
+        assert!(take_prewarm_request());
+        assert!(!take_prewarm_request(), "요청은 한 번만 넘어감");
+    }
 }

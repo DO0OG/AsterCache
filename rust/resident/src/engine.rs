@@ -1,19 +1,15 @@
-//! 상주 서비스의 한 단계 루프: 판단 규칙 모듈과 운영체제 모듈을 이어, 1초마다 계획 파일·프로세스 표본·유지 중인 뷰를 살피고
+//! 상주 서비스의 한 단계 루프: 판단 규칙 모듈과 운영체제 모듈을 이어, 1초마다 계획 파일·프로세스 표본·게임 중 다시 읽기를 살피고
 //! 게임이 실행 중이 아닐 때의 일(예열·캐시 점검)을 합니다. 판단은 규칙 모듈에 있고 여기는 순서와 기록만 맡습니다.
 
 use crate::budget::{GameShares, Ledger};
 use crate::constants::*;
-use crate::guarded_walk::{lift_with_budget_stop as guarded_lift, probe_with_budget_stop as guarded_probe, GuardedReport};
-use crate::hold_rules::{choose_arm, grab_cap_bytes, may_grab, memory_decision, release_reason, Arm, MemoryDecision, MemoryReading, ReleaseInput, ReleaseReason};
+use crate::guarded_walk::{lift_with_budget_stop as guarded_lift, probe_with_budget_stop as guarded_probe, GuardedReport, OpenGate, SkipReason, StopCheck, StopReason};
 use crate::load_monitor::LoadMonitor;
 use crate::os::clock::filetime_now;
 use crate::os::disk::DiskMonitor;
 use crate::os::guarded_read::GuardedReader;
-use crate::os::io_priority::LowIoPriority;
-use crate::os::mapping::{HeldViews, Mapper};
-use crate::os::memory::{available_mib, memory_status, pagefile_written_bytes, LowMemoryNotice, MemoryStatus};
+use crate::os::memory::{available_mib, memory_status, pagefile_written_bytes, LowMemoryNotice};
 use crate::os::processes::Sampler;
-use crate::os::random::random_byte;
 use crate::os::reread::{RereadOutcome, RereadTicket, RereadWorker};
 use crate::os::watch::{DirWatcher, Notice};
 use crate::plan::{normalize_path, ConfigStamp, Game, Plan, Range, SetData};
@@ -22,14 +18,12 @@ use crate::plan_watch::{Input, PlanWatch, Verdict};
 use crate::probe_rules::{lift_gained_nothing, missing_ratio, needs_rewarm, pick_samples, probe_may_request_lift};
 use crate::records::{OpLine, PlayRecord};
 use crate::reread_rules::{decide_round, CandidateCohort, RereadCandidate, RoundDecision, StandbySample};
-use crate::staged_release::{step_release, StepEnd, StepReport};
 use crate::stop::{PublishGate, StopSignal};
 use crate::store::Store;
 use crate::timefmt::{day_number, utc_string};
-use crate::touch_walk::{plan_windows, walk, OpenGate, SkipReason, StopCheck, StopReason, WalkOptions, WalkReport};
 use crate::tracker::{Event, Tracker};
-use crate::walk_stops::{idle_may_start, start_blocker, stop_label, stop_reason, BusyCause, IdleGate, Kind, SampleState, Signals, StartGate};
-use crate::warm_rules::{choose_target, disk_state, observe_due, probe_order, warm_allowance, DiskReadDelayWindow, DiskState, ForeignLoadWindow, ProbeRound};
+use crate::walk_stops::{idle_may_start, start_blocker, stop_label, stop_reason, BusyCause, IdleGate, SampleState, Signals, StartGate};
+use crate::warm_rules::{choose_target, disk_state, may_prewarm, observe_due, probe_order, warm_allowance, DiskReadDelayWindow, DiskState, ForeignLoadWindow, ProbeRound};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -121,6 +115,10 @@ pub struct Engine<'a> {
     play: Option<PlayState>,
     watchers: Vec<DirWatcher>,
     reread_gates: HashMap<String, Arc<PublishGate>>,
+    /// 이번 실행에서 게임이 실행되기 전에 예열이 끝까지 간 범위: 게임 → 파일 번호 → 구간. 다시 읽기는 여기에 든 범위만 읽습니다.
+    prewarmed: HashMap<String, HashMap<u64, BTreeMap<u64, u64>>>,
+    /// 제어 코드 128 이 게임별로 마지막에 받아들여진 시각 (60초에 한 번만 받음).
+    prewarm_requested_at_ms: HashMap<String, u64>,
     changes_tx: Sender<Notice>,
     pause_until_ms: HashMap<String, u64>,
     /// 게임별로 바뀐 범위 목록 파일(정규화한 경로)만 일시 중지하는 시각: 예열·캐시 점검·게임 시작 시 접근에서 그 파일만 뺍니다 (이슈 #456).
@@ -145,26 +143,14 @@ pub struct Engine<'a> {
 /// 진행 중인 플레이 하나의 상태.
 struct PlayState {
     game: String,
-    started_ms: u64,
     load: LoadMonitor,
     record: PlayRecord,
-    held: HeldViews,
-    hold_started: Option<Instant>,
     set_fingerprint: Option<u64>,
-    hold_set_fingerprint: Option<u64>,
     plan_config_stamp: Option<ConfigStamp>,
-    available_min_mib: Option<u64>,
-    pagefile_at_hold_start: Option<u64>,
-    next_ws_ms: u64,
     update_started: bool,
     files_changed: bool,
-    /// 시스템의 메모리 부족 알림 (매핑을 유지하는 동안에만 만듦).
+    /// 시스템의 메모리 부족 알림 (게임 중 다시 읽기의 압박 판정에 씀).
     low_memory: Option<LowMemoryNotice>,
-    /// 단계 해제가 이어지는 중: 하한 + 히스테리시스 위로 돌아올 때까지 이어서 해제함.
-    stepping: bool,
-    /// 이 플레이에서 단계로 푼 묶음 수와 그 매핑 바이트.
-    staged_batches: u32,
-    staged_released_bytes: u64,
     reread: RereadPlayState,
 }
 
@@ -175,7 +161,6 @@ struct RereadPlayState {
     stop_reason: Option<String>,
     previous: Option<StandbySample>,
     last_sample: Option<StandbySample>,
-    released_ranges: Vec<Range>,
     resume_ranges: Vec<Range>,
     excluded_ranges: Vec<Range>,
     excluded_files: HashSet<usize>,
@@ -183,12 +168,6 @@ struct RereadPlayState {
     /// 끝난 회차들이 발행한 요청 바이트의 합 (진행 중인 회차는 티켓에서 더함).
     requested_done: u64,
     disks: Vec<String>,
-    /// 게임 시작 시 접근에서 실제로 매핑을 유지한 범위: 매핑을 유지할 수 있는 파일의 첫 로딩 범위 가운데 여기에 없는 것이 "처음에 유지하지 못한" 범위입니다.
-    touched_ranges: Vec<Range>,
-    /// 게임 시작 시 접근이 끝까지 갔거나 유지 한도로 멈춰, 유지하지 못한 매핑 유지 가능 첫 로딩 범위가 캐시에 있다고 볼 근거가 있는가.
-    first_load_holdable: bool,
-    /// 지금 도는 회차가 유지하지 못한 매핑 유지 가능 첫 로딩 범위만 고른 것인가: 이 회차의 빗나감은 연속 빗나감으로 세지 않습니다.
-    round_soft: bool,
     /// 압박으로 취소한 티켓의 세대: 같은 티켓은 건너뜀 횟수에 한 번만 셉니다.
     cancelled_ticket: Option<u64>,
     /// 플레이 끝 로그 줄의 앞부분: 마지막 회차의 정산이 끝난 뒤 요약을 붙여 남깁니다.
@@ -217,7 +196,11 @@ struct RereadPlayState {
     open_errors: u32,
     open_failures: u32,
     misses: u32,
+    /// 캐시 적중으로 확인되지 않은 요청 수.
+    unconfirmed: u32,
     miss_request_bytes: u64,
+    /// 게임 시작 때 가져온, 이번 실행에서 예열이 끝난 범위 (파일 번호 → 구간).
+    prewarmed: HashMap<u64, BTreeMap<u64, u64>>,
 }
 
 impl RereadPlayState {
@@ -313,7 +296,7 @@ impl World {
         self.started.elapsed().as_millis() as u64
     }
 
-    /// 직전 표본 뒤 `min_gap_ms` 가 지났으면 표본을 떠 추적기에 반영하고 사건을 쌓습니다. 새 표본을 반영했으면 게임 프로세스의 읽기 증가량과 간격을 돌려줍니다.
+    /// 직전 표본 뒤 `min_gap_ms` 가 지났으면 표본을 수집해 추적기에 반영하고 사건을 쌓습니다. 새 표본을 반영했으면 게임 프로세스의 읽기 증가량과 간격을 돌려줍니다.
     /// 표본이 실패하거나 비어 있으면 상태를 그대로 두고 `Unavailable` 로 기록합니다 ("게임이 없음" 이 아니라 "모름").
     fn poll(&mut self, plan: &Plan, min_gap_ms: u64) -> Option<(u64, u64)> {
         let now_ms = self.now_ms();
@@ -429,6 +412,8 @@ impl<'a> Engine<'a> {
             play: None,
             watchers: Vec::new(),
             reread_gates: HashMap::new(),
+            prewarmed: HashMap::new(),
+            prewarm_requested_at_ms: HashMap::new(),
             changes_tx,
             pause_until_ms: HashMap::new(),
             pause_files_until_ms: HashMap::new(),
@@ -475,7 +460,6 @@ impl<'a> Engine<'a> {
     fn shutdown(&mut self) {
         if let Some(mut play) = self.play.take() {
             self.stop_reread(&mut play, "service_stopping");
-            finish_hold(&mut play, ReleaseReason::GameExit);
             play.reread.end_log_prefix = format!("{}: play cut short by service stop", play.game);
             if self.reread_worker.as_ref().is_some_and(RereadWorker::has_round_in_flight) {
                 self.reread_finishing.push_back(play);
@@ -529,10 +513,15 @@ impl<'a> Engine<'a> {
         }
 
         self.roll_ledger_day(now_ms, now_ft);
+        if crate::os::service::take_prewarm_request() {
+            if let Some(plan) = self.plan.clone() {
+                self.request_prewarm_of_latest_game(&plan, now_ms);
+            }
+        }
         self.collect_reread_outcome(now_ms);
         if let Some(plan) = self.plan.clone() {
             let sample = self.world.poll(&plan, 0);
-            self.process_changes(&plan, now_ms);
+            self.process_changes(now_ms);
             self.prune_file_pauses(&plan, now_ms);
             if let Some((delta, elapsed)) = sample {
                 if let Some(p) = self.play.as_mut() {
@@ -542,7 +531,6 @@ impl<'a> Engine<'a> {
                 self.handle_pending(now_ft, &plan);
             }
 
-            self.maintain_hold(now_ms, &plan);
             self.maintain_reread(now_ms, &plan);
             self.collect_reread_outcome(now_ms);
             self.retry_watchers(now_ms, &plan);
@@ -550,6 +538,33 @@ impl<'a> Engine<'a> {
         }
 
         false
+    }
+
+    /// 서비스 제어 코드 128: 마지막 플레이 종료 시각이 가장 가까운, 예열이 허용된 게임의 예열을 요청합니다.
+    /// 게임이 실행 중이거나 조건이 안 맞으면 사유만 로그에 남기고 아무것도 하지 않습니다.
+    fn request_prewarm_of_latest_game(&mut self, plan: &Plan, now_ms: u64) {
+        if self.world.tracker.game_active() || self.play.is_some() {
+            self.log("prewarm request (control 128) ignored: a registered game is running");
+            return;
+        }
+        let latest = plan.games.iter().filter(|g| g.warm_set().is_some() && self.usable(g, now_ms)).max_by_key(|g| g.last_play_end_filetime);
+        let Some(game) = latest else {
+            self.log("prewarm request (control 128) ignored: no registered game can be prewarmed (no range list, not allowed, paused or not watched)");
+            return;
+        };
+        let name = game.name.clone();
+        // 같은 게임의 요청은 60초에 한 번만 받고, 이미 대기 중인 요청의 재시도 시각이나 효과 없는 예열 뒤의 쉼은 건드리지 않습니다.
+        if self.prewarm_requested_at_ms.get(&name).is_some_and(|&last| now_ms.saturating_sub(last) < PREWARM_REQUEST_MIN_GAP_MS) {
+            self.log(&format!("{name}: prewarm request (control 128) ignored: another one was accepted in the last 60 s"));
+            return;
+        }
+        self.prewarm_requested_at_ms.insert(name.clone(), now_ms);
+        if self.warm_requests.iter().any(|request| request.game.as_deref() == Some(name.as_str())) {
+            self.log(&format!("{name}: prewarm request (control 128) merged into the waiting request"));
+        } else {
+            self.enqueue_warm(Some(name.clone()), now_ms);
+            self.log(&format!("{name}: prewarm requested by control 128"));
+        }
     }
 
     /// 날이 바뀌어 하루 읽기 예산이 돌아오면, 예산이 없어 지워졌던 일반 예열 요청을 다시 만들고 캐시 점검 회차를 바로 시작합니다.
@@ -631,7 +646,7 @@ impl<'a> Engine<'a> {
         self.world.watch_epoch += 1;
         self.reread_gates.clear();
         self.world.unwatched.clear();
-        for game in plan.games.iter().filter(|g| g.set.is_some() && (g.allow.idle_warm || g.allow.start_touch || g.allow.hold)) {
+        for game in plan.games.iter().filter(|g| g.set.is_some() && g.allow.idle_warm) {
             let Some(set) = &game.set else { continue };
             let publish_gate = Arc::new(PublishGate::new());
             self.reread_gates.insert(game.name.clone(), Arc::clone(&publish_gate));
@@ -690,7 +705,7 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// 플레이 중인 게임의 업데이트 프로세스가 실행됨: 유지 중인 뷰가 있으면 바로 해제합니다 (R-9).
+    /// 플레이 중인 게임의 업데이트 프로세스가 실행됨: 게임 중 다시 읽기를 멈춥니다 (R-9).
     /// 예열·캐시 점검은 일시 중지하지 않습니다: 런처는 실행 중인 동안 아무 때나 업데이트하므로 "런처가 실행된 뒤 30분" 은 업데이트를 가려내지 못하고,
     /// 런처가 실행되는 때는 곧 게임을 할 때라 예열이 가장 필요한 때입니다. 런처의 업데이트로부터는 범위 목록 파일 변경 알림(`on_files_may_change`)이 지킵니다.
     fn on_update_process_started(&mut self, game: &str) {
@@ -700,23 +715,15 @@ impl<'a> Engine<'a> {
             return;
         }
         p.update_started = true;
-        let released = !p.held.is_empty();
-        if released {
-            finish_hold(&mut p, ReleaseReason::UpdateProcess);
-        }
         self.stop_reread(&mut p, "update_process");
         self.play = Some(p);
-        if released {
-            self.log(&format!("{game}: update process started; held views released"));
-        }
     }
 
-    /// 범위 목록 파일이 바뀜 (R-9, 이슈 #456): 바뀐 파일의 열린 뷰만 바로 해제하고 그 파일만 예열·캐시 점검·게임 시작 시 접근에서 30분 뺍니다.
-    /// 경로를 알 수 없는 알림과 감시 실패(`ChangeScope::Game`)는 그 게임의 뷰를 모두 해제하고 게임 전체를 30분 일시 중지합니다.
-    fn on_files_may_change(&mut self, plan: &Plan, game: &str, now_ms: u64, scope: &ChangeScope, why: &str) {
+    /// 범위 목록 파일이 바뀜 (R-9, 이슈 #456): 그 파일만 예열·캐시 점검·다시 읽기에서 30분 뺍니다.
+    /// 경로를 알 수 없는 알림과 감시 실패(`ChangeScope::Game`)는 게임 전체를 30분 일시 중지합니다.
+    fn on_files_may_change(&mut self, game: &str, now_ms: u64, scope: &ChangeScope, why: &str) {
         let until = now_ms + UPDATE_PAUSE_MS;
-        let set = plan.game_index(game).and_then(|i| plan.games[i].set.as_ref());
-        let mut released = false;
+        self.prewarmed.remove(game); // 바뀐 파일이 있으면 예열한 내용을 믿을 수 없으므로 다시 예열할 때까지 다시 읽지 않음
         if let Some(gate) = self.reread_gates.get(game) {
             gate.block();
         }
@@ -725,10 +732,6 @@ impl<'a> Engine<'a> {
                 self.pause_until_ms.insert(game.to_string(), until);
                 if let Some(p) = self.play.as_mut().filter(|p| p.game == game) {
                     p.files_changed = true;
-                    if !p.held.is_empty() {
-                        finish_hold(p, ReleaseReason::FilesChanged);
-                        released = true;
-                    }
                 }
 
                 "the changed files are unknown, whole game".to_string()
@@ -737,15 +740,6 @@ impl<'a> Engine<'a> {
                 let pauses = self.pause_files_until_ms.entry(game.to_string()).or_default();
                 for path in paths {
                     pauses.insert(path.clone(), until);
-                }
-
-                if let (Some(p), Some(set)) = (self.play.as_mut().filter(|p| p.game == game), set) {
-                    if !p.held.is_empty() && p.held.release_files(&set.file_indices(paths)) > 0 {
-                        released = true;
-                        if p.held.is_empty() {
-                            close_hold_record(p, ReleaseReason::FilesChanged, 0);
-                        }
-                    }
                 }
 
                 format!("{} set file(s)", paths.len())
@@ -759,11 +753,11 @@ impl<'a> Engine<'a> {
             self.play = Some(p);
         }
 
-        self.log(&format!("{game}: {why}; {what} changed, lifting, probing and touching paused for 30 min{}", if released { ", held views released" } else { "" }));
+        self.log(&format!("{game}: {why}; {what} changed, lifting, probing and re-reading paused for 30 min"));
     }
 
     /// 감시 스레드의 알림을 처리합니다 (한 단계에 한 번, 사건 처리보다 먼저: 같은 단계에 시작한 플레이가 이 일시 중지를 보게).
-    fn process_changes(&mut self, plan: &Plan, now_ms: u64) {
+    fn process_changes(&mut self, now_ms: u64) {
         self.world.drain_notices();
         // 게임이 실행 중이 아닐 때만 예열하는 파일의 변경: 그 파일의 예열만 30분 일시 중지하고, 뷰·다시 읽기·발행 문은 건드리지 않음
         for (game, paths) in self.world.idle_changed.drain().collect::<Vec<_>>() {
@@ -775,7 +769,7 @@ impl<'a> Engine<'a> {
         for (game, scope) in changes {
             // 감시가 끊긴 게임은 어느 파일이 바뀌는지 알 수 없으므로 게임 전체로 봄
             let (scope, why) = if self.world.unwatched.contains(&game) { (ChangeScope::Game, "set file watch failed") } else { (scope, "a set file changed") };
-            self.on_files_may_change(plan, &game, now_ms, &scope, why);
+            self.on_files_may_change(&game, now_ms, &scope, why);
         }
     }
 
@@ -807,27 +801,17 @@ impl<'a> Engine<'a> {
     // ---- 게임이 실행된 순간 (R-5, R-6, R-7) ----
 
     /// 시작을 처음 알아챈 표본부터 모은 게임 읽기 누계를 플레이의 읽기 기록으로 넘겨, 이미 큰 읽기면 접근하지 않습니다.
-    fn on_play_started(&mut self, plan: &Arc<Plan>, game_name: &str, started_ms: u64, now_ft: u64, ambiguous: bool) {
+    fn on_play_started(&mut self, plan: &Arc<Plan>, game_name: &str, _started_ms: u64, now_ft: u64, ambiguous: bool) {
         let now_ms = self.now_ms();
         let mut play = PlayState {
             game: game_name.to_string(),
-            started_ms,
             load: self.world.start_load.take().unwrap_or_default(),
             record: PlayRecord { game: game_name.to_string(), started_at: utc_string(now_ft), started_at_filetime: now_ft, plan_generation: plan.generation, ..PlayRecord::default() },
-            held: HeldViews::default(),
-            hold_started: None,
             set_fingerprint: None,
-            hold_set_fingerprint: None,
             plan_config_stamp: Some(plan.config_stamp),
-            available_min_mib: None,
-            pagefile_at_hold_start: None,
-            next_ws_ms: 0,
             update_started: false,
             files_changed: false,
             low_memory: None,
-            stepping: false,
-            staged_batches: 0,
-            staged_released_bytes: 0,
             reread: RereadPlayState::default(),
         };
 
@@ -840,7 +824,7 @@ impl<'a> Engine<'a> {
             ambiguous,
             actions_paused: self.ledger.actions_paused(game_name),
             overlap: self.world.tracker.overlapping(),
-            start_touch_allowed: game.is_some_and(|g| g.allow.start_touch),
+            keep_allowed: game.is_some_and(|g| g.allow.idle_warm),
             has_set: game.is_some_and(|g| g.set.is_some()),
             unwatched: self.world.unwatched.contains(game_name),
             paused: self.paused(game_name, now_ms),
@@ -853,8 +837,8 @@ impl<'a> Engine<'a> {
 
         match (game, start_blocker(&gate)) {
             (Some(g), None) => {
-                self.log(&format!("{game_name}: play started; touching the first-load set"));
-                self.start_touch(plan, g, &mut play);
+                self.log(&format!("{game_name}: play started; re-reading the prewarmed ranges from the file cache only"));
+                self.start_reread(g, &mut play);
             }
             (_, why) => {
                 play.record.no_action_reason = why.map(String::from);
@@ -863,138 +847,32 @@ impl<'a> Engine<'a> {
         }
 
         self.play = Some(play);
-        // 접근하는 도중 온 변경 알림을 바로 처리해, 바뀐 파일의 뷰는 유지한 채로 두지 않고 해제함
+        // 시작하는 도중 온 변경 알림을 바로 처리해, 바뀐 파일을 다시 읽지 않게 함
         if !self.world.changed.is_empty() {
-            self.process_changes(plan, self.now_ms());
+            self.process_changes(self.now_ms());
         }
     }
 
-    fn start_touch(&mut self, plan: &Plan, game: &Game, play: &mut PlayState) {
+    /// 게임이 실행된 순간 게임 중 다시 읽기를 켭니다. 매핑을 만들지 않고 게임 시작 시 접근도 하지 않으며,
+    /// 읽기는 작업 스레드가 파일 캐시에 있는 범위만 다시 읽습니다 (디스크로 가는 읽기는 확인용 표본뿐).
+    fn start_reread(&mut self, game: &Game, play: &mut PlayState) {
         let Some(full_set) = game.set.as_ref() else { return };
         play.record.set_mib = full_set.bytes >> 20;
         play.set_fingerprint = Some(full_set.fingerprint);
-        let roots = game.normalized_roots();
-        play.hold_set_fingerprint = Some(full_set.first_load_fingerprint(&roots));
-        let no_hold_plays = self.ledger.no_hold_plays(&game.name);
-        let random = if game.allow.hold && no_hold_plays < NO_HOLD_PLAY_LIMIT { random_byte() } else { None };
-        let arm = choose_arm(game.allow.hold, no_hold_plays, random);
-        play.record.arm = arm.map(|a| a.label().to_string());
-        if game.allow.hold && arm.is_none() {
-            play.record.no_action_reason = Some("hold_arm_random_unavailable".into());
-            self.log(&format!("{}: hold arm could not be randomized; not touching", game.name));
-            return;
-        }
-
-        if arm == Some(Arm::Hold) && game.allow.hold {
-            play.reread.started = true;
-            play.reread.started_at = Some(Instant::now());
-            play.reread.disks = game.disk_keys();
-            play.record.reread_started = Some(true);
-            self.log(&format!("{}: R4 started (hold arm)", game.name));
-            if let Some(worker) = self.reread_worker.as_ref() {
-                worker.start_sampling();
-            } else {
-                self.stop_reread(play, "worker_unavailable");
-            }
-        } else {
-            // 매핑을 유지하지 않는 비교용 플레이에는 경기 중 다시 읽기도 켜지 않습니다.
-            play.record.reread_started = Some(false);
-        }
-
-        if arm == Some(Arm::NoHold) {
-            play.record.touch_stop_reason = Some("no_hold_comparison_arm".into());
-            self.log(&format!("{}: no_hold comparison arm; touching skipped", game.name));
-            return;
-        }
-
-        // R4 는 낮은 I/O 우선순위 힌트를 쓰지 않으며, 매핑을 유지하지 않아도 알림은 압박 문턱에 필요합니다.
-        let notice = LowMemoryNotice::create();
-        if notice.is_none() && arm == Some(Arm::Hold) {
+        play.reread.started = true;
+        play.reread.started_at = Some(Instant::now());
+        play.reread.disks = game.disk_keys();
+        play.reread.prewarmed = self.prewarmed.get(&game.name).cloned().unwrap_or_default();
+        play.record.reread_started = Some(true);
+        self.log(&format!("{}: R4 started (cache-only re-read)", game.name));
+        play.low_memory = LowMemoryNotice::create();
+        if play.low_memory.is_none() {
             self.log("system low-memory notification could not be created; R4 rounds will be skipped while its state is unknown");
         }
-        // 낮은 I/O 우선순위 설정에 실패하면 읽기가 날 수 있는 게임 시작 시 접근을 하지 않습니다 (5.6).
-        let Some(_low) = LowIoPriority::enter() else {
-            play.record.no_action_reason = Some("io_priority_lowering_failed".into());
-            self.log(&format!("{}: I/O priority could not be lowered; not touching", game.name));
-            play.low_memory = notice;
-            return;
-        };
-
-        // 일시 중지 중인 파일은 빼고, 매핑을 유지할 수 없는 파일(`hold: false`)은 `plan_windows` 가 뺍니다: 어느 플레이에서도 그 파일들에는 섹션을 만들지 않음.
-        let set = self.live_set(&game.name, full_set, self.now_ms());
-        let disks = game.disk_keys();
-        let (read_room, budget_stop) = self.ledger.game_room(&game.name, &disks, &self.shares);
-        let mut mapper = Mapper::new(&set, game.normalized_roots());
-        // 처음 매핑을 유지할 때의 한도: 가용 메모리 − 하한 − 여유 (두 종류의 플레이 모두 같은 한도로 비교함). 등급이 높은 쪽부터 이만큼만 접근하고 유지합니다.
-        let opts = start_touch_options(arm == Some(Arm::Hold), read_room, budget_stop, grab_cap_bytes(available_mib(), plan.hold_floor_mib));
-        let started = Instant::now();
-        let mut check = self.walk_check(Kind::Start, plan, &game.name, &disks);
-        check.load = Some(&mut play.load);
-        check.play_started_ms = play.started_ms;
-        check.notice = notice.as_ref();
-        let report = walk(&mut mapper, &plan_windows(&set), opts, &mut check);
-        // 게임이 실행된 순간의 게임 시작 시 접근은 전처럼 하드 폴트 수로 어림한 읽기량을 예산에 답니다 (게임이 실행 중이 아닐 때 읽기의 직접 센 값과 섞지 않음).
-        check.spend.settle(report.est_read_bytes);
-        let save_failed = check.spend.save_failed;
-        self.finish_touch(game, report, set.source.label(), started.elapsed().as_secs_f64(), save_failed, play);
-        if !play.held.is_empty() || play.reread.started {
-            play.low_memory = notice; // 매핑을 유지하는 동안에도 같은 알림을 씀
-        }
-    }
-
-    fn finish_touch(&mut self, game: &Game, report: WalkReport<crate::os::mapping::MappedView>, source: &str, seconds: f64, save_failed: bool, play: &mut PlayState) {
-        let r = &mut play.record;
-        r.touch_bytes = report.touched_bytes;
-        r.touch_hard_faults = report.hard_faults;
-        r.touch_seconds = seconds;
-        r.touch_stop_reason = Some(report.stop.label().to_string());
-        r.gap_read_mib_fault_estimate = report.est_read_bytes as f64 / MIB as f64;
-        r.resident_share_by_touch_faults = (report.touched_bytes > 0).then(|| 1.0 - report.est_read_bytes as f64 / report.touched_bytes as f64);
-        r.skipped_files = report.skipped.len() as u32;
-        for why in report.skipped.values() {
-            *r.skipped_reasons.entry(why.label().to_string()).or_default() += 1;
-        }
-
-        // 유지하지 못한 매핑 유지 가능 범위가 캐시에 있다고 볼 근거: 끝까지 갔거나 유지 한도(가용 메모리·뷰 상한)에서 멈춤. 캐시에 없는 비율 초과·읽기 한도·예산·디스크 바쁨 등은 캐시에 없다는 뜻입니다.
-        play.reread.first_load_holdable = matches!(report.stop, StopReason::Completed | StopReason::TouchCap | StopReason::ViewCap | StopReason::LowMemory);
-        // 열기·매핑에 실패한 파일은 다시 읽기 후보에서도 뺍니다 (`hold: false` 로 건너뛴 파일은 첫 로딩 후보이므로 제외).
-        play.reread.excluded_files.extend(report.skipped.iter().filter(|(_, why)| !matches!(why, SkipReason::HoldNotAllowed)).map(|(file, _)| *file));
-        let held = report.held;
-        if !held.is_empty() {
-            if report.stop.keeps_views() {
-                play.held.extend(held);
-                play.reread.touched_ranges = play.held.held_ranges();
-                r.mapped_bytes = play.held.mapped_bytes();
-                r.held_peak_mib = r.mapped_bytes >> 20;
-                r.working_set_bytes_after_touch = play.held.working_set_bytes();
-                r.working_set_bytes_last_sampled_while_holding = r.working_set_bytes_after_touch;
-                play.hold_started = Some(Instant::now());
-                play.available_min_mib = available_mib();
-                play.pagefile_at_hold_start = pagefile_written_bytes();
-                play.next_ws_ms = self.started.elapsed().as_millis() as u64 + WORKING_SET_SAMPLE_MS;
-            } else {
-                // 기한·메모리 조회 실패·변경·모호성 등으로 끝난 단계는 유지하지 않고 바로 해제함 (접근한 뷰가 뒤늦게까지 남지 않게)
-                r.release_reason = Some(format!("touch_stopped_{}", report.stop.label()));
-                drop(held);
-            }
-        }
-
-        self.log(&format!(
-            "start touch {} source={source}: touched {} MiB, {} hard faults, read {} KiB (hard faults x 64 KiB estimate), {:.1} s, stopped: {}, held {} MiB in {} views, arm {}, daily read budget left on {} {} MiB",
-            game.name,
-            report.touched_bytes >> 20,
-            report.hard_faults,
-            report.est_read_bytes >> 10,
-            seconds,
-            report.stop.label(),
-            play.held.mapped_bytes() >> 20,
-            play.held.view_count(),
-            play.record.arm.as_deref().unwrap_or("none"),
-            game.disk_keys().join(" + "),
-            self.ledger.game_room(&game.name, &game.disk_keys(), &self.shares).0 >> 20
-        ));
-        if save_failed {
-            self.log("state file write failed");
+        if let Some(worker) = self.reread_worker.as_ref() {
+            worker.start_sampling();
+        } else {
+            self.stop_reread(play, "worker_unavailable");
         }
     }
 
@@ -1003,17 +881,10 @@ impl<'a> Engine<'a> {
         // 새 세대가 오지 않는 종료 경로가 있으므로, 종료 뒤 처리와 다시 읽기 정산이 끝날 시간을 두고 점검 회차를 예약합니다 (게임이 실행 중이거나 디스크가 바쁘면 회차는 돌지 않음).
         self.probe_round.schedule_by(self.now_ms().saturating_add(PLAY_END_PROBE_DELAY_MS));
         self.stop_reread(&mut play, "game_exit");
-        let held = !play.held.is_empty();
-        finish_hold(&mut play, ReleaseReason::GameExit);
-        if held {
-            self.log(&format!("{game}: released held views ({})", ReleaseReason::GameExit.label()));
-        }
 
         play.record.fast_exit = fast_exit;
         play.record.ran_seconds = ran_ms as f64 / 1000.0;
-        // 매핑을 유지하지 않는 플레이의 횟수는 게임 시작 시 접근을 실제로 한 플레이만 셉니다 (우선순위 설정 실패 등으로 건너뛴 플레이는 비교에 쓸 수 없음).
-        let no_hold = play.record.arm.as_deref() == Some(Arm::NoHold.label()) && play.record.touch_stop_reason.as_deref() == Some("no_hold_comparison_arm");
-        self.ledger.note_play_end(game, fast_exit, no_hold);
+        self.ledger.note_play_end(game, fast_exit, false);
         self.bill_reread_requests(&mut play);
         self.save_ledger();
         let has_in_flight = self.reread_worker.as_ref().is_some_and(RereadWorker::has_round_in_flight);
@@ -1033,79 +904,7 @@ impl<'a> Engine<'a> {
         self.log(&format!("{}; R4 {summary}", play.reread.end_log_prefix));
     }
 
-    // ---- 매핑을 유지하는 동안 (R-6) ----
-
-    /// 매핑을 유지하는 동안 1초마다: 메모리 → 그 밖의 해제 시점 순으로 봅니다. 가용 메모리 조회 실패·시스템 부족 알림·커밋 여유 부족은 전부 해제하고,
-    /// 가용 메모리가 하한 아래면 등급이 낮은 뷰부터 묶음으로 해제하며 묶음마다 다시 재서 하한 위(히스테리시스 포함)로 돌아오면 멈춥니다. 한 번 해제한 것은 다시 유지하지 않습니다.
-    fn maintain_hold(&mut self, now_ms: u64, plan: &Plan) {
-        let plan_idle = !self.plan_active;
-        let floor = plan.hold_floor_mib;
-        let Some(play) = self.play.as_mut().filter(|p| !p.held.is_empty()) else { return };
-        let game = plan.game_index(&play.game).map(|i| &plan.games[i]);
-        let reading = measure_memory(play.low_memory.as_ref());
-        play.available_min_mib = match (play.available_min_mib, reading.available_mib) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-
-        let decision = memory_decision(&reading, floor, play.stepping);
-        let input = ReleaseInput {
-            now_ms,
-            play_started_ms: play.started_ms,
-            first_long_load_ended: play.load.first_long_load_ended(),
-            game_exited: false,
-            plan_idle,
-            hold_allowed: game.is_some_and(|g| g.allow.hold && g.set.is_some()),
-            set_changed: game.and_then(|g| g.set.as_ref().map(|set| set.first_load_fingerprint(&g.normalized_roots()))) != play.hold_set_fingerprint,
-            update_process_started: play.update_started,
-            files_changed: play.files_changed || self.world.unwatched.contains(&play.game),
-            ambiguous: self.world.tracker.play().is_some_and(|p| p.game == play.game && p.ambiguous),
-        };
-        let name = play.game.clone();
-        let whole = match decision {
-            MemoryDecision::All(reason) => Some(reason),
-            _ => release_reason(&input),
-        };
-        if let Some(reason) = whole {
-            finish_hold(play, reason);
-            self.log(&format!("{name}: released held views ({})", reason.label()));
-        } else if decision == MemoryDecision::Step {
-            let notice = play.low_memory.as_ref();
-            let report = step_release(&mut play.held, reading, &mut || measure_memory(notice), floor, RELEASE_BATCH_BYTES, RELEASE_MAX_BATCHES_PER_STEP, RELEASE_MAX_VIEWS_PER_STEP);
-            if play.reread.started && !play.reread.stopped {
-                play.reread.released_ranges.extend(report.released_ranges.iter().copied());
-            }
-            play.staged_batches += report.batches;
-            play.staged_released_bytes += report.released_bytes;
-            play.stepping = report.end == StepEnd::Limited;
-            let (left_mib, end) = (play.held.mapped_bytes() >> 20, report.end);
-            let grades_left = play.held.grade_span().map_or("none".to_string(), |(low, high)| format!("{low}..{high}"));
-            close_step_record(play, &report);
-
-            self.log(&format!(
-                "{name}: available memory {} MiB is below the {floor} MiB floor; released {} batch(es), {} MiB of the lowest grades{}, {left_mib} MiB still held (grades {grades_left}) ({})",
-                reading.available_mib.map_or("unknown".to_string(), |a| a.to_string()),
-                report.batches,
-                report.released_bytes >> 20,
-                if report.released_all_bytes > 0 { format!(" and then all the rest, {} MiB", report.released_all_bytes >> 20) } else { String::new() },
-                match end {
-                    StepEnd::Recovered => "back above the floor".to_string(),
-                    StepEnd::Limited => "step limit, continuing next second".to_string(),
-                    StepEnd::Exhausted => "nothing left to release".to_string(),
-                    StepEnd::All(reason) => reason.label().to_string(),
-                }
-            ));
-        } else if now_ms >= play.next_ws_ms {
-            play.stepping = false;
-            // 해제할 때는 재지 않으므로 매핑을 유지하는 동안 가끔 재어 둠 (오래 걸릴 수 있는 조회가 해제를 늦추지 않게)
-            play.next_ws_ms = now_ms + WORKING_SET_SAMPLE_MS;
-            play.record.working_set_bytes_last_sampled_while_holding = play.held.working_set_bytes();
-        } else {
-            play.stepping = false;
-        }
-    }
-
-    /// R4 는 매핑 유지 확인 뒤에만 움직입니다. 파일 읽기는 작업 스레드에 맡기고 이 루프는 표본·허락·압박만 살핍니다.
+    /// R4 는 게임이 실행 중일 때만 움직입니다. 파일 읽기는 작업 스레드에 맡기고 이 루프는 표본·허락·압박만 살핍니다.
     fn maintain_reread(&mut self, now_ms: u64, plan: &Plan) {
         let Some(mut play) = self.play.take() else { return };
         if !play.reread.started || play.reread.stopped {
@@ -1230,7 +1029,6 @@ impl<'a> Engine<'a> {
                     let kept_bytes = selected_cohort_bytes(&candidates, &ranges);
                     let mut remaining_resume = deferred;
                     remaining_resume.extend(unselected_resume_ranges(&play.reread.resume_ranges, &ranges, &set.files));
-                    let selected_ranges = ranges.clone();
                     let mut file_indices: Vec<usize> = ranges.iter().map(|r| r.file).collect();
                     file_indices.sort_unstable();
                     file_indices.dedup();
@@ -1243,7 +1041,6 @@ impl<'a> Engine<'a> {
                     if let Some(ticket) = started {
                         play.reread.ticket = Some(ticket);
                         play.reread.resume_ranges = remaining_resume;
-                        play.reread.round_soft = round_is_soft(&candidates, &selected_ranges, set);
                         play.reread.candidate_r4a1_bytes = play.reread.candidate_r4a1_bytes.saturating_add(candidate_bytes[0]);
                         play.reread.candidate_r4a2_bytes = play.reread.candidate_r4a2_bytes.saturating_add(candidate_bytes[1]);
                         play.reread.candidate_r4c_bytes = play.reread.candidate_r4c_bytes.saturating_add(candidate_bytes[2]);
@@ -1288,12 +1085,9 @@ impl<'a> Engine<'a> {
         if self.world.sample != SampleState::Fresh || now_ms.saturating_sub(self.world.last_poll_ms) > REREAD_PROCESS_SAMPLE_MAX_AGE_MS {
             return Some("process_sample_unavailable_or_stale");
         }
-        if play.record.arm.as_deref() != Some(Arm::Hold.label()) {
-            return Some("hold_arm_disabled");
-        }
         let Some(game) = plan.game_index(&play.game).map(|i| &plan.games[i]) else { return Some("game_removed_from_plan") };
-        if !game.allow.hold {
-            return Some("hold_permission_revoked");
+        if !game.allow.idle_warm {
+            return Some("prewarm_permission_revoked");
         }
         if game.set.as_ref().map(|set| set.fingerprint) != play.set_fingerprint {
             return Some("set_changed");
@@ -1333,6 +1127,9 @@ impl<'a> Engine<'a> {
 
     /// 이번 회차를 건너뛸 사유 (없으면 None).
     fn reread_pressure(&self, now_ms: u64, notice: Option<&LowMemoryNotice>) -> Option<&'static str> {
+        if below_available_floor(available_mib()) {
+            return Some("available_memory_below_floor");
+        }
         reread_pressure_reason(notice.and_then(LowMemoryNotice::is_low), memory_status().map(|status| status.commit_headroom_mib), &self.pagefile_samples, now_ms)
     }
 
@@ -1509,18 +1306,14 @@ impl<'a> Engine<'a> {
     }
 
     /// 단계의 멈춤 확인과 읽기 예산 저장을 묶은 점검기. 호출한 쪽이 `load`·`disk` 등을 채웁니다.
-    fn walk_check<'s>(&'s mut self, kind: Kind, plan: &'s Plan, game: &'s str, disks: &'s [String]) -> WalkCheck<'s> {
+    fn walk_check<'s>(&'s mut self, plan: &'s Plan, game: &'s str, disks: &'s [String]) -> WalkCheck<'s> {
         WalkCheck {
-            kind,
             world: &mut self.world,
             plan,
             plan_file: &mut self.plan_file,
             game,
             stop: self.stop,
             spend: Spend { ledger: &mut self.ledger, store: &self.store, game, disks, accounted: 0, saved: 0, save_failed: false },
-            load: None,
-            play_started_ms: 0,
-            notice: None,
             disk: None,
             last_observed_ms: 0,
             read_delay: DiskReadDelayWindow::default(),
@@ -1559,7 +1352,7 @@ impl<'a> Engine<'a> {
         }
 
         let available = available_mib();
-        let allowance = warm_allowance(set.bytes, available, plan.hold_floor_mib, room);
+        let allowance = warm_allowance(set.bytes, available, plan.available_floor_mib(), room);
         if allowance == 0 {
             let reason = if available.is_some() { WaitReason::MemoryLow } else { WaitReason::MemoryUnknown };
             self.defer_warm_request(&request_game, &game_name, reason, now_ms, NO_MEMORY_RETRY_MS);
@@ -1591,7 +1384,7 @@ impl<'a> Engine<'a> {
         let set = &*live;
         let mut reader = GuardedReader::new(set, game.normalized_roots());
         let started = Instant::now();
-        let mut check = self.walk_check(Kind::Idle, plan, &game_name, &disks);
+        let mut check = self.walk_check(plan, &game_name, &disks);
         check.disk = Some(&monitor);
         check.last_observed_ms = observed_at;
         // 예열 범위 목록 맨 뒤에 붙은 게임이 실행 중이 아닐 때만 예열하는 파일: 열기 직전마다 프로세스 표본을 새로 수집하고, 순회 중 온 변경 알림을 반영함
@@ -1612,13 +1405,27 @@ impl<'a> Engine<'a> {
             self.lift_no_gain_until_ms.remove(&game_name);
         }
         match report.stop {
-            StopReason::Completed => self.finish_lifted_requests(plan, target, &request_game, stopped_at_ms),
+            StopReason::Completed => {
+                self.note_prewarmed(&game_name, set, &report);
+                self.finish_lifted_requests(plan, target, &request_game, stopped_at_ms)
+            }
             StopReason::BudgetExhausted | StopReason::GameBudgetExhausted => self.finish_warm_request(&request_game, &game_name),
             StopReason::DiskBusy => self.defer_warm_request(&request_game, &game_name, WaitReason::DiskBusy(busy_cause.unwrap_or(BusyCause::Observation)), stopped_at_ms, BUSY_RETRY_MS),
             StopReason::LowMemory => self.defer_warm_request(&request_game, &game_name, WaitReason::MemoryLow, stopped_at_ms, NO_MEMORY_RETRY_MS),
             StopReason::MemoryUnknown => self.defer_warm_request(&request_game, &game_name, WaitReason::MemoryUnknown, stopped_at_ms, NO_MEMORY_RETRY_MS),
             _ => {} // 게임이 실행되거나 멈춤·변경: 일시 중지가 끝나거나 게임이 끝난 뒤 이어서
         }
+    }
+
+    /// 예열이 끝까지 간 범위를 기록합니다: 열기에 실패해 건너뛴 파일(공유 위반 등)은 뺍니다. 중간에 멈춘 예열은 어느 범위까지 갔는지 알 수 없으므로 기록하지 않습니다.
+    fn note_prewarmed(&mut self, game: &str, set: &SetData, report: &GuardedReport) {
+        let mut done: HashMap<u64, BTreeMap<u64, u64>> = HashMap::new();
+        for range in &set.ranges {
+            let Some(file) = set.files.get(range.file).filter(|file| file.in_roots && !report.skipped.contains_key(&range.file)) else { continue };
+            let Some(end) = range.offset.checked_add(range.length).filter(|end| range.length > 0 && *end > range.offset) else { continue };
+            insert_interval(done.entry(file.file_ref).or_default(), range.offset, end);
+        }
+        self.prewarmed.insert(game.to_string(), done);
     }
 
     fn defer_warm_request(&mut self, request_game: &Option<String>, game: &str, reason: WaitReason, now_ms: u64, delay_ms: u64) {
@@ -1744,7 +1551,7 @@ impl<'a> Engine<'a> {
         let samples = pick_samples(set, PROBE_SAMPLES);
         let started = Instant::now();
         let mut reader = GuardedReader::new(set, game.normalized_roots());
-        let mut check = self.walk_check(Kind::Idle, plan, &game_name, &disks);
+        let mut check = self.walk_check(plan, &game_name, &disks);
         check.disk = Some(&monitor);
         check.last_observed_ms = observed_at;
         let result = guarded_probe(&mut reader, &samples, room, budget_stop, &mut check);
@@ -1820,74 +1627,6 @@ impl<'a> Engine<'a> {
     }
 }
 
-/// 게임 시작 시 접근의 단계 설정: 매핑을 유지하는 플레이든 유지하지 않는 플레이든 같은 두 한도(메모리에 없던 비율 10%, 어림한 읽기 4 MiB)를 둡니다.
-fn start_touch_options(keep_views: bool, read_budget_bytes: u64, read_budget_stop_reason: StopReason, touch_cap_bytes: u64) -> WalkOptions {
-    WalkOptions {
-        keep_views,
-        read_budget_bytes,
-        touch_cap_bytes,
-        max_views: MAX_HELD_VIEWS,
-        stop_when_cold_share_exceeds: Some(MISS_RATIO_LIMIT),
-        max_est_read_bytes: START_TOUCH_READ_CAP_BYTES,
-        read_budget_stop_reason,
-    }
-}
-
-/// 뷰를 모두 해제하고 그 플레이의 매핑 유지 기록을 마무리합니다 (유지 중인 것이 없으면 아무것도 하지 않음).
-/// 해제를 늦추지 않으려고 뷰를 먼저 해제하고, 오래 걸릴 수 있는 작업 집합 조회는 하지 않습니다 (매핑을 유지하는 동안 마지막으로 잰 값이 기록에 남아 있음).
-fn finish_hold(play: &mut PlayState, reason: ReleaseReason) {
-    if play.held.is_empty() {
-        return;
-    }
-
-    if play.reread.started && !play.reread.stopped && matches!(reason, ReleaseReason::LoadEnded | ReleaseReason::Deadline) {
-        play.reread.released_ranges.extend(play.held.held_ranges());
-    }
-    let held_at_end_mib = play.held.mapped_bytes() >> 20;
-    play.held.release_all();
-    let _ = play.held.take_released_ranges();
-    close_hold_record(play, reason, held_at_end_mib);
-}
-
-/// 유지 중인 뷰가 모두 해제된 뒤의 기록: 유지한 시간, 전부 해제한 사유, 마지막까지 유지한 양, 단계 해제 횟수와 해제한 양, 매핑을 유지하는 동안의 가용 메모리 최소.
-fn close_hold_record(play: &mut PlayState, reason: ReleaseReason, held_at_end_mib: u64) {
-    let r = &mut play.record;
-    r.held_seconds = play.hold_started.map_or(0.0, |t| t.elapsed().as_secs_f64());
-    r.release_reason = Some(reason.label().to_string());
-    r.held_at_end_mib = held_at_end_mib;
-    r.staged_release_batches = play.staged_batches;
-    r.staged_released_mib = play.staged_released_bytes >> 20;
-    r.available_min_mib_while_holding = play.available_min_mib;
-    r.pagefile_written_bytes_while_holding = play.pagefile_at_hold_start.zip(pagefile_written_bytes()).map(|(a, b)| b.saturating_sub(a));
-    play.stepping = false;
-}
-
-/// 단계 해제가 끝난 뒤의 기록: 유지 중인 뷰가 남지 않았으면 (다 해제했거나, 마지막 뷰를 해제한 직후 메모리가 회복돼 `Recovered` 로 끝나도) 매핑 유지 기록을 한 번 닫습니다.
-/// 다음 단계에는 유지 중인 뷰가 없어 유지 함수가 건너뛰므로 여기서 닫지 않으면 해제한 사유·시간·누계가 기록에 빠집니다.
-fn close_step_record(play: &mut PlayState, report: &StepReport) {
-    match report.end {
-        StepEnd::Exhausted => close_hold_record(play, ReleaseReason::LowMemory, 0),
-        StepEnd::All(reason) => close_hold_record(play, reason, report.released_all_bytes >> 20),
-        StepEnd::Recovered if play.held.is_empty() => close_hold_record(play, ReleaseReason::LowMemory, 0),
-        StepEnd::Recovered | StepEnd::Limited => {}
-    }
-}
-
-/// 가용 메모리·커밋 여유와 시스템의 메모리 부족 알림을 한꺼번에 잽니다 (조회 실패는 `None`).
-fn measure_memory(notice: Option<&LowMemoryNotice>) -> MemoryReading {
-    memory_reading(memory_status(), notice.map(LowMemoryNotice::is_low))
-}
-
-/// 잰 값을 판정 입력으로 바꿉니다. 알림 조회가 실패하면 정상(`Some(false)`)으로 보지 않고 가용 메모리를 모름으로 둬, `memory_decision` 이 전부 놓게 합니다.
-fn memory_reading(status: Option<MemoryStatus>, signal: Option<Option<bool>>) -> MemoryReading {
-    let lookup_failed = signal == Some(None);
-    MemoryReading {
-        available_mib: status.map(|s| s.available_mib).filter(|_| !lookup_failed),
-        commit_headroom_mib: status.map(|s| s.commit_headroom_mib),
-        low_memory_signal: signal == Some(Some(true)),
-    }
-}
-
 /// 읽기를 멈춘 구간(앞 200 ms 는 진행 중 읽기가 빠져나가게 비움, 뒤 800 ms 를 잼)의 디스크 상태.
 fn observe_disk(monitor: &DiskMonitor, stop: &StopSignal) -> DiskState {
     if stop.sleep(Duration::from_millis(DISK_OBSERVE_DRAIN_MS)) {
@@ -1948,18 +1687,12 @@ impl Spend<'_> {
 /// 단계(게임 시작 시 접근·예열·캐시 점검)의 묶음·표본마다 멈출지 확인합니다: 표본을 500 ms 마다 다시 수집해 추적기에 반영하고,
 /// 변경 알림·업데이트 프로세스·계획 파일 변경·가용 메모리를 보아 `walk_stops::stop_reason` 이 가르게 합니다.
 struct WalkCheck<'a> {
-    kind: Kind,
     world: &'a mut World,
     plan: &'a Plan,
     plan_file: &'a mut PlanFile,
     game: &'a str,
     stop: &'a StopSignal,
     spend: Spend<'a>,
-    /// 게임이 실행된 순간의 게임 시작 시 접근만: 게임 읽기 기록과 플레이 시작 때.
-    load: Option<&'a mut LoadMonitor>,
-    play_started_ms: u64,
-    /// 게임이 실행된 순간의 게임 시작 시 접근만: 시스템의 메모리 부족 알림 (묶음마다 매핑을 유지하는 동안과 같은 긴급 판정).
-    notice: Option<&'a LowMemoryNotice>,
     /// 예열·캐시 점검만: 실제 진행량이 1 MiB 늘 때마다 읽기를 멈추고 디스크 부하를 잼.
     disk: Option<&'a DiskMonitor>,
     last_observed_ms: u64,
@@ -1983,42 +1716,21 @@ impl WalkCheck<'_> {
     }
 
     fn signals_stop(&mut self, next_bundle_bytes: u64, include_memory: bool) -> Option<StopReason> {
-        if let Some((delta, elapsed)) = self.world.poll(self.plan, TOUCH_POLL_MS) {
-            let now = self.world.now_ms();
-            if let Some(load) = self.load.as_mut() {
-                load.record(now, delta, elapsed);
-            }
-        }
-
+        self.world.poll(self.plan, TOUCH_POLL_MS);
         self.world.drain_notices();
-        let reread_cap = if self.kind == Kind::Idle { PLAN_MAX_BYTES } else { PLAN_START_REREAD_MAX_BYTES };
-        self.world.watch_plan_stamp(self.plan_file, self.plan, reread_cap);
-        let reading = measure_memory(self.notice);
-        let available = reading.available_mib;
-        let emergency =
-            self.kind == Kind::Start && matches!(memory_decision(&reading, self.plan.hold_floor_mib, false), MemoryDecision::All(ReleaseReason::SystemLowMemory | ReleaseReason::CommitLow));
+        self.world.watch_plan_stamp(self.plan_file, self.plan, PLAN_MAX_BYTES);
+        let available = available_mib();
         let (w, game) = (&*self.world, self.game);
-        let mine = w.tracker.play().filter(|p| p.game == game);
-        let ended_queued = w.pending.iter().any(|e| matches!(e, Event::PlayEnded { game: g, .. } if g == game));
         let signals = Signals {
             service_stopping: self.stop.is_stopped(),
             sample: w.sample,
             game_active: w.tracker.game_active(),
-            play_ended: ended_queued || (self.kind == Kind::Start && mine.is_none()),
-            game_absent: mine.is_some() && !w.tracker.game_present_now(),
-            ambiguous: mine.is_some_and(|p| p.ambiguous),
-            overlap: w.tracker.overlapping(),
-            big_read: self.load.as_ref().is_some_and(|l| l.big_read_started()),
             files_changed: w.changed.contains_key(game) || w.unwatched.contains(game),
-            // 게임이 실행 중이 아닐 때의 단계는 업데이트 프로세스로 멈추지 않음 (런처 목록은 모든 게임에 같고, 그 사건은 플레이 중인 게임에만 나옴)
-            update_process: self.kind == Kind::Start && w.pending.iter().any(|e| matches!(e, Event::UpdateProcessStarted { game: g } if g == game)),
             plan_changed: w.plan_dirty,
-            deadline: self.kind == Kind::Start && w.now_ms().saturating_sub(self.play_started_ms) >= HOLD_DEADLINE_MS,
-            memory_low: include_memory && available.is_some() && !may_grab(available, next_bundle_bytes, self.plan.hold_floor_mib),
+            memory_low: include_memory && available.is_some() && !may_prewarm(available, next_bundle_bytes, self.plan.available_floor_mib()),
             memory_unknown: include_memory && available.is_none(),
-            memory_emergency: include_memory && emergency,
         };
-        stop_reason(self.kind, &signals)
+        stop_reason(&signals)
     }
 }
 
@@ -2109,6 +1821,11 @@ impl StopCheck for WalkCheck<'_> {
 
 /// 다시 읽기 회차를 건너뛸 사유 (없으면 None): 메모리 부족 알림이 켜졌거나 알 수 없음, 커밋 여유가 `REREAD_COMMIT_HEADROOM_MIN_MIB` 아래이거나 알 수 없음,
 /// 최근 `REREAD_PAGEFILE_WINDOW_MS` 동안 페이지 파일에 `REREAD_PAGEFILE_WRITE_MIN_BYTES` 이상 쓰임, 또는 창을 판정할 표본이 모자람.
+/// 가용 메모리가 하한(4,096 MiB) 아래이거나 알 수 없으면 true: 게임 중에는 디스크로 갈 수 있는 읽기(표본 포함)를 하지 않습니다.
+fn below_available_floor(available_mib: Option<u64>) -> bool {
+    available_mib.map_or(true, |available| available < AVAILABLE_FLOOR_MIB)
+}
+
 fn reread_pressure_reason(low_memory_notice: Option<bool>, commit_headroom_mib: Option<u64>, pagefile_samples: &VecDeque<(u64, Option<u64>)>, now_ms: u64) -> Option<&'static str> {
     if low_memory_notice != Some(false) {
         return Some("low_memory_notice");
@@ -2186,35 +1903,16 @@ fn reread_candidates(play: &PlayState, set: &SetData) -> Vec<RereadCandidate> {
         insert_interval(blocked.entry(file_ref).or_default(), range.offset, end);
         insert_interval(match_blocked.entry(file_ref).or_default(), range.offset, end);
     }
-    // 매핑을 유지할 수 있는 파일은 처음에 유지한 범위와 지금 유지 중인 범위를 첫 로딩 후보에서 뺍니다 (유지하지 못한 범위만 후보). 매핑을 유지할 수 없는 파일은 범위 전체가 후보입니다.
-    let mut touched: HashMap<u64, BTreeMap<u64, u64>> = HashMap::new();
-    let held_now = play.held.held_ranges();
-    for range in play.reread.touched_ranges.iter().chain(&held_now) {
-        let Some(file) = set.files.get(range.file).filter(|file| file.hold) else { continue };
-        let Some(end) = range.offset.checked_add(range.length) else { continue };
-        insert_interval(touched.entry(file.file_ref).or_default(), range.offset, end);
-    }
     let mut first_load_blocked = blocked.clone();
-    for (file_ref, spans) in &touched {
-        for (&start, &end) in spans {
-            insert_interval(first_load_blocked.entry(*file_ref).or_default(), start, end);
-        }
-    }
-    for range in &held_now {
-        let Some(file) = set.files.get(range.file).filter(|file| file.hold) else { continue };
-        let Some(end) = range.offset.checked_add(range.length) else { continue };
-        insert_interval(match_blocked.entry(file.file_ref).or_default(), range.offset, end);
-    }
     let mut output = Vec::new();
-    let holdable_first_load = play.reread.first_load_holdable;
-    append_reread_candidates(&mut output, &mut first_load_blocked, set, &set.ranges, CandidateCohort::FirstLoad, &excluded_file_refs, holdable_first_load);
-    append_reread_candidates(&mut output, &mut blocked, set, &play.reread.released_ranges, CandidateCohort::Released, &excluded_file_refs, holdable_first_load);
-    // 같은 바이트는 한 부분에만 둡니다: 경기 범위는 첫 로딩·해제된 부분이 이미 가진 구간을 뺍니다.
+    let prewarmed = &play.reread.prewarmed;
+    append_reread_candidates(&mut output, &mut first_load_blocked, set, &set.ranges, CandidateCohort::FirstLoad, &excluded_file_refs, prewarmed);
+    // 같은 바이트는 한 부분에만 둡니다: 경기 중 로딩 범위는 첫 로딩 범위가 이미 가진 구간을 뺍니다.
     for candidate in &output {
         let Some(file) = set.files.get(candidate.range.file) else { continue };
         insert_interval(match_blocked.entry(file.file_ref).or_default(), candidate.range.offset, candidate.range.offset + candidate.range.length);
     }
-    append_reread_candidates(&mut output, &mut match_blocked, set, &set.match_ranges, CandidateCohort::Match, &excluded_file_refs, holdable_first_load);
+    append_reread_candidates(&mut output, &mut match_blocked, set, &set.match_ranges, CandidateCohort::Match, &excluded_file_refs, prewarmed);
     prioritize_resume_candidates(output, &play.reread.resume_ranges, &set.files)
 }
 
@@ -2225,20 +1923,17 @@ fn append_reread_candidates(
     ranges: &[Range],
     cohort: CandidateCohort,
     excluded_file_refs: &HashSet<u64>,
-    holdable_first_load: bool,
+    prewarmed: &HashMap<u64, BTreeMap<u64, u64>>,
 ) {
     for range in ranges {
-        let eligible = |file: &crate::plan::SetFile| match cohort {
-            CandidateCohort::FirstLoad => !file.hold || holdable_first_load,
-            CandidateCohort::Match => true,
-            CandidateCohort::Released => file.hold,
-        };
-        let Some(file) = set.files.get(range.file).filter(|file| file.in_roots && eligible(file) && !excluded_file_refs.contains(&file.file_ref)) else { continue };
+        let Some(file) = set.files.get(range.file).filter(|file| file.in_roots && !excluded_file_refs.contains(&file.file_ref)) else { continue };
         let Some(end) = range.offset.checked_add(range.length).filter(|end| range.length > 0 && *end > range.offset) else { continue };
         let blocked_file = blocked.entry(file.file_ref).or_default();
         let pieces = unblocked_pieces(blocked_file, range.offset, end);
         insert_interval(blocked_file, range.offset, end);
-        for (start, end) in pieces.into_iter().filter(|(start, end)| start < end) {
+        // 이번 실행에서 예열이 끝난 구간과 겹치는 부분만 후보로 둡니다.
+        let pieces = pieces.into_iter().flat_map(|(start, end)| overlap_with(prewarmed.get(&file.file_ref), start, end));
+        for (start, end) in pieces.filter(|(start, end)| start < end) {
             let piece = Range { file: range.file, offset: start, length: end - start, grade: range.grade };
             output.push(RereadCandidate { range: piece, cohort, resume: false });
         }
@@ -2281,6 +1976,12 @@ fn unselected_resume_ranges(pending: &[Range], selected: &[Range], files: &[crat
         remaining.extend(pieces.into_iter().filter(|(start, end)| start < end).map(|(start, end)| Range { file: range.file, offset: start, length: end - start, grade: range.grade }));
     }
     remaining
+}
+
+/// `[start, end)` 가운데 `spans` 와 겹치는 구간들 (`spans` 가 없으면 빈 목록).
+fn overlap_with(spans: Option<&BTreeMap<u64, u64>>, start: u64, end: u64) -> Vec<(u64, u64)> {
+    let Some(spans) = spans else { return Vec::new() };
+    spans.range(..end).filter(|(_, &span_end)| span_end > start).map(|(&span_start, &span_end)| (span_start.max(start), span_end.min(end))).collect()
 }
 
 fn unblocked_pieces(spans: &BTreeMap<u64, u64>, start: u64, end: u64) -> Vec<(u64, u64)> {
@@ -2367,16 +2068,6 @@ fn insert_interval(spans: &mut BTreeMap<u64, u64>, start: u64, end: u64) {
     spans.insert(merged_start, merged_end);
 }
 
-/// 회차가 유지하지 못한 매핑 유지 가능 첫 로딩 범위만 골랐는가 (캐시에 있다는 근거가 약한 탐색 회차).
-fn round_is_soft(candidates: &[RereadCandidate], selected: &[Range], set: &SetData) -> bool {
-    let soft: HashSet<(usize, u64, u8)> = candidates
-        .iter()
-        .filter(|candidate| candidate.cohort == CandidateCohort::FirstLoad && set.files.get(candidate.range.file).is_some_and(|file| file.hold))
-        .map(|candidate| (candidate.range.file, candidate.range.offset, candidate.range.grade))
-        .collect();
-    !selected.is_empty() && selected.iter().all(|range| soft.contains(&(range.file, range.offset, range.grade)))
-}
-
 fn cohort_bytes(candidates: &[RereadCandidate]) -> [u64; 3] {
     let mut bytes = [0u64; 3];
     for candidate in candidates {
@@ -2458,6 +2149,7 @@ fn sync_reread_record(play: &mut PlayState) {
     record.reread_open_errors = Some(play.reread.open_errors);
     record.reread_open_failures = Some(play.reread.open_failures);
     record.reread_misses = Some(play.reread.misses);
+    record.reread_unconfirmed_requests = Some(play.reread.unconfirmed);
     record.reread_miss_request_bytes = Some(play.reread.miss_request_bytes);
     let in_flight = play.reread.ticket.as_ref().map_or(0, |ticket| ticket.requested_bytes.load(std::sync::atomic::Ordering::Acquire));
     record.reread_requested_bytes = Some(play.reread.requested_done.saturating_add(in_flight));
@@ -2479,15 +2171,14 @@ fn absorb_reread_outcome(play: &mut PlayState, outcome: &RereadOutcome, _now_ms:
     play.reread.open_errors = play.reread.open_errors.saturating_add(outcome.open_errors);
     play.reread.open_failures = play.reread.open_failures.saturating_add(outcome.open_failures);
     play.reread.misses = play.reread.misses.saturating_add(outcome.misses);
+    play.reread.unconfirmed = play.reread.unconfirmed.saturating_add(outcome.unconfirmed_requests);
     play.reread.cache_hit_bytes = play.reread.cache_hit_bytes.saturating_add(outcome.cache_hits);
     play.reread.miss_request_bytes = play.reread.miss_request_bytes.saturating_add(outcome.miss_bytes);
-    // 유지하지 못한 매핑 유지 가능 범위만 고른 탐색 회차의 빗나감은 연속 빗나감으로 세지 않습니다 (그 범위는 후보에서 빠지고 16 MiB 한도는 그대로): 뒤이어 해제되는 단계 해제분을 읽을 수 있게 남깁니다.
-    if outcome.had_miss && !play.reread.round_soft {
+    if outcome.had_miss {
         play.reread.consecutive_miss_rounds = play.reread.consecutive_miss_rounds.saturating_add(1);
     } else if !outcome.had_miss {
         play.reread.consecutive_miss_rounds = 0;
     }
-    play.reread.round_soft = false;
     play.reread.excluded_files.extend(outcome.excluded_files.iter().copied());
     play.reread.excluded_ranges.extend(outcome.excluded_ranges.iter().copied());
     play.reread.resume_ranges.extend(outcome.resume_ranges.iter().copied());
@@ -2514,7 +2205,6 @@ fn absorb_reread_outcome(play: &mut PlayState, outcome: &RereadOutcome, _now_ms:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::touch_walk::{plan_windows, walk};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("astercache_resident_engine_{}_{}", tag, std::process::id()));
@@ -2595,7 +2285,7 @@ mod tests {
     }
 
     #[test]
-    fn r4_candidates_cover_first_load_and_released_ranges_exclude_misses_and_deduplicate_match_ranges() {
+    fn r4_candidates_cover_first_load_ranges_exclude_misses_and_deduplicate_match_ranges() {
         let files = vec![
             crate::plan::SetFile { path: "a".into(), file_ref: 10, length: 8 * MIB, mtime_filetime: 0, in_roots: true, hold: false, change_time: None },
             crate::plan::SetFile { path: "b".into(), file_ref: 11, length: 8 * MIB, mtime_filetime: 0, in_roots: true, hold: true, change_time: None },
@@ -2615,85 +2305,15 @@ mod tests {
             fingerprint: 0,
         };
         let mut play = bare_play("g");
-        play.reread.first_load_holdable = true;
-        play.reread.released_ranges.push(Range { file: 1, offset: 4 * MIB, length: MIB, grade: 3 });
+        allow_all(&mut play, &set);
         play.reread.excluded_ranges.push(Range { file: 0, offset: 0, length: MIB / 2, grade: 4 });
 
         let candidates = reread_candidates(&play, &set);
-        assert_eq!(cohort_bytes(&candidates), [9 * MIB / 2, MIB, MIB], "쥘 수 있는 파일 b 의 첫 로딩 범위 2 MiB 도 후보");
+        assert_eq!(cohort_bytes(&candidates), [9 * MIB / 2, 0, MIB], "파일 b 의 첫 로딩 범위 2 MiB 도 후보");
         assert!(candidates.iter().any(|candidate| candidate.cohort == CandidateCohort::FirstLoad && candidate.range.offset == MIB / 2));
         assert!(candidates.iter().any(|candidate| candidate.cohort == CandidateCohort::FirstLoad && candidate.range.file == 1 && candidate.range.length == 2 * MIB));
-        assert!(candidates.iter().any(|candidate| candidate.cohort == CandidateCohort::Released && candidate.range.file == 1));
         assert!(candidates.iter().any(|candidate| candidate.cohort == CandidateCohort::Match && candidate.range.file == 2));
         assert!(!candidates.iter().any(|candidate| candidate.cohort == CandidateCohort::Match && candidate.range.file == 0), "ranges 가 match_ranges 와 겹치는 바이트를 소유");
-    }
-
-    #[test]
-    fn r4_a_range_held_now_is_no_candidate_and_the_rest_of_its_first_load_range_is_not_repeated_as_a_match_range() {
-        let dir = temp_dir("r4_match_held_piece");
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut play = play_holding_views(&dir, "g");
-        play.reread.first_load_holdable = true;
-        let set = SetData {
-            source: crate::plan::SetSource::LoadPhases,
-            built_at_filetime: 0,
-            plays: 1,
-            cap_bytes: 4 * MIB,
-            bytes: 2 * MIB,
-            files: vec![crate::plan::SetFile { path: "held.pak".into(), file_ref: 10, length: 8 * MIB, mtime_filetime: 0, in_roots: true, hold: true, change_time: None }],
-            ranges: vec![Range { file: 0, offset: 0, length: 2 * MIB, grade: 7 }],
-            match_ranges: vec![Range { file: 0, offset: 0, length: 2 * MIB, grade: 5 }],
-            match_ranges_problem: None,
-            idle: Default::default(),
-            fingerprint: 0,
-        };
-
-        let candidates = reread_candidates(&play, &set);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].cohort, CandidateCohort::FirstLoad);
-        assert_eq!(candidates[0].range, Range { file: 0, offset: MIB, length: MIB, grade: 7 });
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn r4_first_load_ranges_of_holdable_files_that_were_not_touched_at_the_start_are_candidates() {
-        let set = SetData {
-            source: crate::plan::SetSource::LoadPhases,
-            built_at_filetime: 0,
-            plays: 0,
-            cap_bytes: 16 * MIB,
-            bytes: 4 * MIB,
-            files: vec![crate::plan::SetFile { path: "h".into(), file_ref: 20, length: 16 * MIB, mtime_filetime: 0, in_roots: true, hold: true, change_time: None }],
-            ranges: vec![Range { file: 0, offset: 0, length: 4 * MIB, grade: 5 }],
-            match_ranges: vec![Range { file: 0, offset: 2 * MIB, length: 4 * MIB, grade: 3 }],
-            match_ranges_problem: None,
-            idle: Default::default(),
-            fingerprint: 0,
-        };
-        let mut play = bare_play("g");
-        play.reread.first_load_holdable = true;
-        // 처음에 [0, 1 MiB) 만 유지했다가 로딩이 끝나 해제됨: 해제된 범위는 해제된 부분, 유지하지 못한 [1, 4 MiB) 는 첫 로딩 부분
-        play.reread.touched_ranges.push(Range { file: 0, offset: 0, length: MIB, grade: 5 });
-        play.reread.released_ranges.push(Range { file: 0, offset: 0, length: MIB, grade: 5 });
-        let candidates = reread_candidates(&play, &set);
-        assert_eq!(cohort_bytes(&candidates), [3 * MIB, MIB, 2 * MIB]);
-        // 캐시에 있다는 근거가 없으면(캐시에 없는 비율 초과 등으로 게임 시작 시 접근이 멈춤) 유지하지 못한 범위는 후보가 아님
-        play.reread.first_load_holdable = false;
-        assert_eq!(cohort_bytes(&reread_candidates(&play, &set))[0], 0);
-        play.reread.first_load_holdable = true;
-        assert!(candidates.iter().any(|c| c.cohort == CandidateCohort::FirstLoad && c.range == Range { file: 0, offset: MIB, length: 3 * MIB, grade: 5 }));
-
-        // 처음에 범위 전체를 유지했다면 첫 로딩 후보는 없음 (해제된 부분에 들지 않은 범위는 경기 범위로만 남음)
-        let mut all_touched = bare_play("g");
-        all_touched.reread.first_load_holdable = true;
-        all_touched.reread.touched_ranges.push(Range { file: 0, offset: 0, length: 4 * MIB, grade: 5 });
-        assert_eq!(cohort_bytes(&reread_candidates(&all_touched, &set)), [0, 0, 4 * MIB]);
-
-        // 실패한 범위는 그대로 제외
-        let mut failed = bare_play("g");
-        failed.reread.first_load_holdable = true;
-        failed.reread.excluded_ranges.push(Range { file: 0, offset: 0, length: 4 * MIB, grade: 5 });
-        assert_eq!(cohort_bytes(&reread_candidates(&failed, &set))[0], 0);
     }
 
     #[test]
@@ -2717,17 +2337,15 @@ mod tests {
             fingerprint: 0,
         };
         let mut play = bare_play("g");
-        play.reread.first_load_holdable = true;
-        // 해제된 [0, 1 MiB) 와 경기 [0, 2 MiB) 가 겹침: 겹치는 바이트는 해제된 부분에만 두고 경기 부분은 나머지 [1, 2 MiB)
-        play.reread.touched_ranges.push(Range { file: 0, offset: 0, length: MIB, grade: 5 });
-        play.reread.released_ranges.push(Range { file: 0, offset: 0, length: MIB, grade: 5 });
+        allow_all(&mut play, &set);
+        // 첫 로딩 [0, 1 MiB) 와 경기 [0, 2 MiB) 가 겹침: 겹치는 바이트는 첫 로딩 부분에만 두고 경기 부분은 나머지 [1, 2 MiB)
         let candidates = reread_candidates(&play, &set);
-        assert_eq!(cohort_bytes(&candidates), [2 * MIB, MIB, MIB], "b, c 의 첫 로딩 2 MiB, 풀린 1 MiB, 경기 1 MiB");
+        assert_eq!(cohort_bytes(&candidates), [3 * MIB, 0, MIB], "a, b, c 의 첫 로딩 3 MiB, 경기 1 MiB");
         assert!(candidates.iter().any(|c| c.cohort == CandidateCohort::Match && c.range == Range { file: 0, offset: MIB, length: MIB, grade: 3 }));
 
-        // 게임 시작 시 접근에서 열기·매핑에 실패한 파일(c)은 후보에서 빠짐
+        // 다시 읽기에서 열기에 실패한 파일(c)은 후보에서 빠짐
         play.reread.excluded_files.insert(2);
-        assert_eq!(cohort_bytes(&reread_candidates(&play, &set))[0], MIB);
+        assert_eq!(cohort_bytes(&reread_candidates(&play, &set))[0], 2 * MIB);
 
         // 일시 중지 중인 파일(b)은 엔진의 일시 중지 목록으로 뺌
         let dir = temp_dir("candidates_paused");
@@ -2735,44 +2353,10 @@ mod tests {
         let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
         engine.pause_files_until_ms.entry("g".into()).or_default().insert(normalize_path("C:/g/b.pak"), 10_000);
         let live = engine.live_set("g", &set, 0);
-        assert_eq!(cohort_bytes(&reread_candidates(&play, &live))[0], 0, "b 는 쉬고 c 는 실패");
+        assert_eq!(cohort_bytes(&reread_candidates(&play, &live))[0], MIB, "b 는 쉬고 c 는 실패, a 만 남음");
         let expired = engine.live_set("g", &set, 20_000);
-        assert_eq!(cohort_bytes(&reread_candidates(&play, &expired))[0], MIB, "쉼이 끝나면 b 가 돌아옴");
+        assert_eq!(cohort_bytes(&reread_candidates(&play, &expired))[0], 2 * MIB, "쉼이 끝나면 b 가 돌아옴");
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn r4_a_soft_round_miss_does_not_count_toward_two_consecutive_misses_and_budget_exhaustion_is_kept() {
-        let miss = |generation| RereadOutcome { generation, miss_bytes: GUARDED_READ_BYTES, misses: 1, had_miss: true, ..RereadOutcome::default() };
-        let ticket = |generation| RereadTicket {
-            generation,
-            requested_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            disk_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            billed_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        };
-        let mut play = bare_play("g");
-        play.reread.started = true;
-        // 유지하지 못한 범위만 고른 탐색 회차가 두 번 빗나가도 멈추지 않아, 뒤이어 해제되는 단계 해제분을 읽을 수 있음
-        for generation in 1..=3 {
-            play.reread.ticket = Some(ticket(generation));
-            play.reread.round_soft = true;
-            assert_eq!(absorb_reread_outcome(&mut play, &miss(generation), 0), None);
-        }
-        assert_eq!(play.reread.consecutive_miss_rounds, 0);
-        // 단계 해제로 해제된 범위가 들어온 뒤에도 같은 플레이가 계속 읽을 수 있고, 해제된 범위가 후보가 됨
-        play.reread.released_ranges.push(Range { file: 0, offset: 0, length: MIB, grade: 1 });
-        assert!(!play.reread.stopped);
-        // 일반 회차의 두 번 연속 빗나감은 그대로 멈춤
-        for generation in 4..=5 {
-            play.reread.ticket = Some(ticket(generation));
-            let stop = absorb_reread_outcome(&mut play, &miss(generation), 0);
-            assert_eq!(stop.is_some(), generation == 5);
-        }
-
-        // 취소가 멈춤 사유를 가렸어도 예산 초과는 따로 남아 멈춤
-        play.reread.ticket = Some(ticket(6));
-        let cancelled = RereadOutcome { generation: 6, stopped_reason: Some("generation_invalidated"), budget_exhausted: true, ..RereadOutcome::default() };
-        assert_eq!(absorb_reread_outcome(&mut play, &cancelled, 0), Some("daily_read_budget_exhausted"));
     }
 
     #[test]
@@ -2976,78 +2560,6 @@ mod tests {
         String::from_utf8(EXAMPLE.to_vec()).unwrap().replacen(from, to, 1).into_bytes()
     }
 
-    struct Never;
-    impl StopCheck for Never {
-        fn should_stop(&mut self, _: u64, _: u64) -> Option<StopReason> {
-            None
-        }
-    }
-
-    /// 실제 파일을 매핑해 유지 중인 뷰가 있는 플레이 (그 게임 이름으로).
-    fn play_holding_views(dir: &std::path::Path, game: &str) -> PlayState {
-        let path = dir.join("a.bin");
-        std::fs::write(&path, vec![7u8; MIB as usize]).unwrap();
-        let p = std::fs::canonicalize(&path).unwrap().to_string_lossy().into_owned();
-        let (file_ref, length, mtime_filetime) = crate::os::mapping::file_identity(&crate::os::mapping::open_shared(&p).unwrap()).unwrap();
-        let set = crate::plan::SetData {
-            source: crate::plan::SetSource::LoadPhases,
-            built_at_filetime: 0,
-            plays: 0,
-            cap_bytes: length,
-            bytes: length,
-            files: vec![crate::plan::SetFile { path: p.clone(), file_ref, length, mtime_filetime, in_roots: true, hold: true, change_time: None }],
-            ranges: vec![crate::plan::Range { file: 0, offset: 0, length, grade: 0 }],
-            match_ranges: Vec::new(),
-            match_ranges_problem: None,
-            idle: Default::default(),
-            fingerprint: 0,
-        };
-        let mut mapper = Mapper::new(&set, vec![normalize_path(&std::fs::canonicalize(dir).unwrap().to_string_lossy())]);
-        let report = walk(&mut mapper, &plan_windows(&set), WalkOptions::unlimited(true, u64::MAX), &mut Never);
-        let mut held = HeldViews::default();
-        held.extend(report.held);
-        assert!(!held.is_empty());
-        PlayState {
-            game: game.into(),
-            started_ms: 0,
-            load: LoadMonitor::default(),
-            record: PlayRecord { game: game.into(), ..PlayRecord::default() },
-            held,
-            hold_started: None,
-            set_fingerprint: None,
-            hold_set_fingerprint: None,
-            plan_config_stamp: None,
-            available_min_mib: None,
-            pagefile_at_hold_start: None,
-            next_ws_ms: 0,
-            update_started: false,
-            files_changed: false,
-            low_memory: None,
-            stepping: false,
-            staged_batches: 0,
-            staged_released_bytes: 0,
-            reread: RereadPlayState::default(),
-        }
-    }
-
-    #[test]
-    fn r4_hold_ranges_join_r4a2_only_when_load_or_deadline_releases_them() {
-        let dir = temp_dir("r4_release_reason");
-        std::fs::create_dir_all(&dir).unwrap();
-        for reason in [ReleaseReason::LoadEnded, ReleaseReason::Deadline] {
-            let mut released = play_holding_views(&dir, "g");
-            released.reread.started = true;
-            finish_hold(&mut released, reason);
-            assert_eq!(released.reread.released_ranges, [Range { file: 0, offset: 0, length: MIB, grade: 0 }]);
-        }
-
-        let mut pressure = play_holding_views(&dir, "g");
-        pressure.reread.started = true;
-        finish_hold(&mut pressure, ReleaseReason::LowMemory);
-        assert!(pressure.reread.released_ranges.is_empty());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
     #[test]
     fn r1_a_restamp_with_the_same_generation_does_not_stop_a_walk_but_a_new_generation_or_a_broken_file_does() {
         let dir = temp_dir("restamp");
@@ -3098,43 +2610,6 @@ mod tests {
     }
 
     #[test]
-    fn r7_a_start_touch_rereads_a_changed_plan_file_once_within_4_mib_and_stops_only_when_it_differs_or_is_too_big() {
-        let dir = temp_dir("restamp_start");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("resident_plan.json");
-        std::fs::write(&path, EXAMPLE).unwrap();
-        let mut file = PlanFile::new(&dir);
-        let PlanRead::Ok(plan) = file.read() else { panic!("plan should read") };
-        let (_tx, rx) = channel();
-        let mut world = World::new(Instant::now().checked_sub(Duration::from_secs(5)).unwrap(), rx);
-
-        // 새로 찍기만 한 것: 세대·설정 표시·하한·범위 목록(파일별 hold·등급)·허락이 같으면 멈추지 않음
-        std::fs::write(&path, plan_bytes_with("134090208000000000", "1340902080000000000")).unwrap();
-        world.watch_plan_stamp(&mut file, &plan, PLAN_START_REREAD_MAX_BYTES);
-        assert!(!world.plan_dirty);
-        assert!(!file.changed_since_read(), "다시 읽은 것이 캐시에 남아 다음 지시 파일 확인이 새로 찍힌 시각을 받음");
-
-        // 세 가지 다른 값: 가용 메모리 하한, 파일별 hold, 범위의 등급
-        for (from, to) in [("\"hold_floor_mib\": 4096", "\"hold_floor_mib\": 204800"), ("\"hold\": true}", "\"hold\": false}"), ("1048576, 7]", "1048576, 6]")] {
-            world.plan_dirty = false;
-            world.last_stamp_ms = 0;
-            std::fs::write(&path, plan_bytes_with(from, to)).unwrap();
-            world.watch_plan_stamp(&mut file, &plan, PLAN_START_REREAD_MAX_BYTES);
-            assert!(world.plan_dirty, "{from}");
-        }
-
-        // 읽기 상한(4 MiB)을 넘으면 읽지 않고 멈춤: 읽지 않았으므로 파일은 아직 읽지 않은 것으로 남음
-        world.plan_dirty = false;
-        world.last_stamp_ms = 0;
-        let mut padded = plan_bytes_with("134090208000000000", "13409020800000000000");
-        padded.resize(padded.len() + 5 * MIB as usize, b' ');
-        std::fs::write(&path, padded).unwrap();
-        world.watch_plan_stamp(&mut file, &plan, PLAN_START_REREAD_MAX_BYTES);
-        assert!(world.plan_dirty && file.changed_since_read());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn r9_a_game_that_starts_in_the_same_sample_as_its_update_process_is_not_touched() {
         let dir = temp_dir("start_update");
         let stop = StopSignal::new();
@@ -3146,7 +2621,6 @@ mod tests {
         engine.handle_pending(0, &plan);
         let play = engine.play.as_ref().unwrap();
         assert_eq!(play.record.no_action_reason.as_deref(), Some("update_or_file_change_pause"));
-        assert!(play.held.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3209,78 +2683,28 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn r9_an_update_process_during_a_play_releases_that_games_held_views_without_a_pause() {
-        let dir = temp_dir("update_release");
-        let stop = StopSignal::new();
-        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
-        engine.play = Some(play_holding_views(&dir, "Call of Duty"));
-        engine.on_update_process_started("VALORANT"); // 다른 게임의 사건은 이 플레이를 건드리지 않음
-        assert!(!engine.play.as_ref().unwrap().held.is_empty());
-        engine.on_update_process_started("Call of Duty");
-        let play = engine.play.as_ref().unwrap();
-        assert!(play.held.is_empty() && play.update_started);
-        assert_eq!(play.record.release_reason.as_deref(), Some("update_process"));
-        assert!(engine.pause_until_ms.is_empty());
-        assert!(log_text(&engine).contains("Call of Duty: update process started; held views released"));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn r9_a_change_with_unknown_files_still_pauses_the_whole_game_for_30_minutes_and_releases_its_held_views() {
-        let dir = temp_dir("files_changed");
-        let stop = StopSignal::new();
-        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
-        engine.play = Some(play_holding_views(&dir, "Call of Duty"));
-        engine.on_files_may_change(&example_plan(), "Call of Duty", 1000, &ChangeScope::Game, "a set file changed");
-        assert!(engine.paused("Call of Duty", 1000 + UPDATE_PAUSE_MS - 1) && !engine.paused("Call of Duty", 1000 + UPDATE_PAUSE_MS));
-        let play = engine.play.as_ref().unwrap();
-        assert!(play.held.is_empty() && play.files_changed);
-        assert_eq!(play.record.release_reason.as_deref(), Some("files_changed"));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// 유지 중인 뷰가 없는 플레이 (그 게임 이름으로).
-    fn bare_play(game: &str) -> PlayState {
-        PlayState {
-            game: game.into(),
-            started_ms: 0,
-            load: LoadMonitor::default(),
-            record: PlayRecord { game: game.into(), ..PlayRecord::default() },
-            held: HeldViews::default(),
-            hold_started: None,
-            set_fingerprint: None,
-            hold_set_fingerprint: None,
-            plan_config_stamp: None,
-            available_min_mib: None,
-            pagefile_at_hold_start: None,
-            next_ws_ms: 0,
-            update_started: false,
-            files_changed: false,
-            low_memory: None,
-            stepping: false,
-            staged_batches: 0,
-            staged_released_bytes: 0,
-            reread: RereadPlayState::default(),
+    /// 아직 아무것도 하지 않은 플레이 (그 게임 이름으로).
+    /// 계획의 모든 범위를 이번 실행에서 예열한 것으로 둡니다.
+    fn allow_all(play: &mut PlayState, set: &SetData) {
+        for range in set.ranges.iter().chain(&set.match_ranges) {
+            if let Some(file) = set.files.get(range.file) {
+                insert_interval(play.reread.prewarmed.entry(file.file_ref).or_default(), 0, file.length);
+            }
         }
     }
 
-    #[test]
-    fn no_hold_comparison_plays_are_counted_without_touching_bytes() {
-        let dir = temp_dir("no_hold_count");
-        let stop = StopSignal::new();
-        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
-        let mut play = bare_play("Call of Duty");
-        play.record.arm = Some(Arm::NoHold.label().into());
-        play.record.touch_stop_reason = Some("no_hold_comparison_arm".into());
-        engine.play = Some(play);
-
-        engine.on_play_ended("Call of Duty", 120_000, false);
-
-        assert_eq!(engine.ledger.no_hold_plays("Call of Duty"), 1);
-        let saved = std::fs::read_to_string(Store::open(&dir).unwrap().dir().join("plays.jsonl")).unwrap();
-        assert!(saved.contains("\"touch_bytes\":0") && saved.contains("no_hold_comparison_arm"));
-        std::fs::remove_dir_all(dir).unwrap();
+    fn bare_play(game: &str) -> PlayState {
+        PlayState {
+            game: game.into(),
+            load: LoadMonitor::default(),
+            record: PlayRecord { game: game.into(), ..PlayRecord::default() },
+            set_fingerprint: None,
+            plan_config_stamp: None,
+            update_started: false,
+            files_changed: false,
+            low_memory: None,
+            reread: RereadPlayState::default(),
+        }
     }
 
     #[test]
@@ -3326,75 +2750,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// 실제 파일 둘(a: 등급 7, b: 등급 2)을 매핑해 유지하는 플레이와, 그 파일들을 범위 목록으로 가진 계획.
-    fn play_holding_two_files(dir: &std::path::Path, game: &str) -> (PlayState, Plan, std::path::PathBuf) {
-        let (a, b) = (dir.join("a.bin"), dir.join("b.bin"));
-        for path in [&a, &b] {
-            std::fs::write(path, vec![7u8; MIB as usize]).unwrap();
-        }
-
-        let identity = |path: &std::path::Path| {
-            let p = std::fs::canonicalize(path).unwrap().to_string_lossy().into_owned();
-            let (file_ref, length, mtime_filetime) = crate::os::mapping::file_identity(&crate::os::mapping::open_shared(&p).unwrap()).unwrap();
-            crate::plan::SetFile { path: p, file_ref, length, mtime_filetime, in_roots: true, hold: true, change_time: None }
-        };
-        let files = vec![identity(&a), identity(&b)];
-        let ranges = vec![crate::plan::Range { file: 0, offset: 0, length: MIB, grade: 7 }, crate::plan::Range { file: 1, offset: 0, length: MIB, grade: 2 }];
-        let set = crate::plan::SetData {
-            source: crate::plan::SetSource::LoadPhases,
-            built_at_filetime: 0,
-            plays: 0,
-            cap_bytes: 2 * MIB,
-            bytes: 2 * MIB,
-            files,
-            ranges,
-            match_ranges: Vec::new(),
-            match_ranges_problem: None,
-            idle: Default::default(),
-            fingerprint: 0,
-        };
-        let mut mapper = Mapper::new(&set, vec![normalize_path(&std::fs::canonicalize(dir).unwrap().to_string_lossy())]);
-        let report = walk(&mut mapper, &plan_windows(&set), WalkOptions::unlimited(true, u64::MAX), &mut Never);
-        let mut play = bare_play(game);
-        play.held.extend(report.held);
-        assert_eq!(play.held.mapped_bytes(), 2 * MIB);
-        let a_path = normalize_path(&set.files[0].path);
-        let mut plan = (*example_plan()).clone();
-        plan.games[0].set = Some(set);
-        (play, plan, std::path::PathBuf::from(a_path))
-    }
-
-    #[test]
-    fn r8_a_change_to_one_set_file_releases_only_its_views_and_pauses_only_that_file() {
-        let dir = temp_dir("one_file_changed");
-        let stop = StopSignal::new();
-        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
-        let (play, plan, a_path) = play_holding_two_files(&dir, "Call of Duty");
-        engine.play = Some(play);
-        let scope = ChangeScope::Files(HashSet::from([a_path.to_string_lossy().into_owned()]));
-        engine.on_files_may_change(&plan, "Call of Duty", 1000, &scope, "a set file changed");
-        let play = engine.play.as_ref().unwrap();
-        assert_eq!(play.held.mapped_bytes(), MIB, "바뀐 파일 a 의 뷰만 풀리고 b 의 뷰는 남음");
-        assert!(!play.files_changed && play.record.release_reason.is_none());
-        assert!(!engine.paused("Call of Duty", 1000), "게임 전체는 쉬지 않음");
-        let set = plan.games[0].set.as_ref().unwrap();
-        assert_eq!(engine.paused_files("Call of Duty", set, 1000), HashSet::from([0]));
-        assert!(engine.paused_files("Call of Duty", set, 1000 + UPDATE_PAUSE_MS).is_empty(), "30분 뒤에는 풀림");
-        let live = engine.live_set("Call of Duty", set, 1000);
-        assert!(!live.files[0].in_roots && live.files[1].in_roots);
-        assert_eq!(plan_windows(&live).iter().map(|w| w.file).collect::<Vec<_>>(), [1], "만지기에서 그 파일만 빠짐");
-        assert!(matches!(engine.live_set("Call of Duty", set, 1000 + UPDATE_PAUSE_MS), Cow::Borrowed(_)));
-        assert!(log_text(&engine).contains("1 set file(s) changed") && log_text(&engine).contains("held views released"));
-
-        // 남은 파일 b 도 바뀌면 유지 중인 것이 모두 해제되고 기록이 마무리됨
-        let b_scope = ChangeScope::Files(HashSet::from([normalize_path(&set.files[1].path)]));
-        engine.on_files_may_change(&plan, "Call of Duty", 2000, &b_scope, "a set file changed");
-        let play = engine.play.as_ref().unwrap();
-        assert!(play.held.is_empty());
-        assert_eq!((play.record.release_reason.as_deref(), play.record.held_at_end_mib), (Some("files_changed"), 0));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
     /// 예제 계획 파일의 첫 게임에 게임이 실행 중이 아닐 때만 예열하는 파일 하나(범위 [0, 0, 4096])를 더한 계획 파일.
     fn plan_with_idle_only_file() -> Plan {
         let mut v: serde_json::Value = serde_json::from_slice(EXAMPLE).unwrap();
@@ -3413,13 +2768,13 @@ mod tests {
         let plan = plan_with_idle_only_file();
         let set = plan.games[0].set.as_ref().unwrap();
         let (idle_path, set_path) = (normalize_path(&set.idle.files[0].path), normalize_path(&set.files[0].path));
-        let mut play = play_holding_views(&dir, "Call of Duty");
+        let mut play = bare_play("Call of Duty");
         play.reread.started = true;
         engine.play = Some(play);
         engine.changes_tx.send(Notice::IdleChanged { game: "Call of Duty".into(), files: vec![idle_path.clone()], epoch: 0 }).unwrap();
-        engine.process_changes(&plan, 1000);
+        engine.process_changes(1000);
         let play = engine.play.as_ref().unwrap();
-        assert!(!play.reread.stopped && !play.files_changed && !play.held.is_empty(), "유휴 전용 파일의 변경은 다시 읽기와 쥔 뷰를 건드리지 않음");
+        assert!(!play.reread.stopped && !play.files_changed, "유휴 전용 파일의 변경은 다시 읽기를 건드리지 않음");
         assert!(engine.world.changed.is_empty() && !engine.paused("Call of Duty", 1000));
         let lift = set.lift_set();
         assert_eq!(engine.paused_files("Call of Duty", &lift, 1000), HashSet::from([1]), "올리기 집합에서 그 파일만 쉼");
@@ -3427,7 +2782,7 @@ mod tests {
         assert!(!engine.live_set("Call of Duty", &lift, 1000).files[1].in_roots && engine.live_set("Call of Duty", &lift, 1000).files[0].in_roots);
         // 같은 쪽에서 기존 범위 목록 파일이 바뀌면 지금처럼 다시 읽기가 멈춤
         engine.changes_tx.send(Notice::Changed { game: "Call of Duty".into(), files: vec![set_path], epoch: 0 }).unwrap();
-        engine.process_changes(&plan, 2000);
+        engine.process_changes(2000);
         assert!(engine.play.as_ref().unwrap().reread.stopped);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3447,14 +2802,14 @@ mod tests {
         let idle_path = normalize_path(&lift.files[1].path);
         let disks = vec!["disk 1".to_string()];
         {
-            let mut check = engine.walk_check(Kind::Idle, &plan, "Call of Duty", &disks);
+            let mut check = engine.walk_check(&plan, "Call of Duty", &disks);
             check.idle_from = Some(1);
             check.idle_paths = vec![idle_path.clone()];
             assert!(!check.file_interrupted(0) && !check.file_interrupted(1));
             assert_eq!(check.before_open(0), OpenGate::Open, "기존 범위의 파일은 표본을 새로 뜨지 않고 그냥 엶");
         }
         engine.changes_tx.send(Notice::IdleChanged { game: "Call of Duty".into(), files: vec![idle_path], epoch: engine.world.watch_epoch }).unwrap();
-        let mut check = engine.walk_check(Kind::Idle, &plan, "Call of Duty", &disks);
+        let mut check = engine.walk_check(&plan, "Call of Duty", &disks);
         check.idle_from = Some(1);
         check.idle_paths = vec![normalize_path(&lift.files[1].path)];
         assert!(check.file_interrupted(1) && !check.file_interrupted(0));
@@ -3470,7 +2825,7 @@ mod tests {
         let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
         let plan = plan_with_idle_only_file();
         let disks = vec!["disk 1".to_string()];
-        let mut check = engine.walk_check(Kind::Idle, &plan, "Call of Duty", &disks);
+        let mut check = engine.walk_check(&plan, "Call of Duty", &disks);
         check.idle_from = Some(1);
         check.idle_paths = vec!["x".into()];
         let gate = check.before_open(1);
@@ -3503,27 +2858,10 @@ mod tests {
         let with_idle = plan.games[0].set.clone().unwrap();
         assert!(!with_idle.idle.ranges.is_empty());
         let without_idle = SetData { idle: Default::default(), ..with_idle.clone() };
-        let mut play = bare_play("Call of Duty");
-        play.reread.first_load_holdable = true;
+        let play = bare_play("Call of Duty");
         assert_eq!(reread_candidates(&play, &with_idle), reread_candidates(&play, &without_idle));
         assert_eq!(pick_samples(&with_idle.warm_set(), 64), pick_samples(&without_idle.warm_set(), 64));
         assert!(with_idle.warm_set().files.len() == 1 && with_idle.lift_set().files.len() == 2);
-    }
-
-    #[test]
-    fn r6_the_end_of_a_play_that_holds_views_leaves_a_released_held_views_line() {
-        let dir = temp_dir("exit_log");
-        let stop = StopSignal::new();
-        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
-        engine.play = Some(play_holding_views(&dir, "Call of Duty"));
-        engine.on_play_ended("Call of Duty", 100_000, false);
-        assert!(log_text(&engine).contains("Call of Duty: released held views (game_exit)"));
-        // 유지 중인 뷰가 없던 플레이는 줄을 더하지 않음
-        let before = log_text(&engine).matches("released held views").count();
-        engine.play = Some(PlayState { held: HeldViews::default(), ..play_holding_views(&dir, "Call of Duty") });
-        engine.on_play_ended("Call of Duty", 100_000, false);
-        assert_eq!(log_text(&engine).matches("released held views").count(), before);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3556,40 +2894,6 @@ mod tests {
     }
 
     #[test]
-    fn r10_the_hold_record_is_closed_once_when_the_last_view_is_released_and_memory_recovers_in_the_same_step() {
-        let dir = temp_dir("last_view");
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut play = play_holding_views(&dir, "Call of Duty");
-        let report = StepReport { batches: 1, released_bytes: MIB, released_all_bytes: 0, released_ranges: Vec::new(), end: StepEnd::Recovered };
-        // 아직 유지 중인 뷰가 남아 있으면 닫지 않음
-        close_step_record(&mut play, &report);
-        assert!(play.record.release_reason.is_none());
-        play.held.release_all();
-        close_step_record(&mut play, &report);
-        assert_eq!((play.record.release_reason.as_deref(), play.record.held_at_end_mib), (Some("low_available_memory"), 0));
-        assert_eq!(play.record.staged_release_batches, play.staged_batches);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn r1_a_failed_notification_query_is_not_normal_and_makes_the_available_memory_unknown() {
-        let status = Some(MemoryStatus { available_mib: 20_000, commit_headroom_mib: 8000 });
-        let ok = memory_reading(status, Some(Some(false)));
-        assert_eq!((ok.available_mib, ok.commit_headroom_mib, ok.low_memory_signal), (Some(20_000), Some(8000), false));
-        assert_eq!(memory_decision(&ok, 4096, false), MemoryDecision::Keep);
-        let low = memory_reading(status, Some(Some(true)));
-        assert_eq!(memory_decision(&low, 4096, false), MemoryDecision::All(ReleaseReason::SystemLowMemory));
-        let failed = memory_reading(status, Some(None));
-        assert_eq!(memory_decision(&failed, 4096, false), MemoryDecision::All(ReleaseReason::MemoryUnknown));
-        // 알림이 없으면 (만들지 못함) 잰 값만으로 판정함
-        assert_eq!(memory_decision(&memory_reading(status, None), 4096, false), MemoryDecision::Keep);
-        assert_eq!(memory_decision(&memory_reading(None, None), 4096, false), MemoryDecision::All(ReleaseReason::MemoryUnknown));
-        // 커밋 여유가 모자라면 가용 메모리가 넉넉해도 전부 해제함
-        let thin = memory_reading(Some(MemoryStatus { available_mib: 20_000, commit_headroom_mib: COMMIT_HEADROOM_MIN_MIB - 1 }), Some(Some(false)));
-        assert_eq!(memory_decision(&thin, 4096, false), MemoryDecision::All(ReleaseReason::CommitLow));
-    }
-
-    #[test]
     fn r9_expired_file_pauses_and_games_gone_from_the_plan_are_dropped_from_the_pause_list() {
         let dir = temp_dir("prune");
         let stop = StopSignal::new();
@@ -3607,7 +2911,7 @@ mod tests {
     }
 
     #[test]
-    fn r7_a_plan_file_that_changed_or_lost_its_start_touch_permission_after_it_was_read_blocks_this_play_before_any_file_is_opened() {
+    fn r7_a_plan_file_that_changed_or_lost_its_prewarm_permission_after_it_was_read_does_not_start_the_re_read_of_this_play() {
         let dir = temp_dir("start_recheck");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("resident_plan.json");
@@ -3617,11 +2921,10 @@ mod tests {
         let PlanRead::Ok(plan) = engine.plan_file.read() else { panic!("plan should read") };
         engine.plan_active = true;
         // 읽은 뒤 허락이 꺼진 계획이 게시됨 (1초 확인 주기를 기다리지 않고 시작 직전에 봄)
-        std::fs::write(&path, plan_bytes_with("\"idle_warm\": true, \"start_touch\": true", "\"idle_warm\": true, \"start_touch\": false")).unwrap();
+        std::fs::write(&path, plan_bytes_with("\"idle_warm\": true, \"start_touch\": true", "\"idle_warm\": false, \"start_touch\": true")).unwrap();
         engine.on_play_started(&plan, "Call of Duty", 0, 0, false);
         let play = engine.play.as_ref().unwrap();
         assert_eq!(play.record.no_action_reason.as_deref(), Some("plan_file_changed_at_start"));
-        assert!(play.held.is_empty() && play.record.touch_stop_reason.is_none());
         assert!(engine.world.plan_dirty, "다음 걸음이 바로 다시 읽음");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3748,18 +3051,6 @@ mod tests {
     }
 
     #[test]
-    fn a_start_touch_without_a_hold_arm_has_the_same_two_limits_as_the_hold_arm() {
-        for keep_views in [true, false] {
-            let options = start_touch_options(keep_views, 7, StopReason::GameBudgetExhausted, 9);
-            assert_eq!((options.keep_views, options.read_budget_bytes, options.touch_cap_bytes), (keep_views, 7, 9));
-            assert_eq!(
-                (options.stop_when_cold_share_exceeds, options.max_est_read_bytes, options.read_budget_stop_reason),
-                (Some(MISS_RATIO_LIMIT), START_TOUCH_READ_CAP_BYTES, StopReason::GameBudgetExhausted)
-            );
-        }
-    }
-
-    #[test]
     fn each_disk_busy_cause_leaves_its_own_wait_line() {
         let dir = temp_dir("busy_causes");
         let stop = StopSignal::new();
@@ -3782,7 +3073,7 @@ mod tests {
         let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
         let plan = two_game_plan();
         let disks = vec!["disk 1".to_string()];
-        let mut check = engine.walk_check(Kind::Idle, &plan, "Call of Duty", &disks);
+        let mut check = engine.walk_check(&plan, "Call of Duty", &disks);
         assert_eq!((check.stop_for_read_delay(), check.busy_cause), (None, None));
         check.on_cache_read(false, 65_536, 300.0);
         check.on_cache_read(false, 65_536, 300.0);
@@ -3909,6 +3200,77 @@ mod tests {
         assert!(probe_may_request_lift(engine.lift_no_gain_until_ms.get("Call of Duty").copied(), NO_GAIN_LIFT_PAUSE_MS));
         engine.on_new_generation(&plan);
         assert!(probe_may_request_lift(engine.lift_no_gain_until_ms.get("Call of Duty").copied(), 0), "새 세대는 쉼을 풂");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn control_128_queues_the_latest_prewarmable_game_and_does_nothing_while_a_game_runs() {
+        let dir = temp_dir("control_128");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = two_game_plan();
+        engine.warm_requests.clear();
+        engine.play = Some(bare_play("Call of Duty"));
+        engine.request_prewarm_of_latest_game(&plan, 0);
+        assert!(engine.warm_requests.is_empty() && log_text(&engine).contains("a registered game is running"));
+        engine.play = None;
+        engine.request_prewarm_of_latest_game(&plan, 0);
+        assert_eq!(engine.warm_requests.len(), 1);
+        assert_eq!(engine.warm_requests[0].game.as_deref(), Some("VALORANT"));
+        assert!(log_text(&engine).contains("VALORANT: prewarm requested by control 128"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r4_only_ranges_prewarmed_to_the_end_in_this_run_are_candidates() {
+        let files = vec![crate::plan::SetFile { path: "a".into(), file_ref: 10, length: 8 * MIB, mtime_filetime: 0, in_roots: true, hold: false, change_time: None }];
+        let set = SetData {
+            source: crate::plan::SetSource::LoadPhases,
+            built_at_filetime: 0,
+            plays: 0,
+            cap_bytes: 8 * MIB,
+            bytes: 4 * MIB,
+            files,
+            ranges: vec![Range { file: 0, offset: 0, length: 4 * MIB, grade: 4 }],
+            match_ranges: Vec::new(),
+            match_ranges_problem: None,
+            idle: Default::default(),
+            fingerprint: 0,
+        };
+        let mut play = bare_play("g");
+        assert!(reread_candidates(&play, &set).is_empty(), "예열 기록이 없으면 후보가 없음");
+        insert_interval(play.reread.prewarmed.entry(10).or_default(), MIB, 3 * MIB);
+        let candidates = reread_candidates(&play, &set);
+        assert_eq!(candidates.iter().map(|c| (c.range.offset, c.range.length)).collect::<Vec<_>>(), [(MIB, 2 * MIB)], "예열한 구간과 겹치는 부분만");
+    }
+
+    #[test]
+    fn the_available_memory_floor_is_never_below_4096_mib_and_blocks_reads_below_it() {
+        let mut plan = (*example_plan()).clone();
+        plan.hold_floor_mib = 1024;
+        assert_eq!(plan.available_floor_mib(), 4096);
+        plan.hold_floor_mib = 8192;
+        assert_eq!(plan.available_floor_mib(), 8192);
+        assert!(!may_prewarm(Some(4096 + AVAIL_MARGIN_MIB), MIB, 4096), "하한 + 묶음 + 여유 아래에서는 예열하지 않음");
+        assert!(below_available_floor(Some(4095)) && below_available_floor(None) && !below_available_floor(Some(4096)));
+    }
+
+    #[test]
+    fn control_128_is_accepted_once_per_minute_per_game_and_does_not_reset_a_waiting_request() {
+        let dir = temp_dir("control_128_gap");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = two_game_plan();
+        engine.warm_requests.clear();
+        engine.request_prewarm_of_latest_game(&plan, 1_000);
+        assert_eq!(engine.warm_requests.len(), 1);
+        engine.warm_requests[0].retry_at_ms = 99_000; // 재시도 대기 중
+        engine.request_prewarm_of_latest_game(&plan, 30_000);
+        assert_eq!((engine.warm_requests.len(), engine.warm_requests[0].retry_at_ms), (1, 99_000), "60초 안의 반복 요청은 무시");
+        assert!(log_text(&engine).contains("another one was accepted in the last 60 s"));
+        engine.request_prewarm_of_latest_game(&plan, 61_000);
+        assert_eq!((engine.warm_requests.len(), engine.warm_requests[0].retry_at_ms), (1, 99_000), "대기 중인 요청의 재시도 시각을 앞당기지 않음");
+        assert!(log_text(&engine).contains("merged into the waiting request"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

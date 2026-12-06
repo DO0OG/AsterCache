@@ -2,14 +2,15 @@
 
 use super::guarded_read::GuardedFile;
 use crate::constants::{
-    GUARDED_READ_BYTES, REREAD_CANCEL_MAX_MS, REREAD_PLAY_OPEN_FAILURE_CAP, REREAD_PLAY_REQUEST_CAP_BYTES, REREAD_ROUND_CAP_BYTES, REREAD_ROUND_CPU_MS, REREAD_ROUND_MAX_OPENS, REREAD_SAMPLE_EVERY_MS,
+    GUARDED_READ_BYTES, REREAD_CANCEL_MAX_MS, REREAD_PLAY_OPEN_FAILURE_CAP, REREAD_PLAY_REQUEST_CAP_BYTES, REREAD_ROUND_CAP_BYTES, REREAD_ROUND_CPU_MS, REREAD_ROUND_MAX_OPENS, REREAD_SAMPLE_BYTES,
+    REREAD_SAMPLE_EVERY_MS,
 };
 use crate::guarded_walk::{ReadObservation, ReadResult};
+use crate::guarded_walk::{SkipReason, StopCheck, StopReason};
 use crate::os::memory::standby_sample;
 use crate::plan::{Range, SetFile};
 use crate::reread_rules::StandbySample;
 use crate::stop::PublishGate;
-use crate::touch_walk::{SkipReason, StopCheck, StopReason};
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -48,6 +49,8 @@ pub struct RereadOutcome {
     pub requested_bytes: u64,
     pub miss_bytes: u64,
     pub misses: u32,
+    /// 반환 때 대기 중이거나 오류·짧은 읽기여서 캐시 적중으로 확인되지 않은 요청 수.
+    pub unconfirmed_requests: u32,
     pub cache_hits: u64,
     pub oplock_rejected: u32,
     pub oplock_broken: u32,
@@ -466,6 +469,8 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
         for (range_index, &range) in ranges.iter().enumerate() {
             let mut offset = range.offset;
             let end = range.offset.saturating_add(range.length);
+            // 범위마다 먼저 4 KiB 표본 하나를 읽어 캐시에 있는지 봅니다: 없으면 그 범위는 더 읽지 않아 디스크로 가는 바이트가 표본 하나로 끝납니다.
+            let mut sampled = end - offset <= REREAD_SAMPLE_BYTES;
             while offset < end {
                 if !is_current(&job) {
                     outcome.stopped_reason = Some("generation_invalidated");
@@ -485,7 +490,8 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
                     outcome.resume_ranges.extend(grouped.iter().skip(group_index + 1).flat_map(|(file, ranges)| ranges.iter().map(|range| Range { file: *file, ..*range })));
                     break;
                 }
-                let length = GUARDED_READ_BYTES.min(end - offset).min(round_remaining);
+                let sampling = !sampled;
+                let length = if sampling { REREAD_SAMPLE_BYTES } else { GUARDED_READ_BYTES.min(end - offset).min(round_remaining) };
                 if miss_bytes_used.saturating_add(length) > REREAD_PLAY_REQUEST_CAP_BYTES {
                     outcome.stopped_reason = Some("play_miss_budget");
                     outcome.stop_play = true;
@@ -508,20 +514,16 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
                 if stop.issued_bytes == 0 {
                     round_remaining = round_remaining.saturating_add(length);
                 }
-                let (observation, broken) = match result {
-                    ReadResult::Completed(observation) => (Some(observation), false),
-                    ReadResult::Failed { reason: SkipReason::OplockBroken, observation } => (observation, true),
-                    ReadResult::Failed { observation, .. } => (observation, false),
-                    ReadResult::Stopped { observation, .. } => {
-                        outcome.stopped_reason = Some("generation_invalidated");
-                        (observation, false)
-                    }
-                };
+                let broken = matches!(result, ReadResult::Failed { reason: SkipReason::OplockBroken, .. });
+                if matches!(result, ReadResult::Stopped { .. }) {
+                    outcome.stopped_reason = Some("generation_invalidated");
+                }
+                // 요청한 길이만큼 성공하고 캐시 적중으로 판정된 것만 적중입니다. 오류·짧은 읽기·중단은 관측값이 적중이어도 확인되지 않은 요청으로 셉니다.
+                let observation = confirmed_or_unconfirmed(&result, stop.issued_bytes > 0);
                 let mut skip_range_remainder = false;
                 if let Some(observation) = observation {
                     let missed_range = Range { file: file_index, offset, length: end - offset, grade: range.grade };
-                    skip_range_remainder =
-                        account_observation(&mut outcome, &mut daily_remaining, &mut miss_bytes_used, &observation, matches!(result, ReadResult::Completed(_)), length, missed_range);
+                    skip_range_remainder = account_observation(&mut outcome, &mut daily_remaining, &mut miss_bytes_used, &observation, !sampling, length, missed_range);
                 } else if !matches!(result, ReadResult::Stopped { .. }) {
                     outcome.open_errors += 1;
                 }
@@ -545,6 +547,12 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
                     || outcome.stopped_reason == Some("round_read_limit")
                 {
                     break;
+                }
+                if sampling {
+                    // 표본이 캐시에 있었음: 같은 위치부터 범위를 1 MiB 씩 읽습니다 (표본 바이트는 회차 한도에서 돌려줌).
+                    sampled = true;
+                    round_remaining = round_remaining.saturating_add(length);
+                    continue;
                 }
                 offset = offset.saturating_add(length);
                 if round_remaining == 0 && offset < end {
@@ -577,6 +585,23 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
     finish(outcome, started, cpu_end.map(|end| end.saturating_sub(cpu_start)))
 }
 
+/// 읽기 결과에서 집계에 쓸 관측값을 뽑습니다. 요청이 성공하고 캐시 적중이면 그대로, 오류·짧은 읽기·중단이면 "반환 때 대기 중" 인 확인되지 않은 관측으로 바꿉니다.
+/// 요청을 발행하지 않았으면(`issued` 가 거짓) 집계할 것이 없어 None 입니다.
+fn confirmed_or_unconfirmed(result: &ReadResult, issued: bool) -> Option<ReadObservation> {
+    let unconfirmed = |observation: Option<ReadObservation>| ReadObservation {
+        cache_hit: false,
+        pending_at_return: true,
+        ..observation.unwrap_or(ReadObservation { cache_hit: false, elapsed_ms: 0.0, pending_at_return: true, issue_ms: 0.0, cancel_wait_ms: 0.0 })
+    };
+    match result {
+        ReadResult::Completed(observation) => Some(*observation),
+        ReadResult::Failed { observation: Some(observation), .. } | ReadResult::Stopped { observation: Some(observation), .. } => {
+            Some(if observation.cache_hit { unconfirmed(Some(*observation)) } else { *observation })
+        }
+        ReadResult::Failed { observation: None, .. } | ReadResult::Stopped { observation: None, .. } => issued.then(|| unconfirmed(None)),
+    }
+}
+
 /// 읽기 관측 하나를 회차 집계에 반영합니다 (읽기 도구와 분리해 가짜 관측으로 테스트합니다). 빗나감이면 true: 그 범위의 나머지는 이 플레이에서 건너뜁니다.
 /// 디스크로 간 요청의 바이트는 읽기 도구가 취소 완료를 기다리기 전에 `on_disk_read` 로 이미 `disk_bytes` 에 더했습니다.
 fn account_observation(outcome: &mut RereadOutcome, daily_remaining: &mut u64, miss_bytes_used: &mut u64, observation: &ReadObservation, completed: bool, length: u64, missed_range: Range) -> bool {
@@ -587,7 +612,13 @@ fn account_observation(outcome: &mut RereadOutcome, daily_remaining: &mut u64, m
         }
         return false;
     }
-    outcome.misses = outcome.misses.saturating_add(1);
+    // 반환 때 대기 중이면 캐시에 없는지 알 수 없으므로 확인되지 않은 요청으로 따로 셉니다. 어느 쪽이든 길이는 플레이당 16 MiB 상한에 셉니다.
+    if observation.pending_at_return {
+        outcome.unconfirmed_requests = outcome.unconfirmed_requests.saturating_add(1);
+    } else {
+        outcome.misses = outcome.misses.saturating_add(1);
+        outcome.had_miss = true;
+    }
     outcome.miss_bytes = outcome.miss_bytes.saturating_add(length);
     *miss_bytes_used = miss_bytes_used.saturating_add(length);
     // 하루 예산은 디스크로 간 요청에만 청구합니다: 청구할 예산이 없는 요청이 나오면 그때 멈춥니다 (캐시에서 끝난 요청은 예산과 무관).
@@ -597,7 +628,6 @@ fn account_observation(outcome: &mut RereadOutcome, daily_remaining: &mut u64, m
             outcome.stopped_reason = Some("daily_read_budget");
         }
     }
-    outcome.had_miss = true;
     outcome.excluded_ranges.push(missed_range);
     if observation.cancel_wait_ms > REREAD_CANCEL_MAX_MS as f64 {
         outcome.stopped_reason = Some("cancel_completion_over_100ms");
@@ -735,8 +765,10 @@ mod tests {
         assert!(account_observation(&mut outcome, &mut daily, &mut miss_used, &observation(false, 0.0), true, GUARDED_READ_BYTES, missed()), "빗나감은 그 범위의 나머지를 건너뜀");
         assert_eq!(
             (outcome.misses, outcome.miss_bytes, miss_used, daily, outcome.budget_exhausted, outcome.stopped_reason),
-            (1, GUARDED_READ_BYTES, GUARDED_READ_BYTES, GUARDED_READ_BYTES, false, None)
+            (0, GUARDED_READ_BYTES, GUARDED_READ_BYTES, GUARDED_READ_BYTES, false, None),
+            "반환 때 대기 중인 요청은 확인된 빗나감이 아님"
         );
+        assert_eq!((outcome.unconfirmed_requests, outcome.had_miss), (1, false));
         assert_eq!(outcome.excluded_ranges, [missed()]);
 
         daily = 0;
@@ -811,5 +843,83 @@ mod tests {
         assert!(record_open_failure(&mut outcome, &mut failures_used));
         assert_eq!(outcome.open_failures, 2);
         assert_eq!(failures_used, REREAD_PLAY_OPEN_FAILURE_CAP);
+    }
+
+    /// 반환 때 대기 중이 아니고 1 ms 이상 걸려 끝난 읽기: 디스크에서 읽은 것이 확인된 빗나감.
+    fn slow_sync_miss() -> ReadObservation {
+        ReadObservation { cache_hit: false, elapsed_ms: 3.0, pending_at_return: false, issue_ms: 3.0, cancel_wait_ms: 0.0 }
+    }
+
+    #[test]
+    fn r4_only_a_fully_read_cache_hit_counts_as_a_hit_and_everything_else_is_unconfirmed_or_a_miss() {
+        let hit = observation(true, 0.0);
+        assert_eq!(confirmed_or_unconfirmed(&ReadResult::Completed(hit), true), Some(hit));
+        // 오류(관측값 없음)와 짧은 읽기(관측값은 적중)는 다음 읽기를 허용하지 않는 확인되지 않은 요청
+        let error = confirmed_or_unconfirmed(&ReadResult::Failed { reason: SkipReason::Read(5), observation: None }, true).unwrap();
+        let short = confirmed_or_unconfirmed(&ReadResult::Failed { reason: SkipReason::Read(-1), observation: Some(hit) }, true).unwrap();
+        for unconfirmed in [error, short] {
+            assert!(!unconfirmed.cache_hit && unconfirmed.pending_at_return);
+            let (mut outcome, mut daily, mut used) = (RereadOutcome::default(), u64::MAX, 0u64);
+            assert!(account_observation(&mut outcome, &mut daily, &mut used, &unconfirmed, false, 4096, missed()), "그 범위의 나머지를 읽지 않음");
+            assert_eq!((outcome.unconfirmed_requests, outcome.misses, used), (1, 0, 4096));
+        }
+        assert_eq!(confirmed_or_unconfirmed(&ReadResult::Failed { reason: SkipReason::Read(5), observation: None }, false), None, "발행하지 않은 요청은 집계하지 않음");
+        // 동기로 1 ms 넘게 걸려 끝난 읽기는 확인된 빗나감
+        let (mut outcome, mut daily, mut used) = (RereadOutcome::default(), u64::MAX, 0u64);
+        assert!(account_observation(&mut outcome, &mut daily, &mut used, &slow_sync_miss(), true, GUARDED_READ_BYTES, missed()));
+        assert_eq!((outcome.misses, outcome.unconfirmed_requests, outcome.had_miss), (1, 0, true));
+    }
+
+    #[test]
+    fn r4_a_range_cached_only_in_its_head_costs_one_unconfirmed_request_and_is_skipped() {
+        let (mut outcome, mut daily, mut used) = (RereadOutcome::default(), u64::MAX, 0u64);
+        // 표본과 앞부분 두 요청은 캐시 적중, 세 번째 요청은 반환 때 대기 중
+        for _ in 0..3 {
+            assert!(!account_observation(&mut outcome, &mut daily, &mut used, &observation(true, 0.0), true, GUARDED_READ_BYTES, missed()));
+        }
+        assert!(account_observation(&mut outcome, &mut daily, &mut used, &observation(false, 0.0), true, GUARDED_READ_BYTES, missed()));
+        assert_eq!((used, outcome.unconfirmed_requests, outcome.excluded_ranges.len()), (GUARDED_READ_BYTES, 1, 1));
+    }
+
+    #[test]
+    fn r4_unconfirmed_requests_never_take_the_disk_bytes_of_a_play_past_16_mib_plus_one_request() {
+        // 요청마다 발행 전 상한을 확인하고, 모두 확인되지 않은 요청이어도 합이 16 MiB 를 넘지 않음
+        let (mut outcome, mut daily, mut used, mut issued) = (RereadOutcome::default(), u64::MAX, 0u64, 0u64);
+        while used.saturating_add(GUARDED_READ_BYTES) <= REREAD_PLAY_REQUEST_CAP_BYTES {
+            account_observation(&mut outcome, &mut daily, &mut used, &observation(false, 0.0), false, GUARDED_READ_BYTES, missed());
+            issued += GUARDED_READ_BYTES;
+        }
+        assert_eq!(issued, REREAD_PLAY_REQUEST_CAP_BYTES);
+        assert!(issued <= REREAD_PLAY_REQUEST_CAP_BYTES + GUARDED_READ_BYTES);
+        assert_eq!(outcome.unconfirmed_requests as u64, REREAD_PLAY_REQUEST_CAP_BYTES / GUARDED_READ_BYTES);
+    }
+
+    #[test]
+    fn r4_a_real_file_round_reads_a_cached_range_whole_or_stops_after_one_sample() {
+        let dir = std::env::temp_dir().join(format!("astercache_resident_reread_sample_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cached.bin");
+        std::fs::write(&path, vec![7u8; 4 << 20]).unwrap();
+        let _ = std::fs::read(&path).unwrap(); // 방금 쓴 파일을 한 번 읽어 파일 캐시에 둠
+        let (file_ref, length, mtime_filetime) = crate::os::guarded_read::file_identity(&std::fs::File::open(&path).unwrap()).unwrap();
+        let file = SetFile { path: path.to_string_lossy().into_owned(), file_ref, length, mtime_filetime, in_roots: true, hold: false, change_time: None };
+        let roots = vec![crate::plan::normalize_path(&dir.to_string_lossy())];
+        let mut worker = RereadWorker::spawn(Instant::now()).unwrap();
+        let ranges = vec![Range { file: 0, offset: 0, length: 4 << 20, grade: 1 }];
+        worker.start_round(roots, vec![(0, file)], ranges, 1 << 30, 0, 0, Arc::new(PublishGate::new())).expect("회차 시작");
+        let outcome = wait_outcome(&mut worker);
+        if outcome.opened_files == 0 || outcome.oplock_rejected > 0 || outcome.open_errors > 0 {
+            std::fs::remove_dir_all(dir).unwrap();
+            return; // 이 볼륨이 읽기 oplock 을 주지 않으면 건너뜀
+        }
+        if outcome.miss_bytes == 0 {
+            assert_eq!(outcome.cache_hits, 4 << 20, "표본이 적중이면 범위 전체를 읽음");
+        } else {
+            // 표본이 캐시 적중으로 확인되지 않음(볼륨에 따라 다름): 디스크로 갈 수 있는 바이트는 표본 하나뿐이고 범위 전체를 건너뜀
+            assert_eq!((outcome.requested_bytes, outcome.miss_bytes), (REREAD_SAMPLE_BYTES, REREAD_SAMPLE_BYTES));
+            assert_eq!(outcome.excluded_ranges, vec![Range { file: 0, offset: 0, length: 4 << 20, grade: 1 }]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1,33 +1,32 @@
 //! 서비스 멈춤 신호: 제어 관리자(또는 콘솔의 Ctrl+C)가 켜고, 한 단계 사이의 대기를 바로 끝냅니다.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
 /// R4 요청 발행과 서비스·파일 변경 중단을 한 경계로 직렬화합니다.
 #[derive(Default)]
 pub struct PublishGate {
-    blocked: Mutex<bool>,
+    blocked: AtomicBool,
 }
 
 impl PublishGate {
     pub fn new() -> Self {
-        Self { blocked: Mutex::new(false) }
+        Self { blocked: AtomicBool::new(false) }
     }
 
+    /// 멈춤 표시만 남기고 바로 돌아옵니다: 진행 중인 읽기 호출이 끝나기를 기다리지 않습니다.
     pub fn block(&self) {
-        if let Ok(mut blocked) = self.blocked.lock() {
-            *blocked = true;
-        }
+        self.blocked.store(true, Ordering::SeqCst);
     }
 
     pub fn is_blocked(&self) -> bool {
-        self.blocked.lock().map(|blocked| *blocked).unwrap_or(true)
+        self.blocked.load(Ordering::SeqCst)
     }
 
     /// 중단 표시와 실제 발행 호출 사이에 틈이 생기지 않게 게이트를 잠근 채 호출합니다.
     pub fn while_open<T>(&self, publish: impl FnOnce() -> T) -> Option<T> {
-        let blocked = self.blocked.lock().ok()?;
-        if *blocked {
+        if self.is_blocked() {
             return None;
         }
         Some(publish())
@@ -130,5 +129,24 @@ mod tests {
         let gate = Arc::new(PublishGate::new());
         signal.register_publish_gate(&gate);
         assert!(gate.is_blocked());
+    }
+
+    #[test]
+    fn blocking_a_gate_returns_at_once_even_while_a_publication_is_running() {
+        let gate = Arc::new(PublishGate::new());
+        let inner = Arc::clone(&gate);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let publisher = std::thread::spawn(move || {
+            inner.while_open(|| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap(); // 읽기 호출이 아직 돌아오지 않은 상태
+            })
+        });
+        started_rx.recv().unwrap();
+        gate.block(); // 발행이 끝나기를 기다리면 여기서 멈춤
+        assert!(gate.is_blocked());
+        release_tx.send(()).unwrap();
+        assert!(publisher.join().unwrap().is_some());
     }
 }

@@ -32,9 +32,16 @@ public sealed record PerReadDiskReadSnapshot(
     DateTimeOffset EndedAtUtc,
     IReadOnlyList<PerReadDiskRead> Reads,
     long DroppedReads,
-    PerReadBufferLease? Lease = null)
+    PerReadBufferLease? Lease = null,
+    long? LimitReachedTick = null,
+    long? ObservationEndTick = null)
 {
-    public void Release() => Lease?.Release();
+    /// 디스크에 흘려 쓴 읽기 목록의 임시 파일은 같이 지우고, 서비스 전체 버퍼 예산을 돌려줍니다.
+    public void Release()
+    {
+        (Reads as IDisposable)?.Dispose();
+        Lease?.Release();
+    }
 }
 
 public readonly record struct PerReadDiskReadRow(
@@ -51,7 +58,8 @@ public readonly record struct PerReadDiskReadRow(
 public readonly record struct PerReadFileGeneration(ulong FileReference, long Size, long MTimeTicks, long ChangeTimeTicks = -1);
 
 /// 학습에 쓰는 플레이 메타데이터의 끝 부분: 그 플레이의 ETW 유실 수와 파일 표 (Files) 와 같은 순서의 파일 세대.
-public sealed record PerReadLearningMeta(long EventsLost, IReadOnlyList<PerReadFileGeneration> Files);
+/// LimitReachedUs 는 읽기 기록이 디스크 상한에 닿아 멈춘 시각 (플레이 시작 뒤 마이크로초, 버전 4 부터 저장, 닿지 않았거나 모르면 -1).
+public sealed record PerReadLearningMeta(long EventsLost, IReadOnlyList<PerReadFileGeneration> Files, long LimitReachedUs = -1);
 
 /// Learning 이 없는 버전 1 은 진단에만 쓰고 학습에는 쓰지 않습니다.
 public sealed record PerReadDiskReadLog(
@@ -70,12 +78,21 @@ public static class PerReadDiskReadLogStore
 {
     public const int Version = 1;
 
-    /// 버전 2 는 파일별 ChangeTime 이 없고 버전 3 부터 이를 저장합니다.
+    /// 버전 2 는 파일별 ChangeTime 이 없고 버전 3 부터 이를 저장합니다. 버전 4 는 학습 메타데이터 머리에 기록이 상한에 닿아 멈춘 시각 (LimitReachedUs, 8 바이트) 을 더합니다.
     public const int PreviousLearningVersion = 2;
-    public const int LearningVersion = 3;
+    public const int ChangeTimeLearningVersion = 3;
+    public const int LearningVersion = 4;
     public const int HeaderSize = 96;
     public const int RecordSize = 40;
-    public const int MaxFileBytes = 20 * 1024 * 1024;
+
+    /// 플레이 하나의 읽기별 기록 상한 (256 MiB, 한 플레이의 게임 디스크 읽기 약 350만 건이 약 140 MiB): 임시 원본과 변환본 각각의 상한입니다. 넘으면 그 시각을 남기고 멈춥니다.
+    public const int MaxFileBytes = 256 * 1024 * 1024;
+
+    /// 한 게임의 읽기별 기록 파일을 이 합계 아래로 유지합니다 (최신 한 개는 항상 남김).
+    public const long RetainedTotalBytes = 2L * 1024 * 1024 * 1024;
+
+    /// 서비스가 학습용으로 메모리에 읽어 들이는 기록의 행 수 상한 (행 하나 40 바이트, 상한 80 MB). 이보다 큰 기록은 학습에서 뺍니다.
+    public const int LearningMaxRecords = 2_000_000;
     public const int MaxBufferedBytes = 16 * 1024 * 1024;
     public const int MaxBufferedReads = MaxBufferedBytes / RecordSize;
     public const int RetainedRunFiles = 8;
@@ -88,7 +105,8 @@ public static class PerReadDiskReadLogStore
 
     private static readonly byte[] Magic = Encoding.ASCII.GetBytes("ACRREAD1");
     private static readonly byte[] LearningMagic = Encoding.ASCII.GetBytes("ACRLEARN");
-    private const int LearningFixedBytes = 20;
+    private const int PreviousLearningFixedBytes = 20;
+    private const int LearningFixedBytes = 28;
     private const int PreviousLearningFileBytes = 24;
     private const int LearningFileBytes = 32;
     private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
@@ -194,6 +212,11 @@ public static class PerReadDiskReadLogStore
                     cancellationToken.ThrowIfCancellationRequested();
                     requestNumber++;
                     PerReadDiskRead read = snapshot.Reads[i];
+                    if (snapshot.ObservationEndTick is { } observationEnd && read.CompletionTimestamp > observationEnd)
+                    {
+                        continue; // 관찰이 끝난 시각 뒤에 완료된 읽기는 목록 중간에 섞여 있어도 저장하지 않음
+                    }
+
                     rows.Clear();
                     RowsOf(rows, read, requestNumber, RelativeUs(read.CompletionTimestamp, origin.StartedTick), rangesByDisk, fileNumbers, cancellationToken, layout, learning?.IsServiceRead);
                     if (writtenRows + (long)rows.Count > maxRows)
@@ -213,7 +236,8 @@ public static class PerReadDiskReadLogStore
 
                 if (learning is not null)
                 {
-                    WriteLearning(writer, learning.EventsLost, layout?.Files, fileNumbers, (uint)fileCount);
+                    long limitUs = snapshot.LimitReachedTick is { } limitTick ? RelativeUs(limitTick, origin.StartedTick) : -1;
+                    WriteLearning(writer, learning.EventsLost, limitUs, layout?.Files, fileNumbers, (uint)fileCount);
                 }
 
                 stream.Position = 0;
@@ -259,7 +283,7 @@ public static class PerReadDiskReadLogStore
         }
     }
 
-    public static PerReadDiskReadLog Read(string path)
+    public static PerReadDiskReadLog Read(string path, int maxRecords = int.MaxValue)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024, FileOptions.SequentialScan);
         if (stream.Length < HeaderSize || stream.Length > MaxFileBytes)
@@ -270,7 +294,7 @@ public static class PerReadDiskReadLogStore
         using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
         bool magicOk = reader.ReadBytes(Magic.Length).SequenceEqual(Magic);
         uint version = reader.ReadUInt32();
-        if (!magicOk || (version != Version && version != PreviousLearningVersion && version != LearningVersion) || reader.ReadUInt32() != HeaderSize)
+        if (!magicOk || (version != Version && version is < PreviousLearningVersion or > LearningVersion) || reader.ReadUInt32() != HeaderSize)
         {
             throw new InvalidDataException("The per-read log header is not supported.");
         }
@@ -295,6 +319,11 @@ public static class PerReadDiskReadLogStore
             throw new InvalidDataException("The per-read log counts are invalid.");
         }
 
+        if (recordCount > maxRecords)
+        {
+            throw new InvalidDataException("The per-read log has more rows than the caller reads into memory.");
+        }
+
         var files = new List<string>((int)fileCount);
         for (uint i = 0; i < fileCount; i++)
         {
@@ -308,7 +337,7 @@ public static class PerReadDiskReadLogStore
         }
 
         long learningBytes = version >= PreviousLearningVersion
-            ? LearningFixedBytes + ((long)fileCount * (version == PreviousLearningVersion ? PreviousLearningFileBytes : LearningFileBytes))
+            ? (version >= LearningVersion ? LearningFixedBytes : PreviousLearningFixedBytes) + ((long)fileCount * (version == PreviousLearningVersion ? PreviousLearningFileBytes : LearningFileBytes))
             : 0;
         long expectedLength = stream.Position + ((long)recordCount * RecordSize) + learningBytes;
         if (expectedLength != stream.Length)
@@ -343,17 +372,18 @@ public static class PerReadDiskReadLogStore
                 throw new InvalidDataException("The per-read log learning metadata is inconsistent.");
             }
 
+            long limitReachedUs = version >= LearningVersion ? reader.ReadInt64() : -1;
             var generations = new List<PerReadFileGeneration>((int)fileCount);
             for (uint i = 0; i < fileCount; i++)
             {
                 ulong reference = reader.ReadUInt64();
                 long size = reader.ReadInt64();
                 long mtime = reader.ReadInt64();
-                long changeTime = version >= LearningVersion ? reader.ReadInt64() : -1;
+                long changeTime = version >= ChangeTimeLearningVersion ? reader.ReadInt64() : -1;
                 generations.Add(new PerReadFileGeneration(reference, size, mtime, changeTime));
             }
 
-            learning = new PerReadLearningMeta(eventsLost, generations);
+            learning = new PerReadLearningMeta(eventsLost, generations, limitReachedUs);
         }
 
         return new PerReadDiskReadLog(sessionGuid.ToString("N"), new DateTimeOffset(playStartedTicks, TimeSpan.Zero), observationStartedUs,
@@ -409,11 +439,18 @@ public static class PerReadDiskReadLogStore
             }
         }
 
-        foreach ((string path, _) in files.OrderByDescending(file => file.Stamp, StringComparer.Ordinal).Skip(RetainedRunFiles))
+        long keptBytes = 0;
+        int kept = 0;
+        foreach ((string path, _) in files.OrderByDescending(file => file.Stamp, StringComparer.Ordinal))
         {
             try
             {
-                File.Delete(path);
+                long length = new FileInfo(path).Length;
+                keptBytes += length;
+                if (kept++ >= RetainedRunFiles || (kept > 1 && keptBytes > RetainedTotalBytes)) // 개수와 합계 두 상한: 가장 최신 파일은 크기와 무관하게 남김
+                {
+                    File.Delete(path);
+                }
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
@@ -646,11 +683,12 @@ public static class PerReadDiskReadLogStore
     }
 
     // 파일 표 (번호가 붙은 파일, 표와 같은 순서) 의 세대와 ETW 유실 수를 기록 끝에 적습니다.
-    private static void WriteLearning(BinaryWriter writer, long eventsLost, IReadOnlyList<IoSummaryFile>? files, int[] fileNumbers, uint fileCount)
+    private static void WriteLearning(BinaryWriter writer, long eventsLost, long limitReachedUs, IReadOnlyList<IoSummaryFile>? files, int[] fileNumbers, uint fileCount)
     {
         writer.Write(LearningMagic);
         writer.Write(Math.Max(0, eventsLost));
         writer.Write(fileCount);
+        writer.Write(limitReachedUs);
         for (int i = 0; i < fileNumbers.Length; i++)
         {
             if (fileNumbers[i] == 0 || files is null)

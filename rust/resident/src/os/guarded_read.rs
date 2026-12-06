@@ -3,13 +3,14 @@
 //! 한 파일에 쓰는 것: 겹친 핸들 하나, 읽기 요청 하나, oplock 요청 하나, 응답 스레드 하나.
 //! 핸들은 끊김 즉시 닫습니다. 완료가 늦는 요청의 버퍼·`OVERLAPPED`·이벤트는 제한 시간 뒤에도 `Arc` 로 보존합니다.
 
-use super::mapping::{file_change_time_handle, file_identity_handle, final_path_allowed, final_path_handle};
 use super::wide;
 use crate::constants::{CACHE_HIT_MAX_MS, GUARDED_READ_BYTES, REREAD_COPY_BUFFER_BYTES, REREAD_SYNC_MISS_MS};
 use crate::guarded_walk::{is_cache_hit, GuardedReadBackend, ReadObservation, ReadResult};
-use crate::plan::{SetData, SetFile};
-use crate::touch_walk::{SkipReason, StopCheck};
+use crate::guarded_walk::{SkipReason, StopCheck};
+use crate::plan::{is_under, SetData, SetFile};
 use std::cell::UnsafeCell;
+use std::fs::File;
+use std::mem::{size_of, zeroed};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,11 +18,73 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFile2, ReadFile, SetFileInformationByHandle, CREATEFILE2_EXTENDED_PARAMETERS, FILE_FLAG_OVERLAPPED, FILE_FLAG_RANDOM_ACCESS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
+    CreateFile2, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, GetFileSizeEx, GetFinalPathNameByHandleW, ReadFile, SetFileInformationByHandle, CREATEFILE2_EXTENDED_PARAMETERS,
+    FILE_BASIC_INFO, FILE_FLAG_OVERLAPPED, FILE_FLAG_RANDOM_ACCESS, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, VOLUME_NAME_DOS,
 };
-use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentThread, ResetEvent, SetEvent, SetThreadPriority, WaitForMultipleObjects, WaitForSingleObject, THREAD_PRIORITY_ABOVE_NORMAL};
 use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl};
+
+// ---- 열린 파일의 신원·최종 경로 대조 (옛 `os::mapping` 에서 옮김) ----
+
+/// 파일 ID(앞 8 바이트)·길이·수정 시각.
+pub fn file_identity(file: &File) -> Option<(u64, u64, u64)> {
+    // SAFETY: 구조체는 0 으로 채워도 유효한 숫자 구조체이고 핸들은 살아 있는 File 의 것.
+    let (mut id, mut basic): (FILE_ID_INFO, FILE_BASIC_INFO) = unsafe { (zeroed(), zeroed()) };
+    let h = file.as_raw_handle();
+    // SAFETY: 각 호출의 버퍼는 그 클래스의 구조체 크기 그대로.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(h, FileIdInfo, std::ptr::from_mut(&mut id).cast(), size_of::<FILE_ID_INFO>() as u32) != 0
+            && GetFileInformationByHandleEx(h, FileBasicInfo, std::ptr::from_mut(&mut basic).cast(), size_of::<FILE_BASIC_INFO>() as u32) != 0
+    };
+    let reference = u64::from_le_bytes(id.FileId.Identifier[..8].try_into().ok()?);
+    ok.then_some((reference, file.metadata().ok()?.len(), basic.LastWriteTime as u64))
+}
+
+/// 열린 핸들이 가리키는 파일의 (파일 ID 앞 8 바이트, 길이, 수정 시각). 조회 실패는 None.
+pub(crate) fn file_identity_handle(handle: HANDLE) -> Option<(u64, u64, u64)> {
+    // SAFETY: 구조체는 0 으로 채운 유효한 출력 값이고 핸들은 열린 파일 핸들입니다.
+    let (mut id, mut basic): (FILE_ID_INFO, FILE_BASIC_INFO) = unsafe { (zeroed(), zeroed()) };
+    // SAFETY: 각 출력 버퍼는 API 가 요구하는 구조체 크기입니다.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(handle, FileIdInfo, std::ptr::from_mut(&mut id).cast(), size_of::<FILE_ID_INFO>() as u32) != 0
+            && GetFileInformationByHandleEx(handle, FileBasicInfo, std::ptr::from_mut(&mut basic).cast(), size_of::<FILE_BASIC_INFO>() as u32) != 0
+    };
+    let reference = u64::from_le_bytes(id.FileId.Identifier[..8].try_into().ok()?);
+    let mut length = 0i64;
+    // SAFETY: length 는 GetFileSizeEx 가 채울 유효한 출력 값입니다.
+    let size_ok = unsafe { GetFileSizeEx(handle, &mut length) != 0 };
+    (ok && size_ok && length >= 0).then_some((reference, length as u64, basic.LastWriteTime as u64))
+}
+
+/// 열린 핸들의 ChangeTime (FILETIME). 조회 실패는 None.
+pub(crate) fn file_change_time_handle(handle: HANDLE) -> Option<u64> {
+    // SAFETY: 구조체는 0 으로 채운 유효한 출력 값이고 핸들은 열린 파일 핸들입니다.
+    let mut basic: FILE_BASIC_INFO = unsafe { zeroed() };
+    // SAFETY: 출력 버퍼는 API 가 요구하는 구조체 크기입니다.
+    let ok = unsafe { GetFileInformationByHandleEx(handle, FileBasicInfo, std::ptr::from_mut(&mut basic).cast(), size_of::<FILE_BASIC_INFO>() as u32) != 0 };
+    ok.then_some(basic.ChangeTime as u64)
+}
+
+/// 열린 핸들이 실제로 가리키는 파일의 최종 경로 (정션·심볼릭 링크를 따라간 뒤). 조회 실패는 None.
+pub(crate) fn final_path_handle(handle: HANDLE) -> Option<String> {
+    let mut buf = vec![0u16; 1024];
+    loop {
+        // SAFETY: 핸들은 열린 파일 핸들이고 버퍼 길이를 UTF-16 단위로 전달합니다.
+        let n = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS) } as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < buf.len() {
+            return Some(String::from_utf16_lossy(&buf[..n]));
+        }
+        buf.resize(n + 1, 0);
+    }
+}
+
+/// 최종 경로가 정규화한 허용 폴더 가운데 하나 아래인가.
+pub fn final_path_allowed(final_path: &str, normalized_roots: &[String]) -> bool {
+    normalized_roots.iter().any(|root| is_under(final_path, root))
+}
 
 const ERROR_IO_PENDING: i32 = 997;
 const ERROR_INVALID_PARAMETER: i32 = 87;
@@ -153,12 +216,12 @@ impl GuardedFile {
         Self::open_with_policy(expected, roots, handle_hint, OPLOCK_LEVEL_READ_WRITE_HANDLE, false, GUARDED_READ_BYTES, false)
     }
 
-    /// 게임 중 R4 용 읽기·핸들 캐시 oplock (RH). 낮은 I/O 힌트를 설정하지 않습니다.
+    /// 게임 중 R4 용 읽기·핸들 캐시 oplock (RH). 핸들에 낮은 I/O 우선순위 힌트를 설정합니다.
     pub fn open_reread(expected: &SetFile, roots: &[String]) -> Result<Self, SkipReason> {
         if REREAD_UNCONFIRMED_LEAKS.load(Ordering::Acquire) >= REREAD_UNCONFIRMED_LEAK_LIMIT {
             return Err(SkipReason::IoCompletionUnconfirmed);
         }
-        Self::open_with_policy(expected, roots, false, OPLOCK_LEVEL_READ_HANDLE, true, REREAD_COPY_BUFFER_BYTES, true)
+        Self::open_with_policy(expected, roots, true, OPLOCK_LEVEL_READ_HANDLE, true, REREAD_COPY_BUFFER_BYTES, true)
     }
 
     fn open_with_policy(expected: &SetFile, roots: &[String], handle_hint: bool, oplock_level: u32, random_access: bool, buffer_bytes: u64, reread: bool) -> Result<Self, SkipReason> {
@@ -352,7 +415,7 @@ impl GuardedFile {
             if self.shared.broken.load(Ordering::SeqCst) {
                 return ReadResult::Failed { reason: SkipReason::OplockBroken, observation: None };
             }
-            let reason = stop.should_stop(processed_bytes, u64::from(length)).unwrap_or(crate::touch_walk::StopReason::ServiceStopping);
+            let reason = stop.should_stop(processed_bytes, u64::from(length)).unwrap_or(crate::guarded_walk::StopReason::ServiceStopping);
             return ReadResult::Stopped { reason, observation: None };
         }
         let call_failed = ok == 0 && error != ERROR_IO_PENDING;
@@ -476,6 +539,9 @@ impl Drop for GuardedFile {
 
 /// 열 때부터 `armed` 까지는 초기 조회가 끝나기를, 그 뒤로는 깨짐 통지나 중단 요청을 기다립니다. 로그·잠금·디스크 읽기를 하지 않습니다.
 fn respond_to_break(shared: Arc<Shared>) {
+    // 충돌하는 열기가 기다리는 시간을 줄이려고 이 응답 스레드만 우선순위를 높입니다 (자기 스레드이며 다른 프로세스는 건드리지 않음). 실패해도 동작은 같습니다.
+    // SAFETY: 현재 스레드의 의사 핸들에 우선순위를 설정하는 호출입니다.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
     let first = [shared.event(EV_OPLOCK), shared.event(EV_ARMED), shared.event(EV_ABORT)];
     // 초기 파일 조회 중에도 oplock 깨짐·중단을 바로 처리합니다.
     let armed = unsafe { WaitForMultipleObjects(3, first.as_ptr(), 0, u32::MAX) };
@@ -605,9 +671,8 @@ impl GuardedReadBackend for GuardedReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::os::mapping::file_identity;
+    use crate::guarded_walk::StopReason;
     use crate::plan::{normalize_path, Range, SetSource};
-    use crate::touch_walk::StopReason;
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::os::windows::fs::OpenOptionsExt;
@@ -740,7 +805,7 @@ mod tests {
         write_file(&path, 4096);
         let roots = vec![normalize_path(&dir.0.to_string_lossy())];
         let file = std::fs::File::open(&path).unwrap();
-        let current = crate::os::mapping::file_change_time_handle(std::os::windows::io::AsRawHandle::as_raw_handle(&file) as HANDLE).expect("change time");
+        let current = file_change_time_handle(std::os::windows::io::AsRawHandle::as_raw_handle(&file) as HANDLE).expect("change time");
         drop(file);
         assert!(GuardedFile::open(&SetFile { change_time: Some(current), ..expected(&path) }, &roots).is_ok());
         assert!(matches!(GuardedFile::open(&SetFile { change_time: Some(current + 1), ..expected(&path) }, &roots), Err(SkipReason::IdentityChanged)));

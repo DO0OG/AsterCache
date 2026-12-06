@@ -36,8 +36,9 @@ internal sealed class KernelCollector
     private volatile bool _sawTarget;
     private readonly IoSummaryCollector? _ioSummary;
     private readonly PerReadBufferLease? _perReadLease; // 서비스 전체 예산에서 받은 버퍼, 예산이 없으면 null (그 경우 기록하지 못한 건수만 셈)
-    private readonly PerReadDiskRead[] _perReadRecords;
-    private int _perReadCount;
+    private readonly RecordSpool<PerReadDiskRead>? _perReadSpool; // 버퍼를 절반씩 번갈아 임시 파일에 흘려 써서 플레이 전체를 담음 (파일 경로가 없으면 버퍼가 찰 때까지만)
+    private readonly FileEventCollector? _fileEvents;
+    private readonly LostSecondTracker _lostSeconds = new();
     private long _perReadDropped;
     private readonly DiskIoSeries? _diskIo; // 게임 디스크의 쓰기·읽기·플러시 완료 초별 집계 (입출력 요약을 켠 세션에서만, 이벤트는 처리 스레드 하나에서만 옴)
     private readonly DiskRequestRing? _requestRing;
@@ -51,8 +52,8 @@ internal sealed class KernelCollector
 
     public KernelCollector(KernelTraceEventParser kernel, IReadOnlyCollection<string> exeNames, DevicePaths devices, LiveListener? listener = null,
         IoSummaryCollector? ioSummary = null, DiskRequestRing? requestRing = null, PerReadBufferBudget? perReadBudget = null,
-        bool recordRaw = true, bool trackFiles = true)
-        : this(exeNames, devices, listener, ioSummary, requestRing, perReadBudget, recordRaw: recordRaw)
+        bool recordRaw = true, bool trackFiles = true, string? perReadSpillPath = null, string? fileEventSpillPath = null)
+        : this(exeNames, devices, listener, ioSummary, requestRing, perReadBudget, recordRaw: recordRaw, perReadSpillPath: perReadSpillPath, fileEventSpillPath: fileEventSpillPath)
     {
         kernel.ProcessStart += d => OnProcessStart(d, alreadyRunning: false);
         kernel.ProcessDCStart += d => OnProcessStart(d, alreadyRunning: true); // 세션 시작 때 이미 실행 중이던 프로세스
@@ -67,6 +68,18 @@ internal sealed class KernelCollector
             kernel.FileIORead += d => AddRead(d.TimeStamp, d.ProcessID, d.FileKey, d.FileObject, d.Offset, d.IoSize, unchecked((uint)d.IoFlags));
             kernel.FileIOWrite += d => AddWrite(d.TimeStamp, d.ProcessID, d.FileKey, d.FileObject, d.Offset, d.IoSize, unchecked((uint)d.IoFlags));
         }
+        if (_fileEvents is { } fileEvents)
+        {
+            // 파일 이름·열기·읽기 요청과 완료·닫기: 대상 프로세스의 것만 담음 (위의 원시 기록·집계 경로와 따로 같은 이벤트를 받음)
+            kernel.FileIOName += d => fileEvents.OnName(d.FileKey, d.FileName);
+            kernel.FileIOFileCreate += d => fileEvents.OnName(d.FileKey, d.FileName);
+            kernel.FileIOFileRundown += d => fileEvents.OnName(d.FileKey, d.FileName);
+            kernel.FileIOCreate += d => fileEvents.OnCreate(QpcOf(d), d.ProcessID, d.FileObject, d.FileName, unchecked((uint)d.CreateOptions), unchecked((uint)d.ShareAccess), unchecked((uint)d.CreateDisposition));
+            kernel.FileIORead += d => fileEvents.OnRead(QpcOf(d), d.ProcessID, d.IrpPtr, d.FileObject, d.FileKey, d.Offset, d.IoSize, unchecked((uint)d.IoFlags));
+            kernel.FileIOOperationEnd += d => fileEvents.OnOperationEnd(QpcOf(d), d.IrpPtr, d.NtStatus, d.ExtraInfo);
+            kernel.FileIOClose += d => fileEvents.OnClose(QpcOf(d), d.FileObject);
+        }
+
         if (_ioSummary is not null)
         {
             kernel.DiskIORead += d => AddDiskRead(d.DiskNumber, d.ByteOffset, d.TransferSize, d.ElapsedTimeMSec, d.TimeStamp,
@@ -79,7 +92,8 @@ internal sealed class KernelCollector
     /// 이벤트 파서 없이 만드는 쪽 (테스트가 이벤트 처리 메서드를 직접 부름).
     internal KernelCollector(IReadOnlyCollection<string> exeNames, DevicePaths devices, LiveListener? listener = null, IoSummaryCollector? ioSummary = null,
         DiskRequestRing? requestRing = null, PerReadBufferBudget? perReadBudget = null, int maxPerReadReads = PerReadDiskReadLogStore.MaxBufferedReads,
-        bool recordRaw = true)
+        bool recordRaw = true, string? perReadSpillPath = null, string? fileEventSpillPath = null, long perReadSpillMaxBytes = PerReadDiskReadLogStore.MaxFileBytes,
+        long fileEventSpillMaxBytes = FileEventLogStore.MaxFileBytes)
     {
         if (maxPerReadReads < 0 || maxPerReadReads > PerReadDiskReadLogStore.MaxBufferedReads)
         {
@@ -92,13 +106,35 @@ internal sealed class KernelCollector
         _listener = listener;
         _ioSummary = ioSummary;
         _perReadLease = ioSummary is null ? null : (perReadBudget ?? new PerReadBufferBudget()).TryAcquire(maxPerReadReads);
-        _perReadRecords = _perReadLease?.Records ?? [];
+        if (_perReadLease is { Records.Length: > 0 } lease)
+        {
+            _perReadSpool = new RecordSpool<PerReadDiskRead>(lease.Records, lease.Records.Length >= 2 ? perReadSpillPath : null, perReadSpillMaxBytes);
+        }
+
+        if (ioSummary is not null && fileEventSpillPath is not null)
+        {
+            _fileEvents = new FileEventCollector(
+                new RecordSpool<FileEventRecord>(new FileEventRecord[FileEventBufferItems], fileEventSpillPath, fileEventSpillMaxBytes), _tree, name => _devices.ToDosPath(name));
+        }
+
         _requestRing = requestRing;
         _originUtc = ioSummary?.ObservedAtUtc ?? DateTimeOffset.UtcNow;
         _diskIo = ioSummary is null ? null : new DiskIoSeries(_originUtc, ioSummary.GameDiskNumbers, Environment.ProcessId, _tree.IsTarget, requestRing);
         _rawWindowStartedUs = _ioSummary is null ? null : 0;
         _names = new FileNames((name, offset, size) => _listener?.OnLateRead?.Invoke(_devices.ToDosPath(name), offset, size));
     }
+
+    // 파일 이벤트 버퍼 (48 바이트 × 약 35 만 건 = 16 MiB): 읽기별 기록 버퍼와 같은 크기
+    private const int FileEventBufferItems = 16 * 1024 * 1024 / FileEventLogStore.RecordSize;
+
+    /// ETW 세션이 잃은 이벤트 수의 누계를 받아 (주기적으로 부름) 유실이 생긴 초를 남깁니다.
+    public void NoteEventsLost(long total) => _lostSeconds.Note((long)(DateTimeOffset.UtcNow - _originUtc).TotalSeconds, total);
+
+    /// 읽기별 기록의 파일 쓰기가 끝나기를 기다립니다 (테스트 전용).
+    internal void DrainPerReadWrites() => _perReadSpool?.DrainWrites();
+
+    /// 유실이 생긴 초와 그 초의 증가분.
+    public LostSecondTracker LostSeconds => _lostSeconds;
 
     /// 이름을 끝내 못 찾은 읽기 수 (Finish 뒤에 읽음).
     public int Unresolved { get; private set; }
@@ -159,6 +195,13 @@ internal sealed class KernelCollector
             CloseRawWindow(observationEndUtc);
             FlushPendingReadModes();
             DiskIoSeriesSnapshot? diskIo = _diskIo?.Snapshot(ObservationEndUtc(observedUntilUtc ?? endedAtUtc), eventsLost);
+            if (diskIo is not null && Interlocked.Read(ref _observationEndUtcTicks) > 0)
+            {
+                // 이미 집계한 초별 행도 관찰 종료 시각으로 다시 거름: 종료가 속한 초까지만 남김 (그 뒤 초의 이벤트는 저장하지 않음)
+                long lastSecond = (long)(new DateTimeOffset(Interlocked.Read(ref _observationEndUtcTicks), TimeSpan.Zero) - diskIo.OriginUtc).TotalSeconds;
+                diskIo = diskIo with { Rows = [.. diskIo.Rows.Where(row => row.T <= lastSecond)] };
+            }
+
             if (diskIo is not null)
             {
                 diskIo = diskIo with { StopReason = Volatile.Read(ref _observationStopReason) ?? _requestRing?.StopReason };
@@ -182,26 +225,52 @@ internal sealed class KernelCollector
 
         DateTimeOffset observationEndUtc = ObservationEndUtc(endedAtUtc);
         long endTick = Interlocked.Read(ref _observationEndTick);
-        IReadOnlyList<PerReadDiskRead> reads;
-        if (endTick == long.MaxValue)
+        if (_perReadSpool is not { } spool)
         {
-            reads = new ArraySegment<PerReadDiskRead>(_perReadRecords, 0, _perReadCount);
+            return new PerReadDiskReadSnapshot(_originUtc, observationEndUtc, [], _perReadDropped, _perReadLease);
         }
-        else
+
+        SpooledRecords<PerReadDiskRead> reads = spool.Complete();
+        // 관찰이 끝난 시각 뒤에 들어온 기록은 뒤에서부터 잘라냄 (완료 순서가 거의 시각 순이라 뒤쪽만 보면 됨)
+        // 한계: 여기서는 끝쪽만 잘라냄. 목록 중간에 섞인 종료 이후 행은 저장 단계 (읽기별 기록·파일 이벤트 기록 쓰기) 가 관찰 종료 틱으로 다시 거름
+        if (endTick != long.MaxValue)
         {
-            var bounded = new List<PerReadDiskRead>(_perReadCount);
-            for (int i = 0; i < _perReadCount; i++)
+            int keep = reads.Count;
+            while (keep > 0 && reads[keep - 1].CompletionTimestamp > endTick)
             {
-                PerReadDiskRead read = _perReadRecords[i];
-                if (read.CompletionTimestamp <= endTick)
-                {
-                    bounded.Add(read);
-                }
+                keep--;
             }
 
-            reads = bounded;
+            reads.Truncate(keep);
         }
-        return new PerReadDiskReadSnapshot(_originUtc, observationEndUtc, reads, _perReadDropped, _perReadLease);
+
+        return new PerReadDiskReadSnapshot(_originUtc, observationEndUtc, reads, _perReadDropped + spool.StalledDrops + spool.CapDrops + spool.WriteFailedDrops, _perReadLease, spool.CapStamp,
+            endTick == long.MaxValue ? null : endTick); // 파일 쓰기 실패로 저장하지 못한 읽기도 누락 수에 포함
+    }
+
+    /// 처리 스레드가 끝난 뒤 파일 수준 이벤트를 내줍니다 (파일 이벤트를 켜지 않았으면 null).
+    public FileEventSnapshot? FinishFileEvents()
+    {
+        if (_fileEvents is not { } events)
+        {
+            return null;
+        }
+
+        SpooledRecords<FileEventRecord> records = events.Complete(out long withoutCompletion);
+        long endTick = Interlocked.Read(ref _observationEndTick);
+        if (endTick != long.MaxValue)
+        {
+            int keep = records.Count;
+            while (keep > 0 && records[keep - 1].Qpc > endTick)
+            {
+                keep--;
+            }
+
+            records.Truncate(keep);
+        }
+
+        return new FileEventSnapshot(records, events.Names, (ulong)(events.Spool.StalledDrops + events.Spool.CapDrops + events.Spool.WriteFailedDrops), events.Spool.CapStamp, withoutCompletion,
+            endTick == long.MaxValue ? null : endTick, events.CompletionUnknownReads);
     }
 
     /// 게임 프로세스가 사라진 시각 이후의 완료 이벤트를 플레이 진단에서 제외합니다.
@@ -211,6 +280,7 @@ internal sealed class KernelCollector
         {
             Interlocked.Exchange(ref _observationEndUtcTicks, endedAtUtc.ToUniversalTime().UtcDateTime.Ticks);
             Volatile.Write(ref _observationStopReason, reason);
+            _fileEvents?.StopObservationAt(endedAtTick);
             _requestRing?.Close(endedAtTick, reason);
         }
     }
@@ -222,7 +292,12 @@ internal sealed class KernelCollector
     }
 
     /// 읽기별 기록을 더 쓰지 않게 됐을 때 (스냅샷을 내주기 전에 세션이 정리되는 경우) 버퍼 예산을 돌려줍니다.
-    public void ReleasePerReadBuffer() => _perReadLease?.Release();
+    public void ReleasePerReadBuffer()
+    {
+        _perReadSpool?.Dispose();
+        _fileEvents?.Spool.Dispose();
+        _perReadLease?.Release();
+    }
 
     /// 지난 호출 뒤 구간이 받은 읽기 집계를 읽고 비웁니다 (EventsLost 는 세션이 채움).
     public WindowStats TakeWindowStats()
@@ -508,15 +583,15 @@ internal sealed class KernelCollector
         {
             // TraceEvent 는 길이를 int 로 주므로 0x80000000 이상은 음수로 옴: 부호 없는 값으로 되돌려 적음
             long length = bytes is < 0 and >= int.MinValue ? bytes + (1L << 32) : bytes;
-            if (_perReadCount < _perReadRecords.Length && length is >= 0 and <= uint.MaxValue)
+            if (_perReadSpool is { } spool && length is >= 0 and <= uint.MaxValue)
             {
                 if (paging)
                 {
                     irpFlags |= IrpPagingIo;
                 }
 
-                _perReadRecords[_perReadCount++] = new PerReadDiskRead(qpc, byteOffset, disk, (uint)length,
-                    (uint)Math.Clamp(latencyUs, 0, uint.MaxValue), irpFlags, _tree.Attribution(pid));
+                _ = spool.Add(new PerReadDiskRead(qpc, byteOffset, disk, (uint)length,
+                    (uint)Math.Clamp(latencyUs, 0, uint.MaxValue), irpFlags, _tree.Attribution(pid)), qpc); // 못 담은 기록은 스풀이 쓰기 지연·상한으로 세어 둠
             }
             else if (_perReadDropped < long.MaxValue)
             {

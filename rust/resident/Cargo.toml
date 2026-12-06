@@ -3,7 +3,7 @@ name = "astercache-resident"
 version = "1.0.7"
 edition = "2021"
 rust-version = "1.81"
-description = "AsterCache 상주 서비스: 첫 로딩 집합을 게임이 없을 때 메모리에 올려 두고 게임이 뜰 때 쥐는 Windows 서비스"
+description = "AsterCache 상주 서비스: 게임이 실행 중이 아닐 때 첫 로딩 범위 목록을 파일 캐시에 미리 읽고, 게임이 실행되면 캐시에 있는 범위만 낮은 우선순위로 다시 읽어 남기는 Windows 서비스"
 license = "MIT"
 publish = false
 
@@ -27,6 +27,7 @@ features = [
   "Win32_System_IO",
   "Win32_System_Ioctl",
   "Win32_System_Memory",
+  "Win32_System_Performance",
   "Win32_System_ProcessStatus",
   "Win32_System_Services",
   "Win32_System_SystemInformation",

@@ -187,6 +187,31 @@ public sealed class GamePolicySettingsTests : IDisposable
         Assert.Equal((prewarm, relocate, tracking), (GamePolicy.AllowsPrewarm(g), GamePolicy.AllowsRelocate(g), GamePolicy.AllowsTracking(g)));
     }
 
+    // 개입 없음: 예열 계열과 자동 재배치가 모두 꺼진 게임 (추적과 기록은 계속)
+    [Theory]
+    [InlineData(GameMode.Inherit, false, false, false)]
+    [InlineData(GameMode.PrewarmOnly, false, false, false)]
+    [InlineData(GameMode.RelocateOnly, false, false, true)]
+    [InlineData(GameMode.RelocateOnly, false, true, false)] // 자동 재배치를 켠 설치에서는 relocate_only 도 개입이 있음
+    [InlineData(GameMode.Off, false, false, true)]
+    [InlineData(GameMode.Inherit, true, true, true)] // 일시 중지한 게임은 아무 개입도 받지 않음
+    public void InterventionFreeMeansNeitherPrewarmNorAutomaticRelocationRuns(GameMode mode, bool paused, bool autoRelocate, bool expected)
+    {
+        GameSettings g = Parse().Games[0] with { Mode = mode, Paused = paused };
+
+        Assert.Equal(expected, GamePolicy.IsInterventionFree(g, AutoSettings.Default with { Relocate = autoRelocate }));
+    }
+
+    [Fact]
+    public void ARelocateOnlyGameKeepsTracingWhileTurningOffEveryPrewarmEntryPoint()
+    {
+        GameSettings g = Parse().Games[0] with { Mode = GameMode.RelocateOnly };
+
+        Assert.False(GamePolicy.AllowsPrewarm(g)); // 예열·재예열·게임 시작 시 접근·매핑 유지·시작 스트림이 모두 이 판정 뒤에서 막힘
+        Assert.True(GamePolicy.AllowsTracking(g)); // 기록은 계속
+        Assert.Equal("relocate_only", GamePolicy.ModeName(g.Mode));
+    }
+
     [Fact]
     public void RelocateHoursGateTheStartHour()
     {

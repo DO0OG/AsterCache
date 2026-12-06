@@ -79,7 +79,7 @@ public static partial class LoadPhaseReader
         CheckCancelled(cancelled);
         try
         {
-            log = PerReadDiskReadLogStore.Read(logPath);
+            log = PerReadDiskReadLogStore.Read(logPath, PerReadDiskReadLogStore.LearningMaxRecords); // 플레이 전체를 담은 큰 기록은 메모리에 읽어 들이지 않고 학습에서 뺌
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or OverflowException)
         {

@@ -3,7 +3,6 @@
 use crate::constants::{GUARDED_READ_BYTES, MIB, PROBE_MISS_COST_BYTES};
 use crate::plan::{Range, SetData};
 use crate::probe_rules::Sample;
-use crate::touch_walk::{OpenGate, SkipReason, StopCheck, StopReason};
 use std::collections::{BTreeMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -398,11 +397,155 @@ pub fn probe_with_budget_stop<B: GuardedReadBackend>(backend: &mut B, samples: &
     report
 }
 
+// ---- 단계가 함께 쓰는 공용 타입 (옛 `touch_walk` 에서 옮김) ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SkipReason {
+    /// 파일이 없거나 열 수 없음 (오류 번호).
+    Open(i32),
+    /// 열 때 공유 위반.
+    SharingViolation,
+    /// 파일 ID·길이·수정 시각이 계획 파일과 다름.
+    IdentityChanged,
+    /// 열린 핸들의 최종 경로(정션·링크를 따라간 뒤)가 허용 폴더 밖.
+    OutsideRoots,
+    OplockNotGranted(i32),
+    OplockBroken,
+    Read(i32),
+    ResponseThreadUnavailable,
+    /// CancelIoEx·핸들 닫기 뒤에도 완료가 확인되지 않아 I/O 버퍼를 보존했습니다.
+    IoCompletionUnconfirmed,
+    /// 읽기 복사 버퍼를 할당하지 못함 (R4 회차를 멈춥니다).
+    OutOfMemory,
+    /// 열 때 프로세스 표본을 완전하게 수집하지 못해 게임이 실행 중인지 알 수 없음 (게임이 실행 중이 아닐 때만 예열하는 파일): 그 파일은 건너뜁니다.
+    ProcessSampleUnavailable,
+    /// 이 순회 중에 변경 알림이 온 유휴 전용 파일: 읽던 것을 멈추고 이 순회에서는 다시 열지 않습니다.
+    FileChanged,
+}
+
+impl SkipReason {
+    pub fn label(&self) -> &'static str {
+        match self {
+            SkipReason::Open(_) => "open_failed",
+            SkipReason::SharingViolation => "sharing_violation",
+            SkipReason::IdentityChanged => "identity_changed",
+            SkipReason::OutsideRoots => "outside_allowed_roots",
+            SkipReason::OplockNotGranted(_) => "oplock_not_granted",
+            SkipReason::OplockBroken => "oplock_broken",
+            SkipReason::Read(_) => "read_failed",
+            SkipReason::ResponseThreadUnavailable => "response_thread_unavailable",
+            SkipReason::IoCompletionUnconfirmed => "io_completion_unconfirmed",
+            SkipReason::OutOfMemory => "out_of_memory",
+            SkipReason::ProcessSampleUnavailable => "process_sample_unavailable",
+            SkipReason::FileChanged => "file_changed",
+        }
+    }
+}
+
+/// 단계가 멈춘 사유.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    Completed,
+    /// 가용 메모리가 하한에 닿음: 유지 중인 것은 두고, 매핑을 유지하는 동안의 단계 해제가 이어받습니다.
+    LowMemory,
+    /// 가용 메모리를 조회하지 못함.
+    MemoryUnknown,
+    GameStarted,
+    Overlap,
+    DiskBusy,
+    ServiceStopping,
+    PlanIdle,
+    /// 프로세스 표본이 실패하거나 불완전해 게임의 유무를 알 수 없음.
+    ProcessSampleUnavailable,
+    /// 게임이 실행된 순간의 게임 시작 시 접근 중 그 게임의 업데이트 프로세스가 실행됨.
+    UpdateProcess,
+    /// 범위 목록 파일의 변경 알림이 오거나 변경 감시를 세우지 못함.
+    FilesChanged,
+    /// 계획 파일의 길이·수정 시각이 바뀜: 단계가 끝난 뒤 바로 다시 읽음.
+    PlanChanged,
+    /// 읽기 예산(하루 상한이나 이번 허용량)을 다 씀.
+    BudgetExhausted,
+    /// 게임별 하루 읽기 할당량을 다 씀.
+    GameBudgetExhausted,
+}
+
+impl StopReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            StopReason::Completed => "completed",
+            StopReason::LowMemory => "low_available_memory",
+            StopReason::MemoryUnknown => "available_memory_unknown",
+            StopReason::GameStarted => "game_started",
+            StopReason::Overlap => "overlap",
+            StopReason::DiskBusy => "disk_busy",
+            StopReason::ServiceStopping => "service_stopping",
+            StopReason::PlanIdle => "plan_idle",
+            StopReason::ProcessSampleUnavailable => "process_sample_unavailable",
+            StopReason::UpdateProcess => "update_process_started",
+            StopReason::FilesChanged => "set_file_changed_or_watch_failed",
+            StopReason::PlanChanged => "plan_file_changed",
+            StopReason::BudgetExhausted => "read_budget_exhausted",
+            StopReason::GameBudgetExhausted => "game_daily_read_budget_exhausted",
+        }
+    }
+}
+
+/// 파일을 열기 직전의 관문 결과: 열거나, 그 파일만 건너뛰거나, 순회를 멈춥니다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenGate {
+    Open,
+    Skip(SkipReason),
+    Stop(StopReason),
+}
+
+/// 묶음을 시작하기 전마다 불러 멈출지 묻습니다 (프로세스 표본·가용 메모리·기한·취소·변경 신호는 호출한 쪽이 봄).
+pub trait StopCheck {
+    fn should_stop(&mut self, touched_bytes: u64, next_bundle_bytes: u64) -> Option<StopReason>;
+
+    /// 파일을 열기 직전마다 부릅니다 (`should_stop` 다음). 기본은 그냥 엶: 유휴 전용 파일처럼 열기 직전에 따로 확인할 것이 있는 호출자만 바꿉니다.
+    fn before_open(&mut self, _file: usize) -> OpenGate {
+        OpenGate::Open
+    }
+
+    /// 읽는 도중 (묶음 진행 1 MiB 마다) 그 파일을 더 읽지 말아야 하는가: 그 파일에만 해당하는 변경 알림용입니다.
+    fn file_interrupted(&mut self, _file: usize) -> bool {
+        false
+    }
+
+    /// ReadFile 을 실제로 호출하기 직전에 요청 길이를 예산 진행량에 반영합니다.
+    fn on_read_request(&mut self, _bytes: u64) {}
+
+    /// 기본 구현은 바로 발행합니다. R4 는 중단 표시와 ReadFile 발행을 잠금으로 직렬화합니다.
+    fn with_read_issue(&mut self, bytes: u64, issue: &mut dyn FnMut() -> bool) -> bool {
+        if issue() {
+            self.on_read_request(bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn should_interrupt(&mut self, touched_bytes: u64, next_bundle_bytes: u64) -> Option<StopReason> {
+        self.should_stop(touched_bytes, next_bundle_bytes)
+    }
+
+    /// 겹친 읽기의 실제 캐시 미스 바이트 누계를 알립니다 (호출한 쪽이 예산을 단계 도중에도 저장하게 함).
+    fn on_read_progress(&mut self, _read_bytes: u64) {}
+
+    fn on_cache_read(&mut self, _cache_hit: bool, _bytes: u64, _elapsed_ms: f64) {}
+
+    /// R4: 캐시 밖(디스크)으로 간 것으로 분류한 요청을 취소 완료를 기다리기 전에 알립니다.
+    fn on_disk_read(&mut self, _bytes: u64) {}
+
+    fn stop_for_read_delay(&mut self) -> Option<StopReason> {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::plan::{SetFile, SetSource};
-    use crate::touch_walk::StopCheck;
     use std::collections::HashMap;
 
     #[derive(Default)]

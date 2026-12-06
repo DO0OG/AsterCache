@@ -92,7 +92,7 @@ internal static class PrewarmEvalCommand
         LoadPhaseDisk disk = ReadDisk(a, dataDir, registered);
         var table = new LoadPhasePaths();
         var skipped = new List<(string Id, string Reason)>();
-        List<LoadPhasePlayRecord> plays = LoadPhaseReader.Read(plans, seriesDir, game, (int)maxPlays, table, skipped);
+        List<LoadPhasePlayRecord> plays = LoadPhaseReader.Read(plans, seriesDir, game, (int)maxPlays, table, skipped, knownGameNames: settings?.Games.Select(g => g.Name).ToArray() ?? [game]);
         List<LoadPhaseRecord> phases = [.. plays.SelectMany(p => p.Phases)];
         Func<long, IReadOnlyList<LoadPhaseSegment>> segments = key => [new LoadPhaseSegment(Synthetic(key), Block)];
         var notes = new List<string>();

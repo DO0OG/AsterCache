@@ -86,13 +86,14 @@ public static class LoadPhaseReader
     }
 
     /// 번호가 가장 새 maxPlays 개의 회차를 읽어 집계의 시각 순 (오래된 순) 으로 돌려줍니다. 읽지 못한 회차와 그 까닭은 skipped 에 더합니다.
-    public static List<LoadPhasePlayRecord> Read(string plans, string seriesDir, string game, int maxPlays, LoadPhasePaths table, List<(string Id, string Reason)> skipped, Func<bool>? cancelled = null)
+    /// knownGameNames: 설정의 게임 이름 전체 (옛 키의 초 단위 기록이 다른 게임의 것인지 가림). 없으면 새 키 기록만 읽습니다.
+    public static List<LoadPhasePlayRecord> Read(string plans, string seriesDir, string game, int maxPlays, LoadPhasePaths table, List<(string Id, string Reason)> skipped, Func<bool>? cancelled = null, IReadOnlyCollection<string>? knownGameNames = null)
     {
         var pattern = new Regex($@"^{Regex.Escape(game)}\.trace\.run(\d+)\.json$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         int[] runs = Directory.Exists(plans)
             ? [.. Directory.EnumerateFiles(plans).Select(f => pattern.Match(Path.GetFileName(f))).Where(m => m.Success).Select(m => int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)).Order().TakeLast(maxPlays)]
             : [];
-        List<Series> series = ReadSeries(seriesDir, game);
+        List<Series> series = ReadSeries(seriesDir, game, knownGameNames);
         var plays = new List<LoadPhasePlayRecord>();
         foreach (int run in runs)
         {
@@ -463,7 +464,7 @@ public static class LoadPhaseReader
     private static IEnumerable<string> NoCacheFiles(IoSummary io) =>
         io.ReadModes?.Where(m => m.NoCacheBytes * 2 >= m.CacheBytes + m.NoCacheBytes + m.PagingBytes && m.NoCacheBytes > 0).Select(m => m.Path) ?? [];
 
-    private static List<Series> ReadSeries(string directory, string game)
+    private static List<Series> ReadSeries(string directory, string game, IReadOnlyCollection<string>? knownGameNames)
     {
         var all = new List<Series>();
         if (!Directory.Exists(directory))
@@ -471,17 +472,24 @@ public static class LoadPhaseReader
             return all;
         }
 
-        string key = new(game.Select(c => char.IsLetterOrDigit(c) || c is '-' or '.' ? c : '_').ToArray());
-        var pattern = new Regex($@"^{Regex.Escape(key)}_(\d{{8}}-\d{{6}})\.csv$", RegexOptions.CultureInvariant);
-        foreach (string path in Directory.EnumerateFiles(directory, key + "_*.csv"))
+        // 새 키 파일과 옛 키 파일을 함께 찾고, 같은 시작 시각이 두 키로 다 있으면 먼저 오는 새 키 파일만 씀
+        var byStamp = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (string key in PlaySeriesKeys.KeysFor(game, knownGameNames))
         {
-            Match m = pattern.Match(Path.GetFileName(path));
-            if (!m.Success)
+            var pattern = new Regex($@"^{Regex.Escape(key)}_(\d{{8}}-\d{{6}})\.csv$", RegexOptions.CultureInvariant);
+            foreach (string file in Directory.EnumerateFiles(directory, key + "_*.csv"))
             {
-                continue;
+                Match m = pattern.Match(Path.GetFileName(file));
+                if (m.Success)
+                {
+                    _ = byStamp.TryAdd(m.Groups[1].Value, file);
+                }
             }
+        }
 
-            DateTime local = DateTime.ParseExact(m.Groups[1].Value, "yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+        foreach ((string stamp, string path) in byStamp)
+        {
+            DateTime local = DateTime.ParseExact(stamp, "yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
             string[] lines;
             try
             {

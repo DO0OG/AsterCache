@@ -55,7 +55,7 @@ public sealed class PlayDiskIoFileTests : IDisposable
         File.WriteAllText(Path.Combine(_dir, "foo_20250101-000001.diskio.csv"), "old");
         Directory.CreateDirectory(Path.Combine(_dir, PlayDiskIoFile.FileName("foo", startedAt))); // 같은 이름이 폴더라 교체가 실패함
 
-        Assert.ThrowsAny<Exception>(() => PlayDiskIoFile.Save(_dir, "foo", startedAt, new DiskIoSeriesSnapshot(Origin, true, false, 0, [Row(0)]), new ListLog()));
+        Assert.ThrowsAny<Exception>(() => PlayDiskIoFile.SaveForStem(_dir, "foo", PlaySeriesFile.StemFor("foo", startedAt), new DiskIoSeriesSnapshot(Origin, true, false, 0, [Row(0)]), new ListLog()));
 
         Assert.Empty(Directory.EnumerateFiles(_dir, "*.tmp"));
         Assert.True(File.Exists(Path.Combine(_dir, "foo_20250101-000001.diskio.csv")));
@@ -75,7 +75,7 @@ public sealed class PlayDiskIoFileTests : IDisposable
         File.WriteAllText(Path.Combine(_dir, "foobar_20260101-000001.diskio.csv"), "x"); // 다른 게임 키
         var startedAt = new DateTimeOffset(2026, 2, 1, 0, 0, 0, TimeSpan.Zero);
 
-        PlayDiskIoFile.Save(_dir, "foo", startedAt, new DiskIoSeriesSnapshot(Origin, true, false, 0, [Row(0)]), log);
+        PlayDiskIoFile.SaveForStem(_dir, "foo", PlaySeriesFile.StemFor("foo", startedAt), new DiskIoSeriesSnapshot(Origin, true, false, 0, [Row(0)]), log);
 
         string[] mine = [.. Directory.EnumerateFiles(_dir, "foo_*.diskio.csv").Select(Path.GetFileName).OfType<string>().Order()];
         Assert.Equal(PlaySeriesFile.KeepPerGame, mine.Length);

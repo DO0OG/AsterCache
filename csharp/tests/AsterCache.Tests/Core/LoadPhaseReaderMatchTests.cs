@@ -98,20 +98,59 @@ public sealed class LoadPhaseReaderMatchTests : IDisposable
         Assert.Empty(plays.Single(play => play.Run == 2).TraceFiles); // 표지가 없는 옛 집계
     }
 
+    [Fact]
+    public void ASeriesWrittenUnderTheNewKeyRuleIsFoundForAGameWhoseNameHasUnderscores()
+    {
+        WritePlay(["cache.bin"], [new IoSummaryWindow(0, 360_000_000)], [new("cache.bin", 0, 1, TMs: 100_000)], [Mode("cache.bin", cache: 1)], game: "Call_of_Duty", writeSeries: false);
+        string name = WriteSeries(PlaySeriesKeys.Key("Call_of_Duty"));
+
+        Assert.Equal(name, ReadSeriesSource("Call_of_Duty"));
+        Assert.StartsWith("Call__of__Duty_", name, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ASeriesWrittenUnderTheOldKeyRuleIsStillFound()
+    {
+        WritePlay(["cache.bin"], [new IoSummaryWindow(0, 360_000_000)], [new("cache.bin", 0, 1, TMs: 100_000)], [Mode("cache.bin", cache: 1)], game: "Call_of_Duty", writeSeries: false);
+        string name = WriteSeries(PlaySeriesKeys.LegacyKey("Call_of_Duty"));
+
+        Assert.Equal(name, ReadSeriesSource("Call_of_Duty"));
+    }
+
+    [Fact]
+    public void WhenTheSameStartIsInBothKeysOnlyTheNewKeyFileIsUsed()
+    {
+        WritePlay(["cache.bin"], [new IoSummaryWindow(0, 360_000_000)], [new("cache.bin", 0, 1, TMs: 100_000)], [Mode("cache.bin", cache: 1)], game: "Call_of_Duty", writeSeries: false);
+        _ = WriteSeries(PlaySeriesKeys.LegacyKey("Call_of_Duty"));
+        string current = WriteSeries(PlaySeriesKeys.Key("Call_of_Duty"));
+
+        Assert.Equal(current, ReadSeriesSource("Call_of_Duty"));
+    }
+
+    [Fact]
+    public void AGameWithASpaceAndAGameWithAnUnderscoreDoNotReadEachOthersSeries()
+    {
+        WritePlay(["cache.bin"], [new IoSummaryWindow(0, 360_000_000)], [new("cache.bin", 0, 1, TMs: 100_000)], [Mode("cache.bin", cache: 1)], game: "Duo_One", writeSeries: false);
+        WritePlay(["cache.bin"], [new IoSummaryWindow(0, 360_000_000)], [new("cache.bin", 0, 1, TMs: 100_000)], [Mode("cache.bin", cache: 1)], game: "Duo One", writeSeries: false);
+        string spaced = WriteSeries(PlaySeriesKeys.Key("Duo One")); // Duo_One_...: 이름에 밑줄이 든 게임의 옛 키와 같음
+
+        string[] names = ["Duo One", "Duo_One"];
+        Assert.Equal(spaced, ReadSeriesSource("Duo One", names));
+        Assert.Equal("none", ReadSeriesSource("Duo_One", names));
+    }
+
     private void WritePlay(string[] names, IReadOnlyList<IoSummaryWindow> windows, IReadOnlyList<TraceEvent> reads,
         IReadOnlyList<IoSummaryReadMode> modes, string[]? changed = null, string[]? written = null,
-        int run = 1, int offsetSeconds = 0, bool writeSeries = true, IReadOnlyDictionary<string, (ulong Reference, long Size)>? marks = null)
+        int run = 1, int offsetSeconds = 0, bool writeSeries = true, IReadOnlyDictionary<string, (ulong Reference, long Size)>? marks = null, string game = "Foo")
     {
         DateTimeOffset observed = Observed.AddSeconds(offsetSeconds);
-        string logical = Path.Combine(_plans, $"Foo.trace.run{run}.json");
+        string logical = Path.Combine(_plans, $"{game}.trace.run{run}.json");
         File.WriteAllText(logical, "[" + string.Join(",", reads.Select(read =>
             $"{{\"path\":\"{Escape(Path.Combine(_dir.Path, read.Path))}\",\"offset\":{read.Offset},\"length\":{read.Length},\"t_ms\":{read.TMs}}}")) + "]");
 
-        DateTime local = Observed.ToLocalTime().DateTime;
-        string csv = Path.Combine(_series, $"Foo_{local:yyyyMMdd-HHmmss}.csv");
         if (writeSeries)
         {
-            File.WriteAllLines(csv, ["t_s,load_phase", .. Enumerable.Range(0, 361).Select(t => $"{t},{(t < 60 ? "loading" : "not_loading")}")]);
+            _ = WriteSeries("Foo");
         }
 
         IoClassTotals totals = default;
@@ -123,6 +162,21 @@ public sealed class LoadPhaseReaderMatchTests : IDisposable
             Guid.NewGuid().ToString("N"), null, 0, observed, modes,
             [0], written is null ? null : [.. written.Select(name => new IoSummaryWriteFile(Path.Combine(_dir.Path, name), 1, 1, 0, 0, 100_000, 100_000, [], false))]);
         IoSummaryStore.WriteForRun(logical, summary);
+    }
+
+    // 그 키로 초 단위 기록 csv 를 쓰고 파일 이름을 돌려줌
+    private string WriteSeries(string key)
+    {
+        string name = $"{key}_{Observed.ToLocalTime().DateTime:yyyyMMdd-HHmmss}.csv";
+        File.WriteAllLines(Path.Combine(_series, name), ["t_s,load_phase", .. Enumerable.Range(0, 361).Select(t => $"{t},{(t < 60 ? "loading" : "not_loading")}")]);
+        return name;
+    }
+
+    // 그 게임의 플레이가 맞춘 초 단위 기록 csv 의 파일 이름 (맞는 csv 가 없으면 "none")
+    private string ReadSeriesSource(string game, string[]? knownNames = null)
+    {
+        LoadPhasePlayRecord play = Assert.Single(LoadPhaseReader.Read(_plans, _series, game, 8, new LoadPhasePaths(), [], knownGameNames: knownNames ?? [game]));
+        return play.MatchPlayId is { } id ? Path.GetFileName(id) : "none";
     }
 
     private IoSummaryReadMode Mode(string name, long cache = 0, long noCache = 0) =>

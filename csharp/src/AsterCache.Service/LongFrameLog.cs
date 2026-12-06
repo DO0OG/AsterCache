@@ -47,7 +47,8 @@ internal sealed class LongFrameLog(string directory, string gameName, DateTimeOf
         LongFrameLog? frames;
         lock (PendingGate)
         {
-            _ = PendingDiagnosticLogs.Remove(playId, out frames);
+            // 꺼내지 않고 조회: 게시 직전에 보류돼도 다시 게시할 때 같은 표를 쓰도록 표는 DiscardPending 이 지울 때까지 남깁니다.
+            _ = PendingDiagnosticLogs.TryGetValue(playId, out frames);
         }
 
         if (frames is null)

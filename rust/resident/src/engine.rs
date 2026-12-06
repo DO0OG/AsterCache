@@ -503,6 +503,11 @@ impl<'a> Engine<'a> {
         }
 
         self.roll_ledger_day(now_ms, now_ft);
+        if crate::os::service::take_prewarm_request() {
+            if let Some(plan) = self.plan.clone() {
+                self.request_prewarm_of_latest_game(&plan, now_ms);
+            }
+        }
         self.collect_reread_outcome(now_ms);
         if let Some(plan) = self.plan.clone() {
             let sample = self.world.poll(&plan, 0);
@@ -523,6 +528,24 @@ impl<'a> Engine<'a> {
         }
 
         false
+    }
+
+    /// 서비스 제어 코드 128: 마지막 플레이 종료 시각이 가장 가까운, 예열이 허용된 게임의 예열을 요청합니다.
+    /// 게임이 실행 중이거나 조건이 안 맞으면 사유만 로그에 남기고 아무것도 하지 않습니다.
+    fn request_prewarm_of_latest_game(&mut self, plan: &Plan, now_ms: u64) {
+        if self.world.tracker.game_active() || self.play.is_some() {
+            self.log("prewarm request (control 128) ignored: a registered game is running");
+            return;
+        }
+        let latest = plan.games.iter().filter(|g| g.warm_set().is_some() && self.usable(g, now_ms)).max_by_key(|g| g.last_play_end_filetime);
+        let Some(game) = latest else {
+            self.log("prewarm request (control 128) ignored: no registered game can be prewarmed (no range list, not allowed, paused or not watched)");
+            return;
+        };
+        let name = game.name.clone();
+        self.lift_no_gain_until_ms.remove(&name);
+        self.enqueue_warm(Some(name.clone()), now_ms);
+        self.log(&format!("{name}: prewarm requested by control 128"));
     }
 
     /// 날이 바뀌어 하루 읽기 예산이 돌아오면, 예산이 없어 지워졌던 일반 예열 요청을 다시 만들고 캐시 점검 회차를 바로 시작합니다.
@@ -3111,6 +3134,24 @@ mod tests {
         assert!(probe_may_request_lift(engine.lift_no_gain_until_ms.get("Call of Duty").copied(), NO_GAIN_LIFT_PAUSE_MS));
         engine.on_new_generation(&plan);
         assert!(probe_may_request_lift(engine.lift_no_gain_until_ms.get("Call of Duty").copied(), 0), "새 세대는 쉼을 풂");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn control_128_queues_the_latest_prewarmable_game_and_does_nothing_while_a_game_runs() {
+        let dir = temp_dir("control_128");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = two_game_plan();
+        engine.warm_requests.clear();
+        engine.play = Some(bare_play("Call of Duty"));
+        engine.request_prewarm_of_latest_game(&plan, 0);
+        assert!(engine.warm_requests.is_empty() && log_text(&engine).contains("a registered game is running"));
+        engine.play = None;
+        engine.request_prewarm_of_latest_game(&plan, 0);
+        assert_eq!(engine.warm_requests.len(), 1);
+        assert_eq!(engine.warm_requests[0].game.as_deref(), Some("VALORANT"));
+        assert!(log_text(&engine).contains("VALORANT: prewarm requested by control 128"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

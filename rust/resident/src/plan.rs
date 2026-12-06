@@ -826,6 +826,20 @@ mod tests {
     }
 
     #[test]
+    fn r1_unknown_optional_keys_in_a_version_3_plan_are_ignored() {
+        let base = parse_value(&example()).unwrap();
+        let mut v = example();
+        v["games"][0]["set"]["range_details"] = json!([{"p": 0.5, "tau": 12, "grade": 1, "cache_share": 1.0, "device_ms": 2.5, "game_shares_read": true, "disk_position": 7}]);
+        v["games"][0]["set"]["files"][0]["layout_key"] = json!(123);
+        v["games"][0]["unknown_option"] = json!("x");
+        v["unknown_header_option"] = json!(1);
+        let plan = parse_value(&v).unwrap();
+        assert_eq!(plan.generation, base.generation);
+        let (a, b) = (plan.games[0].set.as_ref().unwrap(), base.games[0].set.as_ref().unwrap());
+        assert_eq!((a.ranges.clone(), a.files.len(), a.fingerprint), (b.ranges.clone(), b.files.len(), b.fingerprint), "모르는 키는 범위·파일·지문에 영향을 주지 않음");
+    }
+
+    #[test]
     fn r2_requires_a_known_set_source_and_keeps_it_as_metadata() {
         let mut v = example();
         v["games"][0]["set"]["files"][0]["hold"] = json!(false); // `prior_ranges` 는 매핑을 유지할 수 있는 파일을 담지 않음

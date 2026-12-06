@@ -6,7 +6,7 @@
 
 > Background programs' priority and working-set changes, SOLAR's reverse-order re-read, keeping the mapping while a game runs and keeping sparse blocks (`memory.keep_hold`, `memory.keep_sparse`), and the stage stream, which this page used to describe, were deleted from the code (the setting keys are read and ignored). The current resident service prewarms files while no registered game is running and reads samples to check that they are still in the file cache; for allowed games it maps files read-only at game start and, depending on conditions, keeps the mappings or re-reads them. With `memory.idle_lift_written_files` on, it also uses the plan file item `set.idle_only`, ranges of files the game rewrites in place, but only for prewarming while no registered game is running; start-up access and the cache check (reading samples to see whether the range list is still in the file cache) use the range list excluding `set.idle_only` ([Configuration](CONFIGURATION.md)). "Allowed" in the table means the policy for that anti-cheat kind; automatic relocation is currently disabled.
 
-Many current games run kernel-level anti-cheat. This page says what AsterCache does and does not do, so you can decide whether to use it with a game. Anti-cheat policies differ per game and can change. There are usage records of playing a Vanguard game (League of Legends) and a Ricochet game (Call of Duty) with the installed build on one PC ([Usage records on this PC](#usage-records-on-this-pc)). This is not a controlled validation, and no guarantee is made about account sanctions.
+Many current games run kernel-level anti-cheat. This page says what AsterCache does and does not do, so you can decide whether to use it with a game. Anti-cheat policies differ per game and can change. There are usage records of playing a Vanguard game (League of Legends) and a Ricochet game (Call of Duty) with the installed build on one PC ([Usage records on this PC](#usage-records-on-this-pc)). This is not a controlled validation, and no guarantee is made about account sanctions. For what this program records and the caution about game publishers' terms of service, read [What is recorded and terms-of-service caution](#what-is-recorded-and-terms-of-service-caution) first.
 
 ## What it does
 
@@ -79,6 +79,37 @@ This is a tally of the service log of one PC from 2026-11-02 to 2026-11-10. It i
 - **League of Legends.** Judged as `vanguard`. The rule is a Riot game on a PC that has Vanguard; it was not found from an install-folder name. Over 10 game start detections: 2 traces collected and then 8 skipped, pin skipped 4 times, relocation completed 4 times.
 - **Call of Duty.** Judged as `ricochet` from a `ricochet` name in the install folder. Over 62 game start detections: 14 trace collections started, pin skipped 7 times, relocation completed 5 times.
 - Prewarm was applied to both games.
+
+## What is recorded and terms-of-service caution
+
+This section is not legal advice. Have a professional check before you distribute the program or use it for business.
+
+**What it records.** While a registered game runs, and only for a game that the anti-cheat gate allows, it records:
+
+- File I/O information received through Event Tracing for Windows (ETW): which file, which position, how much, and when the game read or wrote; the position, size, and latency of disk reads (`.reads.bin`, `.diskio.csv`); and how a file was opened (open options, sharing mode, creation mode) and when it was closed (`.fileio.bin`).
+- Per-second CPU, memory, graphics memory, and disk values (the CSV in the `play_series` folder).
+- The frame interval (`.frames.bin`, `.longframes.csv`).
+- The bytes the game process (including its child processes) received and sent over TCP and UDP, totaled per second. It reads only the process ID and size from `Microsoft-Windows-Kernel-Network` events and never looks at the content. This session is opened only for a game that passes the same anti-cheat gate as frame recording.
+
+**What it does not record.** It does not record the content of game files, the game's memory or screen, what was sent over the network, or account information. It injects no code into a game, launcher, or anti-cheat process, and it does not open those processes for this recording ([What it does not do](#what-it-does-not-do)).
+
+**Where the records are.** The records stay in this PC's data folder (`%ProgramData%\AsterCache`) and are sent nowhere. The files are in the `play_series` and `plans` folders. One play uses at most about 1.1 GiB of disk (two temporary raw files, two converted read logs, and 64 MiB for the frame interval log); the temporary raw file and the converted file of the per-read log and of the file-event log are each capped at 256 MiB. Per game, only the latest 8 plays of diagnostic files and 2 GiB in total are kept; the rest are deleted. The ZIP you create with "Export diagnostics" in the tray is the only file that can leave this PC. It holds the settings and status files, the play summary (`play_samples.json`), and the end of the service log and the tray log; it does not hold the per-read record files. User names and values that look like credentials are masked, but check the contents yourself before you share it.
+
+**How to turn it off.** Change the values in `config.json` ([Configuration](CONFIGURATION.md)).
+
+| To turn off | Setting |
+|---|---|
+| All automatic disk recording (`.reads.bin`, `.diskio.csv`, `.fileio.bin`) | Set `auto.trace` to `false` |
+| Only the file open and close record (`.fileio.bin`) | Set `auto.record_file_events` to `false` |
+| Frame interval and network bytes | Set `play.frame_times` to `false` |
+| The per-second CSV, the frame interval file, and the long-frame record | Set `play.series` to `false` |
+| One game | Set `games[].mode` to `off`, or `games[].paused` to `true`. `relocate_only` does not turn recording off |
+
+The surest way is to turn recording off or not to register the game. Files that already exist can be deleted by hand from the `play_series` and `plans` folders.
+
+**Terms of service.** The terms of service of some game publishers contain clauses that forbid unauthorized third-party programs that collect game information, or software the publisher has not permitted. That wording makes no separate exception for recording that stays on your own PC. The records of this program are observations of file I/O at the operating-system level, the same kind of information that Windows' built-in features and security software see, but how each publisher views this has not been checked. If it is judged a violation of the terms, the account can be sanctioned, and the responsibility is the user's. For a game you are worried about, turn the recording off or do not register the game.
+
+**Anti-cheat.** In the table on this page, "allowed" is only the policy this program set; it does not mean the publisher or the anti-cheat vendor allowed it. For a game that uses anti-cheat that judges at the kernel level (for example Vanguard), this program does not make the records above. That rule is in the table above and in [Limits and advice](#limits-and-advice).
 
 ## Limits and advice
 

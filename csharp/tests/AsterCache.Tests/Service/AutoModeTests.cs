@@ -7,13 +7,18 @@ using Xunit;
 namespace AsterCache.Tests.Service;
 
 /// 최근 게임 예열 선택, 게임 시작 처리, 설정 교체, 워커 연결.
+[Collection("LoadPhaseStatics")]
 public sealed class AutoModeTests : IDisposable
 {
     private readonly AutoRig _rig = new();
 
     public AutoModeTests() => _rig.Editor.SetIoSummaryEnabled(false);
 
-    public void Dispose() => _rig.Dispose();
+    public void Dispose()
+    {
+        LoadPhasePlans.SetRowCacheRunningProbe(_ => false);
+        _rig.Dispose();
+    }
 
     [Fact]
     public void RecordOnlyModeSkipsSharedProfileFetchAndExecutableVerification()
@@ -98,6 +103,46 @@ public sealed class AutoModeTests : IDisposable
     private void Played(string name, int hoursAgo) => _rig.Status.MarkPlayed(name, "auto", AutoStage.WaitingIdle, T0 - TimeSpan.FromHours(hoursAgo));
 
     private static IEnumerable<string> Names(IEnumerable<GameSettings> games) => games.Select(g => g.Name);
+
+    [Fact]
+    public async Task TraceDisabledPlayBoundariesClearCachedPhaseRows()
+    {
+        AddGame("foo", "auto");
+        GameSettings game = _rig.Settings.Games.Single();
+        _rig.Settings = _rig.Settings with { Auto = AutoSettings.Default with { Enabled = true, Trace = false, IoSummaryEnabled = false, LoadBoundary = false } };
+        LoadPhasePlans.SetRowCacheRunningProbe(_ => true);
+        string path = Path.Combine(game.OriginRoot, "a.bin");
+        var original = new LoadRefillFileStat(LoadBoundaries.Block, 1234);
+        var file = new LoadPhaseSetFile(T0, new Dictionary<string, LoadRefillFileStat>(StringComparer.OrdinalIgnoreCase) { [path] = original },
+            [new LoadPhaseKeySet("1:foo.exe", [(path, 0, 1d, 1d)], [], 2)], 2,
+            FileReferences: new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase) { [path] = 17 });
+        Directory.CreateDirectory(Path.GetDirectoryName(LoadPhasePlans.PathOf(game))!);
+        LoadPhaseSetStore.Write(LoadPhasePlans.PathOf(game), file);
+        LoadPhasePlans.Forget(game);
+        AutoMode mode = Mode();
+        LoadRefillFileStat current = original;
+        ulong currentReference = 17;
+        int statReads = 0;
+        int referenceReads = 0;
+        List<TraceEvent>? Rows() => LoadPhasePlans.Rows(game,
+            _ => { statReads++; return current; },
+            _ => { referenceReads++; return currentReference; });
+
+        await mode.OnGameStart(game, backOff: true, startedAt: T0);
+        Assert.Single(Rows()!);
+
+        currentReference = 18; // 크기가 같아도 파일 ID 가 달라지면 빠짐
+        mode.NoteGameExit(game, T0.AddMinutes(1));
+        Assert.Null(Rows());
+        Assert.Equal((2, 2), (statReads, referenceReads));
+
+        currentReference = 17;
+        await mode.OnGameStart(game, backOff: true, startedAt: T0.AddMinutes(2));
+        Assert.Single(Rows()!);
+        Assert.Equal((3, 3), (statReads, referenceReads));
+        mode.NoteGameExit(game, T0.AddMinutes(3));
+        LoadPhasePlans.Forget(game);
+    }
 
     private Task StartSavingTrace(AutoMode mode, ManualResetEventSlim saveStarted, ManualResetEventSlim finishSave)
     {

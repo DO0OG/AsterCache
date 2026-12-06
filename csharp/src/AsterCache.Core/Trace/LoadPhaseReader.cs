@@ -66,13 +66,16 @@ public sealed record LoadPhasePlayRecord(int Run, string SessionId, DateTimeOffs
     /// 플레이 기록 csv 로 이어진 플레이 식별자: 같은 csv 에 이어진 두 추적은 한 플레이입니다 (SessionId 는 추적마다 달라 플레이를 가르지 못함). 경기 창을 덮지 못한 플레이는 null.
     public string? MatchPlayId { get; init; }
 
-    /// 추적 당시의 파일 ID·크기 (집계가 남긴 것만, 옛 집계에는 없음).
+    /// 추적 당시의 파일 ID·크기·수정 시각 (집계가 남긴 것만, 옛 집계에는 없음).
     public IReadOnlyDictionary<string, IoSummaryFile> TraceFiles { get; init; } = new Dictionary<string, IoSummaryFile>();
+
+    /// 디스크 읽기 기록 (.reads.bin) 에서 만든 경기 구간 전용 기록인가: 같은 플레이에 원시 트레이스 기록이 있으면 쓰지 않고, 구간 (Phases) 은 없어 첫 로딩 학습에는 들어가지 않습니다.
+    public bool FromDiskLog { get; init; }
 }
 
 /// 계획 폴더의 회차별 논리 트레이스와 집계, 초 단위 기록에서 플레이마다 로딩 구간 기록을 읽습니다 (파일 시스템 조회 없음, 게임 데이터 파일은 읽지 않음).
 /// 플레이는 집계에 든 시각과 세션 식별자로 순서를 정하고, 자기 트레이스의 지문과 맞는 집계가 없으면 순서를 정할 수 없어 뺍니다. 평가 명령과 서비스의 집합 계산이 같은 코드를 씁니다.
-public static class LoadPhaseReader
+public static partial class LoadPhaseReader
 {
     private const double Mib = 1048576;
     private const long Block = LoadBoundaries.Block;
@@ -89,20 +92,30 @@ public static class LoadPhaseReader
     /// knownGameNames: 설정의 게임 이름 전체 (옛 키의 초 단위 기록이 다른 게임의 것인지 가림). 없으면 새 키 기록만 읽습니다.
     public static List<LoadPhasePlayRecord> Read(string plans, string seriesDir, string game, int maxPlays, LoadPhasePaths table, List<(string Id, string Reason)> skipped, Func<bool>? cancelled = null, IReadOnlyCollection<string>? knownGameNames = null)
     {
+        CheckCancelled(cancelled);
         var pattern = new Regex($@"^{Regex.Escape(game)}\.trace\.run(\d+)\.json$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-        int[] runs = Directory.Exists(plans)
-            ? [.. Directory.EnumerateFiles(plans).Select(f => pattern.Match(Path.GetFileName(f))).Where(m => m.Success).Select(m => int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)).Order().TakeLast(maxPlays)]
-            : [];
-        List<Series> series = ReadSeries(seriesDir, game, knownGameNames);
+        var runNumbers = new List<int>();
+        if (Directory.Exists(plans))
+        {
+            foreach (string file in Directory.EnumerateFiles(plans))
+            {
+                CheckCancelled(cancelled);
+                Match match = pattern.Match(Path.GetFileName(file));
+                if (match.Success)
+                {
+                    runNumbers.Add(int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture));
+                }
+            }
+        }
+
+        int[] runs = [.. runNumbers.Order().TakeLast(maxPlays)];
+        List<Series> series = ReadSeries(seriesDir, game, knownGameNames, cancelled);
         var plays = new List<LoadPhasePlayRecord>();
         foreach (int run in runs)
         {
-            if (cancelled?.Invoke() == true)
-            {
-                throw new OperationCanceledException(); // 게임 뒤 재계산은 다른 게임이 시작되면 물러남
-            }
+            CheckCancelled(cancelled);
 
-            LoadPhasePlayRecord? play = ReadPlay(run, Path.Combine(plans, $"{game}.trace.run{run}.json"), series, table, skipped, out string? reason);
+            LoadPhasePlayRecord? play = ReadPlay(run, Path.Combine(plans, $"{game}.trace.run{run}.json"), series, table, skipped, cancelled, out string? reason);
             if (play is null)
             {
                 skipped.Add(($"run{run}", reason!));
@@ -117,6 +130,7 @@ public static class LoadPhaseReader
         var kept = new List<LoadPhasePlayRecord>();
         foreach (LoadPhasePlayRecord p in plays)
         {
+            CheckCancelled(cancelled);
             if (seen.TryGetValue(p.SessionId, out int first))
             {
                 skipped.Add(($"run{p.Run}", $"duplicate of run{first} (same session id): not counted twice"));
@@ -128,13 +142,19 @@ public static class LoadPhaseReader
             }
         }
 
-        return [.. kept.OrderBy(p => p.ObservedAtUtc).ThenBy(p => p.SessionId, StringComparer.Ordinal)];
+        CheckCancelled(cancelled);
+        List<LoadPhasePlayRecord> ordered = [.. kept.OrderBy(p => p.ObservedAtUtc).ThenBy(p => p.SessionId, StringComparer.Ordinal)];
+        CheckCancelled(cancelled);
+        return ordered;
     }
 
-    private static LoadPhasePlayRecord? ReadPlay(int run, string logical, List<Series> series, LoadPhasePaths table, List<(string Id, string Reason)> skipped, out string? reason)
+    private static LoadPhasePlayRecord? ReadPlay(int run, string logical, List<Series> series, LoadPhasePaths table, List<(string Id, string Reason)> skipped,
+        Func<bool>? cancelled, out string? reason)
     {
+        CheckCancelled(cancelled);
         reason = null;
         IoSummary? io = IoSummaryStore.Read(IoSummaryStore.RunPath(logical));
+        CheckCancelled(cancelled);
         if (io is null)
         {
             reason = "no I/O summary: the play order cannot be known";
@@ -148,13 +168,34 @@ public static class LoadPhaseReader
         }
 
         TraceFileRows trace = TraceFile.Read(logical);
+        CheckCancelled(cancelled);
         if (trace.Rows is null || trace.RowError is not null)
         {
             reason = $"damaged trace ({trace.RowError?.Message ?? "not a list of reads"}): left out";
             return null;
         }
 
-        if (trace.Rows.FirstOrDefault(e => e.Offset < 0 || e.Length < 0 || e.Length > MaxReadBytes || e.Offset > long.MaxValue - e.Length) is { Path: not null } bad)
+        TraceEvent bad = default;
+        bool hasBad = false;
+        for (int rowIndex = 0; rowIndex < trace.Rows.Count; rowIndex++)
+        {
+            if (rowIndex % CancelCheckRows == 0)
+            {
+                CheckCancelled(cancelled);
+            }
+
+            TraceEvent row = trace.Rows[rowIndex];
+            if (row.Offset >= 0 && row.Length >= 0 && row.Length <= MaxReadBytes && row.Offset <= long.MaxValue - row.Length)
+            {
+                continue;
+            }
+
+            bad = row;
+            hasBad = true;
+            break;
+        }
+
+        if (hasBad)
         {
             reason = $"damaged trace (read range out of bounds at offset {bad.Offset} length {bad.Length}): left out";
             return null;
@@ -162,12 +203,14 @@ public static class LoadPhaseReader
 
         long zeroUs = io.RawTraceZeroUs ?? 0;
         IReadOnlyList<StageMark> marks = TraceStageIndex.ReadMarks(logical) ?? [];
+        CheckCancelled(cancelled);
         long[] starts = io.TargetStartsUs is { Count: > 0 } ts ? [.. ts.Distinct().Order()] : [0];
         var phases = new List<(LoadPhaseRecord Phase, long StartUs, long WindowUs, bool Covered)>();
         double? openUntilS = null;
         int order = 0;
         foreach (long startUs in starts)
         {
+            CheckCancelled(cancelled);
             if (LoadPhaseKeys.Absorbed(openUntilS, startUs / 1e6))
             {
                 continue; // 열린 구간 안에서 다시 뜬 실행 파일은 새 구간을 열지 않음
@@ -192,8 +235,14 @@ public static class LoadPhaseReader
         }
 
         HashSet<string> excluded = new(NoCacheFiles(io).Concat((io.WriteFiles ?? []).Select(w => w.Path)), StringComparer.OrdinalIgnoreCase);
+        int checkedReads = 0;
         foreach (TraceEvent e in trace.Rows)
         {
+            if (++checkedReads % CancelCheckRows == 0)
+            {
+                CheckCancelled(cancelled);
+            }
+
             if (e.TMs is not { } tMs || excluded.Contains(e.Path))
             {
                 continue;
@@ -211,6 +260,11 @@ public static class LoadPhaseReader
             int file = table.Id(e.Path);
             for (long b = e.Offset / Block; b <= (e.Offset + Math.Max(1, e.Length) - 1) / Block; b++)
             {
+                if (((b - (e.Offset / Block)) & 4095) == 0)
+                {
+                    CheckCancelled(cancelled);
+                }
+
                 long key = LoadPhaseSet.KeyOf(file, b);
                 if (!phase.Need.TryGetValue(key, out float old) || old > t)
                 {
@@ -221,8 +275,14 @@ public static class LoadPhaseReader
 
         int?[] fileIds = [.. io.Files.Select(f => table.Find(f.Path))];
         var waited = phases.ToDictionary(p => p.Phase, _ => new HashSet<long>());
+        int checkedRows = 0;
         foreach (IoSummaryRow row in io.Rows)
         {
+            if (++checkedRows % CancelCheckRows == 0)
+            {
+                CheckCancelled(cancelled);
+            }
+
             if (fileIds[row.FileNumber] is not { } file)
             {
                 continue;
@@ -254,7 +314,8 @@ public static class LoadPhaseReader
             result.Add(phase);
         }
 
-        (Dictionary<long, float> matchNeed, bool matchCovered, string? matchReason, string? matchPlayId) = ReadMatchWindow(trace.Rows, io, series, table);
+        CheckCancelled(cancelled);
+        (Dictionary<long, float> matchNeed, bool matchCovered, string? matchReason, string? matchPlayId) = ReadMatchWindow(trace.Rows, io, series, table, cancelled);
         HashSet<string> everNoCache = new((io.ReadModes ?? []).Where(m => m.NoCacheRequests > 0).Select(m => m.Path), StringComparer.OrdinalIgnoreCase);
         HashSet<string>? written = io.WriteFiles is { Count: > 0 } writes ? new(writes.Select(w => w.Path), StringComparer.OrdinalIgnoreCase) : null;
         return new LoadPhasePlayRecord(run, io.SessionId, io.ObservedAtUtc, result, everNoCache, written)
@@ -263,7 +324,7 @@ public static class LoadPhaseReader
             MatchWindowCovered = matchCovered,
             MatchSkipReason = matchReason,
             MatchPlayId = matchPlayId,
-            TraceFiles = io.Files.Where(file => file.FileReference != 0 || file.Size >= 0).GroupBy(file => file.Path, StringComparer.OrdinalIgnoreCase)
+            TraceFiles = io.Files.Where(file => file.FileReference != 0 || file.Size >= 0 || file.MTimeTicks >= 0 || file.ChangeTimeTicks >= 0).GroupBy(file => file.Path, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase),
         };
     }
@@ -311,7 +372,8 @@ public static class LoadPhaseReader
         IReadOnlyList<TraceEvent> trace,
         IoSummary io,
         IReadOnlyList<Series> series,
-        LoadPhasePaths table)
+        LoadPhasePaths table,
+        Func<bool>? cancelled)
     {
         var need = new Dictionary<long, float>();
         if (io.RawTraceZeroUs is not { } zeroUs)
@@ -382,8 +444,14 @@ public static class LoadPhaseReader
             changedPaths.UnionWith(writes.Select(write => write.Path));
         }
 
+        int checkedReads = 0;
         foreach (TraceEvent e in trace)
         {
+            if (++checkedReads % CancelCheckRows == 0)
+            {
+                CheckCancelled(cancelled);
+            }
+
             if (e.TMs is not { } tMs || e.Length <= 0 || changedPaths.Contains(e.Path)
                 || !modes.TryGetValue(e.Path, out IoSummaryReadMode? mode)
                 || !CacheableMatchRead(e, mode))
@@ -409,6 +477,11 @@ public static class LoadPhaseReader
             double relativeSeconds = (atUs - windowStartUs) / 1_000_000d;
             for (long block = e.Offset / Block; block <= (e.Offset + e.Length - 1) / Block; block++)
             {
+                if (((block - (e.Offset / Block)) & 4095) == 0)
+                {
+                    CheckCancelled(cancelled);
+                }
+
                 long key = LoadPhaseSet.KeyOf(table.Id(e.Path), block);
                 if (!need.TryGetValue(key, out float previous) || previous > relativeSeconds)
                 {
@@ -464,8 +537,11 @@ public static class LoadPhaseReader
     private static IEnumerable<string> NoCacheFiles(IoSummary io) =>
         io.ReadModes?.Where(m => m.NoCacheBytes * 2 >= m.CacheBytes + m.NoCacheBytes + m.PagingBytes && m.NoCacheBytes > 0).Select(m => m.Path) ?? [];
 
-    private static List<Series> ReadSeries(string directory, string game, IReadOnlyCollection<string>? knownGameNames)
+    private const int CancelCheckRows = 4096;
+
+    private static List<Series> ReadSeries(string directory, string game, IReadOnlyCollection<string>? knownGameNames, Func<bool>? cancelled)
     {
+        CheckCancelled(cancelled);
         var all = new List<Series>();
         if (!Directory.Exists(directory))
         {
@@ -476,9 +552,11 @@ public static class LoadPhaseReader
         var byStamp = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (string key in PlaySeriesKeys.KeysFor(game, knownGameNames))
         {
+            CheckCancelled(cancelled);
             var pattern = new Regex($@"^{Regex.Escape(key)}_(\d{{8}}-\d{{6}})\.csv$", RegexOptions.CultureInvariant);
             foreach (string file in Directory.EnumerateFiles(directory, key + "_*.csv"))
             {
+                CheckCancelled(cancelled);
                 Match m = pattern.Match(Path.GetFileName(file));
                 if (m.Success)
                 {
@@ -489,11 +567,13 @@ public static class LoadPhaseReader
 
         foreach ((string stamp, string path) in byStamp)
         {
+            CheckCancelled(cancelled);
             DateTime local = DateTime.ParseExact(stamp, "yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
             string[] lines;
             try
             {
                 lines = File.ReadAllLines(path);
+                CheckCancelled(cancelled);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
@@ -517,8 +597,14 @@ public static class LoadPhaseReader
             var s = new Series(path, new DateTimeOffset(local, TimeZoneInfo.Local.GetUtcOffset(local)), [], [], [], [], [], [], serviceRead >= 0 || accepted >= 0);
             double lastAvail = 0;
             double lastWs = 0;
+            int row = 0;
             foreach (string line in lines.Skip(1))
             {
+                if (++row % CancelCheckRows == 0)
+                {
+                    CheckCancelled(cancelled);
+                }
+
                 string[] f = line.Split(',');
                 if (t >= f.Length || f.Length <= phase || !double.TryParse(f[t], NumberStyles.Float, CultureInfo.InvariantCulture, out double seconds) || !double.IsFinite(seconds))
                 {
@@ -538,7 +624,18 @@ public static class LoadPhaseReader
             all.Add(s);
         }
 
-        return [.. all.OrderBy(s => s.StartUtc)];
+        CheckCancelled(cancelled);
+        List<Series> ordered = [.. all.OrderBy(s => s.StartUtc)];
+        CheckCancelled(cancelled);
+        return ordered;
+    }
+
+    private static void CheckCancelled(Func<bool>? cancelled)
+    {
+        if (cancelled?.Invoke() == true)
+        {
+            throw new OperationCanceledException();
+        }
     }
 
     private static double Cell(string[] f, int index, double blank = 0) =>

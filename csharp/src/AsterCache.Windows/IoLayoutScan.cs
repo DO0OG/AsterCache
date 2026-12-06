@@ -84,10 +84,23 @@ public static class IoLayoutScan
                     continue;
                 }
 
-                bool changedDuringSession = writtenUtc > snapshot.ObservedAtUtc.UtcDateTime;
+                ct.ThrowIfCancellationRequested();
+                using var metadataHandle = UsnJournal.OpenAttributesOnly(path);
+                ct.ThrowIfCancellationRequested();
+                long? ticks = metadataHandle is null ? null : FileTimes.ChangeTimeTicks(metadataHandle);
+                long changeTimeTicks = ticks ?? -1;
+                // ChangeTime 을 읽지 못하면 해당 플레이의 세대로 보지 않음
+                bool changedByChangeTime = ticks is not { } read || new DateTime(read, DateTimeKind.Utc) > snapshot.ObservedAtUtc.UtcDateTime;
+                if (ticks is not null)
+                {
+                    ct.ThrowIfCancellationRequested();
+                }
+
+                bool changedDuringSession = writtenUtc > snapshot.ObservedAtUtc.UtcDateTime || changedByChangeTime;
                 changed += changedDuringSession ? 1 : 0;
                 bool convertible = (attributes & (FileAttributes.Compressed | FileAttributes.Encrypted)) == 0;
-                mapper.AddFile(path, changedDuringSession, convertible, volume.Disk, extents.Select(e => volume.ToBytes(e)), length, () => UsnJournal.FileReference(path));
+                mapper.AddFile(path, changedDuringSession, convertible, volume.Disk, extents.Select(e => volume.ToBytes(e)), length,
+                    () => metadataHandle is null ? null : UsnJournal.Identity(metadataHandle)?.FileReference, writtenUtc.Ticks, changeTimeTicks);
             }
         }
 

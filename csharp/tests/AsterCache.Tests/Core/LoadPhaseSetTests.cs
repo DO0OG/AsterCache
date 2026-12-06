@@ -268,6 +268,55 @@ public sealed class LoadPhaseSetTests
     private static LoadPhasePlayRecord MatchPlayWithoutId(LoadPhasePlayRecord play) => play with { MatchPlayId = null };
 
     [Fact]
+    public void SameGenerationUsesChangeTimeForFirstLoadAndMatchLearningWhenSizeTimeAndIdMatch()
+    {
+        const string path = @"D:\game\asset.bin";
+        const long block = LoadBoundaries.Block;
+        const long mtime = 10;
+        const long tracedChangeTime = 20;
+        var table = new LoadPhasePaths();
+        long key = LoadPhaseSet.KeyOf(table.Id(path), 0);
+        var currentStat = new LoadRefillFileStat(2 * block, mtime);
+        LoadPhasePlayRecord Play(int run, bool changedDuringSession = false)
+        {
+            var phase = new LoadPhaseRecord(run, 1, "game.exe");
+            phase.Need[key] = 1;
+            return new LoadPhasePlayRecord(run, $"session-{run}", DateTimeOffset.UnixEpoch.AddHours(run), [phase], new HashSet<string>())
+            {
+                MatchNeed = new Dictionary<long, float> { [key] = 1 },
+                MatchWindowCovered = true,
+                MatchPlayId = $"play-{run}",
+                TraceFiles = new Dictionary<string, IoSummaryFile>(StringComparer.OrdinalIgnoreCase)
+                {
+                    [path] = new IoSummaryFile(path, changedDuringSession, 8, currentStat.Size, mtime, tracedChangeTime),
+                },
+            };
+        }
+
+        LoadPhasePlayRecord[] plays = [Play(1), Play(2)];
+        LoadPhaseSetFile Build(long currentChangeTime) => LoadPhaseSetBuilder.Build(plays, table, _ => currentStat, _ => false, 1,
+            LoadPhaseSetRule.Default, DateTimeOffset.UnixEpoch, fileReference: _ => 8, currentChangeTime: _ => currentChangeTime);
+
+        LoadPhaseSetFile changed = Build(tracedChangeTime + 1);
+        LoadPhaseSetFile same = Build(tracedChangeTime);
+
+        Assert.Empty(changed.Keys.Single().Blocks);
+        Assert.Empty(changed.MatchBlocks!);
+        Assert.Equal(0, changed.MatchPlays);
+        Assert.Single(same.Keys.Single().Blocks);
+        Assert.Single(same.MatchBlocks!);
+        Assert.Equal(2, same.MatchPlays);
+
+        LoadPhasePlayRecord[] changedDuringSessionPlays = [Play(1, changedDuringSession: true), Play(2, changedDuringSession: true)];
+        LoadPhaseSetFile changedDuringSession = LoadPhaseSetBuilder.Build(changedDuringSessionPlays, table, _ => currentStat, _ => false, 1,
+            LoadPhaseSetRule.Default, DateTimeOffset.UnixEpoch, fileReference: _ => 8, currentChangeTime: _ => tracedChangeTime);
+
+        Assert.Empty(changedDuringSession.Keys.Single().Blocks);
+        Assert.Empty(changedDuringSession.MatchBlocks!);
+        Assert.Equal(0, changedDuringSession.MatchPlays);
+    }
+
+    [Fact]
     public void ABlockOfAFileReplacedSinceTheTraceIsLeftOutByTheTraceTimeMarkButOldRecordsFallBackToTimeAndSize()
     {
         const string path = @"D:\game\a.bin";
@@ -285,5 +334,50 @@ public sealed class LoadPhaseSetTests
         Assert.Empty(LoadPhaseSet.SelectMatchRanges([Play(1, Traced(8, 3 * block)), Play(2, Traced(8, 4 * block))], table.Paths, current, long.MaxValue, null, _ => 8));
         // 표지가 없는 옛 집계는 지금과 같은 방식 (수정 시각·크기만) 으로 거름: 두 플레이 모두 남음
         Assert.Single(LoadPhaseSet.SelectMatchRanges([Play(1, null), Play(2, null)], table.Paths, current, long.MaxValue, null, _ => 99));
+    }
+
+    [Fact]
+    public void AMarkedPlayWithADifferentSavedModifiedTimeOrAnIdThatCannotBeReadNowIsLeftOutButAnIdlessMarkIsNot()
+    {
+        const string path = @"D:\game\a.bin";
+        const long block = LoadBoundaries.Block;
+        var table = new LoadPhasePaths();
+        long key = LoadPhaseSet.KeyOf(table.Id(path), 0);
+        var current = new Dictionary<string, LoadRefillFileStat?>(StringComparer.OrdinalIgnoreCase) { [path] = new LoadRefillFileStat(4 * block, 50) };
+        IReadOnlyDictionary<string, IoSummaryFile> Traced(ulong reference, long mtime) => new Dictionary<string, IoSummaryFile>(StringComparer.OrdinalIgnoreCase) { [path] = new IoSummaryFile(path, false, reference, 4 * block, mtime) };
+        LoadPhasePlayRecord Play(int run, IReadOnlyDictionary<string, IoSummaryFile> traced) => MatchPlay(run, $"s{run}", $"p{run}", DateTimeOffset.UnixEpoch.AddHours(run), key, traced);
+        LoadPhasePlayRecord good = Play(2, Traced(8, 50));
+
+        // 같은 크기·같은 ID 여도 저장한 수정 시각이 지금과 다르면 (제자리 수정) 그 플레이는 세지 않음
+        Assert.Empty(LoadPhaseSet.SelectMatchRanges([Play(1, Traced(8, 49)), good], table.Paths, current, long.MaxValue, null, _ => 8));
+        // ID 를 남긴 플레이는 지금 ID 를 읽지 못하거나 (null) 조회 함수가 없으면 확인할 수 없어 세지 않음
+        Assert.Empty(LoadPhaseSet.SelectMatchRanges([Play(1, Traced(8, 50)), good], table.Paths, current, long.MaxValue, null, _ => null));
+        Assert.Empty(LoadPhaseSet.SelectMatchRanges([Play(1, Traced(8, 50)), good], table.Paths, current, long.MaxValue));
+        // ID 가 없는 표지 (조회에 실패했던 추적) 는 크기·수정 시각만 봄
+        Assert.Single(LoadPhaseSet.SelectMatchRanges([Play(1, Traced(0, 50)), Play(2, Traced(0, 50))], table.Paths, current, long.MaxValue));
+    }
+
+    [Fact]
+    public void ADiskLogRecordOfAPlayThatAlsoHasARawTraceRecordIsNotUsedOrCountedTwice()
+    {
+        const string path = @"D:\game\a.bin";
+        var table = new LoadPhasePaths();
+        long first = LoadPhaseSet.KeyOf(table.Id(path), 0);
+        long second = LoadPhaseSet.KeyOf(table.Id(path), 1);
+        var current = new Dictionary<string, LoadRefillFileStat?>(StringComparer.OrdinalIgnoreCase) { [path] = new LoadRefillFileStat(4 * LoadBoundaries.Block, 0) };
+        LoadPhasePlayRecord Raw(int run, string playId, params long[] keys) => MatchPlay(run, $"raw-{run}", playId, DateTimeOffset.UnixEpoch.AddHours(run), keys[0]) with { MatchNeed = keys.ToDictionary(k => k, _ => 1f) };
+        LoadPhasePlayRecord Disk(int run, string playId, params long[] keys) => Raw(run, playId, keys) with { SessionId = $"disk-{run}", FromDiskLog = true };
+
+        // 플레이 1 은 원시 기록 (첫 블록) 과 디스크 기록 (첫·둘째 블록) 이 모두 있음: 원시만 쓰므로 둘째 블록은 한 번만 나옴
+        LoadPhasePlayRecord rawOne = Raw(1, "csv-1", first);
+        LoadPhasePlayRecord diskOne = Disk(1, "csv-1", first, second);
+        LoadPhasePlayRecord rawTwo = Raw(2, "csv-2", first, second);
+        Assert.Equal([0L], LoadPhaseSet.SelectMatchRanges([rawOne, diskOne, rawTwo], table.Paths, current, long.MaxValue).Select(block => block.Block));
+        Assert.Equal([2], LoadPhaseSet.SelectMatchRanges([rawOne, diskOne, rawTwo], table.Paths, current, long.MaxValue).Select(block => block.Appearances)); // 같은 플레이 두 기록을 두 번 세지 않음
+
+        // 디스크 기록만 있는 플레이는 같은 규칙 (플레이당 한 표, 두 플레이 이상) 으로 셈
+        LoadPhasePlayRecord diskThree = Disk(3, "csv-3", first, second);
+        Assert.Equal([0L, 1L], LoadPhaseSet.SelectMatchRanges([rawOne, rawTwo, diskThree], table.Paths, current, long.MaxValue).Select(block => block.Block).Order());
+        Assert.Empty(LoadPhaseSet.SelectMatchRanges([diskThree], table.Paths, current, long.MaxValue));
     }
 }

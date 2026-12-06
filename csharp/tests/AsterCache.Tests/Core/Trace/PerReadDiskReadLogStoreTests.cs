@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using AsterCache.Core.Trace;
 using AsterCache.Tracer;
 using Xunit;
@@ -162,6 +163,129 @@ public sealed class PerReadDiskReadLogStoreTests
 
         Assert.False(published);
         Assert.Empty(Directory.GetFiles(dir.Path));
+    }
+
+    private static string StageLearningFile(string directory, string name, long eventsLost = 5, bool changedDuringSession = false)
+    {
+        string path = Path.Combine(directory, name);
+        var snapshot = new PerReadDiskReadSnapshot(PlayStart, PlayStart.AddSeconds(3),
+        [
+            new PerReadDiskRead(Ticks(1_000_000), 100, 3, 4, 10, 0x02, ReadProcessAttribution.GameTree),
+            new PerReadDiskRead(Ticks(2_000_000), 108, 3, 4, 10, 0x02, ReadProcessAttribution.GameTree),
+        ], 0);
+        var layout = new IoReadLayout(
+            [new IoSummaryFile(@"D:\Games\a.bin", changedDuringSession, 0xABCDUL, 70_000, 123_456, 654_321), new IoSummaryFile(@"D:\Games\b.bin")],
+            [new IoReadLayoutRange(3, 100, 0, 16, 0)]);
+
+        Assert.True(PerReadDiskReadLogStore.StageForPlay(path, snapshot, Guid.NewGuid().ToString("N"), Origin, [@"D:\Games"], layout, eventsLost,
+            (_, offset, _, _) => offset == 8, CancellationToken.None)); // 둘째 읽기만 서비스 자신의 읽기와 겹침
+        return path;
+    }
+
+    [Fact]
+    public void ALearningStageWritesVersionThreeWithChangeTimeAndTheServiceReadMark()
+    {
+        using var dir = new TestDirectory();
+        string path = StageLearningFile(dir.Path, "play.reads.bin");
+
+        PerReadDiskReadLog log = PerReadDiskReadLogStore.Read(path);
+
+        PerReadLearningMeta learning = Assert.IsType<PerReadLearningMeta>(log.Learning);
+        Assert.Equal(5, learning.EventsLost);
+        Assert.Equal([new PerReadFileGeneration(0xABCDUL, 70_000, 123_456, 654_321), new PerReadFileGeneration(0, -1, -1)], learning.Files); // 파일 표와 같은 순서, 모르는 세대는 0·-1·-1·-1
+        Assert.Equal([@"D:\Games\a.bin", @"D:\Games\b.bin"], log.Files);
+        Assert.Equal([0u, PerReadDiskReadLogStore.ServiceReadFlag], log.Records.Select(row => row.Flags & PerReadDiskReadLogStore.ServiceReadFlag));
+        Assert.All(log.Records, row => Assert.Equal(0x02u, PerReadDiskReadLogStore.IrpFlagsOf(row.Flags)));
+        Assert.All(log.Records, row => Assert.Equal(ReadProcessAttribution.GameTree, PerReadDiskReadLogStore.ProcessOf(row.Flags)));
+    }
+
+    [Fact]
+    public void AFileChangedDuringLayoutObservationHasAnUnknownLearningGeneration()
+    {
+        using var dir = new TestDirectory();
+        string path = StageLearningFile(dir.Path, "changed.reads.bin", changedDuringSession: true);
+
+        PerReadDiskReadLog log = PerReadDiskReadLogStore.Read(path);
+
+        PerReadLearningMeta learning = Assert.IsType<PerReadLearningMeta>(log.Learning);
+        Assert.Equal(new PerReadFileGeneration(0, -1, -1), learning.Files[0]);
+        Assert.Equal(new PerReadFileGeneration(0, -1, -1), learning.Files[1]);
+    }
+
+    [Fact]
+    public void AVersion1FileHasNoLearningMetadataAndStaysReadableForDiagnostics()
+    {
+        using var dir = new TestDirectory();
+        string runPath = Path.Combine(dir.Path, "foo.trace.run1.json");
+        var snapshot = new PerReadDiskReadSnapshot(PlayStart, PlayStart.AddSeconds(1), [new PerReadDiskRead(Ticks(1), 0, 3, 4096, 10, 0, ReadProcessAttribution.Unknown)], 0);
+
+        PerReadDiskReadLogStore.WriteForRun(runPath, snapshot, Guid.NewGuid().ToString("N"), Origin, [], null);
+        PerReadDiskReadLog log = PerReadDiskReadLogStore.Read(PerReadDiskReadLogStore.RunPath(runPath));
+
+        Assert.Null(log.Learning);
+        Assert.Single(log.Records);
+    }
+
+    [Fact]
+    public void AVersionTwoFileKeepsLearningMetadataWithoutChangeTimes()
+    {
+        using var dir = new TestDirectory();
+        string path = StageLearningFile(dir.Path, "version-two.reads.bin");
+        byte[] current = File.ReadAllBytes(path);
+        const int fileCount = 2;
+        int trailerStart = current.Length - 20 - (fileCount * 32);
+        using var legacy = new MemoryStream();
+        legacy.Write(current, 0, trailerStart);
+        legacy.Write(current, trailerStart, 20);
+        for (int index = 0; index < fileCount; index++)
+        {
+            legacy.Write(current, trailerStart + 20 + (index * 32), 24);
+        }
+
+        byte[] versionTwo = legacy.ToArray();
+        BinaryPrimitives.WriteUInt32LittleEndian(versionTwo.AsSpan(8, sizeof(uint)), PerReadDiskReadLogStore.PreviousLearningVersion);
+        File.WriteAllBytes(path, versionTwo);
+
+        PerReadDiskReadLog log = PerReadDiskReadLogStore.Read(path);
+
+        Assert.Equal([new PerReadFileGeneration(0xABCDUL, 70_000, 123_456), new PerReadFileGeneration(0, -1, -1)],
+            Assert.IsType<PerReadLearningMeta>(log.Learning).Files);
+    }
+
+    [Fact]
+    public void TheLearningTrailerIsKeptInsideTheSizeLimitAndRowsAreTruncatedInstead()
+    {
+        using var dir = new TestDirectory();
+        string runPath = Path.Combine(dir.Path, "foo.trace.run1.json");
+        PerReadDiskRead[] reads = [.. Enumerable.Range(1, 3).Select(i => new PerReadDiskRead(Ticks(i), 100, 3, 4, 10, 0x02, ReadProcessAttribution.GameTree))];
+        var snapshot = new PerReadDiskReadSnapshot(PlayStart, PlayStart.AddSeconds(1), reads, 0);
+        var layout = new IoReadLayout([new IoSummaryFile(@"D:\Games\a.bin", false, 7, 1000, 99)], [new IoReadLayoutRange(3, 100, 0, 16, 0)]);
+        // 머리 96 + 파일 표 18 + 행 하나 40 + 학습용 메타데이터 52 (고정 20 + 파일 32)
+        int limit = 96 + 18 + 40 + 52;
+
+        PerReadDiskReadLogStore.WriteForRun(runPath, snapshot, Guid.NewGuid().ToString("N"), Origin, [@"D:\Games"], layout, null, limit, 0);
+        PerReadDiskReadLog log = PerReadDiskReadLogStore.Read(PerReadDiskReadLogStore.RunPath(runPath));
+
+        Assert.Equal(limit, new FileInfo(PerReadDiskReadLogStore.RunPath(runPath)).Length);
+        Assert.Single(log.Records);
+        Assert.Equal(2UL, log.TruncatedRecords);
+        Assert.Equal(new PerReadFileGeneration(7, 1000, 99), Assert.Single(Assert.IsType<PerReadLearningMeta>(log.Learning).Files));
+    }
+
+    [Fact]
+    public void ACutOrAlteredLearningTrailerIsRejectedAsDamaged()
+    {
+        using var dir = new TestDirectory();
+        string path = StageLearningFile(dir.Path, "play.reads.bin");
+        byte[] bytes = File.ReadAllBytes(path);
+
+        File.WriteAllBytes(path, bytes[..^1]);
+        Assert.Throws<InvalidDataException>(() => PerReadDiskReadLogStore.Read(path));
+
+        byte[] altered = [.. bytes];
+        altered[^(20 + (2 * 24))] ^= 0xFF; // 표지의 첫 바이트
+        File.WriteAllBytes(path, altered);
+        Assert.Throws<InvalidDataException>(() => PerReadDiskReadLogStore.Read(path));
     }
 
     [Fact]

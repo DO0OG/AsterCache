@@ -113,15 +113,17 @@ public static class LoadPhaseSet
 
     /// 경기 창에서 같은 플레이 (플레이 기록 csv 로 이어진 추적들) 가 한 번 이상 읽은 블록만 세고, 서로 다른 두 플레이 이상에서 나온 블록을 빈도·최근성 순으로 고릅니다.
     /// 현재 파일 표지는 호출자가 제공하며, 플레이 뒤 수정된 파일과 지금 파일 끝을 넘는 블록은 해당 플레이에서 제외합니다.
-    /// 한계: 추적 당시의 파일 ID·크기가 집계에 있으면 (TraceFiles) 지금 파일과 대조해 교체된 파일을 거르지만, 그 표지가 없는 옛 집계는 지금 수정 시각이 관찰 시작보다 뒤인지와 지금 크기로만 거르므로
-    /// 수정 시각을 보존한 채 같은 크기로 바꾼 파일은 놓칩니다 (옛 집계가 새 집계로 밀려날 때까지 남는 한계).
+    /// 추적 당시의 파일 세대 (ID·크기·수정 시각·ChangeTime) 가 집계에 있으면 (TraceFiles) 지금 파일과 대조해 교체된 파일을 거르고 (표시된 값 중 하나를 읽지 못하면 제외),
+    /// 그 표지가 없는 옛 집계는 지금 수정 시각이 관찰 시작보다 뒤인지로만 거르므로 수정 시각을 보존한 채 같은 크기로 바꾼 파일은 놓칩니다 (옛 집계가 새 집계로 밀려날 때까지 남는 한계).
     public static List<LoadPhaseMatchBlock> SelectMatchRanges(
         IReadOnlyList<LoadPhasePlayRecord> plays,
         IReadOnlyList<string> paths,
         IReadOnlyDictionary<string, LoadRefillFileStat?> currentFiles,
         long capBytes,
         IReadOnlySet<long>? excludedKeys = null,
-        Func<string, ulong?>? currentFileReference = null)
+        Func<string, ulong?>? currentFileReference = null,
+        Func<string, long?>? currentChangeTime = null,
+        Func<bool>? cancelled = null)
     {
         ArgumentNullException.ThrowIfNull(plays);
         ArgumentNullException.ThrowIfNull(paths);
@@ -132,46 +134,29 @@ public static class LoadPhaseSet
             return [];
         }
 
-        var references = new Dictionary<string, ulong?>(StringComparer.OrdinalIgnoreCase);
-        IGrouping<string, LoadPhasePlayRecord>[] sessionGroups = [.. plays
-            .Where(play => play.MatchWindowCovered && !string.IsNullOrEmpty(play.MatchPlayId))
-            .GroupBy(play => play.MatchPlayId!, StringComparer.OrdinalIgnoreCase)
-            .OrderBy(group => group.Max(play => play.ObservedAtUtc))
-            .ThenBy(group => group.Key, StringComparer.Ordinal)];
-        if (sessionGroups.Length < 2)
+        Func<string, ulong?>? reference = Memoized(currentFileReference);
+        Func<string, long?>? changeTime = MemoizedTime(currentChangeTime);
+        CheckCancelled();
+        List<List<LoadPhasePlayRecord>> sessionGroups = MatchSessions(plays);
+        CheckCancelled();
+        if (sessionGroups.Count < 2)
         {
             return [];
         }
 
         var counts = new Dictionary<long, int>();
         var lastSeen = new Dictionary<long, long>();
-        foreach (IGrouping<string, LoadPhasePlayRecord> session in sessionGroups)
+        foreach (List<LoadPhasePlayRecord> session in sessionGroups)
         {
+            CheckCancelled();
             var sessionLastSeen = new Dictionary<long, long>();
             foreach (LoadPhasePlayRecord play in session)
             {
+                CheckCancelled();
                 foreach (long key in play.MatchNeed.Keys)
                 {
-                    if (key < 0 || excludedKeys?.Contains(key) == true)
-                    {
-                        continue;
-                    }
-
-                    int fileId = (int)(key >> 32);
-                    long block = key & 0xFFFFFFFFL;
-                    if ((uint)fileId >= (uint)paths.Count)
-                    {
-                        continue;
-                    }
-
-                    string path = paths[fileId];
-                    if (play.WrittenPaths?.Contains(path) == true
-                        || !currentFiles.TryGetValue(path, out LoadRefillFileStat? file)
-                        || file is not { } stat
-                        || stat.MTimeTicks > play.ObservedAtUtc.UtcTicks
-                        || stat.Size <= 0
-                        || block * LoadBoundaries.Block >= stat.Size
-                        || ReplacedSinceTrace(play, path, stat, currentFileReference, references))
+                    CheckCancelled();
+                    if (key < 0 || excludedKeys?.Contains(key) == true || !MatchKeyIsCurrent(play, key, paths, currentFiles, reference, changeTime))
                     {
                         continue;
                     }
@@ -187,7 +172,8 @@ public static class LoadPhaseSet
             }
         }
 
-        return [.. counts
+        CheckCancelled();
+        List<LoadPhaseMatchBlock> result = [.. counts
             .Where(candidate => candidate.Value >= 2)
             .OrderByDescending(candidate => candidate.Value)
             .ThenByDescending(candidate => lastSeen[candidate.Key])
@@ -199,44 +185,130 @@ public static class LoadPhaseSet
                 candidate.Key & 0xFFFFFFFFL,
                 candidate.Value,
                 lastSeen[candidate.Key]))];
+        CheckCancelled();
+        return result;
+
+        void CheckCancelled()
+        {
+            if (cancelled?.Invoke() == true)
+            {
+                throw new OperationCanceledException();
+            }
+        }
     }
 
-    /// 추적 당시 크기나 파일 ID 가 지금 파일과 다르면 (교체된 파일) 참. 추적 당시 표지가 없으면 거짓 (위 한계).
-    private static bool ReplacedSinceTrace(LoadPhasePlayRecord play, string path, LoadRefillFileStat current, Func<string, ulong?>? currentFileReference, Dictionary<string, ulong?> references)
+    /// 경기 구간 학습이 쓰는 플레이 묶음: 같은 플레이 (MatchPlayId) 의 기록을 한 묶음으로 하고, 원시 트레이스 기록이 하나라도 있으면 그 묶음에서 디스크 읽기 기록은 빼 중복으로 세지 않습니다.
+    internal static List<List<LoadPhasePlayRecord>> MatchSessions(IReadOnlyList<LoadPhasePlayRecord> plays) =>
+        [.. plays
+            .Where(play => play.MatchWindowCovered && !string.IsNullOrEmpty(play.MatchPlayId))
+            .GroupBy(play => play.MatchPlayId!, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(group => group.Max(play => play.ObservedAtUtc))
+            .ThenBy(group => group.Key, StringComparer.Ordinal)
+            .Select(group => group.Any(play => !play.FromDiskLog) ? group.Where(play => !play.FromDiskLog).ToList() : group.ToList())];
+
+    /// 그 플레이의 경기 블록 key 가 지금 파일에서도 유효한가: 게임이 쓴 파일이 아니고, 지금 파일이 있고 그 블록이 파일 안에 들며, 읽을 때와 같은 세대의 파일이어야 합니다.
+    internal static bool MatchKeyIsCurrent(LoadPhasePlayRecord play, long key, IReadOnlyList<string> paths, IReadOnlyDictionary<string, LoadRefillFileStat?> currentFiles,
+        Func<string, ulong?>? currentFileReference, Func<string, long?>? currentChangeTime = null)
     {
-        if (!play.TraceFiles.TryGetValue(path, out IoSummaryFile? traced))
+        int fileId = (int)(key >> 32);
+        if ((uint)fileId >= (uint)paths.Count)
         {
             return false;
         }
 
-        if (traced.Size >= 0 && traced.Size != current.Size)
+        string path = paths[fileId];
+        return play.WrittenPaths?.Contains(path) != true
+            && currentFiles.TryGetValue(path, out LoadRefillFileStat? file)
+            && file is { } stat
+            && stat.Size > 0
+            && (key & 0xFFFFFFFFL) * LoadBoundaries.Block < stat.Size
+            && SameGeneration(play, path, stat, currentFileReference, currentChangeTime, timeRule: true);
+    }
+
+    /// 플레이가 파일을 읽을 때의 세대가 지금 파일과 같은가. 추적 당시 표지 (TraceFiles) 가 있으면 크기·수정 시각·파일 ID·ChangeTime 을 대조합니다 (저장된 ID 나 ChangeTime 을 지금 알 수 없으면 다른 것으로 봄).
+    /// timeRule 이면 표지가 있든 없든 지금 수정 시각이 그 플레이의 관찰 시작보다 뒤인 파일도 다른 것으로 봅니다 (표지가 없는 옛 집계의 호환 경로).
+    internal static bool SameGeneration(LoadPhasePlayRecord play, string path, LoadRefillFileStat current, Func<string, ulong?>? currentFileReference,
+        Func<string, long?>? currentChangeTime, bool timeRule)
+    {
+        if (play.TraceFiles.TryGetValue(path, out IoSummaryFile? traced))
         {
-            return true;
+            if (traced.ChangedDuringSession)
+            {
+                return false;
+            }
+
+            if ((traced.Size >= 0 && traced.Size != current.Size) || (traced.MTimeTicks >= 0 && traced.MTimeTicks != current.MTimeTicks))
+            {
+                return false;
+            }
+
+            if (traced.FileReference != 0 && (currentFileReference?.Invoke(path) is not { } now || now != traced.FileReference))
+            {
+                return false;
+            }
+
+            if (traced.ChangeTimeTicks >= 0 && (currentChangeTime?.Invoke(path) is not { } changeTime || changeTime != traced.ChangeTimeTicks))
+            {
+                return false;
+            }
         }
 
-        if (traced.FileReference == 0 || currentFileReference is null)
+        return !timeRule || current.MTimeTicks <= play.ObservedAtUtc.UtcTicks;
+    }
+
+    /// 파일 ID 조회를 경로마다 한 번만 하게 감쌉니다 (조회는 파일을 여는 일이라 같은 경로를 되풀이해 열지 않음).
+    internal static Func<string, ulong?>? Memoized(Func<string, ulong?>? lookup)
+    {
+        if (lookup is null)
         {
-            return false;
+            return null;
         }
 
-        if (!references.TryGetValue(path, out ulong? reference))
+        var known = new Dictionary<string, ulong?>(StringComparer.OrdinalIgnoreCase);
+        return path =>
         {
-            references[path] = reference = currentFileReference(path);
+            if (!known.TryGetValue(path, out ulong? id))
+            {
+                known[path] = id = lookup(path);
+            }
+
+            return id;
+        };
+    }
+
+    /// ChangeTime 도 파일별로 한 번만 조회하도록 합니다.
+    internal static Func<string, long?>? MemoizedTime(Func<string, long?>? lookup)
+    {
+        if (lookup is null)
+        {
+            return null;
         }
 
-        return reference is { } now && now != traced.FileReference;
+        var known = new Dictionary<string, long?>(StringComparer.OrdinalIgnoreCase);
+        return path =>
+        {
+            if (!known.TryGetValue(path, out long? ticks))
+            {
+                known[path] = ticks = lookup(path);
+            }
+
+            return ticks;
+        };
     }
 
     /// 여러 구간의 후보를 점수순으로 합칩니다. 같은 블록은 가장 높은 점수의 구간에 한 번만 남깁니다.
     internal static List<LoadPhaseSetKeyBlock> SelectAcrossKeys(
         IReadOnlyList<IReadOnlyList<IReadOnlyDictionary<long, float>>> historiesByKey,
-        LoadPhaseSetRule rule)
+        LoadPhaseSetRule rule,
+        Func<bool>? cancelled = null)
     {
         var bestByBlock = new Dictionary<long, LoadPhaseSetKeyBlock>();
         for (int keyIndex = 0; keyIndex < historiesByKey.Count; keyIndex++)
         {
-            foreach (LoadPhaseSetBlock block in Select(historiesByKey[keyIndex], long.MaxValue, rule))
+            CheckCancelled();
+            foreach (LoadPhaseSetBlock block in Select(historiesByKey[keyIndex], long.MaxValue, rule, cancelled))
             {
+                CheckCancelled();
                 if (!bestByBlock.TryGetValue(block.Key, out LoadPhaseSetKeyBlock previous) || block.Score > previous.Block.Score)
                 {
                     bestByBlock[block.Key] = new LoadPhaseSetKeyBlock(keyIndex, block);
@@ -244,11 +316,22 @@ public static class LoadPhaseSet
             }
         }
 
-        return [.. bestByBlock.Values
+        CheckCancelled();
+        List<LoadPhaseSetKeyBlock> ordered = [.. bestByBlock.Values
             .OrderByDescending(candidate => candidate.Block.Score)
             .ThenBy(candidate => candidate.KeyIndex)
             .ThenBy(candidate => candidate.Block.TauS)
             .ThenBy(candidate => candidate.Block.Key)];
+        CheckCancelled();
+        return ordered;
+
+        void CheckCancelled()
+        {
+            if (cancelled?.Invoke() == true)
+            {
+                throw new OperationCanceledException();
+            }
+        }
     }
 
     /// 초 단위 기록에서 구간을 가릅니다. startS 는 구간을 연 실행 파일이 뜬 시각 (기록 시간축) 이고 구간의 0초입니다.
@@ -317,7 +400,8 @@ public static class LoadPhaseSet
 
     /// 앞선 플레이들의 필요 블록 (키 → 처음 읽힌 초) 가운데 최근 rule.Plays (기본 HistoryPlays) 개로 집합을 고릅니다: 점수 S = 나온 플레이의 가중 합 ÷ 가중 총합,
     /// 점수와 나온 횟수가 규칙을 넘는 블록만 (S 내림, 처음 읽힌 초 오름, 키 순) 정렬해 capBlocks 개까지.
-    public static List<LoadPhaseSetBlock> Select(IReadOnlyList<IReadOnlyDictionary<long, float>> historyOldestFirst, long capBlocks, LoadPhaseSetRule rule)
+    public static List<LoadPhaseSetBlock> Select(IReadOnlyList<IReadOnlyDictionary<long, float>> historyOldestFirst, long capBlocks, LoadPhaseSetRule rule,
+        Func<bool>? cancelled = null)
     {
         int n = Math.Min(historyOldestFirst.Count, rule.Plays);
         if (n == 0 || capBlocks <= 0)
@@ -328,6 +412,7 @@ public static class LoadPhaseSet
         var weights = new double[n];
         for (int i = 0; i < n; i++)
         {
+            CheckCancelled();
             weights[i] = rule.Weighted ? Math.Pow(LoadPhaseRules.AgeWeight, n - 1 - i) : 1;
         }
 
@@ -336,8 +421,10 @@ public static class LoadPhaseSet
         var found = new Dictionary<long, (double Weight, List<float> Times)>();
         for (int i = 0; i < n; i++)
         {
+            CheckCancelled();
             foreach ((long key, float t) in historyOldestFirst[historyOldestFirst.Count - n + i])
             {
+                CheckCancelled();
                 if (!found.TryGetValue(key, out (double Weight, List<float> Times) entry))
                 {
                     entry = (0, []);
@@ -351,6 +438,7 @@ public static class LoadPhaseSet
         var chosen = new List<LoadPhaseSetBlock>();
         foreach ((long key, (double weight, List<float> times)) in found)
         {
+            CheckCancelled();
             double score = weight / total;
             if (times.Count >= minCount && score >= rule.MinScore)
             {
@@ -364,7 +452,16 @@ public static class LoadPhaseSet
             c = c != 0 ? c : a.TauS.CompareTo(b.TauS);
             return c != 0 ? c : a.Key.CompareTo(b.Key);
         });
+        CheckCancelled();
         return chosen.Count > capBlocks ? chosen.GetRange(0, (int)capBlocks) : chosen;
+
+        void CheckCancelled()
+        {
+            if (cancelled?.Invoke() == true)
+            {
+                throw new OperationCanceledException();
+            }
+        }
     }
 
     internal static double Median(List<float> values)

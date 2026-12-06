@@ -148,6 +148,7 @@ public sealed class AutoMode
     /// 등록 게임 exe 가 떴을 때 (감시기 스레드 밖에서 부름): last_played 기록, 원시 트레이스가 없으면 자동 트레이스 시작. backOff 이면 (짧은 종료 뒤 물러나는 실행) last_played 만 기록하고 추적·로딩 경계 읽기는 하지 않음.
     public async Task OnGameStart(GameSettings g, bool backOff = false, DateTimeOffset? startedAt = null, Func<bool>? isLatestRunningStart = null)
     {
+        LoadPhasePlans.ForgetRows(g); // 추적 설정과 무관하게 새 플레이는 파일 검증 캐시를 비움
         Task<bool>? traceRetry = null;
         Task<bool>? diskReadLogRetry = null;
         try
@@ -311,6 +312,7 @@ public sealed class AutoMode
 
     public void NoteGameExit(GameSettings g, DateTimeOffset? exitedAt = null, PlayIdentity? identity = null)
     {
+        LoadPhasePlans.ForgetRows(g); // 다음 플레이의 검증은 새 파일 상태에서 시작
         _tracer.EndDiskReadLogForPlay(g, identity, exitedAt);
         _tracer.ReleaseRawStartReservation(g.Name);
         RefreshAutoTraceVerdicts([g]); // 게임이 끝난 뒤 안티치트 탐지를 다시 함 (같은 경로에 새로 설치됐을 수 있음)

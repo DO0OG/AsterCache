@@ -159,6 +159,7 @@ public sealed class IoLayoutScanTests
         IoSummaryFile file = Assert.Single(summary.Files);
         Assert.Equal(path, file.Path, StringComparer.OrdinalIgnoreCase);
         Assert.False(file.ChangedDuringSession);
+        Assert.Equal(new FileInfo(path).LastWriteTimeUtc.Ticks, file.MTimeTicks); // 추적 당시 수정 시각 (파일 세대 대조용)
         Assert.Equal(bytes, summary.Rows.Sum(row => row.Bytes));
         Assert.Equal(fileOffset / IoBlockMapper.BlockSizeBytes, summary.Rows.Min(row => row.BlockNumber));
         Assert.Equal(1, summary.Quality.FilesScanned);
@@ -186,6 +187,71 @@ public sealed class IoLayoutScanTests
         Assert.True(Assert.Single(summary.Files).ChangedDuringSession);
         Assert.Equal(1, summary.Quality.FilesChanged);
         Assert.Equal(cluster.Value, summary.Quality.Linked.Bytes);
+    }
+
+    [Fact]
+    public void AFileCreatedAfterTheObservationStartedIsMarkedChangedEvenWhenItsLastWriteIsOlder()
+    {
+        using var dir = new TempDir();
+        string path = WriteFlushed(dir, "j.bin", Mib);
+        IReadOnlyList<Extent>? extents = FileLayout.AllocatedExtents(path);
+        IReadOnlyList<DiskExtent>? disks = VolumeDisks.DiskExtentsOf(path);
+        int? cluster = FileLayout.ClusterBytes(path);
+        if (extents is not { Count: > 0 } || disks is not { Count: 1 } || cluster is not > 0)
+        {
+            return;
+        }
+
+        DateTimeOffset observed = DateTimeOffset.UtcNow.AddMinutes(-5);
+        File.SetLastWriteTimeUtc(path, observed.UtcDateTime.AddSeconds(-30));
+        var request = new IoRequest(disks[0].Disk, disks[0].StartingOffset + (extents[0].Lcn * cluster.Value), cluster.Value, 1, 100, 100, 0, 0);
+
+        IoSummary summary = IoLayoutScan.Build(Snapshot(observed, request), [dir.Path], CancellationToken.None);
+
+        Assert.True(Assert.Single(summary.Files).ChangedDuringSession);
+        Assert.Equal(1, summary.Quality.FilesChanged);
+    }
+
+    [Fact]
+    public void SameSizeAndTimesReplacementAfterObservationIsDetectedByChangeTime()
+    {
+        using var dir = new TempDir();
+        string path = WriteFlushed(dir, "replace.bin", Mib);
+        DateTime oldWrite = DateTime.UtcNow.AddDays(-1);
+        DateTime oldCreation = oldWrite.AddDays(-1);
+        File.SetLastWriteTimeUtc(path, oldWrite);
+        File.SetCreationTimeUtc(path, oldCreation);
+        DateTimeOffset observed = DateTimeOffset.UtcNow.AddSeconds(-1);
+
+        string replacement = WriteFlushed(dir, "replacement.tmp", Mib);
+        File.SetLastWriteTimeUtc(replacement, oldWrite);
+        File.SetCreationTimeUtc(replacement, oldCreation);
+        File.Move(replacement, path, overwrite: true);
+        File.SetLastWriteTimeUtc(path, oldWrite);
+        File.SetCreationTimeUtc(path, oldCreation);
+
+        IReadOnlyList<Extent>? extents = FileLayout.AllocatedExtents(path);
+        IReadOnlyList<DiskExtent>? disks = VolumeDisks.DiskExtentsOf(path);
+        int? cluster = FileLayout.ClusterBytes(path);
+        DateTimeOffset? changeTime = FileTimes.ChangeTimeOf(path);
+        if (extents is not { Count: > 0 } || disks is not { Count: 1 } || cluster is not > 0
+            || !IoLayoutScan.ConvertsFileSystem(VolumeInfo.FileSystem(path[..2])) || changeTime is null)
+        {
+            return;
+        }
+
+        Assert.Equal(Mib, new FileInfo(path).Length);
+        Assert.Equal(oldWrite.Ticks, File.GetLastWriteTimeUtc(path).Ticks);
+        Assert.Equal(oldCreation.Ticks, File.GetCreationTimeUtc(path).Ticks);
+        Assert.True(changeTime > observed);
+        var request = new IoRequest(disks[0].Disk,
+            disks[0].StartingOffset + (extents[0].Lcn * cluster.Value), cluster.Value, 1, 100, 100, 0, 0);
+
+        IoSummary summary = IoLayoutScan.Build(Snapshot(observed, request), [dir.Path], CancellationToken.None);
+
+        IoSummaryFile file = Assert.Single(summary.Files);
+        Assert.True(file.ChangedDuringSession);
+        Assert.Equal(changeTime.Value.UtcDateTime.Ticks, file.ChangeTimeTicks);
     }
 
     [Fact]

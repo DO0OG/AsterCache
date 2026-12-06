@@ -6,7 +6,7 @@ namespace AsterCache.Core.Trace;
 
 public sealed record ResidentPlanConfigStamp(long Length, long MTimeFileTime);
 
-/// ChangeTimeFileTime: 속성 전용 핸들에서 읽은 ChangeTime (FILETIME, 읽지 못했으면 null). 유휴 전용 파일의 확인 값으로만 내보냅니다.
+/// ChangeTimeFileTime: 속성 전용 핸들에서 읽은 ChangeTime (FILETIME, 읽지 못했으면 null). 게임이 실행 중이 아닐 때만 예열하는 파일의 확인 값으로만 내보냅니다.
 public sealed record ResidentPlanFileInfo(ulong FileReference, long Length, long MTimeTicks, long MTimeFileTime, uint Attributes, long? ChangeTimeFileTime = null);
 
 public sealed record ResidentPlanGameInput(
@@ -43,15 +43,15 @@ public sealed record ResidentPlanInput(
     int HoldFloorMib);
 
 /// <summary>resident_plan.json의 순수 계산. 파일 정보와 앞 2바이트, 물리 배치는 호출자가 제공한다.
-/// HoldExclusions 는 경로 → 뺄 사유 (null 이면 뺄 사유 없음, 목록에 없으면 뺌), LiftOnlyPaths 는 빼지 않고 올리기 전용 (hold: false) 으로만 넣을 경로 (쥐기 판정을 만들 수 없거나 쥐면 손해인 파일)입니다.
-/// CapBytes 는 쥐는 몫 (hold: true 파일의 범위) 의 상한, TotalCapBytes 는 올리기 전용 몫까지 합친 전체 상한입니다.
-/// IdleLiftExclusions 는 유휴 전용 범위 (게임이 쓰는 파일을 게임이 없을 때만 올림, 지시 파일 set.idle_only) 에 넣을 수 있는 경로 → 뺄 사유 (null 이면 넣을 수 있음, 목록에 없으면 뺌) 이고, null 이면 유휴 전용 범위를 만들지 않습니다.</summary>
+/// HoldExclusions 는 경로 → 뺄 사유 (null 이면 뺄 사유 없음, 목록에 없으면 뺌), LiftOnlyPaths 는 빼지 않고 예열 전용 (hold: false) 으로만 넣을 경로 (매핑 유지 판정을 만들 수 없거나 매핑을 유지하면 손해인 파일)입니다.
+/// CapBytes 는 매핑을 유지하는 부분 (hold: true 파일의 범위) 의 상한, TotalCapBytes 는 예열 전용 부분까지 합친 전체 상한입니다.
+/// IdleLiftExclusions 는 게임이 실행 중이 아닐 때만 예열하는 범위 (게임이 쓰는 파일을 게임이 실행 중이 아닐 때만 예열함, 계획 파일 set.idle_only) 에 넣을 수 있는 경로 → 뺄 사유 (null 이면 넣을 수 있음, 목록에 없으면 뺌) 이고, null 이면 그 범위를 만들지 않습니다.</summary>
 public static class ResidentPlanBuilder
 {
     /// 상주 서비스가 받는 범위 오프셋의 정렬 단위 (rust/resident/src/plan.rs RANGE_ALIGN).
     private const long RangeAlign = 4096;
 
-    /// 긴 목록을 처리하는 동안 등록 게임이 떴는지 확인하는 행 간격.
+    /// 긴 목록을 처리하는 동안 등록 게임이 실행됐는지 확인하는 행 간격.
     private const int CancelCheckRows = 4096;
 
     /// 등급이 다른 이웃 범위는 합치지 않으므로 범위 수가 늘 수 있어, 이를 넘으면 등급을 매기는 단위 (블록 수) 를 두 배씩 키웁니다 (한 파일 안의 같은 단위 묶음은 가장 높은 등급 하나로).
@@ -122,7 +122,7 @@ public static class ResidentPlanBuilder
         (JObject? set, string? noSetReason) = BuildSet(plan, game, trace.Outcome == CapabilityOutcome.Allow, fileInfo, headBytes, layout, fileAllowed, cancelled);
 
         bool idle = set is not null && baseline.Outcome == CapabilityOutcome.Allow && game.LegacyPrewarmEnabled;
-        // 옛 예열 범위로 만든 집합은 쥐기용 제외 판정(캐시 없는 읽기, 순위 뒤 수정)을 거치지 않으므로 게임이 뜬 뒤에는 매핑하지 않습니다.
+        // 옛 예열 범위로 만든 범위 목록은 매핑 유지용 제외 판정(캐시 없는 읽기, 순위 뒤 수정)을 거치지 않으므로 게임이 실행된 뒤에는 매핑하지 않습니다.
         bool learned = set is not null && Equals(set["source"], "load_phases");
         bool start = learned && startTouch.Outcome == CapabilityOutcome.Allow && baseline.Outcome == CapabilityOutcome.Allow && game.LegacyPrewarmEnabled;
         bool canHold = start && hold.Outcome == CapabilityOutcome.Allow;
@@ -181,7 +181,7 @@ public static class ResidentPlanBuilder
         Func<ResidentPlanGameInput, string, bool>? fileAllowed,
         Func<bool>? cancelled)
     {
-        // 첫 로딩 열쇠가 없으면 경기 블록이 있어도 기존 예열 후보 (prior_ranges) 를 그대로 둡니다: 경기 범위는 첫 로딩 범위가 있는 집합에만 붙고, 없는 집합이 기존 예열을 지우지 않게.
+        // 첫 로딩 열쇠가 없으면 경기 블록이 있어도 기존 예열 후보 (prior_ranges) 를 그대로 둡니다: 경기 범위는 첫 로딩 범위가 있는 범위 목록에만 붙고, 없는 범위 목록이 기존 예열을 지우지 않게.
         if (traceAllowed && game.SetFile is { Keys.Count: > 0 } source)
         {
             return BuildLoadPhaseSet(plan, game, source, fileInfo, headBytes, layout, fileAllowed, cancelled);
@@ -192,7 +192,7 @@ public static class ResidentPlanBuilder
             : (null, game.PriorProblem ?? "no set");
     }
 
-    /// 파일 하나의 판정: Path 는 같은 파일 (file_ref 가 같은 다른 경로 포함) 을 대표하는 경로, Info 는 지금 파일 정보, Hold 는 게임이 뜬 뒤 쥐어도 되는 파일인가 (거짓이면 올리기 전용).
+    /// 파일 하나의 판정: Path 는 같은 파일 (file_ref 가 같은 다른 경로 포함) 을 대표하는 경로, Info 는 지금 파일 정보, Hold 는 게임이 실행된 뒤 매핑을 유지해도 되는 파일인가 (거짓이면 예열 전용).
     private sealed record FileVerdict(string Path, ResidentPlanFileInfo Info, bool Hold);
 
     private static (JObject? Set, string? Reason) BuildLoadPhaseSet(
@@ -212,11 +212,11 @@ public static class ResidentPlanBuilder
             return (null, "no eligible ranges");
         }
 
-        // 1 단계: 가벼운 파일 정보만으로 파일을 가립니다. 뺄 것: 허용 뿌리·볼륨 밖, 집합을 만든 때와 달라진 파일 (크기·수정 시각·집합이 적은 파일 ID), 가변 파일, 압축 파일, 안티치트 구성요소.
-        // 스파스·작은 파일·쥐면 손해인 파일·쥐기 판정이 없는 파일은 빼지 않고 올리기 전용 (hold: false) 으로 둡니다.
+        // 1 단계: 가벼운 파일 정보만으로 파일을 가립니다. 뺄 것: 허용 뿌리·볼륨 밖, 범위 목록을 만든 때와 달라진 파일 (크기·수정 시각·범위 목록이 적은 파일 ID), 가변 파일, 압축 파일, 안티치트 구성요소.
+        // 스파스·작은 파일·매핑을 유지하면 손해인 파일·매핑 유지 판정이 없는 파일은 빼지 않고 예열 전용 (hold: false) 으로 둡니다.
         var verdicts = new Dictionary<string, FileVerdict?>(StringComparer.OrdinalIgnoreCase);
         var byReference = new Dictionary<ulong, FileVerdict>();
-        var holdOf = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase); // 대표 경로별 쥐는 몫: 같은 파일의 어느 경로든 올리기 전용이면 올리기 전용
+        var holdOf = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase); // 대표 경로별 매핑 유지 여부: 같은 파일의 어느 경로든 예열 전용이면 예열 전용
         FileVerdict? Verdict(string path)
         {
             if (verdicts.TryGetValue(path, out FileVerdict? known))
@@ -231,13 +231,13 @@ public static class ResidentPlanBuilder
                 && !AntiCheat.IsProcessName(Path.GetFileName(path))
                 && fileInfo(path) is { FileReference: not 0 } info
                 && info.Length == saved.Size && info.MTimeTicks == saved.MTimeTicks
-                && (source.SavedFileReference(path) is not { } savedReference || savedReference == info.FileReference) // 집합이 채택한 파일 세대의 ID 와 같은 파일만
+                && (source.SavedFileReference(path) is not { } savedReference || savedReference == info.FileReference) // 범위 목록이 채택한 파일 세대의 ID 와 같은 파일만
                 && !FileHoldRules.IsCompressed(info.Attributes)
                 && IsAllowed(game, path, fileAllowed))
             {
                 bool liftOnly = FileHoldRules.IsSmall(info.Length, plan.MinFileBytes) || FileHoldRules.IsSparse(info.Attributes) || game.LiftOnlyPaths?.Contains(path) == true;
                 verdict = new FileVerdict(path, info, !liftOnly);
-                // 같은 파일 (하드 링크 등 file_ref 가 같은 다른 경로) 은 처음 본 경로 하나로 합쳐 지시 파일의 files[] 에 한 번만 싣습니다.
+                // 같은 파일 (하드 링크 등 file_ref 가 같은 다른 경로) 은 처음 본 경로 하나로 합쳐 계획 파일의 files[] 에 한 번만 싣습니다.
                 if (byReference.TryGetValue(info.FileReference, out FileVerdict? first))
                 {
                     holdOf[first.Path] &= verdict.Hold;
@@ -271,7 +271,7 @@ public static class ResidentPlanBuilder
             }
         }
 
-        // 2 단계: 점수 순 (같으면 구간·저장 순서) 으로 채웁니다. 쥐는 몫이 먼저 차면 남은 자리는 올리기 전용으로만 채웁니다.
+        // 2 단계: 점수 순 (같으면 구간·저장 순서) 으로 채웁니다. 매핑을 유지하는 부분이 먼저 차면 남은 자리는 예열 전용으로만 채웁니다.
         // 앞 2 바이트와 물리 배치는 담을 블록이 있는 파일에서만 한 번씩 읽습니다 (실행 이미지와 배치를 모르는 파일은 뺌).
         var metadata = new Dictionary<string, ResidentPlanFileInfo>(StringComparer.OrdinalIgnoreCase);
         var layouts = new Dictionary<string, FileLayoutInfo>(StringComparer.OrdinalIgnoreCase);
@@ -353,7 +353,7 @@ public static class ResidentPlanBuilder
         List<ReadRange> ranges = [.. graded.Select(g => g.Range)];
         if (ranges.Count == 0)
         {
-            return (null, "no eligible ranges"); // 경기 범위만으로는 집합을 만들지 않음 (첫 로딩 범위가 없는 집합이 기존 예열을 대신하지 않게)
+            return (null, "no eligible ranges"); // 경기 범위만으로는 범위 목록을 만들지 않음 (첫 로딩 범위가 없는 범위 목록이 기존 예열을 대신하지 않게)
         }
 
         Dictionary<string, List<ReadRange>> rangesByPath = ranges.GroupBy(range => range.Path, StringComparer.OrdinalIgnoreCase)
@@ -413,16 +413,16 @@ public static class ResidentPlanBuilder
         matchRanges = MergeMatchRanges(matchRanges);
         (List<ReadOp> physical, _) = Scheduler.Schedule(ranges, "physical", gapBytes: 0, layoutFn: path => layouts.GetValueOrDefault(path), fullFileRatio: 2);
         HashSet<string> holdPaths = new(graded.Select(g => g.Range.Path).Where(path => holdOf[path]), StringComparer.OrdinalIgnoreCase);
-        // 유휴 전용 범위: 첫 로딩·경기 구간 범위를 채우고 남는 몫 안에서만 (집합 전체 상한과 범위 수 상한을 같이 지킴). 기존 집합의 파일과 겹치는 파일은 넣지 않음.
+        // 게임이 실행 중이 아닐 때만 예열하는 범위: 첫 로딩·경기 중 로딩 구간 범위를 채우고 남는 양 안에서만 (범위 목록 전체 상한과 범위 수 상한을 같이 지킴). 기존 범위 목록의 파일과 겹치는 파일은 넣지 않음.
         JObject? idleOnly = BuildIdleOnly(game, source, Math.Min(LoadPhaseRules.IdleCapBytes, Math.Max(0, totalCap - bytes - matchBytes)), Math.Max(0, MaxGradedRanges - graded.Count - matchRanges.Count),
             metadata, fileInfo, layout, fileAllowed, cancelled);
         return (BuildSetDocument("load_phases", source.BuiltAtUtc.UtcDateTime.ToFileTimeUtc(), (long)source.Plays, totalCap, bytes,
             InPhysicalOrder(ranges, physical, [.. graded.Select(g => g.Grade)]), metadata, holdPaths, matchRanges, idleOnly), null);
     }
 
-    /// 지시 파일 set.idle_only: 게임이 제자리에서 고쳐 쓰는 파일의 되풀이 블록을 우선순위 (플레이 수 → 읽기 지연 합) 순으로 byteCap·entryCap 까지 고르고, 파일 배치 순으로 정렬해 [파일 번호, 오프셋, 길이] 로 냅니다.
-    /// 파일 확인 값 (ID·길이·수정 시각·ChangeTime) 은 속성 전용 핸들로 지금 파일에서 찍으며, 집합을 만든 때의 파일 ID 와 다르거나 (새로 만들어진 파일) 기존 집합에 든 파일, 압축·스파스 파일은 그 파일의 후보를 버립니다.
-    /// 파일의 데이터는 읽지 않습니다: 후보는 학습 때 기록에서 이미 게임의 쓰기가 관측되고 캐시를 거치지 않는 읽기가 없는 파일로 한정했습니다 (실행 이미지는 쓰기가 관측되지 않아 들어오지 않음). 등록 게임이 떠 있으면 (cancelled) 파일을 조회하지 않고 이 항목을 비웁니다. 고를 블록이 없으면 null.
+    /// 계획 파일 set.idle_only: 게임이 제자리에서 고쳐 쓰는 파일의 반복된 블록을 우선순위 (플레이 수 → 읽기 지연 합) 순으로 byteCap·entryCap 까지 고르고, 파일 배치 순으로 정렬해 [파일 번호, 오프셋, 길이] 로 냅니다.
+    /// 파일 확인 값 (ID·길이·수정 시각·ChangeTime) 은 속성 전용 핸들로 지금 파일에서 찍으며, 범위 목록을 만든 때의 파일 ID 와 다르거나 (새로 만들어진 파일) 기존 범위 목록에 든 파일, 압축·스파스 파일은 그 파일의 후보를 버립니다.
+    /// 파일의 데이터는 읽지 않습니다: 후보는 학습 때 기록에서 이미 게임의 쓰기가 관측되고 캐시를 거치지 않는 읽기가 없는 파일로 한정했습니다 (실행 이미지는 쓰기가 관측되지 않아 들어오지 않음). 등록 게임이 실행 중이면 (cancelled) 파일을 조회하지 않고 이 항목을 비웁니다. 고를 블록이 없으면 null.
     private static JObject? BuildIdleOnly(
         ResidentPlanGameInput game,
         LoadPhaseSetFile source,
@@ -686,7 +686,7 @@ public static class ResidentPlanBuilder
             return (null, game.PriorProblem ?? "prior range timestamp unavailable");
         }
 
-        // 모든 파일이 올리기 전용이라 쥐는 몫이 없고 전체 상한만 씁니다.
+        // 모든 파일이 예열 전용이라 매핑을 유지하는 부분이 없고 전체 상한만 씁니다.
         long capBytes = Math.Min(game.TotalCapBytes, LoadPhaseRules.TotalCapBytes);
         if (capBytes <= 0)
         {
@@ -720,7 +720,7 @@ public static class ResidentPlanBuilder
             return info;
         }
 
-        // 메타데이터만으로 되는 제외를 먼저 하고, 머리와 배치는 그 파일의 범위가 상한 안에 들 때 한 번만 읽습니다.
+        // 메타데이터만으로 되는 제외를 먼저 하고, 헤더와 배치는 그 파일의 범위가 상한 안에 들 때 한 번만 읽습니다.
         bool Eligible(string path)
         {
             if (eligible.TryGetValue(path, out bool result))
@@ -728,7 +728,7 @@ public static class ResidentPlanBuilder
                 return result;
             }
 
-            // 쥐지 않는 출처라 작은 파일과 쥐기 판정(없으면 탈락)은 보지 않고, 제외 목록에 사유가 있는 가변 파일만 뺍니다.
+            // 매핑을 유지하지 않는 출처라 작은 파일과 매핑 유지 판정(없으면 탈락)은 보지 않고, 제외 목록에 사유가 있는 가변 파일만 뺍니다.
             if (!IsAllowed(game, path, fileAllowed)
                 || Info(path) is not { FileReference: > 0 } info
                 || FileHoldRules.IsCompressed(info.Attributes)
@@ -786,7 +786,7 @@ public static class ResidentPlanBuilder
                 continue;
             }
 
-            // 끝을 4,096 의 배수로 올려(파일 끝은 그대로) 겹침을 뺀 조각의 시작도 4,096 의 배수가 되게 합니다.
+            // 끝을 4,096 의 배수로 올림해(파일 끝은 그대로) 겹침을 뺀 조각의 시작도 4,096 의 배수가 되게 합니다.
             long end = Math.Min(info.Length, AlignUp(row.Offset + Math.Min(row.Length, info.Length - row.Offset)));
             if (!covered.TryGetValue(path, out List<(long Start, long End)>? prior))
             {
@@ -866,9 +866,9 @@ public static class ResidentPlanBuilder
         return (split, [.. grades]);
     }
 
-    /// [start, end) 가운데 covered(파일 하나의 시작 순으로 정렬된, 서로 겹치지도 닿지도 않는 구간 목록)에 아직 덮이지 않은 조각을 돌려주고 covered 에 합칩니다.
+    /// [start, end) 가운데 covered(파일 하나의 시작 순으로 정렬된, 서로 겹치지도 닿지도 않는 구간 목록)에 아직 포함되지 않은 조각을 돌려주고 covered 에 합칩니다.
     /// 이분 검색으로 겹치는 구간만 보므로 행마다 앞선 범위 전체를 돌지 않습니다.
-    // shortcut: 서로 떨어진 구간이 아주 많고 정렬 순서가 거꾸로 오면 삽입마다 목록을 밀어 O(n) 이 든다. 저장 순서가 대체로 오름차순이라 두지 않음, 시험 입력이 이를 넘으면 균형 트리로 바꿀 것.
+    // shortcut: 서로 떨어진 구간이 아주 많고 정렬 순서가 거꾸로 오면 삽입마다 목록을 밀어 O(n) 이 든다. 저장 순서가 대체로 오름차순이라 두지 않음, 테스트 입력이 이를 넘으면 균형 트리로 바꿀 것.
     private static List<(long Start, long End)> AddUncovered(List<(long Start, long End)> covered, long start, long end)
     {
         int low = 0;

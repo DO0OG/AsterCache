@@ -11,7 +11,7 @@ internal enum LoadState
 /// 로딩이 시작된 사유 (한 표본에서 여럿이면 앞의 것).
 internal enum LoadStart
 {
-    ExeStart, // 실행 파일이 새로 뜸
+    ExeStart, // 실행 파일이 새로 시작됨
     Graphics, // 게임의 그래픽 전용 메모리가 짧은 시간에 크게 늘어남
     DiskRead, // 게임 드라이브 읽기가 짧은 시간에 큼
 }
@@ -23,7 +23,7 @@ internal enum LoadEnd
     TimeLimit, // 시작 뒤 상한 시간이 지남
 }
 
-/// 1초 표본: 시작 뒤 초, 게임 드라이브 읽기 증가분에서 서비스 자신의 읽기를 뺀 값, 게임의 그래픽 전용 메모리 (MiB, 못 읽거나 이 게임에서 읽지 않으면 null), 이 초에 실행 파일이 새로 떴는가.
+/// 1초 표본: 시작 뒤 초, 게임 드라이브 읽기 증가분에서 서비스 자신의 읽기를 뺀 값, 게임의 그래픽 전용 메모리 (MiB, 못 읽거나 이 게임에서 읽지 않으면 null), 이 초에 실행 파일이 새로 시작됐는가.
 internal readonly record struct LoadingSample(double Seconds, long DriveReadBytes, int? GameGpuMib, bool ExeStarted);
 
 /// 판정 한 번의 결과: 지금 상태와, 이 표본에서 바뀐 것 (시작·끝 사유, 끝났다면 로딩이었던 시간). DriveBytes 와 GpuRiseMib 는 이 표본에서 잰 창의 값 (로그용).
@@ -50,11 +50,11 @@ internal static class LoadRules
 internal sealed class LoadDetector
 {
     private readonly List<LoadingSample> _window = []; // 그래픽 창 (GpuWindowSeconds) 의 기준이 되는 앞쪽 표본 하나를 포함한 최근 표본
-    private double _loadingSince; // 현재 240 초 상한의 기준 (로딩 중 실행 파일이 뜨면 다시 셈)
+    private double _loadingSince; // 현재 240 초 상한의 기준 (로딩 중 실행 파일이 시작되면 다시 셈)
     private double _chainSince; // 이어진 로딩 전체의 시작 (실행 파일이 다시 떠도 그대로)
     private double? _quietSince;
     private bool _rearm; // 상한으로 끝난 뒤 시작 조건이 꺼지기를 기다리는 중
-    private bool _byExe; // 지금 로딩이 실행 파일 시작으로 시작됐거나 로딩 중에 실행 파일이 떴음 (그 뒤 읽기·그래픽 신호가 함께 참이어도 실행 파일 시작으로 봄)
+    private bool _byExe; // 지금 로딩이 실행 파일 시작으로 시작됐거나 로딩 중에 실행 파일이 시작됐음 (그 뒤 읽기·그래픽 신호가 함께 참이어도 실행 파일 시작으로 봄)
 
     public LoadState State { get; private set; }
 
@@ -103,7 +103,7 @@ internal sealed class LoadDetector
 
         if (s.ExeStarted)
         {
-            (_loadingSince, _quietSince, _byExe) = (s.Seconds, null, true); // 로딩 중에 실행 파일이 또 뜸: 240 초 상한은 다시 세되 이어진 로딩 전체의 상한 (MaxTotalLoadingSeconds) 은 그대로
+            (_loadingSince, _quietSince, _byExe) = (s.Seconds, null, true); // 로딩 중에 실행 파일이 또 시작됨: 240 초 상한은 다시 세되 이어진 로딩 전체의 상한 (MaxTotalLoadingSeconds) 은 그대로
             return new LoadStep(State, DriveBytes: drive, GpuRiseMib: rise);
         }
 

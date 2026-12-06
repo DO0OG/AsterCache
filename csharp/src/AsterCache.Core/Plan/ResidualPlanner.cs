@@ -26,7 +26,7 @@ public static class ResidualPlanner
 
     /// 저널의 planned 행 (path, vcn, clusters, target_lcn) 과 옛 계획들의 tasks 에서 이전 목표 목록 (중복 제거, 저널 먼저).
     /// 저널이 없거나 모양이 틀린 행은 건너뜁니다. 저널 파일을 읽지 못하면 (IOException, 중간 줄 손상 PyValueException) 그대로 던져 호출자가 재시도 대기로 남기게 합니다:
-    /// 이전 목표를 모르고 계획하면 이미 옮긴 데이터를 다시 옮기게 됩니다. 존 시작이 없는 옛 계획의 목표는 상대 오프셋이라 쓰지 않습니다.
+    /// 이전 목표를 모르고 계획하면 이미 옮긴 데이터를 다시 옮기게 됩니다. 재배치 영역 시작이 없는 옛 계획의 목표는 상대 오프셋이라 쓰지 않습니다.
     public static IReadOnlyList<PlanTask> PreviousTargets(string? journalPath, IEnumerable<PlanFile> oldPlans)
     {
         var seen = new HashSet<PlanTask>();
@@ -61,7 +61,7 @@ public static class ResidualPlanner
         return result;
     }
 
-    // 통째 배치 계획 (잔여가 아닌 것) 의 파일 전체 목표: 이미 목표에 있어 작업이 없거나 일부 조각만 작업인 파일도 "목표에 놓였음" 을 알아보게 함.
+    // 파일 단위 배치 계획 (잔여가 아닌 것) 의 파일 전체 목표: 이미 목표에 있어 작업이 없거나 일부 조각만 작업인 파일도 "목표에 놓였음" 을 알아보게 함.
     // 잔여 계획은 위치가 바뀐 zone 을 쓰므로 오프셋이 맞지 않음: 고정 작업이 이미 현재 자리를 이전 목표로 가짐.
     private static IEnumerable<PlanTask> WholeTargets(PlanFile plan)
     {
@@ -122,11 +122,11 @@ public static class ResidualPlanner
         var sourceLayout = new List<(string Path, long Lcn, long N)>();
         var dropped = new HashSet<string>(StringComparer.Ordinal);
         var held = new JObject();
-        IReadOnlyList<string>? wholeList = WholeFileLayout.WholeFiles(candidate); // 통째 배치 계획이면 파일 단위로 고정·잔여를 가름
+        IReadOnlyList<string>? wholeList = WholeFileLayout.WholeFiles(candidate); // 파일 단위 배치 계획이면 파일 단위로 고정·잔여를 가름
         var wholeFiles = wholeList?.ToHashSet(StringComparer.Ordinal);
         var wholeDone = new HashSet<string>(StringComparer.Ordinal);
         Dictionary<string, List<(long Vcn, long Clusters)>> largePieces = WholeFileLayout.LargePieces(candidate).GroupBy(p => p.Path, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.Select(p => (p.Vcn, p.Clusters)).ToList(), StringComparer.Ordinal); // 큰 조각 배치: 고른 구간이 통째 파일과 같은 규칙 (구간 단위로 고정·잔여)
+            .ToDictionary(g => g.Key, g => g.Select(p => (p.Vcn, p.Clusters)).ToList(), StringComparer.Ordinal); // 큰 조각 배치: 고른 구간이 파일 단위 배치 파일과 같은 규칙 (구간 단위로 고정·잔여)
         var piecesDone = new HashSet<(string Path, long Vcn)>();
         foreach (PlanRange o in candidate.Order)
         {
@@ -155,7 +155,7 @@ public static class ResidualPlanner
             order.Add(o);
             if (wholeFiles is not null && (!candidate.SparseAllocations.ContainsKey(o.Path) || !wholeFiles.Contains(o.Path)))
             {
-                // shortcut: 통째 목록에 든 스파스 파일만 아래 스파스 범위 규칙을 씀 (통째 조건에 드는 스파스 파일이 실제로 없음). 목록에 없는 스파스 파일은 제자리라 작업이 없음
+                // shortcut: 파일 단위 배치 목록에 든 스파스 파일만 아래 스파스 범위 규칙을 씀 (파일 단위 배치 조건에 드는 스파스 파일이 실제로 없음). 목록에 없는 스파스 파일은 제자리라 작업이 없음
                 if (wholeFiles.Contains(o.Path) && wholeDone.Add(o.Path))
                 {
                     AddWholeFile(candidate, o.Path, e, prior, parts, sourceLayout);
@@ -268,7 +268,7 @@ public static class ResidualPlanner
         JObject stats = new ZoneStats(0, 0, fixedClusters * cb, 0, misaligned, parts.Sum(p => p.N) * cb, moved * cb, moving,
             moving == 0 ? 0 : PyFloat.Round2((double)moved / moving), residual, skipped, ZoneAllocator.CountRuns(sourceLayout.Select(x => (x.Lcn, x.N)).ToList()),
             ZoneAllocator.CountRuns(final)).ToJson();
-        foreach ((string key, object? value) in candidate.Stats.Where(kv => !stats.ContainsKey(kv.Key) && kv.Key != HeldKey && kv.Key != HeldTargetsKey && kv.Key != AdjacentKey && kv.Key != GenerationKey && kv.Key != WholeFileLayout.WholeOffsetsKey && kv.Key != WholeFileLayout.LargeOffsetsKey)) // 이전 계획의 보류와 인접 배치 표지는 이번 판정으로 다시 정함, 통째 파일 오프셋은 옮겨진 zone 기준이라 더는 맞지 않음
+        foreach ((string key, object? value) in candidate.Stats.Where(kv => !stats.ContainsKey(kv.Key) && kv.Key != HeldKey && kv.Key != HeldTargetsKey && kv.Key != AdjacentKey && kv.Key != GenerationKey && kv.Key != WholeFileLayout.WholeOffsetsKey && kv.Key != WholeFileLayout.LargeOffsetsKey)) // 이전 계획의 보류와 인접 배치 표지는 이번 판정으로 다시 정함, 파일 단위 배치 파일 오프셋은 옮겨진 zone 기준이라 더는 맞지 않음
         {
             stats.Add(key, value); // hot_blocks, units 와 호출자가 덧붙인 표지는 그대로
         }
@@ -286,10 +286,10 @@ public static class ResidualPlanner
         {
             stats.Add(AdjacentKey, near is null ? 0L : 1L);
         }
-        // 존 시작은 null 이면 안 됨: ResolveZone 이 빈 구간을 다시 찾고 모든 목표를 밀어 고정 task 를 망가뜨림. 잔여가 없으면 첫 task 의 목표 (없으면 0) 로 정한 값일 뿐 의미 없음.
+        // 재배치 영역 시작은 null 이면 안 됨: ResolveZone 이 빈 구간을 다시 찾고 모든 목표를 밀어 고정 task 를 망가뜨림. 잔여가 없으면 첫 task 의 목표 (없으면 0) 로 정한 값일 뿐 의미 없음.
         long start = run ?? (tasks.Count > 0 ? tasks[0].TargetLcn : 0);
         List<Fingerprint> prints = candidate.Fingerprints.Where(f => !dropped.Contains(f.Path)).ToList();
-        var printed = prints.Select(f => f.Path).ToHashSet(StringComparer.Ordinal); // 지문이 없는 (보류로 빠진) 파일의 할당 구간은 남기지 않음
+        var printed = prints.Select(f => f.Path).ToHashSet(StringComparer.Ordinal); // 지문이 없는 (보류로 제외된) 파일의 할당 구간은 남기지 않음
         return candidate with
         {
             Zone = new PlanZone(start, residual),
@@ -301,7 +301,7 @@ public static class ResidualPlanner
         };
     }
 
-    // 통째 배치 파일: 파일 전체가 이전 목표 하나와 같은 delta 로 한 조각일 때만 고정, 아니면 파일 전체를 잔여로 (일부만 고정하면 파일이 두 조각이 됨).
+    // 파일 단위 배치 파일: 파일 전체가 이전 목표 하나와 같은 delta 로 한 조각일 때만 고정, 아니면 파일 전체를 잔여로 (일부만 고정하면 파일이 두 조각이 됨).
     private static void AddWholeFile(PlanFile candidate, string path, IReadOnlyList<Extent> e, Dictionary<(string Path, long Delta), List<(long A, long B)>> prior,
         List<Part> parts, List<(string Path, long Lcn, long N)> sourceLayout)
     {
@@ -310,7 +310,7 @@ public static class ResidualPlanner
         AddPiece(path, e, 0, fileClusters, prior, parts, sourceLayout);
     }
 
-    // 통째 배치의 한 구간 (통째 파일은 [0, 파일 클러스터), 큰 조각은 고른 구간): 구간 전체가 이전 목표 하나와 같은 delta 로 한 조각일 때만 고정, 아니면 구간 전체를 잔여로.
+    // 파일 단위 배치의 한 구간 (파일 단위 배치 파일은 [0, 파일 클러스터), 큰 조각은 고른 구간): 구간 전체가 이전 목표 하나와 같은 delta 로 한 조각일 때만 고정, 아니면 구간 전체를 잔여로.
     private static void AddPiece(string path, IReadOnlyList<Extent> e, long vcn, long length, Dictionary<(string Path, long Delta), List<(long A, long B)>> prior,
         List<Part> parts, List<(string Path, long Lcn, long N)> sourceLayout)
     {

@@ -76,7 +76,7 @@ public static class UnbufferedFileJudge
     }
 }
 
-/// 캐시 없이만 읽힌 파일 목록 파일 (계획 폴더, 원시 트레이스 옆). 임시 파일에 쓴 뒤 바꿔 끼웁니다.
+/// 캐시 없이만 읽힌 파일 목록 파일 (계획 폴더, 원시 추적 기록 옆). 임시 파일에 쓴 뒤 바꿔 끼웁니다.
 public static class UnbufferedFileStore
 {
     public const int Version = 1;

@@ -14,7 +14,7 @@ internal static class LoadRefillPlans
 {
     public static string PathOf(GameSettings g) => LoadRefillStore.PathFor(AutoTracer.RawTracePath(g));
 
-    /// 지금 있고 허용 루트 안이며 가변 파일이 아닌 파일의 크기·수정 시각 (아니면 null). includeWritten 이면 게임이 플레이 중에 스스로 쓰는 파일 (트레이스가 가변으로 표시한 것, VolatileFiles.IsGameWritten) 도 돌려줍니다:
+    /// 지금 있고 허용 루트 안이며 가변 파일이 아닌 파일의 크기·수정 시각 (아니면 null). includeWritten 이면 게임이 플레이 중에 스스로 쓰는 파일 (추적 기록이 가변으로 표시한 것, VolatileFiles.IsGameWritten) 도 돌려줍니다:
     /// 순위 목록이 그 파일의 블록도 담을 때 쓰며, 저장한 크기·수정 시각과 지금 값이 다르면 (게임이 다시 썼으면) 그 파일의 블록은 읽을 때 빠집니다.
     public static Func<string, LoadRefillFileStat?> StatOf(GameSettings g, bool includeWritten = false)
     {
@@ -35,7 +35,7 @@ internal static class LoadRefillPlans
         };
     }
 
-    /// 원시 트레이스 옆에 남은 플레이 집계 (직접·단독·회차별, 지문이 맞는 것만, 같은 세션은 한 번)와 각 집계의 실행 파일 시작 시각.
+    /// 원시 추적 기록 옆에 남은 플레이 집계 (직접·단독·회차별, 지문이 맞는 것만, 같은 세션은 한 번)와 각 집계의 실행 파일 시작 시각.
     /// 시작 시각은 집계가 직접 기록한 것을 쓰고, 옛 집계에는 없으므로 회차 파일의 단계 표지 (첫 시작 하나씩, 첫 번째 표지 제외) 로 대신합니다.
     public static List<LoadRefillSource> Sources(string raw)
     {
@@ -126,13 +126,13 @@ internal static class LoadRefillPlans
     /// 순위 목록 파일이 없거나 이 게임의 가장 새 집계보다 오래됐는가 (서비스 시작 때 다시 만들지 정함, 집계가 없으면 false).
     public static bool RankedIsStale(GameSettings g, Func<string, DateTimeOffset?> writeTime) => IsStale(g, writeTime, RankedPathOf(g));
 
-    /// 순위 목록에 게임이 쓰는 파일과 스파스 블록을 넣을지: 붙들기 키 (memory.keep_hold, memory.keep_sparse) 와 무관하게 정합니다 (두 키는 붙들 대상 고르기에만 씀, 예열 순위가 그 키 때문에 달라지지 않게).
+    /// 순위 목록에 게임이 쓰는 파일과 스파스 블록을 넣을지: 매핑 유지 키 (memory.keep_hold, memory.keep_sparse) 와 무관하게 정합니다 (두 키는 매핑을 유지할 대상 고르기에만 씀, 예열 순위가 그 키 때문에 달라지지 않게).
     internal static (bool IncludeWritten, bool IncludeSparse) RankedInclusion(MemorySettings memory) => (memory.KeepHoldWrittenFiles, memory.StandbyLadder);
 
     /// 순위 목록을 다시 만들어 저장합니다: 집계 전체 구간 (실행·로드·경기 중) 의 블록을 나온 플레이 수, 지연 합 순으로 줄 세웁니다 (집계가 없으면 낡은 파일을 지움). 로그 한 줄을 돌려줍니다.
     /// 캐시 없이만 읽힌 블록·가변 파일·허용 루트 밖은 로드 목록과 같게 빼고, 예열 목록에서 어차피 빠지는 캐시 없이 읽는 파일 (UnbufferedFiles) 과 게임 드라이브 밖 파일도 뺍니다 (순위 자리와 예산을 쓰지 않게).
     /// 스파스 파일의 블록도 같은 점수로 이 한 목록에 섞습니다: 예열은 스파스 파일을 매핑하지 않고 버퍼드 읽기로 읽으므로 (ZoneStreamer.RunPvmOrBuffered) 순위 자리와 예산을 일반 파일 블록과 같은 기준으로 다툽니다.
-    /// 스파스 블록은 붙들기·다시 만지기·사다리가 어차피 건너뛰므로 (Prewarm.PlayHold 의 sparse 사유, StandbyTouch·ResidentFinder) 그쪽에 영향이 없고, 게임 중에는 Prewarm.PlaySparse 가 버퍼드 읽기로 유지합니다.
+    /// 스파스 블록은 매핑 유지·다시 접근·역순 다시 읽기가 어차피 건너뛰므로 (Prewarm.PlayHold 의 sparse 사유, StandbyTouch·ResidentFinder) 그쪽에 영향이 없고, 게임 중에는 Prewarm.PlaySparse 가 버퍼드 읽기로 유지합니다.
     /// includeWritten 이면 (memory.keep_hold_written_files) 게임이 플레이 중에 쓰는 파일의 블록도 같은 점수로 줄 세웁니다 (두 플레이 이상 반복해 읽힌 블록만, LoadRefillPlanner.WrittenMinPlays).
     /// includeSparse 가 거짓이면 (memory.standby_ladder 가 꺼져 있어 스파스 블록을 유지하지 않음) 스파스 파일의 블록을 이 변경 전처럼 목록에서 뺍니다: 예열 예산을 쓰고도 게임 중에 지켜지지 않는 일이 없게.
     public static string RebuildRanked(GameSettings g, DateTimeOffset now, bool includeWritten = false, IReadOnlyList<string>? recentPlays = null, bool includeSparse = true) => RebuildRanked(g, now, path => FileGuards.IsSparse(path), includeWritten, recentPlays, includeSparse);
@@ -184,7 +184,7 @@ internal static class LoadRefillPlans
     }
 
     // 마지막 예열이 읽은 순위 목록 (순위 파일 경로 → 그 파일의 길이·수정 시각과 읽은 내용).
-    // 순위 파일은 게임이 끝날 때마다 새로 쓰이지만 메모리의 캐시는 마지막 예열이 읽은 선택 그대로이므로, 사다리·시작 만지기·유지 목록은 새 예열이 읽기 전에는 이 선택을 따라야 합니다.
+    // 순위 파일은 게임이 끝날 때마다 새로 쓰이지만 메모리의 캐시는 마지막 예열이 읽은 선택 그대로이므로, 역순 다시 읽기·게임 시작 시 접근·유지 목록은 새 예열이 읽기 전에는 이 선택을 따라야 합니다.
     private sealed record RankedPin(long Length, long Ticks, LoadRefillList List);
 
     private static readonly ConcurrentDictionary<string, RankedPin> RankedPins = new(StringComparer.OrdinalIgnoreCase);
@@ -194,12 +194,12 @@ internal static class LoadRefillPlans
 
     /// 저장된 순위 목록을 지금 파일에 맞춰 순위 순 행 (64 KiB 블록 하나씩) 으로 바꿉니다 (목록이 없거나 쓸 블록이 없으면 null → 지금 동작 그대로).
     /// 게임이 끝난 뒤 만들어 둔 파일만 읽고 .io.json 은 읽지 않습니다.
-    /// 이 게임의 예열 한 회 (PrewarmRun) 안이면 파일이 바뀌었을 때 새로 읽어 이 회의 선택으로 삼고 (스트림이 읽으면 확정), 그 밖 (사다리·시작 만지기·유지·표본, 다른 게임의 예열 회 안) 이면 기억한 목록을 그대로 씁니다.
+    /// 이 게임의 예열 한 회 (PrewarmRun) 안이면 파일이 바뀌었을 때 새로 읽어 이 회의 선택으로 삼고 (스트림이 읽으면 확정), 그 밖 (역순 다시 읽기·게임 시작 시 접근·유지·표본, 다른 게임의 예열 회 안) 이면 기억한 목록을 그대로 씁니다.
     /// 기억한 것이 없으면 (서비스를 막 시작한 때) 지금 파일을 읽어 기억합니다: 그 파일이 마지막 예열 뒤에 바뀌었다면 목록이 어긋날 수 있고, 유지는 그 경우를 스스로 알아차려 순위 없는 순서로 다시 시도합니다.
     internal static List<TraceEvent>? RankedRows(GameSettings g, CancellationToken cancellationToken = default) =>
         WithRankedPin(g, pin => ToRowsOf(g, pin, cancellationToken));
 
-    /// 유지 회차·붙들기 목록이 쓰는 중요도 순서의 행: 순위 행 (RankedRows 와 같음) 과 경기 가중 점수 순의 행과 스파스 파일 표지 (PlayRanking.PlayReorder 가 앞 2 GiB 를 정함).
+    /// 유지 회차·매핑 유지 목록이 쓰는 중요도 순서의 행: 순위 행 (RankedRows 와 같음) 과 경기 가중 점수 순의 행과 스파스 파일 표지 (PlayRanking.PlayReorder 가 앞 2 GiB 를 정함).
     /// 순위 파일에 점수 순서가 없으면 (구간을 모르는 예전 목록) null → 지금 순서 그대로. 점수 순서와 스파스 표지는 파일에 저장된 것을 읽을 뿐이라 정렬도 파일 속성 조회도 하지 않습니다 (파일 대조는 RankedRows 와 같은 크기·수정 시각 조회 한 번).
     internal static PlayRankedRows? PlayRankedRows(GameSettings g, CancellationToken cancellationToken = default) =>
         WithRankedPin(g, pin => PlayRowsOf(g, pin, cancellationToken));
@@ -306,7 +306,7 @@ internal static class LoadRefillPlans
         }
     }
 
-    /// 설정에서 빠진 게임의 기억한 순위 목록을 버립니다.
+    /// 설정에서 제거된 게임의 기억한 순위 목록을 버립니다.
     internal static void ForgetRanked(GameSettings g)
     {
         _ = RankedPins.TryRemove(RankedPathOf(g), out _);

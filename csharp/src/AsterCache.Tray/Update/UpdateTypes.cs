@@ -42,7 +42,7 @@ public sealed record UpdateStatus(UpdateState State, string? Version = null, int
 /// 업데이트 검사·내려받기·검증 중 예상된 실패 (원인 문구는 로그용 영어, 화면에는 일반 문구만 보임).
 public sealed class UpdateException(string message) : Exception(message);
 
-/// 크기 상한. 시험이 작은 값으로 바꿉니다.
+/// 크기 상한. 테스트가 작은 값으로 바꿉니다.
 public sealed record UpdateLimits(long InstallerBytes = 512L << 20, long MetadataBytes = 2L << 20)
 {
     public TimeSpan MetadataTimeout { get; init; } = TimeSpan.FromSeconds(30);

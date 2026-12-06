@@ -22,7 +22,7 @@ public static class PfParser
     public const int MaxVolumes = 64;
     public const int MaxNameChars = 32_767;
 
-    /// 파일 정보 시작 (머리 84 바이트 뒤). 변형 1 은 220 바이트 (지표 배열이 304), 변형 2 와 v31 은 212 바이트 (296).
+    /// 파일 정보 시작 (헤더 84 바이트 뒤). 변형 1 은 220 바이트 (지표 배열이 304), 변형 2 와 v31 은 212 바이트 (296).
     private const int InfoAt = 84;
     private const int VariantOneMetricsAt = 304;
     private const int MetricSize = 32;

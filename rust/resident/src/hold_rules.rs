@@ -1,8 +1,8 @@
-//! 쥐기와 놓기의 판단 (R-6, 5.6, 5.8). 시각·가용 메모리·신호를 인자로 받는 순수 코드입니다.
+//! 매핑 유지와 해제의 판단 (R-6, 5.6, 5.8). 시각·가용 메모리·신호를 인자로 받는 순수 코드입니다.
 
 use crate::constants::{AVAIL_MARGIN_MIB, COMMIT_HEADROOM_MIN_MIB, HOLD_DEADLINE_MS, MIB, NO_HOLD_PLAY_LIMIT, RELEASE_HYSTERESIS_MIB};
 
-/// 매핑 유지 팔: 게임이 뜬 순간 무작위로 반반 배정하고 기록합니다 (5.8). 유지하지 않는 팔은 만진 뷰를 바로 풉니다.
+/// 매핑 유지 플레이 구분: 게임이 실행된 순간 무작위로 반반 배정하고 기록합니다 (5.8). 유지하지 않는 비교용 플레이는 접근한 뷰를 바로 해제합니다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arm {
     Hold,
@@ -27,7 +27,7 @@ impl Arm {
     }
 }
 
-/// 쥐기가 허용된 게임만 팔을 배정하고, 쥐지 않은 플레이가 `NO_HOLD_PLAY_LIMIT`(두 번) 쌓이면 항상 쥡니다.
+/// 매핑 유지가 허용된 게임만 플레이를 배정하고, 매핑을 유지하지 않은 플레이가 `NO_HOLD_PLAY_LIMIT`(두 번) 쌓이면 항상 매핑을 유지합니다.
 pub fn choose_arm(hold_allowed: bool, no_hold_plays: u32, random_byte: Option<u8>) -> Option<Arm> {
     if !hold_allowed {
         None
@@ -42,27 +42,27 @@ pub fn choose_arm(hold_allowed: bool, no_hold_plays: u32, random_byte: Option<u8
 pub enum ReleaseReason {
     /// (가) 첫 긴 로딩 끝.
     LoadEnded,
-    /// (나) 첫 프로세스가 뜬 때부터 300초.
+    /// (나) 첫 프로세스가 실행된 때부터 300초.
     Deadline,
-    /// (다) 가용 메모리가 바닥 아래로 가서 단계 해제로 쥔 것을 모두 풂.
+    /// (다) 가용 메모리가 하한 아래로 가서 단계 해제로 유지 중인 것을 모두 해제함.
     LowMemory,
-    /// (다) 가용 메모리 조회 실패: 전부 풂.
+    /// (다) 가용 메모리 조회 실패: 전부 해제함.
     MemoryUnknown,
-    /// (다) 시스템의 메모리 부족 알림(`LowMemoryResourceNotification`): 전부 풂.
+    /// (다) 시스템의 메모리 부족 알림(`LowMemoryResourceNotification`): 전부 해제함.
     SystemLowMemory,
-    /// (다) 커밋 여유(커밋 한도 − 커밋 사용)가 `COMMIT_HEADROOM_MIN_MIB` 아래: 전부 풂.
+    /// (다) 커밋 여유(커밋 한도 − 커밋 사용)가 `COMMIT_HEADROOM_MIN_MIB` 아래: 전부 해제함.
     CommitLow,
     /// (라) 게임 종료.
     GameExit,
-    /// (마) 지시 파일 오래됨·설정 변경으로 모든 동작을 멈춤.
+    /// (마) 계획 파일 오래됨·설정 변경으로 모든 동작을 멈춤.
     PlanIdle,
     /// (마) 새 세대에서 `hold` 가 거짓이 됨.
     HoldDisabled,
-    /// (마) 새 세대에서 집합이 바뀜.
+    /// (마) 새 세대에서 범위 목록이 바뀜.
     SetChanged,
     /// (마) 업데이트 프로세스가 새로 뜸.
     UpdateProcess,
-    /// (마) 집합 파일이 바뀌거나 변경 감시가 끊김.
+    /// (마) 범위 목록 파일이 바뀌거나 변경 감시가 끊김.
     FilesChanged,
     /// (R-10) 같은 이름의 프로세스가 여럿이라 어느 것이 게임인지 가를 수 없게 됨.
     Ambiguous,
@@ -88,17 +88,17 @@ impl ReleaseReason {
     }
 }
 
-/// 쥐기 전과 묶음마다: `가용 >= 바닥 + 묶음 + 1,024 MiB`. 조회 실패는 거짓.
+/// 매핑을 유지하기 전과 묶음마다: `가용 >= 하한 + 묶음 + 1,024 MiB`. 조회 실패는 거짓.
 pub fn may_grab(available_mib: Option<u64>, bundle_bytes: u64, floor_mib: u64) -> bool {
     available_mib.is_some_and(|avail| avail >= floor_mib + bundle_bytes.div_ceil(MIB) + AVAIL_MARGIN_MIB)
 }
 
-/// 게임이 뜬 순간 처음 쥘 때 만지고 쥘 수 있는 양: `가용 − 바닥 − 1,024 MiB` (조회 실패는 0). 등급이 높은 쪽부터 이만큼만 쥡니다.
+/// 게임이 실행된 순간 처음 매핑을 유지할 때 접근하고 유지할 수 있는 양: `가용 − 하한 − 1,024 MiB` (조회 실패는 0). 등급이 높은 쪽부터 이만큼만 유지합니다.
 pub fn grab_cap_bytes(available_mib: Option<u64>, floor_mib: u64) -> u64 {
     available_mib.map_or(0, |avail| avail.saturating_sub(floor_mib).saturating_sub(AVAIL_MARGIN_MIB).saturating_mul(MIB))
 }
 
-/// 쥐는 동안 1초마다 재는 메모리 상태.
+/// 매핑을 유지하는 동안 1초마다 재는 메모리 상태.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemoryReading {
     pub available_mib: Option<u64>,
@@ -111,14 +111,14 @@ pub struct MemoryReading {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryDecision {
     Keep,
-    /// 등급이 낮은 뷰부터 필요한 만큼만 풂.
+    /// 등급이 낮은 뷰부터 필요한 만큼만 해제함.
     Step,
-    /// 쥔 것을 모두 풂.
+    /// 유지 중인 것을 모두 해제함.
     All(ReleaseReason),
 }
 
-/// 가용 메모리 조회 실패·시스템 부족 알림·커밋 여유 부족은 전부 놓고, 바닥 아래면 단계 해제합니다.
-/// `releasing`: 이미 단계 해제 중이면 바닥 + 히스테리시스 위로 돌아올 때까지 이어서 풉니다.
+/// 가용 메모리 조회 실패·시스템 부족 알림·커밋 여유 부족은 전부 해제하고, 하한 아래면 단계 해제합니다.
+/// `releasing`: 이미 단계 해제 중이면 하한 + 히스테리시스 위로 돌아올 때까지 이어서 해제합니다.
 pub fn memory_decision(r: &MemoryReading, floor_mib: u64, releasing: bool) -> MemoryDecision {
     let Some(avail) = r.available_mib else {
         return MemoryDecision::All(ReleaseReason::MemoryUnknown);
@@ -127,7 +127,7 @@ pub fn memory_decision(r: &MemoryReading, floor_mib: u64, releasing: bool) -> Me
     if r.low_memory_signal {
         MemoryDecision::All(ReleaseReason::SystemLowMemory)
     } else if r.commit_headroom_mib.map_or(true, |c| c < COMMIT_HEADROOM_MIN_MIB) {
-        MemoryDecision::All(ReleaseReason::CommitLow) // 조회 실패도 전부 놓음
+        MemoryDecision::All(ReleaseReason::CommitLow) // 조회 실패도 전부 해제함
     } else if avail < floor_mib || (releasing && avail < floor_mib + RELEASE_HYSTERESIS_MIB) {
         MemoryDecision::Step
     } else {
@@ -135,11 +135,11 @@ pub fn memory_decision(r: &MemoryReading, floor_mib: u64, releasing: bool) -> Me
     }
 }
 
-/// 쥐고 있는 동안 매번 넣는 상황.
+/// 매핑을 유지하고 있는 동안 매번 넣는 상황.
 #[derive(Debug, Clone, Copy)]
 pub struct ReleaseInput {
     pub now_ms: u64,
-    /// 그 플레이의 첫 프로세스가 뜬 때 (단조 시계).
+    /// 그 플레이의 첫 프로세스가 실행된 때 (단조 시계).
     pub play_started_ms: u64,
     pub first_long_load_ended: bool,
     pub game_exited: bool,
@@ -151,7 +151,7 @@ pub struct ReleaseInput {
     pub ambiguous: bool,
 }
 
-/// 메모리 말고 먼저 올 때를 가립니다 (메모리는 `memory_decision` 이 먼저 봄). 같은 순간에 겹치면 종료 → (마) → 기한 → 로딩 끝 순으로 까닭을 적습니다.
+/// 메모리 말고 먼저 도래하는 해제 시점을 가립니다 (메모리는 `memory_decision` 이 먼저 봄). 같은 순간에 겹치면 종료 → (마) → 기한 → 로딩 끝 순으로 사유를 적습니다.
 pub fn release_reason(i: &ReleaseInput) -> Option<ReleaseReason> {
     if i.game_exited {
         Some(ReleaseReason::GameExit)
@@ -262,7 +262,7 @@ mod tests {
         assert!(!may_grab(Some(4096 + 1 + 1024 - 1), MIB, 4096));
         assert!(may_grab(Some(4096 + 2 + 1024), MIB + 1, 4096)); // 묶음은 올림
         assert!(!may_grab(None, MIB, 4096));
-        assert!(may_grab(Some(2048 + 1 + 1024), MIB, 2048)); // 바닥은 지시 파일이 정함
+        assert!(may_grab(Some(2048 + 1 + 1024), MIB, 2048)); // 하한은 계획 파일이 정함
     }
 
     #[test]
@@ -277,7 +277,7 @@ mod tests {
     fn r6_below_the_floor_steps_down_and_a_step_in_progress_continues_until_the_hysteresis_is_cleared() {
         assert_eq!(memory_decision(&reading(Some(4096)), 4096, false), MemoryDecision::Keep);
         assert_eq!(memory_decision(&reading(Some(4095)), 4096, false), MemoryDecision::Step);
-        // 단계 해제 중이 아니면 바닥 위의 히스테리시스 구간은 그냥 둠
+        // 단계 해제 중이 아니면 하한 위의 히스테리시스 구간은 그냥 둠
         assert_eq!(memory_decision(&reading(Some(4096 + RELEASE_HYSTERESIS_MIB - 1)), 4096, false), MemoryDecision::Keep);
         assert_eq!(memory_decision(&reading(Some(4096 + RELEASE_HYSTERESIS_MIB - 1)), 4096, true), MemoryDecision::Step);
         assert_eq!(memory_decision(&reading(Some(4096 + RELEASE_HYSTERESIS_MIB)), 4096, true), MemoryDecision::Keep);
@@ -294,7 +294,7 @@ mod tests {
         assert_eq!(memory_decision(&edge, 4096, false), MemoryDecision::Keep);
         let unknown_commit = MemoryReading { commit_headroom_mib: None, ..reading(Some(20_000)) };
         assert_eq!(memory_decision(&unknown_commit, 4096, false), MemoryDecision::All(ReleaseReason::CommitLow));
-        // 바닥 아래이면서 시스템 알림이 있으면 단계로 풀지 않고 전부 풂
+        // 하한 아래이면서 시스템 알림이 있으면 단계로 해제하지 않고 전부 해제함
         let both = MemoryReading { low_memory_signal: true, ..reading(Some(100)) };
         assert_eq!(memory_decision(&both, 4096, false), MemoryDecision::All(ReleaseReason::SystemLowMemory));
     }

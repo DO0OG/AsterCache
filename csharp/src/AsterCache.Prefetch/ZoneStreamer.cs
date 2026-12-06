@@ -10,16 +10,16 @@ using Microsoft.Win32.SafeHandles;
 
 namespace AsterCache.Prefetch;
 
-/// 존 순서 읽기 방식. Pvm 이 기본 (측정상 read 보다 약 2배 빠름, 결과 prefetch_methods_20261102), Read 는 폴백.
+/// 재배치 영역 순서 읽기 방식. Pvm 이 기본 (측정상 read 보다 약 2배 빠름, 결과 prefetch_methods_20261102), Read 는 폴백.
 public enum StreamMethod
 {
-    /// 파일마다 읽기 전용 매핑 후 모든 범위를 존 순서 WIN32_MEMORY_RANGE_ENTRY 배열로 PrefetchVirtualMemory 한 번.
+    /// 파일마다 읽기 전용 매핑 후 모든 범위를 재배치 영역 순서 WIN32_MEMORY_RANGE_ENTRY 배열로 PrefetchVirtualMemory 한 번.
     Pvm,
 
-    /// 버퍼드 ReadFile 을 큐 깊이 1 (엄격한 존 순서), 파일 핸들 유지, 조각 크기 chunkBytes (기본 1 MiB) 로 반복.
+    /// 버퍼드 ReadFile 을 큐 깊이 1 (엄격한 재배치 영역 순서), 파일 핸들 유지, 조각 크기 chunkBytes (기본 1 MiB) 로 반복.
     Read,
 
-    /// FILE_FLAG_OVERLAPPED 버퍼드 읽기를 queueDepth 개까지 동시에, 발행은 항상 존 순서 (Modes/OverlappedReader).
+    /// FILE_FLAG_OVERLAPPED 버퍼드 읽기를 queueDepth 개까지 동시에, 발행은 항상 재배치 영역 순서 (Modes/OverlappedReader).
     Overlapped,
 }
 
@@ -46,7 +46,7 @@ public static class ZoneStreamer
 {
     public const int DefaultChunkBytes = 1 << 20;
 
-    /// 취소 토큰을 확인하는 간격: 이만큼 읽을 때마다 (Pvm 은 이 크기 조각마다) 확인해서, 64 MiB 묶음 도중에도 게임이 뜨면 멈춥니다. Overlapped 는 확인하지 않음.
+    /// 취소 토큰을 확인하는 간격: 이만큼 읽을 때마다 (Pvm 은 이 크기 조각마다) 확인해서, 64 MiB 묶음 도중에도 게임이 실행되면 멈춥니다. Overlapped 는 확인하지 않음.
     public const long CancelCheckBytes = 8L << 20;
 
     /// 스파스 파일 구간을 버퍼드로 읽기 직전에 noteIssue 로 알리는 단계 이름.
@@ -76,7 +76,7 @@ public static class ZoneStreamer
     }
 
     /// noteIssue 로 알리는 조각 단계 이름 ("pvm fragment i/n started|completed, progress x/y bytes") 에서 x (이 호출에서 지금까지 받아들여진 바이트) 를 읽습니다.
-    /// 조각 문구가 아니면 false. 받아들여진 바이트를 조각마다 때맞춰 세려는 호출부가 쓰며 (completed 의 x 에서 앞 조각의 x 를 뺌), 문구는 시험이 이 함수와 함께 고정합니다.
+    /// 조각 문구가 아니면 false. 받아들여진 바이트를 조각마다 때맞춰 세려는 호출부가 쓰며 (completed 의 x 에서 앞 조각의 x 를 뺌), 문구는 테스트가 이 함수와 함께 고정합니다.
     public static bool TryFragmentProgress(string stage, out bool completed, out long progress)
     {
         (completed, progress) = (false, 0);
@@ -161,7 +161,7 @@ public static class ZoneStreamer
             if (isSparse)
             {
                 noteIssue?.Invoke(SparseBufferedStage, part.Sum(o => o.Length), true);
-                // 앞읽기를 꺼서 요청한 범위만 읽음: 켜 두면 흩어진 목록에서 요청보다 13~23% 더 읽힘 (같은 PC 의 시험 파일 측정)
+                // 앞읽기를 꺼서 요청한 범위만 읽음: 켜 두면 흩어진 목록에서 요청보다 13~23% 더 읽힘 (같은 PC 의 테스트 파일 측정)
                 (b, r, e) = RunRead(part, chunk, ct, out partAborted, buffer ??= new byte[chunk], FileOptions.RandomAccess);
                 buffered += b;
             }
@@ -271,7 +271,7 @@ public static class ZoneStreamer
     }
 
     // Python _read_pvm 과 달리 파일 하나의 열기·매핑 실패 (게임이 배타적으로 연 파일 등) 는 그 파일만 오류 1 로 건너뛰고 나머지는 계속합니다 (바이트·요청은 호출이 성공했을 때만 셈).
-    // prefetch: 조각 한 번의 PrefetchVirtualMemory 호출 (시험에서 가짜로 바꿔 호출 수와 취소 시점을 확인).
+    // prefetch: 조각 한 번의 PrefetchVirtualMemory 호출 (테스트에서 가짜로 바꿔 호출 수와 취소 시점을 확인).
     internal static (long, long, long) RunPvm(IReadOnlyList<ReadOp> ops, CancellationToken ct, out bool aborted, out long hintAccepted,
         Func<Win32MemoryRangeEntry[], bool> prefetch, Action<string, long, bool>? noteIssue = null)
     {

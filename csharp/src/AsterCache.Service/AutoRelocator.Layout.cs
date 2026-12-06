@@ -10,25 +10,25 @@ using AsterCache.Core.Trace;
 
 namespace AsterCache.Service;
 
-/// AutoRelocator 의 통째 배치 (설정 auto.relocate_layout = whole_file): 계획을 파일 전체를 한 조각으로 zone 에 놓는 방식으로 만들고, 예전 범위 계획이 적용된 게임을 새 방식으로 이행합니다.
-/// 설정이 ranges 이면 이 파일의 코드는 아무 일도 하지 않습니다 (기본은 whole_file). ranges 로 되돌려도 이미 있는 통째 계획은 그대로 둡니다 (검사는 계획의 표지로 판정): 설정을 바꾸는 순간 대량 이동이 일어나지 않게.
+/// AutoRelocator 의 파일 단위 배치 (설정 auto.relocate_layout = whole_file): 계획을 파일 전체를 한 조각으로 zone 에 놓는 방식으로 만들고, 예전 범위 계획이 적용된 게임을 새 방식으로 이행합니다.
+/// 설정이 ranges 이면 이 파일의 코드는 아무 일도 하지 않습니다 (기본은 whole_file). ranges 로 되돌려도 이미 있는 파일 단위 계획은 그대로 둡니다 (검사는 계획의 표지로 판정): 설정을 바꾸는 순간 대량 이동이 일어나지 않게.
 public sealed partial class AutoRelocator
 {
     private const string NoWholeFiles = "no file qualifies for whole-file placement, the game is not relocated (prewarm only)";
 
     internal const string LayoutDetail = "layout rule changed, relocating whole files";
 
-    private readonly HashSet<string> _layoutChecked = new(StringComparer.Ordinal); // 틱 스레드에서만 씀: 예전 범위 계획의 통째 배치 이행을 이미 따져 본 게임 (서비스 실행당 한 번)
-    private readonly HashSet<string> _layoutSkipLogged = new(StringComparer.Ordinal); // 틱 스레드에서만 씀: 이행을 미루는 사유를 이미 로그로 남긴 게임
-    private readonly Dictionary<string, DateTimeOffset> _layoutRetryAt = new(StringComparer.Ordinal); // 틱 스레드에서만 씀: 이행을 지금은 못 한 게임과 다시 시도할 시각
+    private readonly HashSet<string> _layoutChecked = new(StringComparer.Ordinal); // 주기 스레드에서만 씀: 예전 범위 계획의 파일 단위 배치 이행을 이미 따져 본 게임 (서비스 실행당 한 번)
+    private readonly HashSet<string> _layoutSkipLogged = new(StringComparer.Ordinal); // 주기 스레드에서만 씀: 이행을 미루는 사유를 이미 로그로 남긴 게임
+    private readonly Dictionary<string, DateTimeOffset> _layoutRetryAt = new(StringComparer.Ordinal); // 주기 스레드에서만 씀: 이행을 지금은 못 한 게임과 다시 시도할 시각
 
-    // 이 게임의 재배치 방식이 통째 배치인가: 게임별 layout 이 전역 auto.relocate_layout 보다 우선 (GamePolicy.RelocateLayout). 방식을 읽는 곳은 모두 이 함수를 거침.
+    // 이 게임의 재배치 방식이 파일 단위 배치인가: 게임별 layout 이 전역 auto.relocate_layout 보다 우선 (GamePolicy.RelocateLayout). 방식을 읽는 곳은 모두 이 함수를 거침.
     private static bool WholeLayout(GameSettings g, AsterSettings s) => GamePolicy.RelocateLayout(g, s.Auto) == RelocateLayouts.WholeFile;
 
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _wholeNone = new(StringComparer.Ordinal); // 통째로 놓을 파일이 없어 옮기지 않기로 한 게임 (이행에서 예전 범위 계획을 그대로 둔 것): 정기 재적용을 쉼, 서비스 실행마다 다시 따짐
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _wholeNone = new(StringComparer.Ordinal); // 파일 단위로 놓을 파일이 없어 옮기지 않기로 한 게임 (이행에서 예전 범위 계획을 그대로 둔 것): 정기 재적용을 일시 중지함, 서비스 실행마다 다시 따짐
 
-    // 후보 계획을 만듦: 통째 방식이고 환경이 통째 계획 함수를 주면 통째 계획 (유효 존 상한까지, 하루 예산이 있으면 그보다 큰 파일은 제자리), 아니면 지금처럼 범위 계획.
-    // 통째로 놓을 파일이 하나도 없으면 (핫 파일이 모두 크기가 핫의 2배를 넘는 등) 그대로 둠 (옮길 것이 없는 통째 계획, 예열만): 범위 계획으로 대신하면 예약 최적화가 되돌리는 배치가 그 게임에만 남음.
+    // 후보 계획을 만듦: 파일 단위 방식이고 환경이 파일 단위 계획 함수를 주면 파일 단위 계획 (유효 재배치 영역 상한까지, 하루 예산이 있으면 그보다 큰 파일은 제자리), 아니면 지금처럼 범위 계획.
+    // 파일 단위로 놓을 파일이 하나도 없으면 (핫 파일이 모두 크기가 핫의 2배를 넘는 등) 그대로 둠 (옮길 것이 없는 파일 단위 계획, 예열만): 범위 계획으로 대신하면 예약 최적화가 되돌리는 배치가 그 게임에만 남음.
     private PlanFile MakeCandidate(GameSettings g, AsterSettings s, bool whole, IReadOnlyList<IReadOnlyList<TraceEvent>> sessions, long zoneMib, long? at, long used)
     {
         if (whole && _env.MakePlanWhole is { } make)
@@ -50,7 +50,7 @@ public sealed partial class AutoRelocator
         return at is { } lcn ? _env.MakePlanAt!(sessions, g.OriginRoot, zoneMib, lcn, used) : _env.MakePlan(sessions, g.OriginRoot, zoneMib);
     }
 
-    // 통째 계획 요약 한 줄: zone 에 놓는 파일 수·바이트, 제자리 파일 수·핫 바이트 (사유별), zone 길이, 한도 때문에 제자리로 돌린 파일 수, 큰 조각 수·바이트.
+    // 파일 단위 계획 요약 한 줄: zone 에 놓는 파일 수·바이트, 제자리 파일 수·핫 바이트 (사유별), zone 길이, 한도 때문에 제자리로 돌린 파일 수, 큰 조각 수·바이트.
     private void LogWholePlan(GameSettings g, PlanFile plan, long capacityMib)
     {
         if (WholeFileLayout.WholeFiles(plan) is not { } files)
@@ -77,9 +77,9 @@ public sealed partial class AutoRelocator
 
     private static string Reasons(JObject reasons) => reasons.Count == 0 ? "none" : string.Join(", ", reasons.Select(kv => $"{kv.Key} {kv.Value}"));
 
-    // 예전 범위 계획이 적용된 게임을 통째 계획으로 서비스 실행당 한 번 바꿉니다 (가장 최근에 플레이한 게임부터 따짐). 새 zone 에 세우고 (예전 zone 의 조각은 고정하지 않음), 옮기는 일은 이후 자동 재배치가
+    // 예전 범위 계획이 적용된 게임을 파일 단위 계획으로 서비스 실행당 한 번 바꿉니다 (가장 최근에 플레이한 게임부터 따짐). 새 zone 에 세우고 (예전 zone 의 조각은 고정하지 않음), 옮기는 일은 이후 자동 재배치가
     // 최근 플레이 순서로, 유휴·회복·하루 한도·회당 상한을 지키며 합니다. 제자리로 분류된 파일의 예전 zone 조각은 옮기지 않고 그대로 둠 (예약 드라이브 최적화가 모으도록).
-    // 게임이 실행 중이거나 회복·확장 중이면 건드리지 않고 다음 틱에 다시 따짐. 예열은 계획의 order 와 지금 위치로 하므로 이행 중에도 평소처럼 동작합니다.
+    // 게임이 실행 중이거나 회복·확장 중이면 건드리지 않고 다음 주기에 다시 따짐. 예열은 계획의 order 와 지금 위치로 하므로 이행 중에도 평소처럼 동작합니다.
     private void ReplanLegacyLayout(AsterSettings s)
     {
         if (!(s.Auto.Relocate && s.Auto.MaxRelocationsPerDay > 0) || _env.SwitchPlan is null || !s.Games.Any(g => WholeLayout(g, s)))
@@ -111,12 +111,12 @@ public sealed partial class AutoRelocator
 
                 if (plan.Zone.StartLcn is null || WholeFileLayout.WholeFiles(plan) is not null)
                 {
-                    continue; // 존이 아직 없는 계획이거나 이미 통째 계획
+                    continue; // 재배치 영역이 아직 없는 계획이거나 이미 파일 단위 계획
                 }
 
                 if (!_env.DirectoryExists(plan.OriginRoot))
                 {
-                    RetryLayoutLater(g, TransientRetry); // 원본 폴더가 없음 (드라이브가 빠짐 등)
+                    RetryLayoutLater(g, TransientRetry); // 원본 폴더가 없음 (드라이브가 분리됨 등)
                     continue;
                 }
 
@@ -135,7 +135,7 @@ public sealed partial class AutoRelocator
                 using IDisposable? gate = _env.Lock(g);
                 if (gate is null || !PlanUnchanged(g, plan))
                 {
-                    _ = _layoutChecked.Remove(g.Name); // 못 잡았거나 기다리는 동안 계획이 바뀜: 아무것도 바꾸지 않고 다음 틱에 다시
+                    _ = _layoutChecked.Remove(g.Name); // 못 잡았거나 기다리는 동안 계획이 바뀜: 아무것도 바꾸지 않고 다음 주기에 다시
                     continue;
                 }
 
@@ -145,7 +145,7 @@ public sealed partial class AutoRelocator
                     _env.SwitchPlan(g, built, [plan]); // 저널은 되돌리기 기록으로 보관되고 새 계획의 저널이 따로 시작됨
                     _ = _seeded.Remove(g.Name);
                     _ = _wholeNone.TryRemove(g.Name, out _);
-                    _status.ResetForReplan(g.Name, LayoutDetail); // 다음 틱부터 최근 플레이 순서로 기존 재배치 흐름 (dry-run → 예산·상한 → 적용 → 확인) 을 지남
+                    _status.ResetForReplan(g.Name, LayoutDetail); // 다음 주기부터 최근 플레이 순서로 기존 재배치 흐름 (dry-run → 예산·상한 → 적용 → 확인) 을 지남
                     LogRebuilt(g, built);
                 }
             }
@@ -165,16 +165,16 @@ public sealed partial class AutoRelocator
         }
     }
 
-    // 이행을 미루는, 시간이 지나도 저절로 풀리지 않는 사유 (없으면 null). 계획 보관 파일 (.stale) 은 다시 세우기가 끝난 뒤에도 남으므로 사유가 아님:
+    // 이행을 미루는, 시간이 지나도 저절로 해소되지 않는 사유 (없으면 null). 계획 보관 파일 (.stale) 은 다시 세우기가 끝난 뒤에도 남으므로 사유가 아님:
     // 다시 세우는 중이면 활성 계획이 없거나 (치워 둠) 상태가 완료가 아니거나 확장 표시가 있음. 이행은 활성 계획을 제자리에서 바꾸고 보관 파일은 건드리지 않음.
     private string? LayoutBlocker(GameSettings g, AutoGameEntry entry) =>
         entry.Detail?.StartsWith(StalePlanDetail, StringComparison.Ordinal) == true || _planFailedAt.ContainsKey(g.Name) ? "the plan was restored after a failed replan"
         : IsExtending(g) ? "the zone is being extended"
         : _env.FileExists(g.Plan + PlanSwitch.RecordSuffix) ? "a plan switch is unfinished"
-        : AutoTracer.PlanTracePath(g, _env) is null ? "the game has no trace" // 트레이스가 없으면 자동 재배치가 이 게임을 집지 못해 이행이 끝나지 않음
+        : AutoTracer.PlanTracePath(g, _env) is null ? "the game has no trace" // 추적 기록이 없으면 자동 재배치가 이 게임을 집지 못해 이행이 끝나지 않음
         : null;
 
-    // 이행을 미루는 사유를 게임당 서비스 실행에 한 번만 로그로 남김 (이미 통째 계획인 게임은 대상이 아니므로 남기지 않음). 항상 true: 호출한 쪽은 이 게임을 건너뜀.
+    // 이행을 미루는 사유를 게임당 서비스 실행에 한 번만 로그로 남김 (이미 파일 단위 계획인 게임은 대상이 아니므로 남기지 않음). 항상 true: 호출한 쪽은 이 게임을 건너뜀.
     private bool SkipLayoutOnce(GameSettings g, string why)
     {
         if (_layoutSkipLogged.Add(g.Name))
@@ -201,8 +201,8 @@ public sealed partial class AutoRelocator
         _layoutRetryAt[g.Name] = _env.Now() + after;
     }
 
-    // 예전 범위 계획 old 로 통째 계획을 만듦. 파일을 읽지 못해 지금 만들 수 없거나 통째로 놓을 파일이 없으면 null (이유는 로그).
-    // 볼륨의 가장 긴 빈 구간이 통째 합보다 짧으면 한도를 그 길이로 줄여 늦게 접근하는 파일부터 제자리로 돌려 다시 만듦 (적용 때 "no free run" 으로 막히지 않게).
+    // 예전 범위 계획 old 로 파일 단위 계획을 만듦. 파일을 읽지 못해 지금 만들 수 없거나 파일 단위로 놓을 파일이 없으면 null (이유는 로그).
+    // 볼륨의 가장 긴 빈 구간이 파일 단위 배치 크기의 합보다 짧으면 한도를 그 길이로 줄여 늦게 접근하는 파일부터 제자리로 돌려 다시 만듦 (적용 때 "no free run" 으로 막히지 않게).
     private PlanFile? BuildWholeFrom(GameSettings g, AsterSettings s, PlanFile old)
     {
         var cache = new Dictionary<string, IReadOnlyList<Extent>?>(StringComparer.Ordinal);
@@ -254,7 +254,7 @@ public sealed partial class AutoRelocator
         return built;
     }
 
-    // 이행 시작 한 줄: 통째로 놓는 파일 수·크기, 제자리 파일 수 (사유별), 옮길 양.
+    // 이행 시작 한 줄: 파일 단위로 놓는 파일 수·크기, 제자리 파일 수 (사유별), 옮길 양.
     private void LogRebuilt(GameSettings g, PlanFile built)
     {
         IReadOnlyList<string> files = WholeFileLayout.WholeFiles(built) ?? [];
@@ -266,7 +266,7 @@ public sealed partial class AutoRelocator
             + $"{moveBytes >> 20} MiB to move; old zone pieces of in-place files stay where they are, {LargePieceNote(built)}");
     }
 
-    // 통째 계획의 이동 진행 한 줄 (회당 상한·하루 예산으로 멈췄을 때): 한 조각으로 놓인 파일 수, 남은 이동량.
+    // 파일 단위 계획의 이동 진행 한 줄 (회당 상한·하루 예산으로 멈췄을 때): 한 조각으로 놓인 파일 수, 남은 이동량.
     private void LogWholeProgress(GameSettings g, ApplyReport dry, ApplyReport rep)
     {
         try

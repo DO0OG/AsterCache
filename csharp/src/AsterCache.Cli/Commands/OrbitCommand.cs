@@ -77,7 +77,7 @@ internal static class OrbitCommand
         {
             throw new InvalidOperationException($"no registered game on {disk} has a prewarm list yet");
         }
-        // 표본마다 게임 하나를 돌려 쓰면 작은 목록이 같은 영역을 되풀이 읽어 드라이브 캐시를 재므로, 그 디스크 허용 게임 전부의 목록을 합친 풀에서 뽑습니다
+        // 표본마다 게임 하나를 돌려 쓰면 작은 목록이 같은 영역을 반복해서 읽어 드라이브 캐시를 재므로, 그 디스크 허용 게임 전부의 목록을 합친 풀에서 뽑습니다
         List<ReadOp> pool = [.. onDisk.SelectMany(g => opsOf[g.Name])];
         List<(GameSettings Game, string? AntiCheatKind)> gates = [.. onDisk.Select(g => (g, AntiCheatOf(g)))];
         OrbitCalibration calibration = CalibrationFactory(dataDir, _ => games.Any(OrbitBenchCommand.GameRunning));
@@ -172,7 +172,7 @@ internal static class OrbitCommand
         });
     }
 
-    // 설정의 안티치트 값, 없으면 설치 폴더 검사 (열거 실패는 unknown 이라 막힘). 시험이 바꾸는 TierCommand 의 seam 과 섞이지 않게 따로 둡니다.
+    // 설정의 안티치트 값, 없으면 설치 폴더 검사 (열거 실패는 unknown 이라 막힘). 테스트가 바꾸는 TierCommand 의 seam 과 섞이지 않게 따로 둡니다.
     private static string? AntiCheatOf(GameSettings game)
     {
         try

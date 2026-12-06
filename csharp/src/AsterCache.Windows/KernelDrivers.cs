@@ -5,7 +5,7 @@ namespace AsterCache.Windows;
 /// 적재된 커널 드라이버 하나: 파일 이름과 경로 (운영체제가 주는 모양 그대로, 예: \SystemRoot\System32\drivers\x.sys).
 public readonly record struct KernelDriver(string Name, string Path);
 
-/// 시험에서 드라이버 조회의 부분 실패를 재현하기 위한 API.
+/// 테스트에서 드라이버 조회의 부분 실패를 재현하기 위한 API.
 internal interface IKernelDriverApi
 {
     bool Enumerate(Span<nint> bases, out uint needed);

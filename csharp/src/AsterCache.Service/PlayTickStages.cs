@@ -12,7 +12,7 @@ internal enum PlayTickStage
     Record,
 }
 
-/// 초 단위 표본 한 번의 단계별 걸린 벽시계 시간 (Stopwatch 로 잰 동기 구간이라 기다린 시간도 들어가며 CPU 시간이 아님) 을 플레이 동안 메모리에만 모읍니다 (게임 중 쓰기 없음). 플레이가 끝날 때 Summary 로 로그 한 줄을 냅니다.
+/// 초 단위 표본 한 번의 단계별 걸린 경과 시간 (Stopwatch 로 잰 동기 구간이라 기다린 시간도 들어가며 CPU 시간이 아님) 을 플레이 동안 메모리에만 모읍니다 (게임 중 쓰기 없음). 플레이가 끝날 때 Summary 로 로그 한 줄을 냅니다.
 internal sealed class PlayTickStages
 {
     private readonly long[] _ticks = new long[Enum.GetValues<PlayTickStage>().Length];
@@ -29,7 +29,7 @@ internal sealed class PlayTickStages
     /// 표본 한 번이 끝났음을 셉니다.
     public void EndSample() => _samples++;
 
-    /// 단계별 벽시계 시간의 합계와 표본당 평균 (ms) 한 줄. 표본이 없으면 null.
+    /// 단계별 경과 시간의 합계와 표본당 평균 (ms) 한 줄. 표본이 없으면 null.
     public string? Summary(string game)
     {
         if (_samples == 0)

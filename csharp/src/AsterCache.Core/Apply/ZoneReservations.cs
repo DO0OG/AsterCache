@@ -3,10 +3,10 @@ using AsterCache.Core.Plan;
 
 namespace AsterCache.Core.Apply;
 
-/// 같은 볼륨의 다른 게임이 아직 쓸 존 범위. 자동 존은 이 범위를 피해 고르고, 정한 존은 겹치면 거절됩니다 (ApplyOptions.Reserved).
+/// 같은 볼륨의 다른 게임이 아직 쓸 재배치 영역 범위. 자동 재배치 영역은 이 범위를 피해 고르고, 정한 재배치 영역은 겹치면 거절됩니다 (ApplyOptions.Reserved).
 public static class ZoneReservations
 {
-    /// plansDir 의 활성 계획 (*.plan.json, 존 시작이 정해진 것) 과 진행 중인 교체 기록 (*.plan.json.switch) 이 가리키는 후보 (.next) 의 task 목표 범위를 합쳐 시작순으로 돌려줍니다.
+    /// plansDir 의 활성 계획 (*.plan.json, 재배치 영역 시작이 정해진 것) 과 진행 중인 교체 기록 (*.plan.json.switch) 이 가리키는 후보 (.next) 의 task 목표 범위를 합쳐 시작순으로 돌려줍니다.
     /// exceptPlanPath (지금 계획하는 게임 자신) 의 계획과 교체 기록은 뺍니다. .stale / .boot / 보관 저널은 이름만으로는 예약하지 않으며, 읽을 수 없는 파일은 건너뜁니다.
     public static IReadOnlyList<(long Lcn, long Clusters)> Collect(string plansDir, string volume, string exceptPlanPath)
     {

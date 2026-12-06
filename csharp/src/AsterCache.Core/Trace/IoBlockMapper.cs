@@ -216,7 +216,7 @@ public sealed class IoBlockMapper
         }
     }
 
-    // 서비스가 그 시각에 그 구간을 읽었고 게임은 읽지 않은 디스크 읽기. 원시 기록 창 안의 읽기만 봅니다: 게임 읽기가 트레이스에 남는 때만 "게임이 같이 읽었는가" 를 확인할 수 있고, 창 밖에서는 확인할 수 없어 남깁니다.
+    // 서비스가 그 시각에 그 구간을 읽었고 게임은 읽지 않은 디스크 읽기. 원시 기록 창 안의 읽기만 봅니다: 게임 읽기가 추적 기록에 남는 때만 "게임이 같이 읽었는가" 를 확인할 수 있고, 창 밖에서는 확인할 수 없어 남깁니다.
     // 그리고 이 요청이 한 번만 (Count 1) 있고 모두 페이징 읽기일 때만 봅니다:
     // 같은 위치를 두 번 읽었으면 게임의 읽기가 섞였을 수 있고, 페이징이 아닌 읽기는 캐시를 거치지 않은 게임의 읽기입니다 (서비스의 버퍼드·매핑 읽기는 페이징으로 내려감).
     private bool IsSelfRead(IoRequest request, int file, long fileOffset, long length) =>
@@ -256,7 +256,7 @@ public sealed class IoBlockMapper
         }
     }
 
-    // 요청 앞쪽 x 바이트까지의 지연 몫 (누적 나눗셈이라 조각 합이 지연 합과 정확히 같음).
+    // 요청 앞쪽 x 바이트까지의 지연 시간 (누적 나눗셈이라 조각 합이 지연 합과 정확히 같음).
     private static long LatencyUpTo(IoRequest request, long x) => (long)((Int128)request.LatencySumUs * x / request.Bytes);
 
     // (디스크, 시작) 이 (disk, position) 이하인 마지막 구간의 위치, 없으면 -1.

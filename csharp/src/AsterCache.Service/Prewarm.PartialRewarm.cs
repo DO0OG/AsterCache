@@ -4,12 +4,12 @@ using AsterCache.Core.Settings;
 
 namespace AsterCache.Service;
 
-/// Prewarmer 의 식은 앞부분 다시 읽기 (재예열 점검이 보충 대기 게임의 읽은 앞부분이 식은 것을 찾았을 때): 처음 읽은 것과 같은 범위를 읽고,
-/// 하루 횟수 상한과 "다시 읽은 것이 곧 또 식으면 쉬는" 규칙을 적용합니다. 횟수와 쉬는 시각은 서비스를 다시 시작해도 이어지게 상태 파일의 그 게임 항목에 함께 남깁니다.
+/// Prewarmer 의 캐시에서 밀려난 앞부분 다시 읽기 (재예열 점검이 보충 대기 게임의 읽은 앞부분이 밀려난 것을 찾았을 때): 처음 읽은 것과 같은 범위를 읽고,
+/// 하루 횟수 상한과 "다시 읽은 것이 곧 또 캐시에서 밀려나면 일시 중지하는" 규칙을 적용합니다. 횟수와 일시 중지 시각은 서비스를 다시 시작해도 이어지게 상태 파일의 그 게임 항목에 함께 남깁니다.
 public sealed partial class Prewarmer
 {
     // 플레이 기록은 사흘에 다섯 번(하루 한두 번)이라 그보다 많이 다시 채워도 다른 플레이 앞에 쓰일 수 없고, 하루 재예열 요청량이 게임 전체로 약 9~13 GiB 였던 데 견줘
-    // 6번이면 (게임 전체로 약 96 GiB) 7~10배라 2번으로 묶습니다. 이 PC 는 하루 7~11번 서비스를 다시 시작하므로 메모리에만 두면 상한이 풀립니다.
+    // 6번이면 (게임 전체로 약 96 GiB) 7~10배라 2번으로 묶습니다. 이 PC 는 하루 7~11번 서비스를 다시 시작하므로 메모리에만 두면 상한이 사라집니다.
     internal const int MaxPartialRewarmsPerDay = 2;
 
     internal static readonly TimeSpan PartialRewarmSpan = TimeSpan.FromHours(24);
@@ -20,9 +20,9 @@ public sealed partial class Prewarmer
         public DateTimeOffset? RestUntil;
     }
 
-    private readonly Dictionary<string, PartialRewarmLog> _partialRewarms = new(StringComparer.OrdinalIgnoreCase); // 게임별 다시 읽은 시각과 쉬는 시각, _gate 로 보호
+    private readonly Dictionary<string, PartialRewarmLog> _partialRewarms = new(StringComparer.OrdinalIgnoreCase); // 게임별 다시 읽은 시각과 일시 중지 시각, _gate 로 보호
 
-    // 24시간 지난 기록을 지웁니다. 시계가 뒤로 가서 지금보다 뒤인 시각은 지금으로 당겨 상한이 풀리지 않게 합니다. _gate 안에서 부릅니다.
+    // 24시간 지난 기록을 지웁니다. 시계가 뒤로 가서 지금보다 뒤인 시각은 지금으로 당겨 상한이 사라지지 않게 합니다. _gate 안에서 부릅니다.
     private PartialRewarmLog? FreshPartialRewarmLocked(string game, DateTimeOffset now)
     {
         if (!_partialRewarms.TryGetValue(game, out PartialRewarmLog? log))
@@ -50,7 +50,7 @@ public sealed partial class Prewarmer
         return log;
     }
 
-    /// 지금 이 게임의 식은 앞부분 다시 읽기를 쉬어야 하면 (풀리는 시각, 곧 다시 식어서 쉬는 중인가), 아니면 null. 디스크를 읽지 않습니다.
+    /// 지금 이 게임의 캐시에서 밀려난 앞부분 다시 읽기를 일시 중지해야 하면 (해제되는 시각, 곧 다시 밀려나서 일시 중지 중인가), 아니면 null. 디스크를 읽지 않습니다.
     internal (DateTimeOffset Until, bool Resting)? PartialRewarmPause(string game)
     {
         DateTimeOffset now = _now();
@@ -70,7 +70,7 @@ public sealed partial class Prewarmer
         }
     }
 
-    /// 식은 앞부분을 또 읽으려는데 마지막으로 다시 읽은 지 within 안이면, 그 읽기로부터 24시간 쉽니다 (읽은 것이 곧 밀려나는 상태에서 같은 읽기를 되풀이하지 않게). 쉬기 시작했으면 풀리는 시각.
+    /// 캐시에서 밀려난 앞부분을 또 읽으려는데 마지막으로 다시 읽은 지 within 안이면, 그 읽기로부터 24시간 일시 중지합니다 (읽은 것이 곧 밀려나는 상태에서 같은 읽기를 반복하지 않게). 일시 중지를 시작했으면 해제되는 시각.
     internal DateTimeOffset? NotePartialColdAgain(string game, TimeSpan within)
     {
         DateTimeOffset now = _now();
@@ -107,7 +107,7 @@ public sealed partial class Prewarmer
         return until;
     }
 
-    // 식은 앞부분을 끝까지 다시 읽은 때 부릅니다 (_gate 안에서).
+    // 캐시에서 밀려난 앞부분을 끝까지 다시 읽은 때 부릅니다 (_gate 안에서).
     private void NotePartialRewarmReadLocked(string game, DateTimeOffset now)
     {
         if (!_partialRewarms.TryGetValue(game, out PartialRewarmLog? log))
@@ -118,7 +118,7 @@ public sealed partial class Prewarmer
         log.Times.Add(now);
     }
 
-    // 상태 파일 항목에 횟수와 쉬는 시각을 함께 씁니다 (_gate 안에서 부름, 기록이 없으면 키를 지움).
+    // 상태 파일 항목에 횟수와 일시 중지 시각을 함께 씁니다 (_gate 안에서 부름, 기록이 없으면 키를 지움).
     private void WritePartialRewarmFields(string game, JObject entry, DateTimeOffset now)
     {
         PartialRewarmLog? log = FreshPartialRewarmLocked(game, now);
@@ -141,7 +141,7 @@ public sealed partial class Prewarmer
         }
     }
 
-    // 상태 파일에서 횟수와 쉬는 시각을 되살립니다 (LoadStatus 가 부름).
+    // 상태 파일에서 횟수와 일시 중지 시각을 되살립니다 (LoadStatus 가 부름).
     private void LoadPartialRewarm(string game, JObject entry)
     {
         PartialRewarmLog log = new();
@@ -168,7 +168,7 @@ public sealed partial class Prewarmer
         }
     }
 
-    // 식은 앞부분 다시 읽기를 읽을 수 있는 상태인가: 보충이 남아 있고, 처음 읽은 범위를 같은 방식으로 다시 만들 수 있거나 (같은 창, 같은 스파스 표시) 메모리 부분 예열이라 전체 재예열에 맡길 수 있음.
+    // 캐시에서 밀려난 앞부분 다시 읽기를 읽을 수 있는 상태인가: 보충이 남아 있고, 처음 읽은 범위를 같은 방식으로 다시 만들 수 있거나 (같은 창, 같은 스파스 표시) 메모리 부분 예열이라 전체 재예열에 맡길 수 있음.
     // 범위를 모르는 상태 (메모리로 멈추거나 한도로 마무리해 창이 없음, 옛 형식의 상태 파일) 의 시작 상한 예열은 읽지 않고 보충에 맡김 (이 변경 전과 같음).
     internal bool PartialRewarmReadable(string game)
     {

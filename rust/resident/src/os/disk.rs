@@ -18,7 +18,7 @@ pub struct DiskMonitor {
 }
 
 impl DiskMonitor {
-    /// 디스크 번호마다 장치를 엽니다. 하나라도 열지 못하면 None (그 게임은 한가함을 알 수 없으므로 올리기를 하지 않음).
+    /// 디스크 번호마다 장치를 엽니다. 하나라도 열지 못하면 None (그 게임은 디스크가 유휴 상태인지 알 수 없으므로 예열을 하지 않음).
     pub fn open(numbers: &[u32]) -> Option<DiskMonitor> {
         if numbers.is_empty() {
             return None;

@@ -8,19 +8,19 @@ using AsterCache.Core.Trace;
 
 namespace AsterCache.Service;
 
-/// 로딩 구간별 집합 경로: auto.load_phase_prewarm_enabled 가 켜진 게임의 실행 파일이 뜨면 (구간 순서, 실행 파일) 열쇠의 집합을 읽기 목록으로 삼아
-/// 메모리에 없는 블록만 틈 예산 안에서 채웁니다. 다시 참조 (대기 목록 순서 갱신) 는 이 경로가 하지 않고, 같은 목록으로 돌아가는 시작 만지기 (Prewarmer.TouchAtGameStart, 매핑 뷰 만지기) 가 그 기능의 상한과 게이트 안에서 합니다.
+/// 로딩 구간별 범위 목록 경로: auto.load_phase_prewarm_enabled 가 켜진 게임의 실행 파일이 실행되면 (구간 순서, 실행 파일) 키의 범위 목록을 읽기 목록으로 삼아
+/// 메모리에 없는 블록만 틈 예산 안에서 채웁니다. 역순 다시 읽기 (대기 목록 순서 갱신) 는 이 경로가 하지 않고, 같은 목록으로 돌아가는 게임 시작 시 접근 (Prewarmer.TouchAtGameStart, 매핑 뷰 접근) 이 그 기능의 상한과 게이트 안에서 합니다.
 /// 게임 프로세스는 열지 않습니다: 읽기량과 작업 집합은 프로세스를 열지 않는 시스템 조회 (DispatchEnv.PhaseUsage) 로만 얻고, 조회할 수 없으면 이 경로를 쓰지 않습니다.
-/// 대상이 아닌 게임·구간 (집합 없음, 추적이 막힌 게임, 열쇠 없음) 은 지금 경로가 그대로 맡습니다. 디스패처가 직렬이라 모두 Handle 스레드에서 돕니다.
+/// 대상이 아닌 게임·구간 (범위 목록 없음, 추적이 막힌 게임, 키 없음) 은 지금 경로가 그대로 맡습니다. 디스패처가 직렬이라 모두 Handle 스레드에서 돕니다.
 public sealed partial class GameDispatcher
 {
-    private readonly Dictionary<string, (int Order, DateTimeOffset OpenUntil)> _phase = new(StringComparer.OrdinalIgnoreCase); // 구간 순서와 열어 두는 시각 (집합이 있는 게임, 맡지 않은 구간 포함)
+    private readonly Dictionary<string, (int Order, DateTimeOffset OpenUntil)> _phase = new(StringComparer.OrdinalIgnoreCase); // 구간 순서와 열어 두는 시각 (범위 목록이 있는 게임, 맡지 않은 구간 포함)
     private readonly Dictionary<string, DateTimeOffset> _phaseHandled = new(StringComparer.OrdinalIgnoreCase); // 이 경로가 실제로 맡은 구간이 닫히는 시각: 그 안에 뜬 다른 실행 파일만 흡수
 
-    /// 게임의 구간별 집합 파일 (대상 게임이 아니거나 꺼졌으면 null). 서비스가 켜짐 설정과 함께 연결합니다.
+    /// 게임의 구간별 범위 목록 파일 (대상 게임이 아니거나 꺼졌으면 null). 서비스가 켜짐 설정과 함께 연결합니다.
     internal Func<GameSettings, LoadPhaseSetFile?>? PhaseSets { get; set; }
 
-    // 이 시작을 구간별 집합 경로가 맡았으면 Handle 이 돌려줄 값, 맡지 않았으면 null (지금 경로로).
+    // 이 시작을 구간별 범위 목록 경로가 맡았으면 Handle 이 돌려줄 값, 맡지 않았으면 null (지금 경로로).
     private bool? HandlePhase(GameSettings g, ProcessStart start, CancellationToken stop)
     {
         if (!_env.LoadPhasePrewarmEnabled() || LauncherExes.Is(start.ExeName) || _env.TraceBlocked(g) || PhaseSets?.Invoke(g) is not { Keys.Count: > 0 } sets)

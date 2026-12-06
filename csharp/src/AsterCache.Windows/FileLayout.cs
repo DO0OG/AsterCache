@@ -12,7 +12,7 @@ namespace AsterCache.Windows;
 /// 출력 버퍼 (RETRIEVAL_POINTERS_BUFFER, https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ns-winioctl-retrieval_pointers_buffer):
 ///   DWORD ExtentCount; (4바이트 패딩) LARGE_INTEGER StartingVcn;
 ///   struct { LARGE_INTEGER NextVcn; LARGE_INTEGER Lcn; } Extents[ExtentCount];
-/// extent i 는 VCN [앞 NextVcn (처음은 StartingVcn), NextVcn) 을 덮고, Lcn -1 은 스파스 구멍.
+/// extent i 는 VCN [앞 NextVcn (처음은 StartingVcn), NextVcn) 을 포함하고, Lcn -1 은 스파스 구멍.
 /// 입력 (STARTING_VCN_INPUT_BUFFER, https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ns-winioctl-starting_vcn_input_buffer): LARGE_INTEGER StartingVcn.
 public static class FileLayout
 {

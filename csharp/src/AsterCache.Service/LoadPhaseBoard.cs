@@ -2,8 +2,8 @@ using AsterCache.Core.Logging;
 
 namespace AsterCache.Service;
 
-/// 게임별 로딩 판정의 지금 상태: 표본 루프 (PlayRecorder) 가 1초마다 쓰고, 게임이 도는 동안 디스크를 읽는 서비스 경로 (실행 중 캐시 유지 회차, 붙든 범위의 점검) 가 읽습니다.
-/// 상태가 바뀔 때만 한 줄을 로그에 남기므로 (시작 사유, 끝 사유와 길이, 그 사이에 미룬 일) 1초마다 찍히지 않습니다. 붙들기를 다시 붙드는 일도 StateOf 와 QueueOf 로 같은 상태를 읽습니다.
+/// 게임별 로딩 판정의 지금 상태: 표본 루프 (PlayRecorder) 가 1초마다 쓰고, 게임이 실행 중인 동안 디스크를 읽는 서비스 경로 (실행 중 캐시 유지 회차, 매핑을 유지한 범위의 점검) 가 읽습니다.
+/// 상태가 바뀔 때만 한 줄을 로그에 남기므로 (시작 사유, 끝 사유와 길이, 그 사이에 미룬 일) 1초마다 찍히지 않습니다. 매핑 유지와 그 재시도도 StateOf 와 QueueOf 로 같은 상태를 읽습니다.
 internal sealed class LoadPhaseBoard(ILog log)
 {
     private readonly object _gate = new();
@@ -51,7 +51,7 @@ internal sealed class LoadPhaseBoard(ILog log)
         }
     }
 
-    /// 이 게임 드라이브의 가장 최근 디스크 대기열 (표본 루프가 1초마다 읽은 값, 표본이 없으면 모름): 다시 붙들기가 디스크를 읽어도 되는지 봅니다.
+    /// 이 게임 드라이브의 가장 최근 디스크 대기열 (표본 루프가 1초마다 읽은 값, 표본이 없으면 모름): 매핑 유지 재시도가 디스크를 읽어도 되는지 봅니다.
     public long? QueueOf(string game)
     {
         lock (_gate)
@@ -151,7 +151,7 @@ internal sealed class LoadPhaseBoard(ILog log)
         $"{game}: loading phase ended after {seconds:F0} s ({why}){(deferred.Count == 0 ? string.Empty : "; held back: " + string.Join(", ", deferred))}";
 }
 
-/// 게임 드라이브의 1초 표본 누계: 표본 수, 대기열이 있던 표본 수, 읽기 횟수와 읽기 시간 합 (ms). 스트림 하나가 도는 동안의 값은 끝의 누계에서 시작의 누계를 빼 구합니다.
+/// 게임 드라이브의 1초 표본 누계: 표본 수, 대기열이 있던 표본 수, 읽기 횟수와 읽기 시간 합 (ms). 스트림 하나가 실행되는 동안의 값은 끝의 누계에서 시작의 누계를 빼 구합니다.
 internal readonly record struct DiskTally(long Samples, long Queued, ulong Reads, double ReadMs, long Epoch = 0)
 {
     public DiskTally Add(long queue, ulong reads, double readMs) => new(Samples + 1, Queued + (queue > 0 ? 1 : 0), Reads + reads, ReadMs + readMs, Epoch);

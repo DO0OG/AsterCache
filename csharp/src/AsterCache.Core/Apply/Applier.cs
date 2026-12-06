@@ -597,7 +597,7 @@ public static class Applier
         }
 
         // 앞선 실행이 after 검증을 못 마쳤음 (취소로 미룸, 또는 강제 종료로 end 행이 없음): 마지막으로 검증을 마친 end 행 뒤의 sha_before 중
-        // verified 표시가 없는 것을 이번 실행의 비교 대상에 올림 (이미 옮긴 작업도 포함: 이어하기가 대신 검증).
+        // verified 표시가 없는 것을 이번 실행의 비교 대상에 추가 (이미 옮긴 작업도 포함: 이어하기가 대신 검증).
         List<JObject> allRows = jr.Rows.ToList();
         List<JObject> unsettled = UnsettledRows(allRows);
         HashSet<string> verifiedKeys = SettledKeys(unsettled, perTask);
@@ -640,7 +640,7 @@ public static class Applier
         return done;
     }
 
-    // 통째 배치 계획의 파일별 남은 이동량 (바이트). 스파스 작업은 16 클러스터 경계로 내려서 시작하므로 그만큼 더 셈.
+    // 파일 단위 배치 계획의 파일별 남은 이동량 (바이트). 스파스 작업은 16 클러스터 경계로 내려서 시작하므로 그만큼 더 셈.
     private static Dictionary<string, long> FileNeeds(PlanFile plan, List<(int Idx, PlanTask Task, long Done)> todo, long cb)
     {
         var needs = new Dictionary<string, long>(StringComparer.Ordinal);
@@ -653,7 +653,7 @@ public static class Applier
         return needs;
     }
 
-    /// 이번 회에 쓸 바이트의 상한 추정 (하루 집계의 예정 바이트): 범위 계획은 회당 상한까지, 통째 계획은 첫 파일이 상한보다 크면 그 파일까지 올릴 수 있으나 raiseLimit (하루 남은 양) 를 넘지 않음.
+    /// 이번 회에 쓸 바이트의 상한 추정 (하루 집계의 예정 바이트): 범위 계획은 회당 상한까지, 파일 단위 배치 계획은 첫 파일이 상한보다 크면 그 파일까지 늘릴 수 있으나 raiseLimit (하루 남은 양) 를 넘지 않음.
     /// todoBytes 는 아직 옮기지 않은 양. 실제로 쓴 양은 끝난 뒤 MovedBytes 로 바로잡힘.
     public static long EstimateWrite(PlanFile plan, long todoBytes, long writeCap, long raiseLimit)
     {
@@ -675,7 +675,7 @@ public static class Applier
     // 쓴 양은 예외가 나도 end 행에 남도록 rep.MovedBytes 에 계속 누적합니다.
     // parallel > 1 이면 작업자 스레드 여러 개가 같은 대기열에서 작업을 가져갑니다: 가져가는 규칙은 "준비된 (지금 진행 중이 아닌) 파일 중 다음 작업 위치가 가장 앞선 것"
     // 이라 같은 파일의 작업은 항상 계획 순서로 한 번에 하나, 작업자가 하나면 todo 순서 그대로입니다. 보고서·표본 맵·대기열 같은 공유 상태는 gate 로, 저널 쓰기는 Journal 안의 잠금으로 직렬화.
-    // 한 작업자가 멈춤 사유를 정하면 (취소·쓰기 상한·존 점유·예외) 다른 작업자는 진행 중인 조각만 끝내고 단계 행 없이 멈춥니다 (planned 행이 재개 지점).
+    // 한 작업자가 멈춤 사유를 정하면 (취소·쓰기 상한·재배치 영역 점유·예외) 다른 작업자는 진행 중인 조각만 끝내고 단계 행 없이 멈춥니다 (planned 행이 재개 지점).
     private static void RunTasks(PlanFile plan, IVolume vol, List<(int Idx, PlanTask Task, long Done)> todo, ApplyReport rep, Journal jr,
         OrderedDictionary<string, string?> before, long chunk, long writeCap, long raiseLimit, ApplyHooks hooks, Func<string, string> digest,
         Func<int, PlanTask, (string Sha, List<(long Offset, long Length)> Ranges)?>? taskDigest, int planAhead, bool noVerify, int parallel, CancellationToken ct, Func<bool>? canIssue)
@@ -708,7 +708,7 @@ public static class Applier
 
         int remaining = todo.Count;
 
-        // 통째 배치 계획은 파일 하나를 한 작업자가 끝까지 맡고 (같은 파일의 나머지 작업을 이어 받음), 파일을 시작하기 전에 그 파일의 남은 이동량만큼 쓰기 예산을 잡아 둠:
+        // 파일 단위 배치 계획은 파일 하나를 한 작업자가 끝까지 맡고 (같은 파일의 나머지 작업을 이어 받음), 파일을 시작하기 전에 그 파일의 남은 이동량만큼 쓰기 예산을 잡아 둠:
         // 회당 상한에서도 병렬 실행에서도 파일이 도중에 멈추지 않음. reserved 는 잡아 둔 합, noNewFiles 는 예산이 모자라 새 파일을 시작하지 않는 상태 (진행 중인 파일은 끝까지 감).
         bool whole = plan.Stats.ContainsKey(WholeFileLayout.RuleKey);
         Dictionary<string, long> needs = whole ? FileNeeds(plan, todo, cb) : [];
@@ -809,7 +809,7 @@ public static class Applier
 
         // (gate 안) ready 의 첫 파일을 이번 회에 시작해도 되는가. 되면 그 파일의 남은 이동량을 쓰기 예산에 잡고 true.
         // 하루 남은 양 (raiseLimit) 보다 큰 파일은 시작하지 않고 다음 날로 미룸 (다른 작은 파일은 계속). 단 뒤 작업의 목표가 그 파일의 원본과 겹치면 건너뛸 수 없어 새 파일을 멈춤.
-        // 예산이 모자라면 새 파일을 멈추고, 이번 회 첫 파일이면 상한을 그 파일의 남은 양까지 올려 끝까지 옮김.
+        // 예산이 모자라면 새 파일을 멈추고, 이번 회 첫 파일이면 상한을 그 파일의 남은 양까지 늘려 끝까지 옮김.
         bool Admit((int N, string Path) first)
         {
             (_, string path) = first;
@@ -824,7 +824,7 @@ public static class Applier
 
             if (need > raiseLimit)
             {
-                rep.DeferredFiles++; // 하루 남은 양보다 큰 파일: 건너뛸 수 없어 멈추더라도 미룬 것으로 셈 (서비스가 틱마다 되풀이하지 않고 쉼)
+                rep.DeferredFiles++; // 하루 남은 양보다 큰 파일: 건너뛸 수 없어 멈추더라도 미룬 것으로 셈 (서비스가 주기마다 반복하지 않고 일시 중지함)
                 if (SkipSafe(path))
                 {
                     _ = ready.Remove(first);
@@ -858,7 +858,7 @@ public static class Applier
             }
         }
 
-        // 통째 배치: 맡은 파일의 다음 작업 (없거나 멈췄으면 null). 같은 파일이 두 작업자에게 갈리지 않게 파일을 맡은 작업자가 끝까지 이어 받음.
+        // 파일 단위 배치: 맡은 파일의 다음 작업 (없거나 멈췄으면 null). 같은 파일이 두 작업자에게 갈리지 않게 파일을 맡은 작업자가 끝까지 이어 받음.
         int? TakeNext(string path)
         {
             lock (gate)
@@ -877,7 +877,7 @@ public static class Applier
 
                 if (ready.Count > 0 && ready.Min.N < q.Peek())
                 {
-                    return null; // 다른 파일의 앞선 작업이 남음: 계획 (위상) 순서를 지키려고 이 파일을 놓고 그 작업부터 (Release 가 이 파일을 다시 대기열에 올림)
+                    return null; // 다른 파일의 앞선 작업이 남음: 계획 (위상) 순서를 지키려고 이 파일을 놓고 그 작업부터 (Release 가 이 파일을 다시 대기열에 추가함)
                 }
 
                 int n = q.Dequeue();

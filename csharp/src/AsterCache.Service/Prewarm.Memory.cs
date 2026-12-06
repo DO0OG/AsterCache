@@ -7,7 +7,7 @@ using AsterCache.Prefetch;
 
 namespace AsterCache.Service;
 
-/// Prewarmer 의 메모리 창·캐시 예산 배정: 게임별 몫, 부분 예열 상한, 메모리 부족으로 멈춘 예열의 재시도 판단.
+/// Prewarmer 의 메모리 창·캐시 예산 배정: 게임별 할당량, 부분 예열 상한, 메모리 부족으로 멈춘 예열의 재시도 판단.
 public sealed partial class Prewarmer
 {
     public static readonly TimeSpan ProgressEvery = TimeSpan.FromSeconds(10);
@@ -20,10 +20,10 @@ public sealed partial class Prewarmer
     // 최종 예산 재축소 뒤에도 짧은 메모리 변동으로 같은 전체 예열을 반복하지 않게 남길 여유 (MiB).
     internal const int FinalShrinkHeadroomMib = 256;
 
-    // 메모리 사유로 멈춘 게임을 다시 읽기 전 최소 간격: 메모리가 계속 빠듯한 동안 같은 시도를 되풀이하지 않음.
+    // 메모리 사유로 멈춘 게임을 다시 읽기 전 최소 간격: 메모리가 계속 빠듯한 동안 같은 시도를 반복하지 않음.
     internal static readonly TimeSpan MemoryRetryFloor = TimeSpan.FromMinutes(2);
 
-    // 부분 예열 창을 잡을 때 쓰는 가용 RAM (MiB): 처음 잡을 때도 계획 직후 재확인과 같은 여유를 빼서, 몇십 MiB 변동에 읽기가 통째 취소되지 않게 함.
+    // 부분 예열 창을 잡을 때 쓰는 가용 RAM (MiB): 처음 잡을 때도 계획 직후 재확인과 같은 여유를 빼서, 몇십 MiB 변동에 읽기가 전체 취소되지 않게 함.
     internal static long WindowAvailableMib(long availableRamMib) => Math.Max(0, availableRamMib - FinalShrinkHeadroomMib);
 
     // 재시도 성격의 예열 (대기 재시도, 재예열 점검): 메모리로 멈춘 직후 MemoryRetryFloor 안에는 다시 읽지 않음. 트리거·서비스 시작은 해당 없음.
@@ -42,20 +42,20 @@ public sealed partial class Prewarmer
         return set > 0 ? Math.Min(set, physMib) : physMib == long.MaxValue ? physMib : physMib / 2;
     }
 
-    // 게임이 실행 뒤 잡는 메모리 (몫, MiB) 와 그 값을 낸 플레이 수를 돌려줌 (서비스가 플레이 기록을 보고 정함). 기본 null = 기록 없음: 예열 상한은 기존 규칙 그대로.
+    // 게임이 실행 뒤 잡는 메모리 (점유량, MiB) 와 그 값을 낸 플레이 수를 돌려줌 (서비스가 플레이 기록을 보고 정함). 기본 null = 기록 없음: 예열 상한은 기존 규칙 그대로.
     public Func<string, (long Mib, int Plays)?>? Footprint { get; set; }
 
     private (long Mib, int Plays)? FootprintOf(GameSettings game) => Footprint?.Invoke(game.Name);
 
-    // 예열 상한의 예비 (MiB): 몫을 알면 max(min_free_ram_mib, 몫 + 1024), 모르면 기존 max(min_free_ram_mib, 4096).
+    // 예열 상한의 예비 (MiB): 점유량을 알면 max(min_free_ram_mib, 점유량 + 1024), 모르면 기존 max(min_free_ram_mib, 4096).
     internal static long ReserveMib(GameSettings game, long? footprintMib) =>
         footprintMib is { } f ? GameFootprint.ReserveMib(game.Prewarm.MinFreeRamMib, f) : Math.Max(game.Prewarm.MinFreeRamMib, GapFillReserveMib);
 
-    // 몫을 반영한 상한이 내려갈 수 있는 하한: 몫을 모를 때 상한의 절반. 로드 초반에 읽는 앞부분은 밀려나기 전에 쓰이고, 잘못 배운 몫 (다른 프로그램이 메모리를 잡은 플레이 등) 으로 인한 감소를 절반으로 제한하며,
-    // 상한이 0 이 되어 대기 재시도가 끝없이 도는 일을 막습니다. oldCap: 몫을 모를 때의 상한, newCap: 몫을 반영한 상한 (oldCap 이하).
+    // 점유량을 반영한 상한이 내려갈 수 있는 하한: 점유량을 모를 때 상한의 절반. 로드 초반에 읽는 앞부분은 밀려나기 전에 쓰이고, 잘못 배운 점유량 (다른 프로그램이 메모리를 잡은 플레이 등) 으로 인한 감소를 절반으로 제한하며,
+    // 상한이 0 이 되어 대기 재시도가 끝없이 도는 일을 막습니다. oldCap: 점유량을 모를 때의 상한, newCap: 점유량을 반영한 상한 (oldCap 이하).
     internal static long FootprintCap(long oldCap, long newCap) => Math.Min(oldCap, Math.Max(newCap, oldCap / 2));
 
-    // 가용 RAM 에서 예비를 뺀 상한 (MiB) 과 그것을 다른 상한 others 와 합친 값: 몫을 알면 하한 (FootprintCap) 안에서 몫 예비를 씀.
+    // 가용 RAM 에서 예비를 뺀 상한 (MiB) 과 그것을 다른 상한 others 와 합친 값: 점유량을 알면 하한 (FootprintCap) 안에서 점유량 예비를 씀.
     internal static long AvailableCap(GameSettings game, long availableMib, long others, long? footprintMib)
     {
         long old = Math.Min(others, availableMib - ReserveMib(game, null));
@@ -63,11 +63,11 @@ public sealed partial class Prewarmer
     }
 
     private static readonly TimeSpan PhysCapKeep = TimeSpan.FromSeconds(10);
-    private (DateTimeOffset At, string Game, long Mib)? _physCapAt; // 몫을 반영한 예산의 짧은 캐시: 가용 RAM 의 잔 변동으로 한 점검 안에서 예산이 흔들리지 않게, _gate 로 보호
+    private (DateTimeOffset At, string Game, long Mib)? _physCapAt; // 점유량을 반영한 예산의 짧은 캐시: 가용 RAM 의 잔 변동으로 한 점검 안에서 예산이 흔들리지 않게, _gate 로 보호
 
-    // 예열 예산 (MiB): 물리 RAM 기준 예산과, 곧 플레이할 게임 (예산 순위 1순위) 이 실행 뒤 남길 캐시 (지금 가용 - 그 게임의 예비) 중 작은 쪽, 단 몫을 모를 때의 절반 아래로는 내려가지 않음.
-    // 모든 게임의 예열 합이 이 선을 넘으면 그 게임이 뜰 때 몫이 넘친 예열을 밀어내므로 디스크 시간만 쓰고 남아야 할 블록까지 밀려납니다.
-    // 몫을 아는 게임이 없거나 어떤 게임이든 실행 중이면 (그 게임의 몫은 이미 가용에서 빠졌으므로 두 번 빼지 않음) 기존 예산 그대로이고, 이때는 프로세스 스냅샷도 정렬도 하지 않습니다.
+    // 예열 예산 (MiB): 물리 RAM 기준 예산과, 곧 플레이할 게임 (예산 순위 1순위) 이 실행 뒤 남길 캐시 (지금 가용 - 그 게임의 예비) 중 작은 쪽, 단 점유량을 모를 때의 절반 아래로는 내려가지 않음.
+    // 모든 게임의 예열 합이 이 선을 넘으면 그 게임이 시작될 때 넘친 예열을 밀어내므로 디스크 시간만 쓰고 남아야 할 블록까지 밀려납니다.
+    // 점유량을 아는 게임이 없거나 어떤 게임이든 실행 중이면 (그 게임의 점유량은 이미 가용에서 빠졌으므로 두 번 빼지 않음) 기존 예산 그대로이고, 이때는 프로세스 스냅샷도 정렬도 하지 않습니다.
     private long PhysCapMib()
     {
         long cap = CacheCapMib(_env.PhysicalRamBytes(), _games);
@@ -102,14 +102,14 @@ public sealed partial class Prewarmer
 
     // 전체가 들어가지 않을 때 읽을 앞부분의 크기 (MiB): min(원래 읽을 양, 가용 RAM - 예비, 예열 예산 physCapMib). 너무 작으면 null (건너뜀). 앞쪽 = 계획 순서 = 게임이 먼저 읽는 순서.
     // roomMib: 묶음에서 남은 예산 (MiB, 단독 예열이면 제한 없음).
-    // footprintMib: 게임이 실행 뒤 잡는 메모리 (몫, MiB), 알면 고정 예비 대신 max(min_free_ram_mib, 몫 + 1024) 를 뺌.
+    // footprintMib: 게임이 실행 뒤 잡는 메모리 (점유량, MiB), 알면 고정 예비 대신 max(min_free_ram_mib, 점유량 + 1024) 를 뺌.
     internal static long? PartialCapMib(GameSettings game, long hotMib, long availableRamMib, long physCapMib, long roomMib = long.MaxValue, long? footprintMib = null)
     {
         long cap = AvailableCap(game, availableRamMib, Math.Min(Math.Min(hotMib, roomMib), physCapMib), footprintMib);
         return cap >= MinPartialMib && cap < hotMib && cap <= int.MaxValue ? cap : null;
     }
 
-    // 묶음에 남은 예산 (MiB) = 예열 예산 - 이미 올린 양. 이미 올린 양이 있으면 가용 RAM - 여유 - 이미 올린 양도 넘지 않음 (첫 게임의 가용 RAM 쪽 판단은 Run 의 부분 예열이 함).
+    // 묶음에 남은 예산 (MiB) = 예열 예산 - 이미 예열한 양. 이미 예열한 양이 있으면 가용 RAM - 여유 - 이미 예열한 양도 넘지 않음 (첫 게임의 가용 RAM 쪽 판단은 Run 의 부분 예열이 함).
     // RunBatch (전체 예열) 와 WarmHeads (앞부분 예열) 가 같은 식을 씁니다.
     internal static long BatchRoomMib(long physCapMib, long availableRamMib, int minFreeRamMib, long heldMib)
     {
@@ -125,7 +125,7 @@ public sealed partial class Prewarmer
             ? null
             : PartialCapMib(game, fullMib, WindowAvailableMib(_env.AvailableRamMib()), PhysCapMib(), roomMib, FootprintOf(game)?.Mib);
 
-    // 묶음 예산이 모자랄 때만 순서를 바꿉니다. 순위 (입력 순서) 대로 통째 들어가는 앞 게임들과, 부분 예열이 남은 예산을 받는 첫 게임은 자리를 지키고,
+    // 묶음 예산이 모자랄 때만 순서를 바꿉니다. 순위 (입력 순서) 대로 전체가 들어가는 앞 게임들과, 부분 예열이 남은 예산을 받는 첫 게임은 자리를 지키고,
     // 그 뒤 후보는 바이트당 가치 (순위 가중 1/(순위+1) ÷ 존 MiB, 존을 모르면 DefaultFullPrewarmMib) 순으로 늘어놓습니다. 모두 들어가면 입력 그대로.
     // shortcut: 점수 자체가 아니라 순위 위치를 가치로 씀 (예열 점수는 자동 모드 쪽에서 순위로만 넘어옴), 점수를 Prewarmer 에 넘기게 되면 그 값으로.
     internal static IReadOnlyList<GameSettings> OrderByValuePerByte(IReadOnlyList<GameSettings> list, Func<GameSettings, long> zoneMib, Func<GameSettings, long, long> roomMib)
@@ -157,7 +157,7 @@ public sealed partial class Prewarmer
 
     private long? EstimatedZoneBytes(GameSettings game) => Estimated("zone", game, false, () => _env.ZoneBytes(game), true);
 
-    // 추정의 재사용 키: 입력 파일 서명 + ZoneBytes·ObservedBytes 가 쓰는 게임 설정. 서명을 만들 수 없으면 (시험의 가짜 env 포함) null = 재사용 안 함.
+    // 추정의 재사용 키: 입력 파일 서명 + ZoneBytes·ObservedBytes 가 쓰는 게임 설정. 서명을 만들 수 없으면 (테스트의 가짜 env 포함) null = 재사용 안 함.
     private string? EstimateStampOf(GameSettings game, bool fromMemoryCaches) =>
         _env.EstimateStamp?.Invoke(game, fromMemoryCaches) is { } files
             ? $"{files}|{game.Plan}|{game.Trace}|{game.OriginRoot}|{game.MaxStreamSet}|{game.MaxStreamMib}"
@@ -219,7 +219,7 @@ public sealed partial class Prewarmer
     internal GameSettings? FirstPlayPriority() => WarmRank is null ? null : Warmed().FirstOrDefault();
 
     /// 예열에 성공한 적이 있는 게임 (설정에 아직 있는 것만, 게임 정책이 예열을 막은 게임은 제외). 순서는 예산 순위 (WarmRank, 자동 모드의 예열 점수) 가 있으면 그 순위 (높은 것부터, 순위에 없는 게임은 뒤에 예열 시각 순),
-    /// 없으면 마지막 예열 시각이 최근인 것부터. 예산 배정과 사다리가 같은 기준을 쓰므로 배정 1순위와 사다리 1순위가 같은 게임입니다.
+    /// 없으면 마지막 예열 시각이 최근인 것부터. 예산 배정과 역순 다시 읽기가 같은 기준을 쓰므로 배정 1순위와 역순 다시 읽기 1순위가 같은 게임입니다.
     internal IReadOnlyList<GameSettings> Warmed()
     {
         List<GameSettings> byWarmTime;
@@ -280,7 +280,7 @@ public sealed partial class Prewarmer
         var observedMib = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         foreach (GameSettings g in ordered)
         {
-            using ParseScope parsed = ParseScope.Begin(); // 이 게임의 두 추정 (목록 크기·관찰량) 이 같은 트레이스를 되풀이해 풀지 않게: 게임 하나가 끝나면 풀어 둔 행을 버림
+            using ParseScope parsed = ParseScope.Begin(); // 이 게임의 두 추정 (목록 크기·관찰량) 이 같은 추적을 반복해 해석하지 않게: 게임 하나가 끝나면 해석해 둔 행을 버림
             long total = ZoneMib(g, estimate: true);
             bool hasZoneList = total > 0;
             long coldHeld;
@@ -293,7 +293,7 @@ public sealed partial class Prewarmer
 
             if (total <= 0)
             {
-                total = coldHeld; // 기록 없이 예열한 게임은 올려 둔 양
+                total = coldHeld; // 기록 없이 예열한 게임은 예열해 둔 양
             }
 
             bool unknownPendingSize = pending && coldHeld <= 0 && total <= 0;
@@ -310,7 +310,7 @@ public sealed partial class Prewarmer
             observedMib[g.Name] = observed;
         }
 
-        // 1단계: 관찰 범위는 예전과 같이 게임 단위로 통째 들어갈 때만 (순위 순). 2단계: 남은 예산을 순위대로 보충 범위에 나눔 (들어가지 못한 게임의 보충 범위는 읽지 않음).
+        // 1단계: 관찰 범위는 예전과 같이 게임 단위로 전체가 들어갈 때만 (순위 순). 2단계: 남은 예산을 순위대로 보충 범위에 나눔 (들어가지 못한 게임의 보충 범위는 읽지 않음).
         var rejected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (GameSettings g in ordered)
         {
@@ -373,7 +373,7 @@ public sealed partial class Prewarmer
         return (inBudget, cap, used, alloc);
     }
 
-    /// 예산 안에서 이 게임이 읽어도 되는 양 (MiB), 제한 없으면 null: 재배치 뒤 예열처럼 묶음 예산 없이 도는 예열이 다른 게임의 몫을 잠식하지 않게 재예열·보충과 같은 배정 (WarmBudget) 을 받습니다.
+    /// 예산 안에서 이 게임이 읽어도 되는 양 (MiB), 제한 없으면 null: 재배치 뒤 예열처럼 묶음 예산 없이 실행되는 예열이 다른 게임의 할당량을 잠식하지 않게 재예열·보충과 같은 배정 (WarmBudget) 을 받습니다.
     /// 순위가 없으면 (예산을 나누지 않는 설정) 제한 없음. 예산에 든 게임은 배정량 (0 은 크기를 모르는 게임이라 제한 없음), 든 적 없는 게임은 남은 예산.
     internal long? BudgetRoomMib(GameSettings game)
     {
@@ -407,7 +407,7 @@ public sealed partial class Prewarmer
         foreach ((string name, var samples) in held)
         {
             GameSettings? gm = _games.FirstOrDefault(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase));
-            bool busy = gm is not null && (DriveHasRunningGame(gm) || PolicyBlocksPrewarm(gm)); // 같은 디스크에서 게임이 도는 동안과 정책이 예열을 막은 게임은 표본을 읽지 않음
+            bool busy = gm is not null && (DriveHasRunningGame(gm) || PolicyBlocksPrewarm(gm)); // 같은 디스크에서 게임이 실행 중인 동안과 정책이 예열을 막은 게임은 표본을 읽지 않음
             if (!busy && gm is not null && samples is not null && ProbeSamplesForGame(gm, samples, "warm state sample") is { Cold: true })
             {
                 lock (_gate)
@@ -449,7 +449,7 @@ public sealed partial class Prewarmer
 
     // 읽는 도중 메모리 판정으로 멈춘 예열: 멈춘 시각을 기억하고, 줄여 읽던 창 (plan) 이 틈·오류 없이 읽은 만큼을 부분 예열로 남김. 남긴 양 (MiB), 안 남겼으면 null.
     // 전체 계획 경로 (plan 없음) 와 0 MiB 는 남기지 않음: 읽은 곳이 목록 앞쪽과 같다고 보장할 수 없음.
-    // shortcut: 위치는 창 스케줄 기준의 근사 (접근 순서 head 를 넘는 구간은 물리 순서라 목록 앞쪽과 다를 수 있음), 어긋난 구간은 재예열 점검의 표본이 식은 것으로 잡아 다시 읽음.
+    // shortcut: 위치는 창 스케줄 기준의 근사 (접근 순서 head 를 넘는 구간은 물리 순서라 목록 앞쪽과 다를 수 있음), 어긋난 구간은 재예열 점검의 표본이 캐시에서 밀려난 것으로 잡아 다시 읽음.
     private long? NoteMemoryStop(GameSettings game, StreamStats stats, (long WarmedMib, long HotMib)? plan)
     {
         bool positional = plan is not null && stats.Bytes > 0 && stats.GapBytes == 0 && stats.Errors == 0;
@@ -511,7 +511,7 @@ public sealed partial class Prewarmer
 
         public string Detail => $"available {AvailableMib} MiB, reserve {ReserveMib} MiB";
 
-        // 마무리 로그의 "the rest ..." 뒤에 붙는 사유: 메모리에 안 들어감인지, 읽을 총량 한도 (배정 몫·캐시 예산) 에 닿았는지.
+        // 마무리 로그의 "the rest ..." 뒤에 붙는 사유: 메모리에 안 들어감인지, 읽을 총량 한도 (배정 할당량·캐시 예산) 에 닿았는지.
         public string Reason => _budget ? $"is left for later, the budget was reached ({Detail})" : $"does not fit in memory ({Detail})";
 
         // 이번 읽기 목록 (건너뛴 앞부분 제외) 에서 읽을 총량: 한도가 있으면 한도까지만.
@@ -524,7 +524,7 @@ public sealed partial class Prewarmer
         }
     }
 
-    // 실제 읽기 집합 크기. 부분 예열은 스트림처럼 마지막 범위를 자르고, 조회하지 못하면 null입니다.
+    // 실제 읽기 범위 목록 크기. 부분 예열은 스트림처럼 마지막 범위를 자르고, 조회하지 못하면 null입니다.
     private long? ReadSetBytes(GameSettings game, bool partial = false)
     {
         try

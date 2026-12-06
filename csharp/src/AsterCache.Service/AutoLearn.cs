@@ -5,7 +5,7 @@ using AsterCache.Tracer;
 
 namespace AsterCache.Service;
 
-/// 선행 읽기가 닿는 바깥 세계 (파일 읽기, 가용 RAM). 시험은 가짜로 바꿉니다.
+/// 선행 읽기가 닿는 바깥 세계 (파일 읽기, 가용 RAM). 테스트는 가짜로 바꿉니다.
 public sealed class LearnEnv
 {
     public static LearnEnv Real { get; } = new();
@@ -15,7 +15,7 @@ public sealed class LearnEnv
     public Func<long> AvailableRamMib { get; init; } = SystemMemory.AvailableMib;
 }
 
-/// 첫 실행 학습 (auto.learn): 자동 트레이스 세션의 읽기·열기 알림을 선행 읽기 엔진에 이어 줍니다. 세션은 트레이스와 하나를 같이 씁니다.
+/// 첫 실행 학습 (auto.learn): 자동 추적 세션의 읽기·열기 알림을 선행 읽기 엔진에 이어 줍니다. 세션은 추적과 하나를 같이 씁니다.
 public static class AutoLearn
 {
     /// 진행 상태 (auto_status) 를 갱신하는 최소 간격.

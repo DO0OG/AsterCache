@@ -8,7 +8,7 @@ using AsterCache.Windows;
 
 namespace AsterCache.Cli.Commands;
 
-/// prefetch/cli.py. 계획이나 트레이스의 핫 범위를 스케줄해 --execute 면 파일 캐시로 읽어 들입니다. 쓰기 없음.
+/// prefetch/cli.py. 계획이나 추적 기록의 핫 범위를 스케줄해 --execute 면 파일 캐시로 읽어 들입니다. 쓰기 없음.
 internal static class PrefetchCommand
 {
     public static readonly string[] Methods = ["read", "pvm", "pvm-file", "overlapped", "mmap-touch", "ovl2", "ovl3", "ovl4"];
@@ -92,7 +92,7 @@ internal static class PrefetchCommand
         return AsterCli.Emit(o, json);
     }
 
-    /// 트레이스나 계획을 읽어 (루트 안의 파일만, 파일 크기로 자름) 스케줄합니다. launch 도 씁니다.
+    /// 추적 기록이나 계획을 읽어 (루트 안의 파일만, 파일 크기로 자름) 스케줄합니다. launch 도 씁니다.
     internal static (List<ReadOp> Ops, ScheduleInfo Info) Schedule(string trace, string root, string strategy, long budgetMib, long gapKib, double fullFileRatio,
         StageTimes? times = null)
     {

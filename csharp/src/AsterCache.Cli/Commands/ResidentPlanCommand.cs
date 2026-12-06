@@ -56,7 +56,7 @@ internal static class ResidentPlanCommand
         { "match_ranges", RangeCount(set, "match_ranges") },
     };
 
-    /// 쥐는 몫 (hold: true 파일) 또는 올리기 전용 몫 (hold: false 파일) 의 파일 수와 범위 길이의 합.
+    /// 매핑을 유지하는 부분 (hold: true 파일) 또는 예열 전용 부분 (hold: false 파일) 의 파일 수와 범위 길이의 합.
     private static JObject Split(JObject? set, bool hold)
     {
         long files = 0;

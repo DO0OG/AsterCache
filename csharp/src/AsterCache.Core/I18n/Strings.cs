@@ -2,7 +2,7 @@ namespace AsterCache.Core.I18n;
 
 public static partial class L
 {
-    /// 키 → (한국어, 영어). 두 언어에 같은 서식 자리표시자 {n} 이 있어야 합니다 (시험이 확인).
+    /// 키 → (한국어, 영어). 두 언어에 같은 서식 자리표시자 {n} 이 있어야 합니다 (테스트가 확인).
     public static IReadOnlyDictionary<string, (string Ko, string En)> Table { get; } = new Dictionary<string, (string Ko, string En)>
     {
         // ---- 단어 ----

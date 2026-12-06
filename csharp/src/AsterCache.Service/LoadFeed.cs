@@ -3,13 +3,13 @@ using AsterCache.Windows;
 
 namespace AsterCache.Service;
 
-/// 그 초에 서비스가 게임 드라이브에서 일으킨 읽기 (계상값이며 물리 디스크 읽기의 실측이 아님): ServiceBytes 는 유지·붙들기·점검·시작 만지기·스파스 유지와 스트림의 스파스 버퍼드 읽기가 디스크에서 읽은 것으로 센 바이트,
+/// 그 초에 서비스가 게임 드라이브에서 일으킨 읽기 (계상값이며 물리 디스크 읽기의 실측이 아님): ServiceBytes 는 유지·매핑 유지·점검·게임 시작 시 접근·스파스 유지와 스트림의 스파스 버퍼드 읽기가 디스크에서 읽은 것으로 센 바이트,
 /// StreamRequestedBytes·StreamAcceptedBytes 는 시작·단계 스트림이 낸 묶음의 요청 바이트와 선읽기 호출이 받아들인 바이트 (받아들여졌다고 상주한다는 뜻은 아님).
 internal readonly record struct ServiceReadSecond(long ServiceBytes, long StreamRequestedBytes, long StreamAcceptedBytes);
 
 /// 한 플레이의 로딩 판정 입력 공급: 표본 루프가 1초마다 부르면 그 초의 표본 (게임 드라이브 읽기 증가분 - 서비스가 그 드라이브에서 직접 읽은 증가분, 그래픽 값, 실행 파일 시작) 을 만들어 판정 (LoadPhaseBoard) 에 넣고 상태를 돌려줍니다 (표본 루프 스레드 하나에서만 부름).
 /// 드라이브 읽기는 표본 루프가 이미 읽는 디스크 성능 값의 앞뒤 차이이고, 서비스의 읽기는 서비스가 읽을 때마다 세는 누계 (ServiceDiskReads, 드라이브별) 의 앞뒤 차이입니다: 새 조회가 없습니다.
-/// 그래픽 값은 raw 에 있을 때만 씁니다: 게임의 그래픽 메모리 몫 (GpuGameMib) 은 프레임 세션이 열린 (안티치트 게이트를 지난) 플레이에서 초 단위 기록이 켜져 있을 때만 읽히므로, 그렇지 않은 게임 (프레임이 게이트에 막혀 초 단위 기록만 도는 게임 포함) 에서는 디스크 규칙만 돕니다.
+/// 그래픽 값은 raw 에 있을 때만 씁니다: 게임의 그래픽 메모리 점유량 (GpuGameMib) 은 프레임 세션이 열린 (안티치트 게이트를 지난) 플레이에서 초 단위 기록이 켜져 있을 때만 읽히므로, 그렇지 않은 게임 (프레임이 게이트에 막혀 초 단위 기록만 도는 게임 포함) 에서는 디스크 규칙만 돕니다.
 /// 기록용으로는 이 게임의 경로별 계상 (ServiceReadCounts) 의 앞뒤 차이를 따로 구해 (판정에는 쓰지 않음) 그 초의 값 (Last) 과 로딩 판정의 안·밖 합계 (Summary) 를 만듭니다.
 /// 표본 루프는 디스크를 읽은 직후 Mark 로 계상값을 읽어 둡니다: 그 초의 디스크 표본과 같은 시각 경계에서 읽어야 그 사이에 생긴 읽기가 앞 초에 들어가지 않습니다.
 internal sealed class LoadFeed(string game, string root, LoadPhaseBoard board)
@@ -64,7 +64,7 @@ internal sealed class LoadFeed(string game, string root, LoadPhaseBoard board)
         LastResidentReadBytes = null;
         if (!_marked)
         {
-            Mark(); // 표본 루프가 아닌 호출 (시험): 지금 읽음
+            Mark(); // 표본 루프가 아닌 호출 (테스트): 지금 읽음
         }
 
         _marked = false;
@@ -90,7 +90,7 @@ internal sealed class LoadFeed(string game, string root, LoadPhaseBoard board)
         LastAttributedDriveBytes = raw is null ? null : attributedDrive;
         LastResidentReadBytes = raw is null ? null : residentDelta;
         LoadState state = board.Add(game, new LoadingSample(seconds, attributedDrive, raw?.GpuGameMib, exeStarted)).State;
-        board.NoteQueue(game, current.Sum(c => (long)c.QueueDepth)); // 이미 읽은 디스크 성능 값의 대기열: 다시 붙들기가 디스크를 읽어도 되는지 봄
+        board.NoteQueue(game, current.Sum(c => (long)c.QueueDepth)); // 이미 읽은 디스크 성능 값의 대기열: 매핑 유지 재시도가 디스크를 읽어도 되는지 봄
         if (disk is { } d)
         {
             board.NoteDiskSample(game, d.Queue, d.ReadCount, d.ReadMeanMs * d.ReadCount); // 같은 값의 누계: 스트림 종료 로그가 그 구간의 대기열 비율과 읽기 지연을 구함

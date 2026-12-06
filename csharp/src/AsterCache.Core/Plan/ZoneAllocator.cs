@@ -41,10 +41,10 @@ public sealed record ZoneStats(
 
 public sealed record AllocResult(IReadOnlyList<PlanTask> Tasks, ZoneStats Stats, IReadOnlyList<PlanRange> Order);
 
-/// relayout/plan.py 의 존 배치: _subtract, _pieces, count_runs, _order_tasks, _hot_ranges, allocate_zone.
+/// relayout/plan.py 의 재배치 영역 배치: _subtract, _pieces, count_runs, _order_tasks, _hot_ranges, allocate_zone.
 public static class ZoneAllocator
 {
-    /// 존 시작을 아직 모를 때 쓰는 가짜 시작 LCN. 실제 LCN 과 겹치지 않습니다.
+    /// 재배치 영역 시작을 아직 모를 때 쓰는 가짜 시작 LCN. 실제 LCN 과 겹치지 않습니다.
     public const long RelBase = 1L << 60;
 
     private readonly record struct Piece(string Path, long Vcn, long Lcn, long N);
@@ -289,7 +289,7 @@ public static class ZoneAllocator
     private static long CeilDiv(long x, long y) => (x + y - 1) / y;
 
     /// 단위들을 접근 순서대로 존의 연속 클러스터에 배치합니다. 반환: 옮길 작업, 통계, 접근 순서의 전체 핫 범위.
-    /// zoneStartLcn 이 null 이면 존을 아직 못 정한 것: 목표는 존 시작 기준 오프셋으로 돌려주고, 제자리·존 겹침은 없다고 봅니다.
+    /// zoneStartLcn 이 null 이면 재배치 영역을 아직 못 정한 것: 목표는 재배치 영역 시작 기준 오프셋으로 돌려주고, 제자리·재배치 영역 겹침은 없다고 봅니다.
     public static AllocResult Allocate(IReadOnlyList<Unit> units, IReadOnlyDictionary<string, IReadOnlyList<Extent>?> extentsByFile,
         long? zoneStartLcn, long zoneClusters, long clusterBytes, long block = HotSet.Block,
         IReadOnlyDictionary<string, long>? sizes = null, long preserveBytes = 0, long alignClusters = 4, long fixedClusters = 0,

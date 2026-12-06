@@ -3,7 +3,7 @@ using AsterCache.Core.Trace;
 
 namespace AsterCache.Service;
 
-/// 플레이 전체 기록의 블록 순위 목록 (LoadRefillPlans.RankedRows) 을 예열 선택과 실행 중 유지가 쓰는 곳: 예산에 담을 행의 순서와, 유지가 만지는 범위의 순서.
+/// 플레이 전체 기록의 블록 순위 목록 (LoadRefillPlans.RankedRows) 을 예열 선택과 실행 중 유지가 쓰는 곳: 예산에 담을 행의 순서와, 유지가 접근하는 범위의 순서.
 /// 순위 목록이 없으면 호출하는 쪽이 이 클래스를 거치지 않으므로 지금 동작 그대로입니다.
 internal static class PlayRanking
 {
@@ -27,7 +27,7 @@ internal static class PlayRanking
         return (rows, first.Count, first.Count + rankedNew.Count);
     }
 
-    /// 유지가 만지는 범위를 순위 순으로 다시 정렬합니다: 순위 목록에 든 64 KiB 블록은 순위 순 (이어진 블록은 한 범위로 합침), 나머지는 지금 순서로 그 뒤에.
+    /// 유지가 접근하는 범위를 순위 순으로 다시 정렬합니다: 순위 목록에 든 64 KiB 블록은 순위 순 (이어진 블록은 한 범위로 합침), 나머지는 지금 순서로 그 뒤에.
     /// 읽기 범위 안의 블록만 다루므로 순위 목록이 예열하지 않은 구간을 끌어오지 않습니다. 순위 블록이 하나도 없으면 reads 를 그대로 돌려줍니다.
     public static IReadOnlyList<ReadOp> Reorder(IReadOnlyList<ReadOp> reads, IReadOnlyList<TraceEvent> ranked)
     {
@@ -95,7 +95,7 @@ internal static class PlayRanking
         return result;
     }
 
-    /// 유지 회차·붙들기의 중요도 순서: Reorder 와 같되, 읽기 범위 (예열한 범위) 안에 든 유효한 블록 가운데 앞 frontBytes (스파스 파일 블록은 세지 않음) 를 경기 가중 점수 순으로 먼저 놓고 나머지는 순위 순입니다.
+    /// 유지 회차·매핑 유지의 중요도 순서: Reorder 와 같되, 읽기 범위 (예열한 범위) 안에 든 유효한 블록 가운데 앞 frontBytes (스파스 파일 블록은 세지 않음) 를 경기 가중 점수 순으로 먼저 놓고 나머지는 순위 순입니다.
     /// 예산은 파일 대조를 통과한 행 (play 의 행은 이미 대조됨) 가운데 읽기 범위에 온전히 든 것에만 적용하므로, 바뀐 파일이나 예열하지 않은 블록이 예산을 쓰지 않습니다. 같은 블록은 한 번만 나옵니다. 정렬은 하지 않음 (점수 순서는 저장된 것).
     public static IReadOnlyList<ReadOp> PlayReorder(IReadOnlyList<ReadOp> reads, PlayRankedRows play, long frontBytes = LoadRefillPlanner.PlayFrontBytes)
     {
@@ -201,5 +201,5 @@ internal static class PlayRanking
     }
 }
 
-/// 유지 회차·붙들기가 쓰는 순위 행 (Ranked: 지금 순위 순), 경기 가중 점수 순의 행 (ByScore), 스파스 파일 (Sparse). 모두 순위 파일에 저장된 것에서 만들며 파일 세대 대조를 거쳤습니다.
+/// 유지 회차·매핑 유지가 쓰는 순위 행 (Ranked: 지금 순위 순), 경기 가중 점수 순의 행 (ByScore), 스파스 파일 (Sparse). 모두 순위 파일에 저장된 것에서 만들며 파일 세대 대조를 거쳤습니다.
 public sealed record PlayRankedRows(List<TraceEvent> Ranked, List<TraceEvent> ByScore, IReadOnlySet<string> Sparse);

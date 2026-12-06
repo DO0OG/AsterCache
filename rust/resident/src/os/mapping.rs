@@ -1,6 +1,6 @@
-//! 파일 열기·신원 대조·최종 경로 대조·매핑·만지기·뷰 풀기 (`TouchBackend` 의 Windows 쪽) 와 자기 뷰의 `QueryWorkingSetEx`.
+//! 파일 열기·신원 대조·최종 경로 대조·매핑·게임 시작 시 접근·뷰 해제 (`TouchBackend` 의 Windows 쪽) 와 자기 뷰의 `QueryWorkingSetEx`.
 //! 열 때는 모든 공유 모드로 열어 게임이나 런처의 파일 접근을 막지 않고, 섹션을 만든 직후 파일 핸들을 닫습니다 (뷰만 남음).
-//! 뷰는 같은 파일에서 바로 이어지는 묶음들(16 MiB 이하 + 시작 정렬분)을 덮게 만들고, 쥐는 범위는 그 앞의 실제로 만진 묶음입니다.
+//! 뷰는 같은 파일에서 바로 이어지는 묶음들(16 MiB 이하 + 시작 정렬분)을 포함하게 만들고, 매핑을 유지하는 범위는 그 앞의 실제로 접근한 묶음입니다.
 //! 스파스 파일에는 섹션을 만들지 않습니다 (섹션을 만들면 그 파일의 캐시가 버려짐): 섹션을 만들기 직전에 열린 핸들의 속성을 조회해 스파스이거나 조회에 실패하면 건너뜁니다.
 
 use super::processes::Sampler;
@@ -55,7 +55,7 @@ impl Drop for MappedView {
     }
 }
 
-/// 파일 섹션 핸들. 버려질 때 닫습니다 (뷰는 섹션을 따로 붙들므로 먼저 닫아도 됨).
+/// 파일 섹션 핸들. 버려질 때 닫습니다 (뷰는 섹션을 따로 참조하므로 먼저 닫아도 됨).
 pub struct SectionHandle(OwnedHandle);
 
 /// 파일 ID(앞 8 바이트)·길이·수정 시각.
@@ -168,7 +168,7 @@ fn checked_touch_span(view_len: usize, buffer_len: usize, offset: u64, len: u64)
     (len > 0 && len <= buffer_len && end <= view_len).then_some((offset, len))
 }
 
-/// 지시 파일의 집합을 만지는 Windows 쪽.
+/// 계획 파일의 범위 목록에 접근하는 Windows 쪽.
 pub struct Mapper<'a> {
     set: &'a SetData,
     /// 정규화한 허용 폴더: 열린 핸들의 최종 경로를 이것과 대조합니다.
@@ -190,7 +190,7 @@ impl TouchBackend for Mapper<'_> {
 
     fn open_section(&mut self, file_index: usize) -> Result<SectionHandle, SkipReason> {
         let expect = &self.set.files[file_index];
-        // 호출한 쪽이 `plan_windows` 를 거치지 않아도 쥘 수 없는 파일(`hold: false`)에는 섹션을 만들지 않음 (만들면 그 파일의 캐시가 버려짐).
+        // 호출한 쪽이 `plan_windows` 를 거치지 않아도 매핑을 유지할 수 없는 파일(`hold: false`)에는 섹션을 만들지 않음 (만들면 그 파일의 캐시가 버려짐).
         if !expect.hold {
             return Err(SkipReason::HoldNotAllowed);
         }
@@ -209,7 +209,7 @@ impl TouchBackend for Mapper<'_> {
             None => return Err(SkipReason::Open(-1)),
         }
 
-        // 섹션을 만들기 직전에 속성을 봅니다: 지시 파일의 `hold` 가 참이어도 파일이 그 뒤 스파스로 바뀌었을 수 있음.
+        // 섹션을 만들기 직전에 속성을 봅니다: 계획 파일의 `hold` 가 참이어도 파일이 그 뒤 스파스로 바뀌었을 수 있음.
         mapping_allowed(file_attributes(&file))?;
 
         // SAFETY: 핸들은 살아 있는 File 의 것이고 이름 없는 읽기 전용 섹션을 만듦.
@@ -262,7 +262,7 @@ impl TouchBackend for Mapper<'_> {
     }
 }
 
-/// 쥐고 있는 뷰들. 버려질 때 남은 뷰를 모두 풉니다 (서비스가 끝나도 뷰는 운영체제가 거두지만 먼저 풂).
+/// 유지하고 있는 뷰들. 버려질 때 남은 뷰를 모두 해제합니다 (서비스가 끝나도 뷰는 운영체제가 거두지만 먼저 해제함).
 #[derive(Default)]
 pub struct HeldViews {
     views: Vec<HeldView<MappedView>>,
@@ -276,7 +276,7 @@ impl HeldViews {
         self.views.sort_by_key(|v| Reverse(v.grade));
     }
 
-    /// 지정한 파일(집합의 파일 번호)의 뷰만 풀고, 푼 매핑 바이트를 돌려줍니다.
+    /// 지정한 파일(범위 목록의 파일 번호)의 뷰만 해제하고, 해제한 매핑 바이트를 돌려줍니다.
     pub fn release_files(&mut self, files: &HashSet<usize>) -> u64 {
         let mut released = 0u64;
         self.views.retain(|v| {
@@ -298,22 +298,22 @@ impl HeldViews {
         self.views.len()
     }
 
-    /// 쥔 뷰의 등급 범위 (낮은 쪽, 높은 쪽). 쥔 것이 없으면 None. 뷰는 등급이 높은 것부터 놓여 있음.
+    /// 유지 중인 뷰의 등급 범위 (낮은 쪽, 높은 쪽). 유지 중인 것이 없으면 None. 뷰는 등급이 높은 것부터 놓여 있음.
     pub fn grade_span(&self) -> Option<(u8, u8)> {
         Some((self.views.last()?.grade, self.views.first()?.grade))
     }
 
-    /// 쥔 뷰가 실제로 매핑한 바이트 합 (작업 집합에 실제로 있는 양은 `working_set_bytes`).
+    /// 유지 중인 뷰가 실제로 매핑한 바이트 합 (작업 집합에 실제로 있는 양은 `working_set_bytes`).
     pub fn mapped_bytes(&self) -> u64 {
         self.views.iter().map(|v| v.view.byte_len() as u64).sum()
     }
 
-    /// 쥔 뷰마다 만진 묶음의 바이트 합.
+    /// 유지 중인 뷰마다 접근한 묶음의 바이트 합.
     pub fn touched_bytes(&self) -> u64 {
         self.views.iter().map(|v| v.bytes).sum()
     }
 
-    /// 지금 쥔 뷰가 실제로 만진 파일 범위입니다.
+    /// 지금 유지 중인 뷰가 실제로 접근한 파일 범위입니다.
     pub fn held_ranges(&self) -> Vec<Range> {
         self.views.iter().map(|v| Range { file: v.file, offset: v.file_offset.saturating_add(v.offset_in_view), length: v.bytes, grade: v.grade }).collect()
     }
@@ -327,7 +327,7 @@ impl HeldViews {
         std::mem::take(&mut self.released_ranges)
     }
 
-    /// 쥔 구간(만진 묶음)의 페이지 가운데 지금 작업 집합에 있는 바이트. 뷰를 열어 둔 페이지도 메모리 압박에서 작업 집합에서 잘릴 수 있어 매핑한 양과 따로 잼 (5.5).
+    /// 유지 중인 구간(접근한 묶음)의 페이지 가운데 지금 작업 집합에 있는 바이트. 뷰를 열어 둔 페이지도 메모리 압박에서 작업 집합에서 잘릴 수 있어 매핑한 양과 따로 잼 (5.5).
     /// 오래 걸릴 수 있으므로 뷰를 푸는 길에서는 부르지 않습니다.
     pub fn working_set_bytes(&self) -> Option<u64> {
         #[repr(C)]

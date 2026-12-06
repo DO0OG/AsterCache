@@ -8,7 +8,7 @@ using WarmBudgetInfo = (System.Collections.Generic.HashSet<string> In, long CapM
 
 namespace AsterCache.Service;
 
-/// 예열 유지: rewarm_minutes 마다, 예열한 게임 자신이 안 돌고 같은 디스크의 다른 등록 게임이 안 돌거나 돌아도 한가하고 (Prewarmer.BusyOthers) 그 게임 드라이브 처리량이 자동 재배치의 유휴 기준 아래일 때 (CPU 부하는 보지 않음), 예열한 적 있는 게임의 핫 집합 몇 곳을 읽어 보고 식었으면 (CacheProbe.Cold: 표본 8 곳 중 2 곳 이상이 CacheProbe.ColdThresholdMs 초과) 다시 예열합니다. 사다리 (Solar) 가 목록의 일부가 메모리에 없는 것을 찾은 게임은 표본이 warm 이어도 다시 예열합니다 (게임마다 마지막 예열 뒤 rewarm_minutes 가 지난 뒤에만).
+/// 예열 유지: rewarm_minutes 마다, 예열한 게임 자신이 실행 중이 아니고 같은 디스크의 다른 등록 게임이 실행 중이 아니거나 실행 중이어도 유휴 상태이고 (Prewarmer.BusyOthers) 그 게임 드라이브 처리량이 자동 재배치의 유휴 기준 아래일 때 (CPU 부하는 보지 않음), 예열한 적 있는 게임의 핫 범위 목록 몇 곳을 읽어 보고 캐시에서 밀려났으면 (CacheProbe.Cold: 표본 8 곳 중 2 곳 이상이 CacheProbe.ColdThresholdMs 초과) 다시 예열합니다. 역순 다시 읽기 (Solar) 가 목록의 일부가 메모리에 없는 것을 찾은 게임은 표본이 warm 이어도 다시 예열합니다 (게임마다 마지막 예열 뒤 rewarm_minutes 가 지난 뒤에만).
 public sealed partial class Rewarmer
 {
     private readonly Prewarmer _prewarm;
@@ -16,15 +16,15 @@ public sealed partial class Rewarmer
     private readonly ILog _log;
     private readonly Func<DateTimeOffset> _now;
     private GameExitTracker? _exitTracker;
-    private readonly object _nextLock = new(); // Tick (유지 점검 스레드) 와 PullIn (재적용 틱 스레드) 이 같이 쓰는 _next 보호
+    private readonly object _nextLock = new(); // Tick (유지 점검 스레드) 와 PullIn (재적용 주기 스레드) 이 같이 쓰는 _next 보호
     private DateTimeOffset? _next;
     private DateTimeOffset? _afterExitAt; // 게임 종료로 점검을 당긴 시각: 그 뒤 첫 점검은 게임마다 한 번 (그 읽기도 계기 없는 읽기라 하루 읽기 상한을 따름), 게임마다 그 점검을 마치면 지우고 (_afterExitDone) 모든 게임이 마치거나 AfterExitSpan 이 지나면 끝, _nextLock 으로 보호
     private long _afterExitSeq; // 게임 종료 표시를 세운 횟수 (점검이 시작할 때의 번호와 같은 종료에만 완료를 반영), _nextLock 으로 보호
     private readonly HashSet<string> _afterExitDone = new(StringComparer.OrdinalIgnoreCase); // 게임 종료 뒤 점검을 이미 마친 게임, _nextLock 으로 보호
-    private static readonly TimeSpan AfterExitSpan = TimeSpan.FromHours(24); // 게임 종료 표시를 이어 두는 최대 시간 (막힌 게임이 영영 표시를 붙들지 않게)
+    private static readonly TimeSpan AfterExitSpan = TimeSpan.FromHours(24); // 게임 종료 표시를 이어 두는 최대 시간 (막힌 게임이 영영 표시를 유지하지 않게)
     private readonly object _checkLock = new();
     private readonly Dictionary<string, string> _checkState = new(StringComparer.OrdinalIgnoreCase); // 게임별 마지막 재확인 결과 (로그를 바뀔 때만 남김)
-    private readonly Dictionary<string, DateTimeOffset> _missingTriedAt = new(StringComparer.OrdinalIgnoreCase); // 게임별로 사다리의 다시 채움 표시로 재예열을 마지막 시도한 시각 (성공·실패·건너뜀 모두), _checkLock 으로 보호, 메모리에만 둠
+    private readonly Dictionary<string, DateTimeOffset> _missingTriedAt = new(StringComparer.OrdinalIgnoreCase); // 게임별로 역순 다시 읽기의 다시 채움 표시로 재예열을 마지막 시도한 시각 (성공·실패·건너뜀 모두), _checkLock 으로 보호, 메모리에만 둠
 
     public Rewarmer(Prewarmer prewarm, PrewarmEnv env, ILog log, Func<DateTimeOffset> now)
     {
@@ -80,7 +80,7 @@ public sealed partial class Rewarmer
         }
     }
 
-    /// 이 게임이 게임 종료 뒤 점검을 아직 마치지 않았는가 (시험과 상태 확인용).
+    /// 이 게임이 게임 종료 뒤 점검을 아직 마치지 않았는가 (테스트와 상태 확인용).
     internal bool AfterExitPending(string game)
     {
         lock (_nextLock)
@@ -103,7 +103,7 @@ public sealed partial class Rewarmer
             return;
         }
 
-        _env.CpuPercent(); // 틱마다 불러 두 표본 사이가 한 틱이 되게 함 (재예열 판정에는 쓰지 않음)
+        _env.CpuPercent(); // 주기마다 불러 두 표본 사이가 한 주기가 되게 함 (재예열 판정에는 쓰지 않음)
 
         DateTimeOffset now = _now();
         bool afterExit;
@@ -211,8 +211,8 @@ public sealed partial class Rewarmer
         }
     }
 
-    // 점검과 사다리가 이 게임 디스크를 지금 읽어도 되는가: 막히면 (상태 키, 로그 문구, 게이트가 풀릴 시각 (모르면 null)) 를, 괜찮으면 null 을 돌려줍니다.
-    // ignoreDriveLoad: 디스크를 읽지 않는 만지기 (사다리 새로 고침) 는 다른 프로세스의 드라이브 사용량에 막히지 않음. 게임 실행·종료 직후·예산 게이트는 그대로.
+    // 점검과 역순 다시 읽기가 이 게임 디스크를 지금 읽어도 되는가: 막히면 (상태 키, 로그 문구, 게이트가 해제될 시각 (모르면 null)) 를, 괜찮으면 null 을 돌려줍니다.
+    // ignoreDriveLoad: 디스크를 읽지 않는 접근 (역순 다시 읽기 재예열) 은 다른 프로세스의 드라이브 사용량에 막히지 않음. 게임 실행·종료 직후·예산 게이트는 그대로.
     private (string State, string Message, DateTimeOffset? Due)? ReadBlock(GameSettings g, DateTimeOffset now, AutoSettings auto, WarmBudgetInfo? budget, bool ignoreDriveLoad = false)
     {
         if (_exitTracker?.HeavyWorkNotBefore(g, _prewarm.Games, _env.SameDisk, auto.RewarmAfterExitMin) is { } heavyWorkDue && now < heavyWorkDue)
@@ -233,7 +233,7 @@ public sealed partial class Rewarmer
 
         if (_prewarm.BusyOthers(g) is { Count: > 0 } busy)
         {
-            return ("drive-game-running|" + string.Join(",", busy.Select(x => x.Name)), $"{g.Name}: rewarm check skipped: a game is running on the same drive and is not idle" + Blockers(busy.ToArray()), null); // 한가한 다른 게임은 막지 않음
+            return ("drive-game-running|" + string.Join(",", busy.Select(x => x.Name)), $"{g.Name}: rewarm check skipped: a game is running on the same drive and is not idle" + Blockers(busy.ToArray()), null); // 유휴 상태인 다른 게임은 막지 않음
         }
 
         if (!ignoreDriveLoad && DriveBusy(g))
@@ -247,7 +247,7 @@ public sealed partial class Rewarmer
     // 게임 드라이브가 바쁘거나 처리량을 모르는가.
     private bool DriveBusy(GameSettings g) => _env.DiskBytesPerSecond(g) is not { } bps || bps >= DiskActivity.BusyBytesPerSecond;
 
-    /// 결과(상태)가 바뀔 때만 남김: 틱마다 같은 결과를 반복해 쓰지 않음 (예열 동작은 그대로).
+    /// 결과(상태)가 바뀔 때만 남김: 주기마다 같은 결과를 반복해 쓰지 않음 (예열 동작은 그대로).
     private void NoteCheck(GameSettings g, string state, string message)
     {
         bool changed;
@@ -278,7 +278,7 @@ public sealed partial class Rewarmer
         return blockers.Length == 0 ? string.Empty : $" (blocked by {blockers})";
     }
 
-    // 핫 집합 표본 점검 (재예열 점검과 사다리 새로 고침이 같이 씀): 읽지 못하면 null, 예외로 실패하면 failed (경고 한 줄).
+    // 핫 범위 목록 표본 점검 (재예열 점검과 역순 다시 읽기 재예열이 같이 씀): 읽지 못하면 null, 예외로 실패하면 failed (경고 한 줄).
     private ProbeResult? Probe(GameSettings g, CancellationToken ct, out bool failed)
     {
         failed = false;
@@ -297,7 +297,7 @@ public sealed partial class Rewarmer
         }
     }
 
-    // 돌려주는 값: 식은 캐시를 실제로 다시 읽었으면 true, 식지 않은 것을 확인했으면 false, 그 밖 (건너뜀·읽기 전에 건너뛴 재예열·보충·표본 없음·실패) 은 null.
+    // 돌려주는 값: 캐시에서 밀려난 범위를 실제로 다시 읽었으면 true, 밀려나지 않은 것을 확인했으면 false, 그 밖 (건너뜀·읽기 전에 건너뛴 재예열·보충·표본 없음·실패) 은 null.
     private bool? Check(GameSettings g, CancellationToken ct, long? roomMib, AutoSettings auto, DateTimeOffset now)
     {
         if (_prewarm.RewarmAlreadyCovered(g))
@@ -306,12 +306,12 @@ public sealed partial class Rewarmer
             return null;
         }
 
-        // 사다리가 목록의 일부가 메모리에 없는 것을 찾았으면 표본이 warm 이어도 식은 것으로 봅니다 (표본은 8 곳뿐). 부분 예열 대기 게임과 트리거가 기다리는 동안은 표시를 둔 채 미룸.
+        // 역순 다시 읽기가 목록의 일부가 메모리에 없는 것을 찾았으면 표본이 warm 이어도 캐시에서 밀려난 것으로 봅니다 (표본은 8 곳뿐). 부분 예열 대기 게임과 트리거가 기다리는 동안은 표시를 둔 채 미룸.
         Solar solar = _prewarm.Solar;
         if (solar.HasMissing(g.Name) && !_prewarm.SupplementPending(g.Name) && !_prewarm.TriggerWaitPending())
         {
             // 점검이 당겨져도 (게임 종료·유예) 표시로 인한 재예열은 게임마다 마지막 예열과 마지막 시도 중 늦은 쪽 뒤 rewarm_minutes 가 지나야 함:
-            // 재예열 뒤 사다리가 곧 표시를 다시 세우거나 예열이 실패·건너뛰어도 HDD 를 주기보다 잦게 읽지 않음
+            // 재예열 뒤 역순 다시 읽기가 곧 표시를 다시 세우거나 예열이 실패·건너뛰어도 HDD 를 주기보다 잦게 읽지 않음
             DateTimeOffset? last = _prewarm.LastWarmed(g.Name);
             lock (_checkLock)
             {
@@ -345,7 +345,7 @@ public sealed partial class Rewarmer
             return Read(result);
         }
 
-        // 식은 앞부분 다시 읽기를 쉬는 게임은 표본도 읽지 않습니다 (표본도 식은 구간의 디스크 읽기).
+        // 캐시에서 밀려난 앞부분 다시 읽기를 일시 중지한 게임은 표본도 읽지 않습니다 (표본도 밀려난 구간의 디스크 읽기).
         if (_prewarm.SupplementPending(g.Name) && _prewarm.PartialRewarmPause(g.Name) is { } pause)
         {
             NoteCheck(g, pause.Resting ? "partial-rewarm-rest" : "partial-rewarm-limit", PartialRewarmRestMessage(g, pause.Until,

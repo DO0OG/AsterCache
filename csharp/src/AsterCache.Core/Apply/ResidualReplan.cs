@@ -40,8 +40,8 @@ public static class ResidualReplan
             }
             catch (PyValueException)
             {
-                // 손상된 활성 계획은 이전 목표의 힌트에서만 빠짐 (저널이 기준이므로 데이터는 잃지 않고, 아래 저널 SHA 대조가 세대를 보장).
-                // 있는데 읽지 못한 경우 (IOException·UnauthorizedAccessException: 잠김 등) 는 그대로 올려 호출자가 일시 오류로 다시 시도.
+                // 손상된 활성 계획은 이전 목표의 힌트에서만 제외됨 (저널이 기준이므로 데이터는 잃지 않고, 아래 저널 SHA 대조가 세대를 보장).
+                // 있는데 읽지 못한 경우 (IOException·UnauthorizedAccessException: 잠김 등) 는 그대로 다시 던져 호출자가 일시 오류로 다시 시도.
             }
         }
 
@@ -88,7 +88,7 @@ public static class ResidualReplan
             built.Stats[PlanGuards.ZoneRunStartKey] = margin.RunStart;
         }
 
-        // 최종 방어선: 이전 계획 파일을 못 읽어 세대를 모르더라도 새 계획의 SHA 가 현재 저널의 계획 SHA 와 같을 수 없게 세대를 올림 (같으면 옛 검증 표본을 재사용함)
+        // 최종 방어선: 이전 계획 파일을 못 읽어 세대를 모르더라도 새 계획의 SHA 가 현재 저널의 계획 SHA 와 같을 수 없게 세대를 높임 (같으면 옛 검증 표본을 재사용함)
         string? journalSha = JournalPlanSha(journalPath);
         for (int bumps = 0; journalSha is not null && built.Sha() == journalSha; bumps++)
         {

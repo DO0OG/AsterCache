@@ -40,7 +40,7 @@ pub fn available_mib() -> Option<u64> {
 }
 
 /// 시스템의 메모리 부족 알림 (`CreateMemoryResourceNotification(LowMemoryResourceNotification)`): 시스템이 정한 기준 아래로 가용 메모리가 내려가면 켜집니다.
-/// 쥐는 동안에만 만들어 두고 한가할 때는 만들지 않습니다.
+/// 매핑을 유지하는 동안에만 만들어 두고 유휴 상태일 때는 만들지 않습니다.
 pub struct LowMemoryNotice(OwnedHandle);
 
 impl LowMemoryNotice {
@@ -60,7 +60,7 @@ impl LowMemoryNotice {
         ok.then_some(state != 0)
     }
 }
-/// 시스템이 지금까지 페이지 파일에 쓴 바이트 (쥐는 동안의 증가분을 기록하는 데 씀).
+/// 시스템이 지금까지 페이지 파일에 쓴 바이트 (매핑을 유지하는 동안의 증가분을 기록하는 데 씀).
 pub fn pagefile_written_bytes() -> Option<u64> {
     let mut buf = [0u8; 512];
     // SAFETY: 버퍼 길이를 바이트로 정확히 넘김.

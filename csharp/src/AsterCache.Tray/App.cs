@@ -347,7 +347,7 @@ internal sealed partial class App : Application
         }
     }
 
-    /// 진행 중인 트레이스는 저장하도록 기다린 뒤 (최대 10 초) 끝냅니다.
+    /// 진행 중인 추적은 저장하도록 기다린 뒤 (최대 10 초) 끝냅니다.
     private async void Quit()
     {
         StopUpdater();

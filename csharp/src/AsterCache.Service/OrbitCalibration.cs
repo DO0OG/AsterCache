@@ -112,7 +112,7 @@ public sealed class OrbitCalibration
         }
     }
 
-    /// 핫 집합 스트림 직전에 한 번 부릅니다. 시도한 읽기 바이트 합계 (조건이 어긋나면 0). limit 이 취소되면 (시간 상한) 다음 읽기를 내지 않고 그 표본은 버립니다 (일부만 읽힌 표본은 모델에 넣지 않음).
+    /// 핫 범위 목록 스트림 직전에 한 번 부릅니다. 시도한 읽기 바이트 합계 (조건이 어긋나면 0). limit 이 취소되면 (시간 상한) 다음 읽기를 내지 않고 그 표본은 버립니다 (일부만 읽힌 표본은 모델에 넣지 않음).
     public long Sample(GameSettings game, IReadOnlyList<ReadOp> ops, string? antiCheatKind, DiskReadCoordinator.Lease? lease, CancellationToken ct, CancellationToken limit = default) =>
         lease is { IsValid: true } ? Probe([(game, antiCheatKind)], ops, lease, ct, false, out _, limit) : 0;
 
@@ -143,7 +143,7 @@ public sealed class OrbitCalibration
             : disk.Length == 0 ? "no_disk_key"
             : games.Any(g => _decide(g.AntiCheatKind) != CapabilityOutcome.Allow) ? "anticheat"
             : games.Any(g => _gameActive(g.Game)) ? "game_active"
-            : _diskBusy(DiskKey(game.OriginRoot)) ? "disk_busy" : null; // 바쁨 판정은 드라이브 문자 기준
+            : _diskBusy(DiskKey(game.OriginRoot)) ? "disk_busy" : null; // 사용 중 판정은 드라이브 문자 기준
         if (reason is not null)
         {
             return 0;
@@ -166,7 +166,7 @@ public sealed class OrbitCalibration
         // 최근 읽은 위치 (이전 스트림과 이번 스트림) 에서 MinProbeGapBytes 안의 위치는 후보에서 뺍니다: 드라이브 캐시 적중 방지
         ILookup<string, long> Avoid() => recent.Concat(mine).ToLookup(r => r.Path, r => r.Offset, StringComparer.OrdinalIgnoreCase);
 
-        // 디스크 바쁨은 자기 표본 읽기 때문에 참이 될 수 있어 시작 때만 보고, 게임 활성은 읽기마다 다시 봅니다
+        // 디스크 사용 중 판정은 자기 표본 읽기 때문에 참이 될 수 있어 시작 때만 보고, 게임 활성은 읽기마다 다시 봅니다
         bool CanIssue(int size) => (lease?.IsValid ?? true) && !token.IsCancellationRequested && !games.Any(g => _gameActive(g.Game)) && bytes + size <= Orbit3Constants.MaxProbeBytesPerStream;
 
         for (int i = 0; i < Orbit3Constants.SeekProbeReads && CanIssue(Orbit3Constants.SeekProbeBytes); i++)

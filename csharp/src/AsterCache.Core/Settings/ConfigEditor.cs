@@ -21,7 +21,7 @@ public sealed record GameInput(
 /// config.json 편집. 바꾼 결과 전체를 SettingsStore 검증에 통과시킨 뒤에만 씁니다 (서비스가 읽을 수 없는 설정을 만들지 않음).
 /// 쓰기 형식은 고정 (들여쓰기 2, UTF-8 BOM 없음, LF) 이라 이 형식의 파일은 읽고 쓰면 바이트가 그대로입니다.
 /// 읽기-수정-쓰기는 데이터 폴더의 config.json.lock 을 독점으로 잡고 하므로 트레이와 서비스가 동시에 고쳐도 서로의 변경을 덮지 않습니다.
-/// sleep (밀리초)·now 는 잠금·교체 재시도의 대기와 시계 (시험이 바꿈, 기본은 실제로 잠).
+/// sleep (밀리초)·now 는 잠금·교체 재시도의 대기와 시계 (테스트가 바꿈, 기본은 실제로 잠).
 public sealed class ConfigEditor(string dataDir, int lockWaitMs = 5000, Action<int>? sleep = null, Func<DateTime>? now = null)
 {
     private const int LockRetryMs = 100;
@@ -594,7 +594,7 @@ public sealed class ConfigEditor(string dataDir, int lockWaitMs = 5000, Action<i
         return game;
     }
 
-    /// config.json.lock 을 독점으로 엽니다 (잠겨 있으면 100 ms 간격으로 lockWaitMs 까지 재시도 후 IOException). 닫으면 풀립니다.
+    /// config.json.lock 을 독점으로 엽니다 (잠겨 있으면 100 ms 간격으로 lockWaitMs 까지 재시도 후 IOException). 닫으면 해제됩니다.
     private FileStream Lock()
     {
         Directory.CreateDirectory(dataDir);

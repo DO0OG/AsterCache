@@ -82,7 +82,7 @@ internal static unsafe partial class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool UnmapViewOfFile(nint baseAddress);
 
-    // 잠그지 않은 범위에 부르면 FALSE 와 오류 158 (ERROR_NOT_LOCKED) 을 돌려주지만 그 범위를 작업 집합에서 뺍니다 (ViewHold 가 내놓는 데 씀).
+    // 잠그지 않은 범위에 부르면 FALSE 와 오류 158 (ERROR_NOT_LOCKED) 을 돌려주지만 그 범위를 작업 집합에서 뺍니다 (ViewHold 가 해제하는 데 씀).
     [LibraryImport(Kernel32, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool VirtualUnlock(nint address, nuint size);

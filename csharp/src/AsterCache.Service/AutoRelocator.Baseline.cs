@@ -8,8 +8,8 @@ namespace AsterCache.Service;
 /// AutoRelocator 의 재배치 전 디스크 기준 속도 측정과 재배치 뒤 회복 감시 시작.
 public sealed partial class AutoRelocator
 {
-    // 쓰기 직전 기준 속도: 대상 존 (이미 할당돼 있을 때만: 빈 영역은 SMR 이 0 을 즉시 돌려 과대) 과 존에서 4 GiB 뒤의 할당된 기준 구간을 같은 1~3 회전 칸에서 재 중앙값으로 집계합니다.
-    // 각 칸은 존·참조가 ProbeRound 하나 (192 MiB·10 s, token 취소) 를 나눠 씁니다. 못 재거나 회전 간격이 없으면 Baseline null (고정 분), 게임 시작·바쁨이면 Interrupted (이번 틱에 재배치하지 않음) 입니다.
+    // 쓰기 직전 기준 속도: 대상 재배치 영역 (이미 할당돼 있을 때만: 빈 영역은 SMR 이 0 을 즉시 돌려 과대) 과 재배치 영역에서 4 GiB 뒤의 할당된 기준 구간을 같은 1~3 회전 칸에서 재 중앙값으로 집계합니다.
+    // 각 칸은 재배치 영역·참조가 ProbeRound 하나 (192 MiB·10 s, token 취소) 를 나눠 씁니다. 못 재거나 회전 간격이 없으면 Baseline null (고정 분), 게임 시작·디스크 사용 중이면 Interrupted (이번 주기에 재배치하지 않음) 입니다.
     private (DriveBaseline? Baseline, bool Interrupted) MeasureBaseline(GameSettings g, PlanFile plan, CancellationToken token)
     {
         try

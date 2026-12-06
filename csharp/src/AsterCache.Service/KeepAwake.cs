@@ -10,7 +10,7 @@ using AsterCache.Windows;
 
 namespace AsterCache.Service;
 
-/// KeepAwake 가 바깥 세계에 닿는 곳 전부. 시험은 가짜로 바꿉니다.
+/// KeepAwake 가 바깥 세계에 닿는 곳 전부. 테스트는 가짜로 바꿉니다.
 public sealed class KeepAwakeEnv
 {
     private const int BatteryNeverOk = 101; // 배터리면 남은 비율과 상관없이 거짓
@@ -18,7 +18,7 @@ public sealed class KeepAwakeEnv
     /// 지역 시각 (습관 판정이 요일·시각을 이 오프셋으로 봄).
     public required Func<DateTimeOffset> Now { get; init; }
 
-    /// 주기 계산용 단조 경과 시간: 벽시계가 뒤로 가도 주기가 유지됩니다.
+    /// 주기 계산용 단조 경과 시간: 시스템 시계가 뒤로 가도 주기가 유지됩니다.
     public Func<TimeSpan> Elapsed { get; init; } = () => Mono.Elapsed;
 
     private static readonly Stopwatch Mono = Stopwatch.StartNew();
@@ -26,7 +26,7 @@ public sealed class KeepAwakeEnv
     /// 'X:' 가 HDD 인가 (SSD 면 false, 모르면 null: 모르는 디스크는 건드리지 않음).
     public required Func<string, bool?> IsHdd { get; init; }
 
-    /// 두 드라이브 ('X:') 가 같은 물리 디스크인가 (모르면 참): 한 디스크는 한 번만 깨우면 됨. 시험 기본값은 드라이브 문자 비교.
+    /// 두 드라이브 ('X:') 가 같은 물리 디스크인가 (모르면 참): 한 디스크는 한 번만 읽으면 됨. 테스트 기본값은 드라이브 문자 비교.
     public Func<string, string, bool> SameDisk { get; init; } = AutoEnv.SameLetter;
 
     public required Func<IEnumerable<string>, bool> AnyRunning { get; init; }
@@ -63,14 +63,14 @@ public sealed class KeepAwakeEnv
     };
 }
 
-/// HDD 깨워 두기: Windows 가 유휴 N 분 뒤 HDD 를 끄면 다음 첫 접근이 스핀업 수 초라, 게임을 할 것 같은 동안 (런처 실행 중이거나 지금이 플레이하던 시간대) 게임 드라이브에서 4 KiB 를 읽습니다.
-/// 주기는 min(10 분, 0.6 x 디스크 끄기 시간): 끄기 전에 깨워야 하므로. 끄기 시간이 2 분 미만이거나 읽지 못하면 쉽니다. 종류를 모르는 (null) 디스크는 건너뜁니다.
+/// HDD 디스크 절전 방지 읽기: Windows 가 유휴 N 분 뒤 HDD 를 끄면 다음 첫 접근이 스핀업 수 초라, 게임을 할 것 같은 동안 (런처 실행 중이거나 지금이 플레이하던 시간대) 게임 드라이브에서 4 KiB 를 읽습니다.
+/// 주기는 min(10 분, 0.6 x 디스크 끄기 시간): 끄기 전에 읽어야 하므로. 끄기 시간이 2 분 미만이거나 읽지 못하면 일시 중지합니다. 종류를 모르는 (null) 디스크는 건너뜁니다.
 /// 전원 설정은 1 시간마다 다시 읽고 (읽기만, 바꾸지 않음), 서비스 로그는 드라이브별 시작·중단과 설정 상태가 바뀔 때만 한 줄.
 public sealed class KeepAwake
 {
     public static readonly TimeSpan Every = TimeSpan.FromMinutes(10); // 주기의 상한
     public static readonly TimeSpan PowerRecheck = TimeSpan.FromHours(1);
-    public const int MinIdleSeconds = 120; // 디스크 끄기 시간이 이보다 짧으면 깨워 둘 수 없음
+    public const int MinIdleSeconds = 120; // 디스크 끄기 시간이 이보다 짧으면 절전 방지 읽기를 할 수 없음
     public const double IdleFraction = 0.6;
     public const int ReadBytes = 4096;
     public const long MinFileBytes = 1L << 20;
@@ -98,7 +98,7 @@ public sealed class KeepAwake
 
     public void SetDiskReadCoordinator(DiskReadCoordinator coordinator) => _coordinator = coordinator;
 
-    /// 디스크 끄기 시간 (초) 에서 읽는 주기: min(10 분, 0.6 x 끄기 시간), 끄기 시간이 2 분 미만이거나 (0 = 안 끔 포함) 읽지 못했으면 null (쉼).
+    /// 디스크 끄기 시간 (초) 에서 읽는 주기: min(10 분, 0.6 x 끄기 시간), 끄기 시간이 2 분 미만이거나 (0 = 안 끔 포함) 읽지 못했으면 null (일시 중지).
     public static TimeSpan? Interval(int? idleSeconds) =>
         idleSeconds is { } s && s >= MinIdleSeconds ? TimeSpan.FromSeconds(Math.Min(Every.TotalSeconds, s * IdleFraction)) : null;
 
@@ -143,7 +143,7 @@ public sealed class KeepAwake
                 continue;
             }
 
-            // 같은 물리 디스크에서 게임이 이미 돌고 있으면 디스크는 깨어 있으므로 건너뜀
+            // 같은 물리 디스크에서 게임이 이미 실행 중이면 디스크는 절전 상태가 아니므로 건너뜀
             if (GameOnDisk(s, letter))
             {
                 continue;
@@ -170,7 +170,7 @@ public sealed class KeepAwake
             string? file = PickCached(g);
             if (file is not null && GameOnDisk(s, letter))
             {
-                continue; // 파일 탐색 뒤 읽기 직전에 한 번 더 (탐색 중에 게임이 떴을 수 있음): 읽지 않고 고른 파일은 유지
+                continue; // 파일 탐색 뒤 읽기 직전에 한 번 더 (탐색 중에 게임이 실행됐을 수 있음): 읽지 않고 고른 파일은 유지
             }
 
             bool? read = file is null ? false : TryRead(g, file);
@@ -209,7 +209,7 @@ public sealed class KeepAwake
         }
     }
 
-    /// 서비스 종료: 깨워 두던 드라이브가 있으면 중단 로그.
+    /// 서비스 종료: 절전 방지 읽기를 하던 드라이브가 있으면 중단 로그.
     public void Stop() => Update([]);
 
     /// 같은 요일·±2 시간 (PrewarmScore 의 습관 창) 에 플레이한 적이 있는가.

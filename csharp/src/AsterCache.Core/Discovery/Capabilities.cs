@@ -44,7 +44,7 @@ public static class Capabilities
         _ => Unknown("unsupported capability"),
     };
 
-    /// 아직 배선되지 않은 정책 기본값 (시험에서만 확인).
+    /// 아직 배선되지 않은 정책 기본값 (테스트에서만 확인).
     private static CapabilityDecision NewPrefetch(string? kind)
     {
         if (kind is null)
@@ -72,7 +72,7 @@ public static class Capabilities
         ? Block("current pin policy forbids this anti-cheat kind")
         : Allow("current pin policy allows this anti-cheat kind");
 
-    /// 아직 배선되지 않은 정책 기본값 (시험에서만 확인): 현재 재배치 경로는 unknown·빈 문자열도 막지 않아 (AutoRelocatorTests 가 고정) 연결하면 결과가 달라짐.
+    /// 아직 배선되지 않은 정책 기본값 (테스트에서만 확인): 현재 재배치 경로는 unknown·빈 문자열도 막지 않아 (AutoRelocatorTests 가 고정) 연결하면 결과가 달라짐.
     // AutoRelocator keeps the supplemental profile replan and confirmation marker checks. 설계에 따라 unknown(대소문자 무관)과 빈 문자열만 막습니다.
     private static CapabilityDecision Relocate(string? kind) => kind == "" || string.Equals(kind, "unknown", StringComparison.OrdinalIgnoreCase)
         ? Block("unknown or empty anti-cheat blocks relocation")
@@ -83,7 +83,7 @@ public static class Capabilities
         ? Allow("no anti-cheat is present")
         : Block("tiering is refused when any anti-cheat kind is present");
 
-    // 게임 실행 중 유지 목록 붙들기 (memory.keep_hold): 서비스 자기 프로세스의 읽기 전용 매핑이고 게임·런처·안티치트 프로세스를 열지 않습니다. 트레이스를 금지하는 종류에서는 하지 않고, 리코셰와 안티치트가 없는 게임은 허용합니다 (고정과 달리 리코셰를 막지 않음).
+    // 게임 실행 중 유지 목록 매핑 유지 (memory.keep_hold): 서비스 자기 프로세스의 읽기 전용 매핑이고 게임·런처·안티치트 프로세스를 열지 않습니다. 추적을 금지하는 종류에서는 하지 않고, 리코셰와 안티치트가 없는 게임은 허용합니다 (고정과 달리 리코셰를 막지 않음).
     private static CapabilityDecision Hold(string? kind) => ForbidsHold(kind)
         ? Block("current hold policy forbids this anti-cheat kind")
         : Allow("current hold policy allows this anti-cheat kind");

@@ -7,7 +7,7 @@ public sealed record TierPick(string Path, long Size, long HotBytes);
 
 public sealed record TierSelection(IReadOnlyList<TierPick> Files, long MovedBytes, long CoveredHotBytes, long TotalHotBytes, IReadOnlyList<string> Missing);
 
-/// SSD 로 옮길 파일 고르기 (측정용 tier_plan.py 와 같은 규칙): 파일마다 트레이스가 읽은 구간의 합집합 (핫 바이트) 을 재고,
+/// SSD 로 옮길 파일 고르기 (측정용 tier_plan.py 와 같은 규칙): 파일마다 추적 기록이 읽은 구간의 합집합 (핫 바이트) 을 재고,
 /// "핫 바이트 / 파일 크기" 가 높은 순으로 예산 안에 들어가는 파일을 담습니다. 안 들어가는 파일은 건너뛰고 더 작은 파일은 계속 담습니다.
 /// 게임 exe·dll 은 제외 (안티치트·런처의 서명 검사를 피함). 허용 루트 밖의 파일도 제외.
 public static class TierSelector

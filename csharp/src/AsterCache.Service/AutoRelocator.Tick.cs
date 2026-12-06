@@ -4,13 +4,13 @@ using AsterCache.Core.Settings;
 
 namespace AsterCache.Service;
 
-/// AutoRelocator 의 재적용 틱: 한 틱에서 할 일을 고르고, 유휴·대기 상태를 따지고, 기록 없는 예열을 예약.
+/// AutoRelocator 의 재적용 주기: 한 주기에서 할 일을 고르고, 유휴·대기 상태를 따지고, 기록 없는 예열을 예약.
 public sealed partial class AutoRelocator
 {
     public void Tick(ReapplyGate gate, CancellationToken ct)
     {
         CleanupRemovedGameCaches();
-        var warms = new List<(GameSettings Game, string Why)>(); // 틱 끝에서 요청 (재배치를 예열보다 먼저, 예열이 틱을 늦추지 않게)
+        var warms = new List<(GameSettings Game, string Why)>(); // 주기 끝에서 요청 (재배치를 예열보다 먼저, 예열이 주기를 늦추지 않게)
         try
         {
             TickCore(gate, ct, warms);
@@ -88,7 +88,7 @@ public sealed partial class AutoRelocator
     private void TickCore(ReapplyGate gate, CancellationToken ct, List<(GameSettings Game, string Why)> warms)
     {
         AsterSettings s = _settings();
-        _env.CpuPercent(); // 틱마다 불러 두 표본 사이가 한 틱이 되게 함 (재배치 유휴 판정에는 쓰지 않음)
+        _env.CpuPercent(); // 주기마다 불러 두 표본 사이가 한 주기가 되게 함 (재배치 유휴 판정에는 쓰지 않음)
         if (!s.Auto.Enabled)
         {
             return;
@@ -97,7 +97,7 @@ public sealed partial class AutoRelocator
         _recovery.Poll();
         foreach (GameSettings g in s.Games)
         {
-            _ = ReapplyRepeatHeld(g, s.Auto); // 7일이 지났거나 배치 방식이 바뀌었으면 쉬는 표시를 거둠 (쉬는 게임의 재배치 차단은 아래 틱과 재적용 게이트가 함)
+            _ = ReapplyRepeatHeld(g, s.Auto); // 7일이 지났거나 배치 방식이 바뀌었으면 일시 중지 표시를 거둠 (일시 중지된 게임의 재배치 차단은 아래 주기 작업과 재적용 게이트가 함)
         }
 
         RecoverReplan(s);
@@ -139,7 +139,7 @@ public sealed partial class AutoRelocator
             if (RecoveryHeldUntil(g) is { } heldUntil)
             {
                 WarmNewTrace(g, warms); // 예열은 막지 않음
-                Note(g, AutoStage.WaitingIdle, HoldText(heldUntil)); // 점유 충돌 보류: 재시작해도 풀리지 않음 (auto_status 에 저장)
+                Note(g, AutoStage.WaitingIdle, HoldText(heldUntil)); // 점유 충돌 보류: 재시작해도 해제되지 않음 (auto_status 에 저장)
                 continue;
             }
 
@@ -173,17 +173,17 @@ public sealed partial class AutoRelocator
 
             if (!_env.FileExists(g.Plan) && (AnyGameRunning(g) || !PlanIfMissing(g, s)))
             {
-                continue; // 게임이 도는 중이면 디스크를 건드리지 않고, 계획이 실패했으면 failed 로 기록됨
+                continue; // 게임이 실행 중이면 디스크를 건드리지 않고, 계획이 실패했으면 failed 로 기록됨
             }
 
-            WarmNewTrace(g, warms); // 재배치를 못 하거나 기다리는 동안에도 트레이스가 있으면 바로 체감할 수 있게
+            WarmNewTrace(g, warms); // 재배치를 못 하거나 기다리는 동안에도 추적 기록이 있으면 바로 체감할 수 있게
             if (!_env.Capabilities(g.OriginRoot).CanRelocate)
             {
                 Note(g, AutoStage.Skipped, DriveCapabilities.PrewarmOnly); // 시스템 HDD: 읽기 전용 예열만, 재배치 없음
                 continue;
             }
 
-            if (!relocateOn || !GamePolicy.AllowsRelocate(g)) // 재배치를 막은 게임은 자동 재배치를 끈 설정과 같은 길 (기존 보류·계획·새 트레이스 예열 그대로)
+            if (!relocateOn || !GamePolicy.AllowsRelocate(g)) // 재배치를 막은 게임은 자동 재배치를 끈 설정과 같은 경로 (기존 보류·계획·새 추적 기록 예열 그대로)
             {
                 Note(g, AutoStage.Skipped, relocateOn ? $"game policy: {GamePolicy.ModeName(g.Mode)}" : RelocateOff);
                 continue;
@@ -243,7 +243,7 @@ public sealed partial class AutoRelocator
         GameSettings next = ready[0];
         if (IsWarming(next.Name))
         {
-            return; // 그 게임의 예열이 읽는 중이면 이동은 다음 틱에 (유휴 조건은 그대로 이어짐)
+            return; // 그 게임의 예열이 읽는 중이면 이동은 다음 주기에 (유휴 조건은 그대로 이어짐)
         }
 
         gate.Run(ct, token =>
@@ -252,11 +252,11 @@ public sealed partial class AutoRelocator
             return true;
         }, () => AnyGameRunning(next));
         _idle.Reset(); // 다음 재배치도 다시 유휴를 기다림
-        Warm(next, "after relocation", warms); // 끝났든 보류·실패했든 트레이스가 있으면 그 범위로 바로 예열 (새 배치가 RAM 에 오르게)
+        Warm(next, "after relocation", warms); // 끝났든 보류·실패했든 추적 기록이 있으면 그 범위로 바로 예열 (새 배치가 RAM 에 오르게)
     }
 
-    // 부트스트랩 S2: 원시 트레이스도 boot 트레이스도 (S1: 공유 프로필이 만든 것 포함) 없는 등록 게임은 Windows 프리페치 기록 (.pf) 으로 boot 트레이스를 만듭니다.
-    // 못 만들면 (프리페처 꺼짐, 맞는 기록 없음) 바로 아래 WarmCold (S3) 가 폴더 통째·엔진 프로필로 예열합니다. 재배치 대상 (HDD) 에서 게임이 돌지 않을 때만, 게임마다 발견 주기에 한 번 시도합니다.
+    // 부트스트랩 S2: 원시 추적 기록도 boot 추적 기록도 (S1: 공유 프로필이 만든 것 포함) 없는 등록 게임은 Windows 프리페치 기록 (.pf) 으로 boot 추적 기록을 만듭니다.
+    // 못 만들면 (프리페처 꺼짐, 맞는 기록 없음) 바로 아래 WarmCold (S3) 가 폴더 전체·엔진 프로필로 예열합니다. 재배치 대상 (HDD) 에서 게임이 실행 중이 아닐 때만, 게임마다 발견 주기에 한 번 시도합니다.
     private void PrefetchBootstrap(AsterSettings s)
     {
         IReadOnlyDictionary<string, DateTimeOffset> played = _status.LastPlayed();
@@ -283,7 +283,7 @@ public sealed partial class AutoRelocator
         }
     }
 
-    // 기록 (원시 트레이스·prefetch 기록) 이 없는 등록 게임은 첫 실행 없이 폴더 통째·엔진 프로필로 예열합니다 (게임당 서비스 실행 중 한 번: 일시적 이유로 건너뛰면 다음 틱에 다시).
+    // 기록 (원시 추적 기록·prefetch 기록) 이 없는 등록 게임은 첫 실행 없이 폴더 전체·엔진 프로필로 예열합니다 (게임당 서비스 실행 중 한 번: 일시적 이유로 건너뛰면 다음 주기에 다시).
     // 자동 모드의 재배치 대상 (HDD) 에서만 합니다. 서비스 시작·런처 트리거 때의 예열은 Prewarmer 가 직접 합니다.
     private void WarmCold(AsterSettings s, List<(GameSettings Game, string Why)> warms)
     {
@@ -313,18 +313,18 @@ public sealed partial class AutoRelocator
     private bool NeedsWork(GameSettings g, bool relocateOn)
     {
         AutoGameEntry? e = _status.Get(g.Name);
-        // 실패한 게임은 서비스 실행당 한 번 다시 시도하고 (저장된 실패 시각 e.At 은 트레이스가 먼저 쓰여 있으면 영영 못 넘으므로 쓰지 않음), 그 뒤로는 트레이스가 새로 쓰였을 때만 다시 시도합니다.
-        // 이번 실행의 실패 시각은 Fail 이 남김 (같은 트레이스로는 되풀이하지 않음).
+        // 실패한 게임은 서비스 실행당 한 번 다시 시도하고 (저장된 실패 시각 e.At 은 추적 기록이 먼저 쓰여 있으면 영영 못 넘으므로 쓰지 않음), 그 뒤로는 추적 기록이 새로 쓰였을 때만 다시 시도합니다.
+        // 이번 실행의 실패 시각은 Fail 이 남김 (같은 추적 기록으로는 반복하지 않음).
         DateTimeOffset failedAt = _planFailedAt.GetValueOrDefault(g.Name, DateTimeOffset.MinValue);
         bool reopened = e is { Stage: AutoStage.Failed, RelocatedAt: null }
             && (AutoTracer.PlanTracePath(g, _env) is { } latest && _env.FileWriteTime(latest) is { } written && written > failedAt
-                || IsRetriedHourly(e.Detail) && _env.Now() - failedAt >= StoppedRecheck); // 무결성 실패 (data check failed) 가 아닌 모든 실패는 새 트레이스가 없어도 (트레이스 금지 게임) StoppedRecheck 마다 다시 평가
+                || IsRetriedHourly(e.Detail) && _env.Now() - failedAt >= StoppedRecheck); // 무결성 실패 (data check failed) 가 아닌 모든 실패는 새 추적 기록이 없어도 (추적 기록 금지 게임) StoppedRecheck 마다 다시 평가
         bool stageOpen = reopened || e is null || e.Stage is not (AutoStage.Done or AutoStage.Failed)
             && !(e.Stage == AutoStage.Skipped && !relocateOn)
             && e.RelocatedAt is null;
         if (!stageOpen || AutoTracer.PlanTracePath(g, _env) is null)
         {
-            if (stageOpen && ReplanKept(_status, g.Name)) // 트레이스를 유지한 채 재계획을 기다리다 트레이스가 사라진 경우 (삭제·격리): 보류가 영영 풀리지 않게 다음 플레이에서 다시 트레이스하는 상태로
+            if (stageOpen && ReplanKept(_status, g.Name)) // 추적 기록을 유지한 채 재계획을 기다리다 추적 기록이 사라진 경우 (삭제·격리): 보류가 영영 해제되지 않는 일이 없게 다음 플레이에서 다시 추적하는 상태로
             {
                 _status.ResetForReplan(g.Name, ReplanDetail);
             }
@@ -366,7 +366,7 @@ public sealed partial class AutoRelocator
             _prewarmHeld = prewarming;
             if (prewarming)
             {
-                _log.Info($"auto relocation waits: {StartupPrewarmBusy}"); // 한 번만: 읽는 동안 틱마다 남기지 않음
+                _log.Info($"auto relocation waits: {StartupPrewarmBusy}"); // 한 번만: 읽는 동안 주기마다 남기지 않음
             }
         }
 

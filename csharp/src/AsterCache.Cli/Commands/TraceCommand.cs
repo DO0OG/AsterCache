@@ -149,7 +149,7 @@ internal static class TraceCommand
         }
     }
 
-    // eventsLost: .etl / 실시간 세션이 버퍼 부족으로 잃은 이벤트 수. 0 이 아니면 읽기가 빠졌을 수 있습니다 (trace JSON 형식은 그대로 두고 이 줄에만 남깁니다).
+    // eventsLost: .etl / 실시간 세션이 버퍼 부족으로 잃은 이벤트 수. 0 이 아니면 일부 읽기가 기록되지 않았을 수 있습니다 (trace JSON 형식은 그대로 두고 이 줄에만 남깁니다).
     private static List<TraceEvent> Build(TextWriter o, string name, List<TraceRecord> records, IReadOnlyList<string> exes, string prefix, long? eventsLost = null)
     {
         (List<TraceEvent> events, BuildStats st) = TraceBuilder.Build(records, exes, prefix);

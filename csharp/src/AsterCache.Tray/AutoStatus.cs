@@ -213,16 +213,16 @@ public sealed partial record AutoStatusFile(IReadOnlyDictionary<string, AutoGame
 
         if ((g.Detail ?? string.Empty).Contains("relocated (profile)", StringComparison.Ordinal))
         {
-            parts.Add(L.Get(lang, "Stage_RelocatedProfile")); // boot 트레이스 (가져온 프로필) 로 재배치함
+            parts.Add(L.Get(lang, "Stage_RelocatedProfile")); // boot 추적 기록 (가져온 프로필) 로 재배치함
         }
         else if ((g.Detail ?? string.Empty).Contains("relocated (prefetch)", StringComparison.Ordinal))
         {
-            parts.Add(L.Get(lang, "Stage_RelocatedPrefetch")); // boot 트레이스 (Windows 프리페치 기록) 로 재배치함
+            parts.Add(L.Get(lang, "Stage_RelocatedPrefetch")); // boot 추적 기록 (Windows 프리페치 기록) 로 재배치함
         }
 
         if (TraceUnavailableTag.Match(g.Detail ?? string.Empty) is { Success: true } blocked)
         {
-            parts.Add(L.Get(lang, "Stage_TraceUnavailable", blocked.Groups[1].Value, blocked.Groups[2].Value)); // 안티치트로 트레이스를 더 모을 수 없음
+            parts.Add(L.Get(lang, "Stage_TraceUnavailable", blocked.Groups[1].Value, blocked.Groups[2].Value)); // 안티치트로 추적 기록을 더 모을 수 없음
         }
 
         if (SsdTierTag.Match(g.Detail ?? string.Empty) is { Success: true } tier)
@@ -256,7 +256,7 @@ public sealed partial record AutoStatusFile(IReadOnlyDictionary<string, AutoGame
         return parts;
     }
 
-    /// 기본 화면에 남길 보류·실패 사유: 대기·실패·건너뜀의 사유 (모르는 사유는 실패·건너뜀에서만 원문 그대로)와 안티치트 트레이스 불가. 없으면 null.
+    /// 기본 화면에 남길 보류·실패 사유: 대기·실패·건너뜀의 사유 (모르는 사유는 실패·건너뜀에서만 원문 그대로)와 안티치트 추적 불가. 없으면 null.
     public static string? HoldReason(AutoGame g, string lang)
     {
         var parts = new List<string>();
@@ -316,7 +316,7 @@ public sealed partial record AutoStatusFile(IReadOnlyDictionary<string, AutoGame
     private static partial Regex PrewarmTag();
 
     /// "자동: 이름 발견 → [트레이스 수집 중]" 처럼 현재 단계까지 보이고 현재 단계는 [ ] 로 감쌉니다. 실패·건너뜀은 사유를 덧붙입니다.
-    /// 첫 실행 학습 (learning) 은 트레이스 수집 자리에 들어가고 선행 읽기 양을, 예열이 끝난 대기·완료는 "예열됨" 을 덧붙입니다.
+    /// 첫 실행 학습 (learning) 은 추적 수집 자리에 들어가고 선행 읽기 양을, 예열이 끝난 대기·완료는 "예열됨" 을 덧붙입니다.
     public static string Line(string name, AutoGame g, string lang)
     {
         string[] chain = g.Stage == "learning" ? [.. Chain.Select(s => s == "tracing" ? "learning" : s)] : Chain;

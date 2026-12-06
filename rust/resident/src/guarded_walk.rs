@@ -1,4 +1,4 @@
-//! 겹친 읽기로 유휴 집합을 올리고 빠짐을 확인하는 순수한 순회 규칙입니다.
+//! 겹친 읽기로 게임이 실행 중이 아닐 때의 범위 목록을 예열하고 캐시 점검을 하는 순수한 순회 규칙입니다.
 
 use crate::constants::{GUARDED_READ_BYTES, MIB, PROBE_MISS_COST_BYTES};
 use crate::plan::{Range, SetData};
@@ -11,10 +11,10 @@ pub struct ReadObservation {
     pub cache_hit: bool,
     /// 읽기를 발행한 때부터 완료(또는 마지막으로 본 때)까지의 시간.
     pub elapsed_ms: f64,
-    /// 호출 직후 `OVERLAPPED.Internal` 이 펜딩이었는가, 그리고 호출부터 그 값을 읽은 직후까지 걸린 시간 (적중 판별의 근거, 실측용).
+    /// 호출 직후 `OVERLAPPED.Internal` 이 대기 중이었는가, 그리고 호출부터 그 값을 읽은 직후까지 걸린 시간 (적중 판별의 근거, 실측용).
     pub pending_at_return: bool,
     pub issue_ms: f64,
-    /// R4 에서 펜딩 요청을 취소한 뒤 완료까지 기다린 시간.
+    /// R4 에서 대기 중인 요청을 취소한 뒤 완료까지 기다린 시간.
     pub cancel_wait_ms: f64,
 }
 
@@ -32,7 +32,7 @@ pub trait GuardedReadBackend {
     fn read_at(&mut self, session: &mut Self::Session, offset: u64, length: u32, processed_bytes: u64, stop: &mut dyn StopCheck) -> ReadResult;
 }
 
-/// 유휴 읽기는 분류 시점에 완료됐고 호출부터 그 시점까지 짧으면 적중입니다. R4 는 반환 때 펜딩이 아니고 호출도 짧아야 적중입니다.
+/// 게임이 실행 중이 아닐 때의 읽기는 분류 시점에 완료됐고 호출부터 그 시점까지 짧으면 캐시 적중입니다. R4 는 반환 때 대기 중이 아니고 호출도 짧아야 캐시 적중입니다.
 pub fn is_cache_hit(pending_at_return: bool, completed_at_check: bool, issue_ms: f64, elapsed_ms: f64, max_ms: f64, reread: bool) -> bool {
     if reread {
         !pending_at_return && completed_at_check && issue_ms < max_ms
@@ -65,7 +65,7 @@ pub struct GuardedProbeReport {
     pub stop: StopReason,
     /// 표본마다 첫 관측: 캐시에 없었으면 `Some(true)`. 읽지 못했으면 `None`. 한 번 정해진 값은 재시도에서도 바꾸지 않습니다.
     pub samples: Vec<Option<bool>>,
-    /// 예산에 단 읽기 바이트: 빠진 표본 하나를 `PROBE_MISS_COST_BYTES` 로 셉니다.
+    /// 예산에 단 읽기 바이트: 캐시에 없는 표본 하나를 `PROBE_MISS_COST_BYTES` 로 셉니다.
     pub read_bytes: u64,
     pub cache_hits: u64,
     pub cache_misses: u64,
@@ -79,7 +79,7 @@ enum FileOutcome {
     Stopped(StopReason),
 }
 
-/// 지시 파일의 순서에서 연달아 나오는 같은 파일의 범위 묶음. 떨어져 다시 나오는 파일은 다른 묶음이라 그때 다시 엽니다.
+/// 계획 파일의 순서에서 연달아 나오는 같은 파일의 범위 묶음. 떨어져 다시 나오는 파일은 다른 묶음이라 그때 다시 엽니다.
 struct Segment<T> {
     file: usize,
     items: Vec<T>,
@@ -136,7 +136,7 @@ fn read_ranges<B: GuardedReadBackend>(
     report: &mut GuardedReport,
     stop: &mut dyn StopCheck,
 ) -> FileOutcome {
-    // 파일을 열기 직전에 멈춤 조건(게임 시작·서비스 정지·지시 파일 변경)을 봅니다.
+    // 파일을 열기 직전에 멈춤 조건(게임 시작·서비스 정지·계획 파일 변경)을 봅니다.
     if let Some(reason) = stop.should_stop(report.processed_bytes, GUARDED_READ_BYTES) {
         return FileOutcome::Stopped(reason);
     }
@@ -198,14 +198,14 @@ fn read_ranges<B: GuardedReadBackend>(
     FileOutcome::Complete
 }
 
-/// 지시 파일의 순서대로 읽습니다: 연달아 나오는 같은 파일의 범위만 한 번 연 핸들로 읽고, 열지 못한 파일은 그 순회에서 다시 열지 않고 끝에서 한 번 다시 시도합니다.
+/// 계획 파일의 순서대로 읽습니다: 연달아 나오는 같은 파일의 범위만 한 번 연 핸들로 읽고, 열지 못한 파일은 그 순회에서 다시 열지 않고 끝에서 한 번 다시 시도합니다.
 pub fn lift<B: GuardedReadBackend>(backend: &mut B, set: &SetData, budget_bytes: u64, stop: &mut dyn StopCheck) -> GuardedReport {
     lift_with_budget_stop(backend, set, budget_bytes, StopReason::BudgetExhausted, stop)
 }
 
 pub fn lift_with_budget_stop<B: GuardedReadBackend>(backend: &mut B, set: &SetData, budget_bytes: u64, budget_stop_reason: StopReason, stop: &mut dyn StopCheck) -> GuardedReport {
     let mut report = GuardedReport { stop: StopReason::Completed, ..GuardedReport::default() };
-    // 올리기 집합 (`SetData::lift_set`) 은 유휴 전용 파일을 맨 뒤에 붙입니다. 기존 범위의 재시도가 유휴 전용 범위보다 먼저 오도록 두 묶음을 따로 돌립니다.
+    // 예열할 범위 목록 (`SetData::lift_set`) 은 게임이 실행 중이 아닐 때만 예열하는 파일을 맨 뒤에 붙입니다. 기존 범위의 재시도가 그 범위보다 먼저 오도록 두 묶음을 따로 돌립니다.
     let idle_from = set.files.len().saturating_sub(set.idle.files.len());
     let (base, idle): (Vec<_>, Vec<_>) = range_segments(set).into_iter().partition(|segment| segment.file < idle_from);
     for group in [&base, &idle] {
@@ -273,7 +273,7 @@ fn lift_group<B: GuardedReadBackend>(backend: &mut B, segments: &[Segment<Range>
     true
 }
 
-#[allow(clippy::too_many_arguments)] // 멈춘 까닭 인자 하나를 더하는 변경이라 구조체로 묶지 않음
+#[allow(clippy::too_many_arguments)] // 멈춘 사유 인자 하나를 더하는 변경이라 구조체로 묶지 않음
 fn read_samples<B: GuardedReadBackend>(
     backend: &mut B,
     file: usize,
@@ -284,7 +284,7 @@ fn read_samples<B: GuardedReadBackend>(
     report: &mut GuardedProbeReport,
     stop: &mut dyn StopCheck,
 ) -> FileOutcome {
-    // 이미 첫 관측이 있는 표본은 다시 읽지 않습니다 (재시도에서 이미 올라온 표본이 적중으로 바뀌지 않게).
+    // 이미 첫 관측이 있는 표본은 다시 읽지 않습니다 (재시도에서 이미 캐시에 올라온 표본이 캐시 적중으로 바뀌지 않게).
     let todo: Vec<usize> = indices.iter().copied().filter(|&i| report.samples[i].is_none()).collect();
     if todo.is_empty() {
         return FileOutcome::Complete;
@@ -302,7 +302,7 @@ fn read_samples<B: GuardedReadBackend>(
         if let Some(reason) = stop.should_stop(report.read_bytes, sample.length) {
             return FileOutcome::Stopped(reason);
         }
-        // 빠진 표본이면 미리 읽기까지 64 KiB 가 든다고 보고, 그만큼이 남아 있을 때만 읽습니다.
+        // 캐시에 없는 표본이면 미리 읽기까지 64 KiB 가 든다고 보고, 그만큼이 남아 있을 때만 읽습니다.
         if report.read_bytes.saturating_add(PROBE_MISS_COST_BYTES) > budget_bytes {
             return FileOutcome::Stopped(budget_stop_reason);
         }
@@ -333,7 +333,7 @@ fn read_samples<B: GuardedReadBackend>(
     FileOutcome::Complete
 }
 
-/// 64개의 4 KiB 표본을 읽어 캐시에 없던 표본을 빠진 것으로 셉니다. 순서는 표본 순서(물리 순서)를 지킵니다.
+/// 64개의 4 KiB 표본을 읽어 캐시에 없던 표본을 캐시 미스로 셉니다. 순서는 표본 순서(물리 순서)를 지킵니다.
 pub fn probe<B: GuardedReadBackend>(backend: &mut B, samples: &[Sample], budget_bytes: u64, stop: &mut dyn StopCheck) -> GuardedProbeReport {
     probe_with_budget_stop(backend, samples, budget_bytes, StopReason::BudgetExhausted, stop)
 }
@@ -497,7 +497,7 @@ mod tests {
         assert!(!is_cache_hit(true, false, 0.05, 0.05, 1.0, false));
         assert!(!is_cache_hit(true, true, 0.05, 1.0, 1.0, false)); // 확인까지 문턱 이상 걸렸으면 디스크 읽기
         assert!(is_cache_hit(false, true, 0.05, 0.05, 1.0, true));
-        assert!(!is_cache_hit(true, true, 0.01, 0.02, 1.0, true)); // R4 는 반환 때 펜딩이면 기존처럼 빗나감
+        assert!(!is_cache_hit(true, true, 0.01, 0.02, 1.0, true)); // R4 는 반환 때 대기 중이면 기존처럼 빗나감
         assert!(!is_cache_hit(false, true, 1.0, 1.0, 1.0, true));
     }
 
@@ -524,7 +524,7 @@ mod tests {
     fn the_retry_of_a_skipped_set_file_comes_before_the_idle_only_ranges() {
         let ranges = vec![Range { file: 0, offset: 0, length: 4096, grade: 0 }, Range { file: 1, offset: 0, length: 4096, grade: 0 }, Range { file: 2, offset: 0, length: 4096, grade: 0 }];
         let mut set = set(ranges, vec![file(), file(), file()]);
-        set.idle.files = vec![file()]; // 올리기 집합의 맨 뒤 파일 하나가 유휴 전용
+        set.idle.files = vec![file()]; // 예열할 범위 목록의 맨 뒤 파일 하나가 게임이 실행 중이 아닐 때만 예열하는 파일
         let mut backend = Fake { fail_first: HashMap::from([(0, SkipReason::OplockNotGranted(300))]), ..Fake::default() };
         let report = lift(&mut backend, &set, u64::MAX, &mut Never);
         assert_eq!((report.stop, report.retries), (StopReason::Completed, 1));
@@ -613,7 +613,7 @@ mod tests {
         let report = lift(&mut backend, &set, 2 * GUARDED_READ_BYTES, &mut Never);
         assert_eq!(report.stop, StopReason::BudgetExhausted);
         assert_eq!(backend.read_offsets.iter().map(|(f, _)| *f).collect::<Vec<_>>(), [1, 1]);
-        // 먼저 올리기로 한 파일이 먼저
+        // 먼저 예열하기로 한 파일이 먼저
     }
 
     #[test]
@@ -633,11 +633,11 @@ mod tests {
     #[test]
     fn probe_uses_4k_cache_misses_as_missing_samples_and_charges_64k_for_each() {
         let samples = [Sample { file: 0, offset: 0, length: 4096 }, Sample { file: 0, offset: 1 << 20, length: 4096 }];
-        let mut backend = Fake { hits: vec![true, false], ..Fake::default() }; // 뒤에서부터 꺼냄: 첫 표본은 빠짐, 둘째는 적중
+        let mut backend = Fake { hits: vec![true, false], ..Fake::default() }; // 뒤에서부터 꺼냄: 첫 표본은 캐시 미스, 둘째는 캐시 적중
         let report = probe(&mut backend, &samples, 2 * GUARDED_READ_BYTES, &mut Never);
         assert_eq!(report.samples, [Some(true), Some(false)]);
         assert_eq!((report.read_bytes, report.cache_hits, report.cache_misses), (PROBE_MISS_COST_BYTES, 1, 1));
-        // 빠진 표본 하나의 비용(64 KiB)이 남지 않으면 읽지 않음
+        // 캐시에 없는 표본 하나의 비용(64 KiB)이 남지 않으면 읽지 않음
         let mut backend = Fake::default();
         let report = probe(&mut backend, &samples, PROBE_MISS_COST_BYTES - 1, &mut Never);
         assert_eq!((report.stop, report.samples.iter().flatten().count()), (StopReason::BudgetExhausted, 0));
@@ -646,7 +646,7 @@ mod tests {
     #[test]
     fn a_probe_retry_keeps_the_first_observation_of_samples_already_read() {
         let samples: Vec<Sample> = (0..4).map(|i| Sample { file: 0, offset: i * (1 << 20), length: 4096 }).collect();
-        // 앞 두 표본은 식은 채로 읽히고, 셋째 읽기에서 깨짐: 재시도에서 남은 표본은 이미 올라온 것으로 적중
+        // 앞 두 표본은 캐시에 없는 채로 읽히고, 셋째 읽기에서 깨짐: 재시도에서 남은 표본은 이미 캐시에 올라온 것으로 캐시 적중
         let mut backend = Fake { fail_read_number: Some(2), hits: vec![true, true, false, false], ..Fake::default() };
         let report = probe(&mut backend, &samples, u64::MAX, &mut Never);
         assert_eq!(report.samples, [Some(true), Some(true), Some(false), Some(false)]);
@@ -655,7 +655,7 @@ mod tests {
     }
 
     #[test]
-    // 동작 고정 시험: 적중을 적중으로 세는 판정 자체(원인)는 `is_cache_hit` 와 `os/guarded_read.rs` 의 시험이 봅니다.
+    // 동작 고정 테스트: 캐시 적중을 캐시 적중으로 세는 판정 자체(원인)는 `is_cache_hit` 와 `os/guarded_read.rs` 의 테스트가 봅니다.
     fn a_probe_that_counts_its_samples_as_hits_asks_for_no_lift_and_spends_no_budget() {
         let set = set(vec![Range { file: 0, offset: 0, length: MIB, grade: 0 }], vec![file()]);
         let samples = [Sample { file: 0, offset: 0, length: 4096 }];

@@ -49,10 +49,10 @@ public sealed class Journal : IDisposable
 
     public static readonly TimeSpan BatchInterval = TimeSpan.FromSeconds(1);
 
-    /// 디스크까지 내린 횟수 (시험과 진단용).
+    /// 디스크까지 내린 횟수 (테스트와 진단용).
     public int Flushes { get; private set; }
 
-    /// 시각 원천 (Stopwatch 틱), 시험이 바꿈.
+    /// 시각 원천 (Stopwatch 틱), 테스트가 바꿈.
     public Func<long> Timestamp { get; init; } = System.Diagnostics.Stopwatch.GetTimestamp;
 
     public IReadOnlyList<JObject> Rows => _rows;

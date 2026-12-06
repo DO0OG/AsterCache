@@ -8,7 +8,7 @@ using Microsoft.Extensions.Hosting;
 
 namespace AsterCache.Service;
 
-/// 서비스 본체: 프로세스 시작 감지 → 스트림, 주기 배치 검사 → 재적용, 자동 모드 (발견·트레이스·첫 재배치), 설정 다시 읽기.
+/// 서비스 본체: 프로세스 시작 감지 → 스트림, 주기 배치 검사 → 재적용, 자동 모드 (발견·추적·첫 재배치), 설정 다시 읽기.
 /// 임의 경로·명령을 받는 IPC 는 없습니다 (설정 파일과 계획 폴더만 읽음).
 public sealed class Worker : BackgroundService
 {
@@ -50,12 +50,12 @@ public sealed class Worker : BackgroundService
     private readonly SessionReads _reads = new();
     private readonly BootQuiet _quiet;
     private readonly object _heldLock = new();
-    private CancellationTokenSource _tickWake = new(); // 취소하면 지금 기다리는 틱 대기가 일찍 끝남 (보류한 트리거가 들어왔을 때), 취소할 때마다 새것으로 바꿈
+    private CancellationTokenSource _tickWake = new(); // 취소하면 지금 기다리는 주기 대기가 일찍 끝남 (보류한 트리거가 들어왔을 때), 취소할 때마다 새것으로 바꿈
     private readonly List<ProcessStart> _heldTriggers = []; // 부팅 조용 구간에 보류한 계기 (게임 exe 가 아닌 트리거), _heldLock 으로 보호
     private readonly Func<DateTimeOffset> _now;
     private readonly Dictionary<string, long> _latestStart = new(StringComparer.OrdinalIgnoreCase); // 게임별 가장 최근 시작의 일련번호, _gameStateLock 으로 보호
     private long _startSeq;
-    private readonly Dictionary<string, string> _reapplyHold = new(StringComparer.Ordinal); // 게임 정책·재배치 시간대로 재적용을 미룬 사유 (바뀔 때만 로그), 재적용 틱 스레드에서만 씀
+    private readonly Dictionary<string, string> _reapplyHold = new(StringComparer.Ordinal); // 게임 정책·재배치 시간대로 재적용을 미룬 사유 (바뀔 때만 로그), 재적용 주기 스레드에서만 씀
 
     internal bool IsRecordOnly => _recordOnly;
 
@@ -73,7 +73,7 @@ public sealed class Worker : BackgroundService
         _prewarm = recordOnly ? null : prewarm;
         _prewarm?.SetDiskReadCoordinator(_coordinator);
         _prewarm?.SetAuto(settings.Auto);
-        _prewarm?.SetGames(settings.Games); // 고정이 첫 유지 틱 전에도 같은 디스크의 다른 등록 게임을 알도록
+        _prewarm?.SetGames(settings.Games); // 고정이 첫 유지 주기 전에도 같은 디스크의 다른 등록 게임을 알도록
         _auto = auto;
         _auto?.SetDiskReadCoordinator(_coordinator);
         _auto?.SetGameExitTracker(_exits);
@@ -116,7 +116,7 @@ public sealed class Worker : BackgroundService
             StartStreamCapSeconds = () => _settings.Auto.StartStreamCapSeconds,
             StartStreamEnabled = () => _settings.Auto.StartStreamEnabled,
             LoadPhasePrewarmEnabled = () => _settings.Auto.LoadPhasePrewarmEnabled,
-            TraceBlocked = g => Detected.Of(g) is not null, // 추적이 금지된 게임 (등록값 또는 폴더 탐지): 집합을 만드는 쪽·쓰는 쪽 모두 같은 게이트
+            TraceBlocked = g => Detected.Of(g) is not null, // 추적이 금지된 게임 (등록값 또는 폴더 탐지): 범위 목록을 만드는 쪽·쓰는 쪽 모두 같은 게이트
             AutoTraceOnly = g => _auto?.IsAutoTraceScopedKind(g) == true, // 등록값이나 탐지값에 두 종류의 증거가 있으면 더 엄한 증거가 함께 있어도 막음
             OtherGameQueued = _queuedStarts.AnyOther,
             IsWarm = _prewarm is null ? dispatch.IsWarm : _prewarm.AlreadyWarm,
@@ -126,12 +126,12 @@ public sealed class Worker : BackgroundService
         }, coordinator: _coordinator, streamResult: _playRecorder is null ? null : (start, result) => _playRecorder.RecordStartStream(start, result)); // 설정을 다시 읽어도 최신 값
         Func<bool> phaseEnabled = () => _settings.Auto.LoadPhasePrewarmEnabled;
         Func<GameSettings, bool> traceBlocked = g => Detected.Of(g) is not null;
-        LoadPhasePlans.Connect(phaseEnabled, traceBlocked); // 예열 목록 (런처 신호 예열·재예열 점검) 을 구간별 집합으로 바꿈: 꺼짐·추적 금지 게임이면 집합 파일을 조회하지 않음
+        LoadPhasePlans.Connect(phaseEnabled, traceBlocked); // 예열 목록 (런처 신호 예열·재예열 점검) 을 구간별 범위 목록으로 바꿈: 꺼짐·추적 금지 게임이면 범위 목록 파일을 조회하지 않음
         _dispatcher.PhaseSets = g => LoadPhasePlans.SetsOf(g, phaseEnabled, traceBlocked);
         _dispatcher.LoadPhases = playRecorder?.LoadPhases; // 스트림의 읽기와 종료 로그를 플레이 기록이 이미 모은 디스크 값과 이음
         _checker = checker;
         _gate = gate ?? new ReapplyGate();
-        _quiet = quiet ?? BootQuiet.Real(log, () => _settings.Games, () => _prewarm?.UptimeMs() ?? Environment.TickCount64); // 부팅 조용 구간 (시험은 주입)
+        _quiet = quiet ?? BootQuiet.Real(log, () => _settings.Games, () => _prewarm?.UptimeMs() ?? Environment.TickCount64); // 부팅 조용 구간 (테스트는 주입)
     }
 
     /// 설정이 etw 이고 관리자면 ETW (실패하면 폴링으로 내려감), 아니면 폴링 (기본).
@@ -144,8 +144,8 @@ public sealed class Worker : BackgroundService
 
     private static readonly TraceBlockCache Detected = new(dir => AutoEnv.DetectAntiCheat(dir)); // 폴더 탐지는 etw 일 때만, 게임당 한 번 (캐시)
 
-    /// 등록된 게임 중 안티치트 (트레이스 금지) 게임이 하나라도 있으면 설정과 무관하게 poll: ETW 커널 세션을 안티치트 게임 옆에 열지 않음.
-    /// 등록값이 없는 게임은 폴더 이름으로 탐지한 결과를 봄 (트레이스 금지 판정과 같은 규칙: 탐지 실패 "unknown" 도 금지). blocker 는 시험이 탐지를 바꿔 끼움.
+    /// 등록된 게임 중 안티치트 (추적 금지) 게임이 하나라도 있으면 설정과 무관하게 poll: ETW 커널 세션을 안티치트 게임 옆에 열지 않음.
+    /// 등록값이 없는 게임은 폴더 이름으로 탐지한 결과를 봄 (추적 금지 판정과 같은 규칙: 탐지 실패 "unknown" 도 금지). blocker 는 테스트가 탐지를 바꿔 끼움.
     public static string EffectiveWatcher(AsterSettings s, Func<GameSettings, string?>? blocker = null) =>
         s.Watcher == "etw" && s.Games.Any(g => AntiCheat.ForbidsTrace(g.AntiCheat) || AntiCheat.ForbidsTrace((blocker ?? Detected.Of)(g))) ? "poll" : s.Watcher;
 
@@ -157,11 +157,11 @@ public sealed class Worker : BackgroundService
         }
     }
 
-    // 감시할 이름: 게임 exe 와 트리거, 그리고 고정을 켠 게임이 있으면 런처 전체 (런처가 뜨면 고정을 풀기 위해).
+    // 감시할 이름: 게임 exe 와 트리거, 그리고 고정을 켠 게임이 있으면 런처 전체 (런처가 시작되면 고정을 해제하기 위해).
     public static IEnumerable<string> WatchNames(AsterSettings s, long physicalRamBytes = 0) =>
         s.Games.SelectMany(g => g.ExeNames.Concat(g.Prewarm.TriggerExes)).Concat(s.Games.Any(g => PinKeeper.Wanted(g.Prewarm, physicalRamBytes)) ? LauncherExes.All : []);
 
-    // 감시기를 다시 만들어야 하는지 가리는 열쇠: 감시할 이름, 폴링 간격, 감시기 종류.
+    // 감시기를 다시 만들어야 하는지 가리는 키: 감시할 이름, 폴링 간격, 감시기 종류.
     private static string WatchKey(AsterSettings s) =>
         $"{EffectiveWatcher(s)}|{s.PollMs}|" + string.Join('|', WatchNames(s, SystemMemory.TotalBytes()).Select(n => n.ToUpperInvariant()).Distinct().Order(StringComparer.Ordinal));
 
@@ -350,10 +350,10 @@ public sealed class Worker : BackgroundService
         }
     }
 
-    // 게임이 뜨면 돌고 있는 재적용을 먼저 멈춥니다 (읽기 큐 처리보다 앞서, 감시 스레드에서 바로).
+    // 게임이 시작되면 실행 중인 재적용을 먼저 멈춥니다 (읽기 큐 처리보다 앞서, 감시 스레드에서 바로).
     private Action<ProcessStart> OnStart(ChannelWriter<ProcessStart> writer) => s =>
     {
-        _riot?.NoteProcessStart(s.ExeName); // 리그 오브 레전드 게임 exe 가 뜨면 챔피언 선택 선읽기를 바로 멈춤
+        _riot?.NoteProcessStart(s.ExeName); // 리그 오브 레전드 게임 exe 가 시작되면 챔피언 선택 선읽기를 바로 멈춤
         GameSettings? game;
         bool backOff = false; // 짧은 종료 뒤 물러나는 실행: 시작 스트림·자동 추적·그 게임의 트리거 예열을 하지 않음
         bool newSession = false; // 그 게임이 실행 중이 아니었을 때의 시작 = 세션의 시작 (런처 → 본체 전환은 새 세션이 아님)
@@ -405,7 +405,7 @@ public sealed class Worker : BackgroundService
 
                     if (names is not null)
                     {
-                        _coordinator.MarkExiting(_exits.GoneNames(_settings.Games, names, game.Name)); // 틱 전에 이미 끝난 다른 게임은 시작 스트림 판단에서 뺌 (종료 판정은 틱에서만)
+                        _coordinator.MarkExiting(_exits.GoneNames(_settings.Games, names, game.Name)); // 주기 전에 이미 끝난 다른 게임은 시작 스트림 판단에서 뺌 (종료 판정은 주기에서만)
                     }
 
                     _coordinator.Yield(game.OriginRoot, "game started", game.Name);
@@ -433,13 +433,13 @@ public sealed class Worker : BackgroundService
                 _prewarm?.ReleasePin(game.Name, "game started"); // 고정은 스트림·재적용 취소보다 먼저 풂
                 _gate.Cancel(); // 재적용은 게임 exe 시작에서만 멈춥니다 (런처 같은 트리거 전용 프로그램은 아님)
                 _prewarm?.Recovery?.YieldTo(game.OriginRoot); // 같은 디스크에서 재는 중인 회복 표본도 멈춤
-                _auto?.Tracer.NoteTargetStart(game.Name, s.ExeName); // 트레이스 중 등록 실행 파일이 새로 뜨면 후반 창을 그 시각에 엶
-                _auto?.Tracer.CancelShadow(game.Name); // 돌고 있는 그림자 계획은 게임과 CPU 를 다투지 않게 취소
-                _auto?.CancelWarm(); // 자동 모드의 예열 작업도 (핫 집합 스트림은 묶음 경계에서 멈추고, 그 뒤 예열은 시작하지 않음)
+                _auto?.Tracer.NoteTargetStart(game.Name, s.ExeName); // 추적 중 등록 실행 파일이 새로 시작되면 후반 창을 그 시각에 엶
+                _auto?.Tracer.CancelShadow(game.Name); // 실행 중인 계산만 하는 계획은 게임과 CPU 를 경쟁하지 않게 취소
+                _auto?.CancelWarm(); // 자동 모드의 예열 작업도 (핫 범위 목록 스트림은 묶음 경계에서 멈추고, 그 뒤 예열은 시작하지 않음)
                 if (_prewarm is { } touching && !backOff && GamePolicy.AllowsPrewarm(game) && _settings.Auto.StartStreamEnabled) // 시작 스트림이 허용되는 게임만 (디스패처의 게이트와 같음)
                 {
                     GameSettings started = game;
-                    bool continuing = !newSession; // 세션의 첫 시작은 다른 프로세스가 보여도 디스크 읽기를 건너뛰지 않음 (같은 틱에 잡힌 두 실행 파일, 조회 실패)
+                    bool continuing = !newSession; // 세션의 첫 시작은 다른 프로세스가 보여도 디스크 읽기를 건너뛰지 않음 (같은 주기에 잡힌 두 실행 파일, 조회 실패)
                     _ = Task.Run(() => RunPrewarm(() => touching.TouchAtGameStart(started, s.ExeName, continuing && OtherGameProcessRunning(started, s))), CancellationToken.None); // 시작 스트림·감시기 스레드를 막지 않게 따로, 그 게임의 캐시를 메모리 안에서 다시 만짐
                 }
 
@@ -458,13 +458,13 @@ public sealed class Worker : BackgroundService
                     }
                     else
                     {
-                        _ = Task.Run(() => _auto.OnGameStart(game, backOff, startAt, () => IsLatestRunningStart(game.Name, startSeq)), CancellationToken.None); // last_played 와 자동 트레이스 시작은 감시기 스레드를 막지 않게 따로
+                        _ = Task.Run(() => _auto.OnGameStart(game, backOff, startAt, () => IsLatestRunningStart(game.Name, startSeq)), CancellationToken.None); // last_played 와 자동 추적 시작은 감시기 스레드를 막지 않게 따로
                     }
                 }
             }
         }
 
-        _auto?.Tracer.NoteProcessStart(s.ExeName); // 열려 있는 추적 세션과 함께 금지 게임이 뜨는 것을 다음 점검 사이에도 놓치지 않음 (게임 exe 이든 아니든 감시기가 주는 모든 시작)
+        _auto?.Tracer.NoteProcessStart(s.ExeName); // 열려 있는 추적 세션과 함께 금지 게임이 시작되는 것을 다음 점검 사이에도 놓치지 않음 (게임 exe 이든 아니든 감시기가 주는 모든 시작)
         if (LauncherExes.Is(s.ExeName))
         {
             _prewarm?.ReleasePins($"launcher {s.ExeName} started"); // 런처 업데이트가 파일을 고칠 수 있게
@@ -494,7 +494,7 @@ public sealed class Worker : BackgroundService
     private DateTimeOffset? ExitAt(string game) =>
         _exits.GoneSince.TryGetValue(game, out DateTimeOffset goneAt) ? goneAt : _exits.ExitedAt(game);
 
-    // 시작 이벤트 시점의 프로세스 이름만 읽습니다 (프로세스를 열지 않음, 이름 스냅샷 한 번). 실패하면 null 이며 유예 표시는 틱에 맡깁니다.
+    // 시작 이벤트 시점의 프로세스 이름만 읽습니다 (프로세스를 열지 않음, 이름 스냅샷 한 번). 실패하면 null 이며 유예 표시는 주기에 맡깁니다.
     private IReadOnlySet<string>? CurrentNames()
     {
         if (_settings.Games.Count < 2)
@@ -513,7 +513,7 @@ public sealed class Worker : BackgroundService
         }
     }
 
-    // 방금 시작한 프로세스 말고 그 게임의 등록 이름 프로세스가 떠 있는가 (이름 스냅샷 한 번, 프로세스를 열지 않음). 스냅샷이 실패하면 떠 있다고 봅니다.
+    // 방금 시작한 프로세스 말고 그 게임의 등록 이름 프로세스가 실행 중인가 (이름 스냅샷 한 번, 프로세스를 열지 않음). 스냅샷이 실패하면 실행 중이라고 봅니다.
     private bool OtherGameProcessRunning(GameSettings game, ProcessStart start)
     {
         try
@@ -698,7 +698,7 @@ public sealed class Worker : BackgroundService
         }
     }
 
-    // HDD 깨워 두기: 서비스가 뜨고 FirstCheckDelay 뒤부터 틱마다 (KeepAwake 가 10 분 주기를 스스로 지킴). 스핀업을 기다릴 수 있어 재적용 루프와 따로 돌림.
+    // HDD 디스크 절전 방지 읽기: 서비스가 시작되고 FirstCheckDelay 뒤부터 주기마다 (KeepAwake 가 10 분 주기를 스스로 지킴). 스핀업을 기다릴 수 있어 재적용 루프와 따로 돌림.
     private async Task KeepAwakeLoopAsync(CancellationToken ct)
     {
         if (_keepAwake is null)
@@ -799,7 +799,7 @@ public sealed class Worker : BackgroundService
         }
     }
 
-    // 다음 틱까지 기다림 (발견이 새 게임을 등록하면 일찍 깨움). 보류한 계기 예열이 있는 동안은 틱 사이를 BootGateStep 으로 쪼개 풀림만 판정함 (틱 전체를 자주 돌지 않음).
+    // 다음 주기까지 기다림 (발견이 새 게임을 등록하면 일찍 끝냄). 보류한 계기 예열이 있는 동안은 주기 사이를 BootGateStep 으로 쪼개 해제만 판정함 (주기 전체를 자주 실행하지 않음).
     internal async Task WaitNextTickAsync(CancellationToken ct)
     {
         long started = Stopwatch.GetTimestamp();
@@ -827,10 +827,10 @@ public sealed class Worker : BackgroundService
         }
     }
 
-    /// 시험용 이음매: 틱 대기가 깨움 토큰에 연결된 직후 부름 (이 뒤의 WakeTick 은 그 대기를 반드시 깨움). 제품은 설정하지 않음.
+    /// 테스트용 이음매: 주기 대기가 깨움 토큰에 연결된 직후 부름 (이 뒤의 WakeTick 은 그 대기를 반드시 끝냄). 제품은 설정하지 않음.
     internal Action? TickWaitRegistered { get; set; }
 
-    /// 지금 기다리는 틱 대기를 일찍 끝냅니다 (다음 틱 판단이 곧바로 돌게).
+    /// 지금 기다리는 주기 대기를 일찍 끝냅니다 (다음 주기 판단이 곧바로 실행되게).
     internal void WakeTick() => Interlocked.Exchange(ref _tickWake, new CancellationTokenSource()).Cancel();
 
     // 일찍 깨어났으면 (자동 모드의 발견 신호 또는 wake 취소) true.
@@ -854,7 +854,7 @@ public sealed class Worker : BackgroundService
         }
     }
 
-    /// 부팅 구간 안에서 보류한 계기 예열이 있고 아직 풀리지 않았는가: 이때만 짧은 주기로 풀림을 판정합니다.
+    /// 부팅 구간 안에서 보류한 계기 예열이 있고 아직 해제되지 않았는가: 이때만 짧은 주기로 해제를 판정합니다.
     internal bool BootGatePending()
     {
         if (!_quiet.Active || _quiet.PrewarmReleased)
@@ -868,14 +868,14 @@ public sealed class Worker : BackgroundService
         }
     }
 
-    /// 짧은 주기 판정 하나: 구간 상태를 갱신하고 풀렸으면 보류한 계기 예열을 돌립니다 (재적용 틱의 앞 두 줄과 같음).
+    /// 짧은 주기 판정 하나: 구간 상태를 갱신하고 해제됐으면 보류한 계기 예열을 돌립니다 (재적용 주기의 앞 두 줄과 같음).
     internal void BootGateTick()
     {
         _quiet.Refresh();
         RunHeldTriggers();
     }
 
-    /// 재적용 틱 하나: 재적용 루프가 부르고, 시험도 같은 틱을 직접 부릅니다. 부팅 조용 구간이면 배치 검사와 자동 재배치를 보류하고 기한을 그대로 둬서 구간이 끝난 다음 틱에 합니다. 보류한 계기는 구간이 끝나면 돌립니다.
+    /// 재적용 주기 하나: 재적용 루프가 부르고, 테스트도 같은 주기를 직접 부릅니다. 부팅 조용 구간이면 배치 검사와 자동 재배치를 보류하고 기한을 그대로 둬서 구간이 끝난 다음 주기에 합니다. 보류한 계기는 구간이 끝나면 돌립니다.
     public void ReapplyTick(DateTimeOffset start, Dictionary<string, DateTimeOffset> due, HashSet<string> resuming, CancellationToken ct)
     {
         _tickProfile.Begin();
@@ -905,7 +905,7 @@ public sealed class Worker : BackgroundService
         }
 
         _tickProfile.Mark("registered cleanup");
-        DriveOptimization.Current?.Refresh(); // 최적화의 시작·끝 기록 (재배치를 하지 않을 때도 로그가 남게), 끝났으면 통째 계획 게임의 검사를 앞당김
+        DriveOptimization.Current?.Refresh(); // 최적화의 시작·끝 기록 (재배치를 하지 않을 때도 로그가 남게), 끝났으면 파일 단위 계획 게임의 검사를 앞당김
         _ = _layoutAdvance.Run(DriveOptimization.Current, due, games, g => AdvancesAfterOptimization(g), DateTimeOffset.UtcNow, _log);
         _tickProfile.Mark("drive optimization");
         foreach (GameSettings g in games)
@@ -913,7 +913,7 @@ public sealed class Worker : BackgroundService
             due.TryAdd(g.Name, start + FirstCheckDelay);
             if (DateTimeOffset.UtcNow < due[g.Name] || _quiet.Defers("layout check and reapply"))
             {
-                continue; // 부팅 조용 구간의 검사는 기한을 그대로 둬서 구간이 끝난 다음 틱에 함
+                continue; // 부팅 조용 구간의 검사는 기한을 그대로 둬서 구간이 끝난 다음 주기에 함
             }
 
             if (!_settings.Auto.Relocate && _checker.HasInterruptedMove(g))
@@ -923,14 +923,14 @@ public sealed class Worker : BackgroundService
                 ReapplyVerdict wrapped = wrapLease is null
                     ? ReapplyVerdict.GameRunning
                     : _gate.Run(wrapLease.Token, token => _checker.FinishInterrupted(g, token, o => SameDiskRunning(o) || !wrapLease.IsValid), () => SameDiskRunning(g) || !wrapLease.IsValid, () => ReapplyVerdict.GameRunning);
-                _ = ReapplyHeld(g, false); // 새 이동을 막은 까닭은 게임마다 한 번 로그
+                _ = ReapplyHeld(g, false); // 새 이동을 막은 이유는 게임마다 한 번 로그
                 due[g.Name] = DateTimeOffset.UtcNow + (wrapped is ReapplyVerdict.GameRunning or ReapplyVerdict.DiskBusy or ReapplyVerdict.Cancelled ? ResumeRetry : TimeSpan.FromMinutes(g.ReapplyMinutes));
                 continue;
             }
 
             if (ReapplyHeld(g, resuming.Contains(g.Name)))
             {
-                continue; // 기한을 그대로 둬서 정책이 풀리거나 시간대에 들어서는 첫 틱에 함
+                continue; // 기한을 그대로 둬서 정책이 해제되거나 시간대에 들어서는 첫 주기에 함
             }
 
             using DiskReadCoordinator.Lease? lease = _coordinator.TryBegin(g.OriginRoot, "reapply", ct); // 시작 이벤트를 놓쳐도 양보 중인 디스크의 해시 읽기·재적용은 하지 않음 (null 이면 양보 중)
@@ -958,12 +958,12 @@ public sealed class Worker : BackgroundService
         _tickProfile.End();
     }
 
-    /// 드라이브 최적화가 끝난 직후 이 게임의 배치 검사를 앞당길지: auto.relocate 가 꺼져 있으면 계획 파일을 열지 않고 (중단된 이동의 뒤처리가 남은 게임만 앞당김), 켜져 있으면 통째 배치 계획 게임만.
+    /// 드라이브 최적화가 끝난 직후 이 게임의 배치 검사를 앞당길지: auto.relocate 가 꺼져 있으면 계획 파일을 열지 않고 (중단된 이동의 뒤처리가 남은 게임만 앞당김), 켜져 있으면 파일 단위 배치 계획 게임만.
     internal bool AdvancesAfterOptimization(GameSettings g, Func<GameSettings, bool>? wholePlan = null) =>
         _settings.Auto.Relocate ? (wholePlan ?? LayoutCheckAdvance.UsesWholeLayout)(g) : _checker.HasInterruptedMove(g);
 
     // auto.relocate 가 꺼져 있거나 게임별 정책이 재배치를 막았거나, 재배치 시간대 (auto.relocate_hours) 밖이면 true. 이미 시작한 미완료 배치 (resuming) 는 시간대와 상관없이 이어 끝냅니다 (auto.relocate 를 끈 경우는 제외).
-    // 까닭은 게임마다 바뀔 때만 한 줄 남김 (_reapplyHold).
+    // 이유는 게임마다 바뀔 때만 한 줄 남김 (_reapplyHold).
     private bool ReapplyHeld(GameSettings g, bool resuming)
     {
         string? why = !_settings.Auto.Relocate ? "auto.relocate off"
@@ -984,13 +984,13 @@ public sealed class Worker : BackgroundService
         return true;
     }
 
-    // g 와 같은 물리 디스크의 등록 게임 (g 포함) 이 도는가.
+    // g 와 같은 물리 디스크의 등록 게임 (g 포함) 이 실행 중인가.
     private bool SameDiskRunning(GameSettings g) => AutoRelocator.SameDriveGames(_settings.Games, [g], AsterCache.Windows.VolumeDisks.SameDisk).Concat([g]).Any(DispatchEnv.IsGameRunning);
 
-    /// 이번 틱에 자동 재배치를 불러도 되는가: 부팅 조용 구간이 아니어야 합니다 (구간이면 보류 로그를 남김).
+    /// 이번 주기에 자동 재배치를 불러도 되는가: 부팅 조용 구간이 아니어야 합니다 (구간이면 보류 로그를 남김).
     public static bool RelocationAllowed(BootQuiet quiet) => !quiet.Defers("auto relocation and new trace prewarm");
 
-    // 폴링·ETW 어느 쪽이든 재적용 틱마다 (30 초) 프로세스 이름을 한 번 읽어 실행 중이던 게임이 사라졌는지 봅니다.
+    // 폴링·ETW 어느 쪽이든 재적용 주기마다 (30 초) 프로세스 이름을 한 번 읽어 실행 중이던 게임이 사라졌는지 봅니다.
     internal void NoteGameExits()
     {
         try
@@ -1085,12 +1085,12 @@ public sealed class Worker : BackgroundService
         {
             if (_residentPlan is { Pending: true } plan)
             {
-                _ = Task.Run(plan.RetryPending, CancellationToken.None); // 미룬 지시 파일 새로 만들기는 등록 게임이 모두 끝난 첫 틱에 다시 시도 (틱 스레드를 막지 않게)
+                _ = Task.Run(plan.RetryPending, CancellationToken.None); // 미룬 계획 파일 새로 만들기는 등록 게임이 모두 끝난 첫 주기에 다시 시도 (주기 스레드를 막지 않게)
             }
         }
     }
 
-    // 실행 직후 종료 판정: 종료 시각은 확정 시각이 아니라 사라진 것을 처음 본 시각 (유예·틱 간격을 길이에 넣지 않음). 플레이 기록의 종료 사유를 돌려줍니다.
+    // 실행 직후 종료 판정: 종료 시각은 확정 시각이 아니라 사라진 것을 처음 본 시각 (유예·주기 간격을 길이에 넣지 않음). 플레이 기록의 종료 사유를 돌려줍니다.
     private string EndQuickExitSession(GameSettings game, DateTimeOffset? exitedAt = null) =>
         _quickExit?.EndSession(game.Name, exitedAt ?? _exits.ExitedAt(game.Name)) == true ? "quick_exit" : "game_exit";
 
@@ -1168,7 +1168,7 @@ public sealed class Worker : BackgroundService
         }
     }
 
-    // 실행 중인 게임 프로세스가 읽은 누적 바이트를 pid 별로 기억합니다 (종료 뒤에는 열 수 없음). 이 틱의 스냅샷만 씁니다.
+    // 실행 중인 게임 프로세스가 읽은 누적 바이트를 pid 별로 기억합니다 (종료 뒤에는 열 수 없음). 이 주기의 스냅샷만 씁니다.
     private void NoteReads(IReadOnlyList<(int Pid, string Exe)> procs)
     {
         foreach (GameSettings g in _settings.Games)
@@ -1209,7 +1209,7 @@ public sealed class Worker : BackgroundService
         }
     }
 
-    // 고정의 RAM 확인과 예열 유지 점검: 다시 예열은 수 초 걸리므로 재적용 틱을 막지 않게 따로, 겹치지 않게 하나씩.
+    // 고정의 RAM 확인과 예열 유지 점검: 다시 예열은 수 초 걸리므로 재적용 주기를 막지 않게 따로, 겹치지 않게 하나씩.
     private void MaintainPrewarm()
     {
         if (_prewarm is null || _quiet.Defers("prewarm maintenance") || Interlocked.CompareExchange(ref _maintaining, 1, 0) != 0)
@@ -1231,7 +1231,7 @@ public sealed class Worker : BackgroundService
         }, CancellationToken.None);
     }
 
-    /// 시작·다시 읽을 때 설정 보정: 이관 로그 한 줄, canApply 가 거짓이면 자동 모드를 꺼서 (취소 토큰 없는 통째 예열 등이 돌지 않게) 넘김.
+    /// 시작·다시 읽을 때 설정 보정: 이관 로그 한 줄, canApply 가 거짓이면 자동 모드를 꺼서 (취소 토큰 없는 전체 예열 등이 실행되지 않게) 넘김.
     public static AsterSettings ForApply(AsterSettings s, bool canApply, ILog log, ConfigEditor? editor = null)
     {
         if (s.Auto.Migrated)

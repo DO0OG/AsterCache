@@ -14,7 +14,7 @@ internal static class StatusCommand
 {
     public static readonly ArgOption[] Options = [new("plan"), new("journal"), new("prewarm-status"), new("auto-status"), new("data-dir")];
 
-    /// 드라이브의 디스크 조회 (시험에서 바꿈).
+    /// 드라이브의 디스크 조회 (테스트에서 바꿈).
     internal static Func<string, DiskDetails> Disk { get; set; } = DiskInfo.Query;
 
     public static int Run(ParsedArgs a, TextWriter o)

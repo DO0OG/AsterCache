@@ -3,14 +3,14 @@ using AsterCache.Core.Logging;
 
 namespace AsterCache.Service;
 
-/// 주기 틱 하나의 단계별 경과 시간. 틱 전체가 문턱을 넘을 때만 한 줄 (단계 이름과 ms) 을 남기고, 같은 틱 종류의 줄은 최소 간격 안에는 다시 남기지 않아 평소에는 로그가 늘지 않습니다.
-/// 한 틱은 한 스레드가 순서대로 돌지만 서비스 시작 때의 종료 점검처럼 틱 밖의 호출이 Mark 를 부를 수 있어 잠급니다 (잠금은 틱 하나에 열 번 안팎). Begin 하지 않은 동안의 Mark 는 무시합니다.
+/// 주기 하나의 단계별 경과 시간. 주기 전체가 문턱을 넘을 때만 한 줄 (단계 이름과 ms) 을 남기고, 같은 주기 종류의 줄은 최소 간격 안에는 다시 남기지 않아 평소에는 로그가 늘지 않습니다.
+/// 한 주기는 한 스레드가 순서대로 처리하지만 서비스 시작 때의 종료 점검처럼 주기 밖의 호출이 Mark 를 부를 수 있어 잠급니다 (잠금은 주기 하나에 열 번 안팎). Begin 하지 않은 동안의 Mark 는 무시합니다.
 internal sealed class TickProfile(ILog log, string name, Func<long>? clock = null, TimeSpan? threshold = null, TimeSpan? minInterval = null)
 {
     private readonly Func<long> _clock = clock ?? Stopwatch.GetTimestamp;
     private readonly TimeSpan _threshold = threshold ?? TimeSpan.FromMilliseconds(100);
     private readonly TimeSpan _minInterval = minInterval ?? TimeSpan.FromMinutes(10);
-    private readonly List<(string Stage, long Ticks)> _stages = new(32); // 평소 틱에서 배열을 늘리지 않게 미리 확보 (한 틱의 단계는 열 개 안팎)
+    private readonly List<(string Stage, long Ticks)> _stages = new(32); // 평소 주기에서 배열을 늘리지 않게 미리 확보 (한 주기의 단계는 열 개 안팎)
     private long _begin;
     private long _mark;
     private long? _lastLogged;
@@ -71,7 +71,7 @@ internal sealed class TickProfile(ILog log, string name, Func<long>? clock = nul
         }
         catch (Exception)
         {
-            // 진단 줄을 못 남겨도 틱 본체와 재적용 루프는 영향받지 않아야 함 (로그 출력 예외를 삼킴)
+            // 진단 줄을 못 남겨도 주기 본체와 재적용 루프는 영향받지 않아야 함 (로그 출력 예외를 삼킴)
         }
     }
 

@@ -5,10 +5,10 @@ namespace AsterCache.Service;
 internal enum ServiceOp
 {
     None = 0,
-    StartTouch = 1, // 게임 시작 때의 만지기 (touch)
+    StartTouch = 1, // 게임 시작 시 접근 (touch)
     Keep = 2, // 실행 중 캐시 유지 회차 (keep)
     Stream = 4, // 시작 스트림·이후 실행 파일의 단계 스트림 (stream)
-    Trim = 8, // 배경 양보의 작업 집합 비우기 (trim)
+    Trim = 8, // 배경 프로그램 우선순위 낮추기의 작업 집합 비우기 (trim)
     Supplement = 16, // 보충 예열 (supp)
     Hold = 32, // 유지 목록을 뷰로 붙드는 중 (hold)
     Check = 64, // 붙든 범위를 다시 읽어 점검하는 중 (check)
@@ -16,7 +16,7 @@ internal enum ServiceOp
 }
 
 /// 서비스의 동작 표시: 하는 일의 앞뒤를 `using` 으로 감싸면, 표본 루프가 `Take` 로 지난 호출 뒤 한 번이라도 돌았던 것을 읽습니다. 기록만 하고 동작에는 영향이 없습니다.
-/// 같은 종류가 겹쳐 돌 수 있어 (예: 두 게임의 만지기) 종류마다 횟수를 셉니다. 잠금 없이 Interlocked 만 씁니다. 서비스는 `Shared` 하나를 쓰고, 시험은 따로 만든 것을 씁니다.
+/// 같은 종류가 겹쳐 실행될 수 있어 (예: 두 게임의 접근) 종류마다 횟수를 셉니다. 잠금 없이 Interlocked 만 씁니다. 서비스는 `Shared` 하나를 쓰고, 테스트는 따로 만든 것을 씁니다.
 internal sealed class ServiceActivity
 {
     private static readonly (ServiceOp Op, string Label)[] Ops =
@@ -41,7 +41,7 @@ internal sealed class ServiceActivity
         public void Dispose() => _ = Interlocked.Decrement(ref owner._active[index]);
     }
 
-    /// 이 종류의 일이 시작됐음을 표시합니다: 반환값을 `using` 으로 감싸 끝에서 풀리게 하십시오.
+    /// 이 종류의 일이 시작됐음을 표시합니다: 반환값을 `using` 으로 감싸 끝에서 해제되게 하십시오.
     public static Scope Begin(ServiceOp op) => Shared.Enter(op);
 
     /// 지난 호출 뒤 돌았던 종류를 `keep+stream` 처럼 붙여 돌려주고 (없으면 빈 문자열), 지금 돌고 있는 것은 다음 호출에서도 다시 나옵니다.

@@ -11,7 +11,7 @@ namespace AsterCache.Service;
 /// Prewarmer 의 읽기 시간 표본 (probe) 과 실제 상주 여부 판정.
 public sealed partial class Prewarmer
 {
-    // 핫 집합 몇 곳을 읽어 이미 파일 캐시에 있으면 (CacheProbe) 다시 읽지 않습니다. 표본을 못 읽으면 모름 (null) 입니다.
+    // 핫 범위 목록 몇 곳을 읽어 이미 파일 캐시에 있으면 (CacheProbe) 다시 읽지 않습니다. 표본을 못 읽으면 모름 (null) 입니다.
     internal bool? AlreadyWarm(GameSettings g)
     {
         // 쿨다운 판정 (CooldownSince) 이 같은 표본을 다시 읽지 않고 쓰게 기록. 부분 예열 (메모리 부족) 뒤에는 전체 목록 표본이 늘 식음이라 기록하지 않음 (쿨다운 쪽이 앞부분 표본을 따로 읽음).
@@ -148,7 +148,7 @@ public sealed partial class Prewarmer
         return CanIssue() ? (CombineProbes(results), false) : (null, true);
     }
 
-    // 표본 점검이 디스크에서 읽은 양은 하루 읽기 집계에 남김 (재예열 점검·사다리·서비스 시작의 캐시 확인 모두 이 두 함수를 거침).
+    // 표본 점검이 디스크에서 읽은 양은 하루 읽기 집계에 남김 (재예열 점검·역순 다시 읽기·서비스 시작의 캐시 확인 모두 이 두 함수를 거침).
     internal ProbeResult? ProbeSamplesForGame(GameSettings game, IReadOnlyList<(string Path, long Offset, int Bytes)> samples, string purpose, CancellationToken ct = default)
     {
         ProbeResult? result = ProbeSamplesCore(game, samples, purpose, ct, out int slowRead);

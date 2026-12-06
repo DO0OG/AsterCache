@@ -2,7 +2,7 @@ using System.Globalization;
 
 namespace AsterCache.Windows;
 
-/// 만지기 오류의 종류: 파일 열기 실패, 파일 끝 밖의 범위, 매핑 실패, 읽기 실패.
+/// 접근 오류의 종류: 파일 열기 실패, 파일 끝 밖의 범위, 매핑 실패, 읽기 실패.
 public enum TouchErrorKind
 {
     Open,
@@ -11,8 +11,8 @@ public enum TouchErrorKind
     Read,
 }
 
-/// 만지기 오류를 종류별로 센 값 (StandbyTouch.Run 한 번 또는 여러 번을 합친 것): 종류별 수, 종류별 Win32 오류 번호 분포, 실패한 파일 경로들.
-/// 수는 TouchResult.Errors 와 같은 단위 (만지지 못한 범위 수) 라 종류별 수의 합이 그 값과 같습니다. 기록만 하고 만지기의 동작에는 쓰지 않습니다.
+/// 접근 오류를 종류별로 센 값 (StandbyTouch.Run 한 번 또는 여러 번을 합친 것): 종류별 수, 종류별 Win32 오류 번호 분포, 실패한 파일 경로들.
+/// 수는 TouchResult.Errors 와 같은 단위 (접근하지 못한 범위 수) 라 종류별 수의 합이 그 값과 같습니다. 기록만 하고 접근 동작에는 쓰지 않습니다.
 public sealed class TouchErrors
 {
     /// Open 종류의 코드: 크기 0 파일 (매핑할 수 없음, Win32 오류가 아님).
@@ -102,7 +102,7 @@ public sealed class TouchErrors
         }
     }
 
-    /// 둘을 합친 값 (앞의 것이 있으면 거기에 더해 돌려주고, 없으면 뒤의 것): 나눠 만진 결과의 오류를 합칠 때.
+    /// 둘을 합친 값 (앞의 것이 있으면 거기에 더해 돌려주고, 없으면 뒤의 것): 나눠 접근한 결과의 오류를 합칠 때.
     public static TouchErrors? Combine(TouchErrors? first, TouchErrors? second)
     {
         if (first is null || second is null)
@@ -114,7 +114,7 @@ public sealed class TouchErrors
         return first;
     }
 
-    /// 다른 값을 더합니다 (여러 번 나눠 만진 결과를 합칠 때).
+    /// 다른 값을 더합니다 (여러 번 나눠 접근한 결과를 합칠 때).
     public void Merge(TouchErrors other)
     {
         foreach (((TouchErrorKind kind, int code), int count) in other._codes)

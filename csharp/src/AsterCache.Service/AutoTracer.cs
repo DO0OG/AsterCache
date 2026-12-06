@@ -10,7 +10,7 @@ using AsterCache.Windows;
 
 namespace AsterCache.Service;
 
-/// 처음 보는 게임의 자동 트레이스. 등록 게임 exe 가 떴는데 원시 트레이스 (plans\<이름>.trace.json) 가 없으면 ETW 세션을 열어 읽기를 모으고,
+/// 처음 보는 게임의 자동 추적 기록. 등록 게임 exe 가 실행됐는데 원시 추적 기록 (plans\<이름>.trace.json) 가 없으면 ETW 세션을 열어 읽기를 모으고,
 /// 게임이 끝나거나 시간·읽기량 상한에 닿으면 멈춰 수동 수집 (aster trace --live) 과 같은 파일을 씁니다. 한 번에 하나만 돕니다.
 public sealed class AutoTracer
 {
@@ -20,32 +20,32 @@ public sealed class AutoTracer
     private readonly Func<AsterSettings> _settings;
     private readonly LearnEnv _learn;
     private readonly OrbitShadow _shadow;
-    private readonly bool _recordOnly; // 기록 전용 서비스는 구간별 집합을 설정 키와 무관하게 만듦 (상주 서비스의 지시 파일 입력)
+    private readonly bool _recordOnly; // 기록 전용 서비스는 구간별 범위 목록을 설정 키와 무관하게 만듦 (상주 서비스의 계획 파일 입력)
     private readonly object _lock = new();
     private volatile bool _shutdown;
     private CancellationTokenSource _shutdownSource = new(); // 서비스 종료에서 끝난 뒤 변환 (파일 배치 조회) 을 멈춤, _lock 으로 보호
-    private CancellationTokenSource? _ioScanSource; // 돌고 있는 변환의 취소 (게임 시작·시간 예산·서비스 종료), _lock 으로 보호
+    private CancellationTokenSource? _ioScanSource; // 실행 중인 변환의 취소 (게임 시작·시간 예산·서비스 종료), _lock 으로 보호
     private bool _ioScanGameStarted; // _ioScanSource 가 게임 시작으로 취소됐는가, _lock 으로 보호
     private bool _stopCleanupFailed;
     private OrbitModel _orbitModel = new();
     private Run? _run;
     private readonly List<Run> _stopped = []; // 상한에 닿아 세션을 멈췄지만 게임이 끝나길 기다리는 기록 (저장 전)
     private readonly HashSet<Run> _diagnosticRuns = [];
-    private readonly HashSet<string> _residentRebuildTried = new(StringComparer.OrdinalIgnoreCase); // 서비스 시작 때 지시 파일 전용 블록을 위해 구간별 집합을 다시 만들어 본 게임, _lock 으로 보호
+    private readonly HashSet<string> _residentRebuildTried = new(StringComparer.OrdinalIgnoreCase); // 서비스 시작 때 계획 파일 전용 블록을 위해 구간별 범위 목록을 다시 만들어 본 게임, _lock 으로 보호
     private readonly object _perReadWritersLock = new(); // _lock 과 따로: 쓰기 스레드 목록만 보호
     private readonly List<Thread> _perReadWriters = []; // 읽기별 기록 쓰기 스레드, _perReadWritersLock 으로 보호
-    private readonly List<Run> _ioDeferred = []; // 끝난 플레이 중 같은 디스크의 다른 게임이 떠 있어 I/O 집계를 미룬 것 (그 게임이 끝나면 만듦), _lock 으로 보호. 서비스가 다시 시작되면 사라짐 (원시 읽기 요청은 메모리에만 있음)
+    private readonly List<Run> _ioDeferred = []; // 끝난 플레이 중 같은 디스크의 다른 게임이 실행 중이어서 I/O 집계를 미룬 것 (그 게임이 끝나면 만듦), _lock 으로 보호. 서비스가 다시 시작되면 사라짐 (원시 읽기 요청은 메모리에만 있음)
     private readonly List<Run> _perReadDeferred = [];
     private readonly List<Run> _derivedDeferred = []; // 원시 기록 저장은 끝났으나 등록 게임 때문에 파생 단계를 미룬 것, _lock 으로 보호
     private readonly List<WrittenSizeWork> _writtenSizesDeferred = [];
     private readonly List<JournalWork> _journalDeferred = [];
-    private const int ShadowFlushTicks = 30; // 그림자 계획을 예약한 뒤 끝난 결과를 옮기려고 틱마다 부를 횟수 (계산 시간 상한 2 초보다 훨씬 김)
+    private const int ShadowFlushTicks = 30; // 계산만 하는 계획을 예약한 뒤 끝난 결과를 옮기려고 주기마다 부를 횟수 (계산 시간 상한 2 초보다 훨씬 김)
     private int _shadowFlushTicks;
     private readonly Dictionary<string, string> _wantedStartReasons = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _pendingStartPaths = new(StringComparer.OrdinalIgnoreCase);
     private bool _writtenSizeWorkerActive;
     private readonly HashSet<string> _cheatLogged = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _startedSinceOpen = new(StringComparer.OrdinalIgnoreCase); // 세션을 열려고 확인한 뒤 감시기가 알린 프로세스 시작 (_lock 으로 보호). 점검 사이에 떴다가 사라진 금지 게임도 놓치지 않음
+    private readonly HashSet<string> _startedSinceOpen = new(StringComparer.OrdinalIgnoreCase); // 세션을 열려고 확인한 뒤 감시기가 알린 프로세스 시작 (_lock 으로 보호). 점검 사이에 실행됐다가 종료된 금지 게임도 놓치지 않음
     private const int MaxSampleFailures = 5; // 읽기량 표본이 이만큼 연속으로 실패하면 읽기 상한에 닿은 것으로 처리
     private static readonly TimeSpan MaxSampleFailureSpan = TimeSpan.FromSeconds(10); // 또는 첫 실패 뒤 이 시간이 지나도 계속 실패하면
     private readonly HashSet<string> _policyLogged = new(StringComparer.OrdinalIgnoreCase); // 게임 정책으로 추적을 시작하지 않은 것을 이미 로그한 게임 (다시 허용되면 지움), _lock 으로 보호
@@ -162,7 +162,7 @@ public sealed class AutoTracer
 
     public static string RawTracePath(GameSettings g) => Path.Combine(Path.GetDirectoryName(g.Plan) ?? string.Empty, g.Name + ".trace.json");
 
-    /// 트레이스에서 알게 된 가변 파일 (경로 → 사유) 표시 파일: 계획에서 뺄 파일. 낡은 트레이스를 치울 때 같이 치웁니다.
+    /// 추적 기록에서 알게 된 가변 파일 (경로 → 사유) 표시 파일: 계획에서 뺄 파일. 낡은 추적 기록을 치울 때 같이 치웁니다.
     public static string VolatilePath(GameSettings g) => Path.Combine(Path.GetDirectoryName(g.Plan) ?? string.Empty, g.Name + ".trace.volatile.json");
 
     /// 표시 파일을 읽음. 없거나 읽을 수 없으면 빈 목록 (표시는 힌트일 뿐).
@@ -206,14 +206,14 @@ public sealed class AutoTracer
     /// 옛 형식에서 옮긴 run1 이 크기와 무관하게 유효하다는 표지: plans\<이름>.trace.legacy-run1.
     public static string LegacyRun1Path(GameSettings g) => Path.Combine(Path.GetDirectoryName(g.Plan) ?? string.Empty, g.Name + ".trace.legacy-run1");
 
-    /// 업데이트로 바뀐 파일의 범위만 트레이스에서 뺐다는 표지: plans\<이름>.trace.updated. 이 표지보다 새 유효 플레이가 생길 때까지 다음 플레이를 다시 학습합니다 (RelearnDue).
+    /// 업데이트로 바뀐 파일의 범위만 추적 기록에서 뺐다는 표지: plans\<이름>.trace.updated. 이 표지보다 새 유효 플레이가 생길 때까지 다음 플레이를 다시 학습합니다 (RelearnDue).
     public static string UpdatedMarkPath(GameSettings g) => Path.Combine(Path.GetDirectoryName(g.Plan) ?? string.Empty, g.Name + ".trace.updated");
 
-    /// 트레이스 파일에 나오는 경로 (중복 없이). 읽을 수 없으면 예외.
+    /// 추적 기록 파일에 나오는 경로 (중복 없이). 읽을 수 없으면 예외.
     public static IReadOnlyCollection<string> TracePaths(string path) =>
         JsonRead.ReadFile(path) is List<object?> rows ? [.. rows.Select(r => TraceEvents.FromJson(r).Path).Distinct(StringComparer.OrdinalIgnoreCase)] : throw new PyValueException("bad trace file");
 
-    /// 트레이스 파일의 원본 행 (TracePaths 와 같은 읽기, 걸러내기·잘라내기 없음). 읽을 수 없으면 예외.
+    /// 추적 기록 파일의 원본 행 (TracePaths 와 같은 읽기, 걸러내기·잘라내기 없음). 읽을 수 없으면 예외.
     public static IReadOnlyList<TraceEvent> TraceRows(string path) =>
         JsonRead.ReadFile(path) is List<object?> rows ? [.. rows.Select(TraceEvents.FromJson)] : throw new PyValueException("bad trace file");
 
@@ -230,9 +230,9 @@ public sealed class AutoTracer
         }
     }
 
-    /// 업데이트로 바뀐 파일의 행만 트레이스 병합본·run 파일·예열 목록 (선읽기 파일과 예열 전용 옆 파일) 에서 빼고 표지를 남깁니다. 호출하는 쪽이 계획 잠금 안에 있어야 합니다.
+    /// 업데이트로 바뀐 파일의 행만 추적 기록 병합본·run 파일·예열 목록 (선읽기 파일과 예열 전용 옆 파일) 에서 빼고 표지를 남깁니다. 호출하는 쪽이 계획 잠금 안에 있어야 합니다.
     /// 먼저 모든 파일을 읽어 뺄 행을 정하고 (읽을 수 없는 파일이 있으면 아무것도 바꾸기 전에 예외), 무언가 빠지는 파일만 원본을 .stale 로 복사해 두고 다시 씁니다 (이미 뺀 파일은 건드리지 않아 중간에 멈췄다 다시 불려도 .stale 은 원본 그대로).
-    /// 다시 쓴 run 이 MinRunBytes 아래로 줄어도 다음 병합이 정리된 병합본을 기준으로 유지하도록 rotated 표지를 남깁니다. 다시 학습 표지는 파일을 실제로 다시 썼거나 표지가 없을 때만 (되풀이 호출이 재학습을 다시 켜지 않게), 마지막에: 다시 쓴 파일보다 새로워야 함.
+    /// 다시 쓴 run 이 MinRunBytes 아래로 줄어도 다음 병합이 정리된 병합본을 기준으로 유지하도록 rotated 표지를 남깁니다. 다시 학습 표지는 파일을 실제로 다시 썼거나 표지가 없을 때만 (반복 호출이 재학습을 다시 켜지 않게), 마지막에: 다시 쓴 파일보다 새로워야 함.
     public static void DropChanged(GameSettings g, IReadOnlySet<string> paths, Action<string>? warn = null)
     {
         AsterCache.Core.Apply.DataLock.RequireHeld(g.Plan);
@@ -419,7 +419,7 @@ public sealed class AutoTracer
         }
     }
 
-    /// 지금까지 모은 유효 플레이 수: 원시 트레이스가 없으면 0, run 파일 없는 원시 트레이스 하나 (옛 형식) 는 1 로 셈하고 (호환),
+    /// 지금까지 모은 유효 플레이 수: 원시 추적 기록이 없으면 0, run 파일 없는 원시 추적 기록 하나 (옛 형식) 는 1 로 셈하고 (호환),
     /// 이어서 있는 run1, run2 ... 는 읽기량이 minBytes 이상인 것만 셈 (읽기량을 못 얻으면 셈). readBytes 가 없으면 이어서 있는 run 파일을 모두 셈. 따로 저장하는 상태 없음.
     public static int RunCount(GameSettings g, Func<string, bool> exists, Func<string, long?>? readBytes = null, long minBytes = MinExtraRunBytes)
     {
@@ -446,7 +446,7 @@ public sealed class AutoTracer
         return valid;
     }
 
-    /// 있는 run 파일 중 가장 큰 번호 (끊겨 있어도 가장 큰 것), run 파일 없이 원시 트레이스만 있으면 1, 원시 트레이스가 없으면 0. 다음 저장 번호는 이 값 + 1 (유효 회차 수가 아님: 덮어쓰기 금지).
+    /// 있는 run 파일 중 가장 큰 번호 (끊겨 있어도 가장 큰 것), run 파일 없이 원시 추적 기록만 있으면 1, 원시 추적 기록이 없으면 0. 다음 저장 번호는 이 값 + 1 (유효 회차 수가 아님: 덮어쓰기 금지).
     public static int LastRunNumber(GameSettings g, Func<string, bool> exists)
     {
         string raw = RawTracePath(g);
@@ -495,7 +495,7 @@ public sealed class AutoTracer
         }
     }
 
-    /// 다음 플레이를 트레이스할지의 공통 판정 (게임 시작 두 곳이 같이 씀). Valid = 유효 회차 수, Limit = 지금 단계의 회차 상한.
+    /// 다음 플레이를 추적할지의 공통 판정 (게임 시작 두 곳이 같이 씀). Valid = 유효 회차 수, Limit = 지금 단계의 회차 상한.
     public readonly record struct TraceNext(int Valid, int Limit, bool Wanted, int? Coverage);
 
     /// 유효 회차가 trace_runs 에 못 미치면 기존 정책대로 한 번 더. 채운 뒤에는 병합 증가가 충분하거나 주기·업데이트 재학습이 필요할 때 한 번 더.
@@ -554,7 +554,7 @@ public sealed class AutoTracer
         int last = LastRunNumber(g, env.FileExists);
         if (!env.FileExists(TraceWriter.RunPath(raw, 1)))
         {
-            return env.FileWriteTime(raw); // 옛 형식은 원시 트레이스 자체가 첫 유효 회차
+            return env.FileWriteTime(raw); // 옛 형식은 원시 추적 기록 자체가 첫 유효 회차
         }
 
         for (int number = last; number >= 1; number--)
@@ -698,7 +698,7 @@ public sealed class AutoTracer
         return tried < MaxLoadListTries ? tried + 1 : 0;
     }
 
-    /// 게임 시작 때 트레이스하지 않기로 한 이유를 한 줄로 (판정에 쓴 값들).
+    /// 게임 시작 때 추적하지 않기로 한 이유를 한 줄로 (판정에 쓴 값들).
     public string NotNeededLine(GameSettings g)
     {
         AutoSettings auto = _settings().Auto;
@@ -719,7 +719,7 @@ public sealed class AutoTracer
         {
             if (_ioSummaryPersistenceFailed.Contains(raw))
             {
-                return 0; // 시도 횟수를 디스크에 못 남긴 게임은 서비스가 도는 동안 더 추적하지 않음
+                return 0; // 시도 횟수를 디스크에 못 남긴 게임은 서비스가 실행 중인 동안 더 추적하지 않음
             }
 
             // 업데이트·회전이 디스크의 시도 횟수 파일을 지웠으면 (새 세대) 메모리 횟수도 같이 초기화
@@ -743,7 +743,7 @@ public sealed class AutoTracer
     /// 끝난 뒤 변환 (게임 폴더 파일 배치 조회) 의 시간 예산: 넘으면 집계만 버리고 원시 기록 저장은 계속합니다.
     public TimeSpan IoScanBudget { get; init; } = TimeSpan.FromSeconds(30);
 
-    /// 이 게임의 다음 플레이를 트레이스할지 (게임 시작 판정과 Start 가 같은 NextTrace 를 씀).
+    /// 이 게임의 다음 플레이를 추적할지 (게임 시작 판정과 Start 가 같은 NextTrace 를 씀).
     public bool WantsRun(GameSettings g)
     {
         AutoSettings auto = _settings().Auto;
@@ -803,18 +803,18 @@ public sealed class AutoTracer
         }
     }
 
-    /// 가져온 프로필·합성 트레이스 (plans\<이름>.boot.trace.json). 원시 트레이스가 없을 때만 계획·예열의 입력이 되고, 첫 실행 기록은 막지 않습니다.
+    /// 가져온 프로필·합성 추적 기록 (plans\<이름>.boot.trace.json). 원시 추적 기록이 없을 때만 계획·예열의 입력이 되고, 첫 실행 기록은 막지 않습니다.
     public static string BootTracePath(GameSettings g) => Path.Combine(Path.GetDirectoryName(g.Plan) ?? string.Empty, g.Name + GameProfile.BootTraceSuffix);
 
-    /// 계획·예열이 읽을 트레이스: 원시가 있으면 원시, 없으면 boot, 둘 다 없으면 null.
+    /// 계획·예열이 읽을 추적 기록: 원시가 있으면 원시, 없으면 boot, 둘 다 없으면 null.
     public static string? PlanTracePath(GameSettings g, Func<string, bool> exists) =>
         exists(RawTracePath(g)) ? RawTracePath(g) : exists(BootTracePath(g)) ? BootTracePath(g) : null;
 
-    /// 옛 경로 (배치 계획·재계획·예열) 가 쓰는 트레이스 경로: Easy Anti-Cheat·BattlEye 증거가 있는 게임은 자동 추적이 만든 원시 트레이스를 쓰지 않고 가져온 boot 트레이스만 봅니다.
+    /// 옛 경로 (배치 계획·재계획·예열) 가 쓰는 추적 기록 경로: Easy Anti-Cheat·BattlEye 증거가 있는 게임은 자동 추적이 만든 원시 추적 기록을 쓰지 않고 가져온 boot 추적 기록만 봅니다.
     public static string? PlanTracePath(GameSettings g, AutoEnv env) =>
         env.IsAutoTraceScopedKind(g) ? env.FileExists(BootTracePath(g)) ? BootTracePath(g) : null : PlanTracePath(g, env.FileExists);
 
-    /// boot 트레이스 파일의 "source" 표시 (프리페치 기록으로 만든 것이면 "prefetch", 가져온 프로필 등 표시가 없으면 null). 읽을 수 없으면 null.
+    /// boot 추적 기록 파일의 "source" 표시 (프리페치 기록으로 만든 것이면 "prefetch", 가져온 프로필 등 표시가 없으면 null). 읽을 수 없으면 null.
     public static string? TraceSourceOf(string path)
     {
         try
@@ -827,8 +827,8 @@ public sealed class AutoTracer
         }
     }
 
-    /// 부트스트랩 S2: 기록 없는 게임의 boot 트레이스를 Windows 프리페치 기록 (.pf) 으로 만듭니다. 만든 범위 수, 못 만들면 0.
-    /// 프리페처가 꺼져 있거나 맞는 기록이 없거나, 원시·boot 트레이스가 이미 있으면 (공유 프로필 S1 이 먼저) 0. 쓸 때도 이미 있으면 덮지 않습니다.
+    /// 부트스트랩 S2: 기록 없는 게임의 boot 추적 기록을 Windows 프리페치 기록 (.pf) 으로 만듭니다. 만든 범위 수, 못 만들면 0.
+    /// 프리페처가 꺼져 있거나 맞는 기록이 없거나, 원시·boot 추적 기록이 이미 있으면 (공유 프로필 S1 이 먼저) 0. 쓸 때도 이미 있으면 덮지 않습니다.
     public static int BootFromPrefetch(GameSettings g, Func<bool>? prefetcherOn = null, string? prefetchDir = null, IReadOnlyDictionary<uint, string>? letters = null)
     {
         string boot = BootTracePath(g);
@@ -860,12 +860,12 @@ public sealed class AutoTracer
         }
     }
 
-    // 자동 디스크 추적은 전용 기능 판정을 씁니다. 다른 기능의 공통 트레이스 판정은 바꾸지 않습니다.
+    // 자동 디스크 추적은 전용 기능 판정을 씁니다. 다른 기능의 공통 추적 기록 판정은 바꾸지 않습니다.
     private string? TraceBlocker(GameSettings g) => _env.AutoTraceBlocker(g);
 
     // ETW 는 시스템 전체 세션이므로, 허용되지 않은 등록 게임이 하나라도 실행 중이면 열지 않습니다. 프로세스 목록이 끝까지 열거되지 않아 없다고 확인하지 못해도 실행 중으로 봅니다.
-    // includeStartNotices: 세션을 연 뒤에는 감시기가 알린 시작도 함께 봐서, 점검 사이에 떴다가 사라진 게임도 놓치지 않음.
-    // tick: 같은 틱에 이미 찍은 프로세스 표본 (끝까지 읽은 목록이라 완전함). 없으면 새로 조회함: 세션을 열 때와 게시 직전의 판정은 항상 새로 봄.
+    // includeStartNotices: 세션을 연 뒤에는 감시기가 알린 시작도 함께 봐서, 점검 사이에 실행됐다가 종료된 게임도 놓치지 않음.
+    // tick: 같은 주기에 이미 찍은 프로세스 표본 (끝까지 읽은 목록이라 완전함). 없으면 새로 조회함: 세션을 열 때와 게시 직전의 판정은 항상 새로 봄.
     private string? BlockingConcurrentGame(bool includeStartNotices = false, ProcessSample? tick = null)
     {
         try
@@ -928,7 +928,7 @@ public sealed class AutoTracer
             return $"anti-cheat: {cheat}";
         }
 
-        if (collecting && BlockingConcurrentGame(includeStartNotices, tick) is { } blockedGame) // 수집이 멈춘 뒤에 뜬 게임은 이미 끝난 기록을 버릴 사유가 아님
+        if (collecting && BlockingConcurrentGame(includeStartNotices, tick) is { } blockedGame) // 수집이 멈춘 뒤에 실행된 게임은 이미 끝난 기록을 버릴 사유가 아님
         {
             return $"a blocked game is running: {blockedGame}";
         }
@@ -959,10 +959,10 @@ public sealed class AutoTracer
         return AnyRunning(exes, tick);
     }
 
-    // 같은 틱의 프로세스 표본이 있으면 그것으로, 없으면 새로 조회해 실행 중인지 봅니다.
+    // 같은 주기의 프로세스 표본이 있으면 그것으로, 없으면 새로 조회해 실행 중인지 봅니다.
     private bool AnyRunning(IReadOnlyCollection<string> exes, ProcessSample? tick) => tick?.AnyRunning(exes) ?? _env.AnyRunning(exes);
 
-    // 틱 한 번의 프로세스 표본 (프로세스를 열지 않는 시스템 조회 한 번). 못 읽으면 null 이고 각 판정이 개별 조회로 대신함.
+    // 한 주기의 프로세스 표본 (프로세스를 열지 않는 시스템 조회 한 번). 못 읽으면 null 이고 각 판정이 개별 조회로 대신함.
     private ProcessSample? TakeProcessSample()
     {
         try
@@ -1126,7 +1126,7 @@ public sealed class AutoTracer
 
     public void Start(GameSettings g) => _ = Start(g, out _);
 
-    /// 원시 트레이스가 필요 없는 허용 플레이에 디스크 완료만 수집합니다. 이 세션은 원시 트레이스와 같은 커널 슬롯을 씁니다.
+    /// 원시 추적 기록이 필요 없는 허용 플레이에 디스크 완료만 수집합니다. 이 세션은 원시 추적 기록과 같은 커널 슬롯을 씁니다.
     public bool StartDiskReadLog(GameSettings g, out Task? previousFinish)
     {
         previousFinish = null;
@@ -1241,7 +1241,7 @@ public sealed class AutoTracer
     }
 
     // 저장 마무리 중인 실행만 완료 신호를 돌려줘 시작 작업이 한 번 재시도하게 함.
-    // wantedAtGameStart: 게임 시작 때 이미 "트레이스할 차례"로 판정했고 직전 저장을 기다린 재시도이면 true (그 사이 저장으로 NextTrace 가 바뀌어도 다시 거르지 않음).
+    // wantedAtGameStart: 게임 시작 때 이미 "추적할 차례"로 판정했고 직전 저장을 기다린 재시도이면 true (그 사이 저장으로 NextTrace 가 바뀌어도 다시 거르지 않음).
     public bool Start(GameSettings g, out Task? previousFinish, bool wantedAtGameStart = false)
     {
         previousFinish = null;
@@ -1305,7 +1305,7 @@ public sealed class AutoTracer
         DiskRequestRing? ring = null;
         string? ringKey = null;
         int done; // 이미 모은 유효 플레이 수
-        bool firstRun; // 원시 트레이스가 아직 없는 첫 기록 (아니면 병합용 추가 기록: 상태·선행 읽기를 건드리지 않음). 유효 회차가 0 이어도 run1 이 있으면 추가 기록
+        bool firstRun; // 원시 추적 기록이 아직 없는 첫 기록 (아니면 병합용 추가 기록: 상태·선행 읽기를 건드리지 않음). 유효 회차가 0 이어도 run1 이 있으면 추가 기록
         TraceNext next;
         int stageAttempt; // 단계 색인만을 위한 추가 추적의 차례 (아니면 0)
         int ioSummaryAttempt; // 물리 읽기 집계를 위한 추가 추적의 차례 (아니면 0)
@@ -1402,7 +1402,7 @@ public sealed class AutoTracer
                     bool compactAtPublish = LastRunNumber(g, _env.FileExists) >= MaxRunFiles;
                     if (compactAtPublish)
                     {
-                        // 가장 오래된 회차는 새 회차를 게시할 때 지움: 열기 전에 지우면 금지 게임이 뜨는 등으로 새 회차를 버릴 때 기록만 잃음
+                        // 가장 오래된 회차는 새 회차를 게시할 때 지움: 열기 전에 지우면 금지 게임이 실행되는 등으로 새 회차를 버릴 때 기록만 잃음
                         done = Math.Max(0, RunCount(g, _env.FileExists, _env.RunReadBytes, MinRunBytes) - 1);
                         AutoSettings current = _settings().Auto;
                         int configuredLimit = Math.Max(current.TraceRuns, current.TraceRunsMax);
@@ -1454,7 +1454,7 @@ public sealed class AutoTracer
                     learn?.Dispose();
                     if (ring is not null)
                     {
-                        _env.DiskRequests?.Release(ringKey ?? g.Name, ring); // 시작이 실패했으면 열어 둔 요청 고리도 놓음
+                        _env.DiskRequests?.Release(ringKey ?? g.Name, ring); // 시작이 실패했으면 열어 둔 요청 링 버퍼도 해제함
                     }
 
                     _log.Error($"{g.Name}: auto trace could not start", e);
@@ -1560,7 +1560,7 @@ public sealed class AutoTracer
         return true;
     }
 
-    /// 1 초마다 부릅니다. 끝내야 하면 세션을 멈추고 트레이스를 씁니다.
+    /// 1 초마다 부릅니다. 끝내야 하면 세션을 멈추고 추적 기록을 씁니다.
     public void Step()
     {
         DiscardBlockedDiskReadLogs();
@@ -1574,12 +1574,12 @@ public sealed class AutoTracer
             deferredWork = _derivedDeferred.Count + _perReadDeferred.Count + _writtenSizesDeferred.Count + _journalDeferred.Count > 0 || Volatile.Read(ref _shadowFlushTicks) > 0;
         }
 
-        ProcessSample? tick = run is null && !deferredWork ? null : TakeProcessSample(); // 열린 기록이나 미룬 작업이 있는 틱은 금지 게임 확인·읽기 누계·종료 여부·미룬 작업 판정이 표본 하나를 나눠 씀
+        ProcessSample? tick = run is null && !deferredWork ? null : TakeProcessSample(); // 열린 기록이나 미룬 작업이 있는 주기는 금지 게임 확인·읽기 누계·종료 여부·미룬 작업 판정이 표본 하나를 나눠 씀
         BuildDeferredDerived(tick);
         BuildDeferredPerReadLogs(tick);
         TryStartWrittenSizeWorker(tick);
         BuildDeferredJournalFills(tick);
-        if (Volatile.Read(ref _shadowFlushTicks) > 0 && !AnyRegisteredGameRunning(tick)) // 그림자 계획을 예약한 뒤에만 (끝난 결과를 상태 파일로 옮기는 일이라 게임 중에는 미룸)
+        if (Volatile.Read(ref _shadowFlushTicks) > 0 && !AnyRegisteredGameRunning(tick)) // 계산만 하는 계획을 예약한 뒤에만 (끝난 결과를 상태 파일로 옮기는 일이라 게임 중에는 미룸)
         {
             _shadow.Flush();
             _ = Interlocked.Decrement(ref _shadowFlushTicks);
@@ -1796,7 +1796,7 @@ public sealed class AutoTracer
         }
     }
 
-    /// 트레이스 세션이 후반 창 단계에 있는 같은 게임의 등록 실행 파일이 새로 시작했음을 알립니다 (감시기 시작 처리에서 부름). 창은 트레이스 루프가 다음 틱에 엽니다.
+    /// 추적 기록 세션이 후반 창 단계에 있는 같은 게임의 등록 실행 파일이 새로 시작했음을 알립니다 (감시기 시작 처리에서 부름). 창은 추적 기록 루프가 다음 주기에 엽니다.
     public void NoteTargetStart(string game, string exe)
     {
         lock (_lock)
@@ -1902,7 +1902,7 @@ public sealed class AutoTracer
             catch (Exception e) when (e is not OperationCanceledException)
             {
                 _log.Warn($"{run.Game.Name}: raw trace could not be frozen ({e.GetType().Name}); stopping observation");
-                Finish(run, $"{why}, raw freeze failed", defer: true); // 이웃 실패 경로와 같이 게임이 도는 동안 저장·변환하지 않음
+                Finish(run, $"{why}, raw freeze failed", defer: true); // 이웃 실패 경로와 같이 게임이 실행 중인 동안 저장·변환하지 않음
                 return;
             }
 
@@ -2034,11 +2034,11 @@ public sealed class AutoTracer
         return run.Exited;
     }
 
-    // 읽기 캡 (MiB): 명시한 trace_cap_mib 는 그대로, 기본값이면 max(6144, 유효 존 상한 x 2) 를 플레이당 한 번만 계산함 (매초 디스크 종류를 묻지 않게).
+    // 읽기 캡 (MiB): 명시한 trace_cap_mib 는 그대로, 기본값이면 max(6144, 유효 재배치 영역 상한 x 2) 를 플레이당 한 번만 계산함 (매초 디스크 종류를 묻지 않게).
     private int ReadCapMib(Run run, AsterSettings all) =>
         all.Auto.TraceCapMib != AutoSettings.DefaultTraceCapMib ? all.Auto.TraceCapMib : run.AutoCapMib ??= all.Auto.EffectiveTraceCapMib(AutoRelocator.EffectiveZoneMib(all, run.Game, _env));
 
-    /// 그 게임이 시작되면 돌고 있는 그림자 계획과 끝난 뒤 변환 (게임 폴더 메타데이터 조회) 을 취소합니다 (감시기 스레드에서 부름). 변환은 어느 게임이 시작되든 취소: 같은 디스크를 다툼.
+    /// 그 게임이 시작되면 실행 중인 계산만 하는 계획과 끝난 뒤 변환 (게임 폴더 메타데이터 조회) 을 취소합니다 (감시기 스레드에서 부름). 변환은 어느 게임이 시작되든 취소: 같은 디스크를 경쟁함.
     public void CancelShadow(string game)
     {
         _shadow.CancelGame(game);
@@ -2084,7 +2084,7 @@ public sealed class AutoTracer
         OrbitModel.ForgetSnapshots(removed);
     }
 
-    /// 서비스 종료: 돌고 있는 세션만 정리합니다 (기록은 버림).
+    /// 서비스 종료: 실행 중인 세션만 정리합니다 (기록은 버림).
     public void Shutdown()
     {
         Run? run;
@@ -2229,7 +2229,7 @@ public sealed class AutoTracer
 
             if (PublishBlocker(run) is { } blockedKind)
             {
-                // 종료 요청·보류 저장 모두 저장 직전에 최신 판정을 다시 봄: 막힌 게임의 회차는 원시 기록·색인·I/O 요약·구간별 집합 어느 것도 게시하지 않음
+                // 종료 요청·보류 저장 모두 저장 직전에 최신 판정을 다시 봄: 막힌 게임의 회차는 원시 기록·색인·I/O 요약·구간별 범위 목록 어느 것도 게시하지 않음
                 _log.Info($"{g.Name}: auto trace ({why}) discarded, nothing is published (anti-cheat: {blockedKind})");
                 return false;
             }
@@ -2296,14 +2296,14 @@ public sealed class AutoTracer
                 return false;
             }
 
-            if (run.Number == 1 && !ClearLegacyRun1Mark(g)) // 업데이트로 옛 트레이스를 치운 뒤의 새 첫 기록: 남은 옛 표지가 새 run1 을 유효로 만들면 안 되므로 표지를 먼저 지우고, 못 지우면 저장하지 않음
+            if (run.Number == 1 && !ClearLegacyRun1Mark(g)) // 업데이트로 옛 추적 기록을 치운 뒤의 새 첫 기록: 남은 옛 표지가 새 run1 을 유효로 만들면 안 되므로 표지를 먼저 지우고, 못 지우면 저장하지 않음
             {
                 _status.Set(g.Name, g.Source, null, AutoStage.Failed, "trace failed: legacy mark");
                 return false;
             }
 
             Dictionary<string, string> marks = VolatileOfRun(run, records, canonical); // 이전 플레이 파일을 덮기 전에 (그 수정 시각이 기준)
-            // 기록·병합은 게임과 디스크를 다투지 않게 낮은 우선순위 스레드에서 돌림 (끝날 때까지 기다림)
+            // 기록·병합은 게임과 디스크를 경쟁하지 않게 낮은 우선순위 스레드에서 돌림 (끝날 때까지 기다림)
             bool locked = false;
             bool changed = false;
             string? replanGeneration = null;
@@ -2317,7 +2317,7 @@ public sealed class AutoTracer
                 }
 
                 locked = true;
-                // 잠금을 기다리는 사이 정리가 원시 트레이스를 고쳤거나 치웠으면 이 기록은 쓰지 않음: 기록의 오프셋이 옛 파일 기준일 수 있고, 병합하면 정리가 뺀 행이 되살아남. 파일 시각으로 비교 (원본을 옮기면 시각이 그대로라 존재 여부도 봄)
+                // 잠금을 기다리는 사이 정리가 원시 추적 기록을 고쳤거나 치웠으면 이 기록은 쓰지 않음: 기록의 오프셋이 옛 파일 기준일 수 있고, 병합하면 정리가 뺀 행이 되살아남. 파일 시각으로 비교 (원본을 옮기면 시각이 그대로라 존재 여부도 봄)
                 if (_env.FileWriteTime(RawTracePath(g)) != run.RawWrittenAtStart)
                 {
                     changed = true;
@@ -2351,7 +2351,7 @@ public sealed class AutoTracer
 
             if (!locked)
             {
-                // 잠금이 바쁨 (정리·병합 중): 처음 한 번만 알리고 멈춘 채 남김. 다음 Step 에서 게임이 끝났으면 다시 저장
+                // 잠금이 사용 중 (정리·병합 중): 처음 한 번만 알리고 멈춘 채 남김. 다음 Step 에서 게임이 끝났으면 다시 저장
                 pending = true;
                 run.Held = records;
                 run.Why = why;
@@ -2380,10 +2380,10 @@ public sealed class AutoTracer
             {
                 LogIoSummary(run);
                 SaveVolatile(g, marks);
-                run.RawWrittenAtStart = _env.FileWriteTime(RawTracePath(g)); // 이 저장이 바꾼 원시 트레이스 시각: 미룬 집계가 그 사이 정리가 바꾸지 않았는지 보는 기준
+                run.RawWrittenAtStart = _env.FileWriteTime(RawTracePath(g)); // 이 저장이 바꾼 원시 추적 기록 시각: 미룬 집계가 그 사이 정리가 바꾸지 않았는지 보는 기준
                 run.Canonical = canonical;
                 run.ReplanGeneration = replanGeneration;
-                FinishDerived(run, lockWait); // 저장 뒤 단계: 등록 게임이 떠 있으면 멈추고 끝난 뒤 이어서 함
+                FinishDerived(run, lockWait); // 저장 뒤 단계: 등록 게임이 실행 중이면 멈추고 끝난 뒤 이어서 함
                 _log.Info($"{g.Name}: auto trace ended ({why}), {canonical.Count} read events saved" + (run.Number == 1 ? string.Empty : $" (run {run.Number}, merged)"));
             }
 
@@ -2409,7 +2409,7 @@ public sealed class AutoTracer
 
             if (run.Number == 1)
             {
-                _status.Set(g.Name, g.Source, null, AutoStage.Failed, "trace failed: " + e.GetType().Name); // 추가 기록이 실패해도 이미 있는 트레이스와 상태는 그대로
+                _status.Set(g.Name, g.Source, null, AutoStage.Failed, "trace failed: " + e.GetType().Name); // 추가 기록이 실패해도 이미 있는 추적 기록과 상태는 그대로
             }
         }
         finally
@@ -2447,7 +2447,7 @@ public sealed class AutoTracer
         return false;
     }
 
-    /// 원시 트레이스와 학습은 만들지 않고 디스크 진단만 저장합니다. 파일 배치 조회는 기존 30초 취소 상한을 쓰며 실패해도 물리 오프셋 기록은 남깁니다.
+    /// 원시 추적 기록과 학습은 만들지 않고 디스크 진단만 저장합니다. 파일 배치 조회는 기존 30초 취소 상한을 쓰며 실패해도 물리 오프셋 기록은 남깁니다.
     private bool FinishDiskReadLog(Run run, string why, bool defer, TimeSpan? lockWait)
     {
         _ = lockWait;
@@ -2466,7 +2466,7 @@ public sealed class AutoTracer
         {
             if (run.Held is null)
             {
-                _ = CurrentDiagnosticBlocker(run); // 수집이 끝나는 순간의 금지 판정을 먼저 굳힘 (멈춘 뒤에 뜬 게임은 보지 않음)
+                _ = CurrentDiagnosticBlocker(run); // 수집이 끝나는 순간의 금지 판정을 먼저 굳힘 (멈춘 뒤에 실행된 게임은 보지 않음)
                 long endTick = run.PlayEndTick ?? System.Diagnostics.Stopwatch.GetTimestamp();
                 string stopReason = run.DiskHandoffRequested ? "raw trace handoff" : run.Ring?.StopReason ?? why;
                 run.Ring?.Close(endTick, stopReason);
@@ -2548,7 +2548,7 @@ public sealed class AutoTracer
         PerReadDiskReadSnapshot? reads = null;
         CancellationTokenSource? processing = null;
         string result = "saved";
-        bool holdAgain = false; // 수집이 끝난 뒤 게임이 떠서 멈춘 경우: 버리지 않고 그 게임이 끝난 뒤 다시 게시
+        bool holdAgain = false; // 수집이 끝난 뒤 게임이 실행돼서 멈춘 경우: 버리지 않고 그 게임이 끝난 뒤 다시 게시
         string? directory = _env.SeriesDirectory;
         string[] staged = [];
         bool MustStop(string stage)
@@ -2650,7 +2650,7 @@ public sealed class AutoTracer
 
             if ((gameStarted || AnyRegisteredGameRunning() || SameDriveGameRunning(run)) && CurrentDiagnosticBlocker(run) is null)
             {
-                holdAgain = true; // 30 초 상한이 아니라 등록 게임이 떠서 멈춤
+                holdAgain = true; // 30 초 상한이 아니라 등록 게임이 실행돼서 멈춤
             }
             else
             {
@@ -2926,7 +2926,7 @@ public sealed class AutoTracer
 
             if (processingToken.CanBeCanceled && AnyRegisteredGameRunning())
             {
-                _ioScanGameStarted = true; // 진단 기록 쪽: 등록 게임이 뜨면 취소로 알려 게시를 미룸
+                _ioScanGameStarted = true; // 진단 기록 쪽: 등록 게임이 실행되면 취소로 알려 게시를 미룸
                 _ioScanSource?.Cancel();
                 run.IoSummaryResolved = false;
                 throw new OperationCanceledException(processingToken);
@@ -3115,8 +3115,8 @@ public sealed class AutoTracer
         }
     }
 
-    // 집계가 저장된 뒤의 목록 (로드 재채움·캐시 없이 읽는 파일·순위·구간별 집합) 갱신. 폴더 잠금 안에서 단계마다 새 게임이 떴는지 보고, 끝낸 단계는 표시해 이어서 하면 끊기지 않은 결과와 같음.
-    // 모두 끝났으면 true, 새 게임이 떴거나 잠금이 바빠 멈췄으면 false.
+    // 집계가 저장된 뒤의 목록 (로드 재채움·캐시 없이 읽는 파일·순위·구간별 범위 목록) 갱신. 폴더 잠금 안에서 단계마다 새 게임이 실행됐는지 보고, 끝낸 단계는 표시해 이어서 하면 끊기지 않은 결과와 같음.
+    // 모두 끝났으면 true, 새 게임이 실행됐거나 잠금이 사용 중이라 멈췄으면 false.
     private bool RebuildIoSummaryArtifacts(Run run, TimeSpan? lockWait, string logSuffix = "")
     {
         GameSettings game = run.Game;
@@ -3188,8 +3188,8 @@ public sealed class AutoTracer
         return complete;
     }
 
-    // 요청별 읽기 기록은 부가 파일입니다: 회차 저장 (원시 트레이스·집계) 이 끝난 뒤에만, 낮은 우선순위 별도 스레드에서 씁니다.
-    // 회차로 저장되지 않은 플레이 (읽기가 너무 적거나 저장하지 못함) 의 기록은 버립니다. 파일 배치 조회를 미룬 플레이는 배치가 풀릴 때까지 게시를 미루고 (그동안 버퍼 유지) 풀리면 그때 씁니다.
+    // 요청별 읽기 기록은 부가 파일입니다: 회차 저장 (원시 추적 기록·집계) 이 끝난 뒤에만, 낮은 우선순위 별도 스레드에서 씁니다.
+    // 회차로 저장되지 않은 플레이 (읽기가 너무 적거나 저장하지 못함) 의 기록은 버립니다. 파일 배치 조회를 미룬 플레이는 배치 조회가 끝날 때까지 게시를 미루고 (그동안 버퍼 유지) 풀리면 그때 씁니다.
     private void SettlePerReadLog(Run run)
     {
         if (run.PerReadDiskReads is null)
@@ -3263,7 +3263,7 @@ public sealed class AutoTracer
         }
     }
 
-    /// 지금까지 맡긴 읽기별 기록의 쓰기와 보관 정리가 모두 끝나기를 기다립니다 (끝났으면 true). 시험이 완료 신호로 씀: 쓰기는 회차 저장이 끝난 뒤 따로 돕니다.
+    /// 지금까지 맡긴 읽기별 기록의 쓰기와 보관 정리가 모두 끝나기를 기다립니다 (끝났으면 true). 테스트가 완료 신호로 씀: 쓰기는 회차 저장이 끝난 뒤 따로 돕니다.
     /// 쓰기 예약이 끝난 뒤 (회차 저장 호출이 돌아온 뒤) 에 불러야 합니다: 아직 맡기지 않은 쓰기는 기다리지 않습니다.
     internal bool WaitForPerReadLogWrites(TimeSpan timeout)
     {
@@ -3281,7 +3281,7 @@ public sealed class AutoTracer
     private const int MaxDeferredPerReadLogs = PerReadBufferBudget.DefaultMaxBuffers - 1;
 
     // 수집이 이미 끝난 읽기별 기록을 버리지 않고 보관합니다 (게시는 등록 게임이 모두 끝난 뒤 BuildDeferredPerReadLogs). 서비스가 끝나는 중이면 false.
-    // 보관이 상한을 넘으면 가장 오래된 기록을 버리고 까닭을 남깁니다.
+    // 보관이 상한을 넘으면 가장 오래된 기록을 버리고 이유를 남깁니다.
     private bool TryDeferPerReadLog(Run run, PerReadDiskReadSnapshot reads)
     {
         List<Run> dropped = [];
@@ -3458,8 +3458,8 @@ public sealed class AutoTracer
     // 읽기별 기록은 전용 스레드가 기다리므로 넉넉히 (그동안 기존 저장은 이미 끝났음).
     private static readonly TimeSpan PerReadLockWait = TimeSpan.FromSeconds(30);
 
-    /// 미룬 I/O 집계의 상한: 게임당 가장 최근 플레이 하나. 다른 게임이 오래 떠 있는 동안 플레이마다 원시 읽기 기록이 메모리에 쌓이지 않게 하고, 더 새 플레이가 있으면 오래된 것을 버립니다 (그 크기 기록은 이미 남음).
-    /// 이 run 을 미룬 목록에 새로 넣었으면 true. 호출하는 쪽이 _lock 을 쥐고 부릅니다.
+    /// 미룬 I/O 집계의 상한: 게임당 가장 최근 플레이 하나. 다른 게임이 오래 실행 중인 동안 플레이마다 원시 읽기 기록이 메모리에 쌓이지 않게 하고, 더 새 플레이가 있으면 오래된 것을 버립니다 (그 크기 기록은 이미 남음).
+    /// 이 run 을 미룬 목록에 새로 넣었으면 true. 호출하는 쪽이 _lock 을 잡은 채 부릅니다.
     private bool DeferIoSummary(Run run)
     {
         run.IoSummaryResolved = false; // 나중에 다시 만들 수 있게
@@ -3471,7 +3471,7 @@ public sealed class AutoTracer
             _log.Info($"{run.Game.Name}: an older deferred I/O summary was dropped, a newer play of the game ended");
             if (older.Finished.Task.IsCompleted)
             {
-                SettlePerReadLog(older); // 배치가 끝내 풀리지 않으니 디스크 오프셋만으로 씀
+                SettlePerReadLog(older); // 배치 조회가 끝내 끝나지 않으니 디스크 오프셋만으로 씀
             }
             if (older == run)
             {
@@ -3488,11 +3488,11 @@ public sealed class AutoTracer
         return true;
     }
 
-    /// 플레이가 끝날 때 한 번 게임이 쓰는 파일의 크기를 남깁니다: 트레이스를 뜨지 않은 플레이 (학습이 끝난 게임은 몇 플레이에 한 번만 뜸) 도 이력이 쌓여야 붙들기가 동작합니다.
-    /// 대상 파일은 이전 트레이스가 남긴 가변 표시 (volatile.json) 에서 얻고, 하는 일은 파일 속성 조회와 작은 이력 파일 읽기·쓰기뿐이라 같은 디스크의 다른 게임이 떠 있어도 합니다.
-    /// 게임 종료 처리를 붙들지 않게 낮은 우선순위 스레드에서 폴더 잠금 안에 돌고, 크기 기록은 이 한 곳에서만 남깁니다 (트레이스 저장 쪽은 남기지 않음): 저장은 플레이 기록이 끝 시각을 쓰기 전에 돌 수 있어 그 플레이의 식별자를 모르므로, 두 곳이 남기면 한 플레이가 두 번 세집니다.
-    /// 트레이스를 뜬 플레이의 새 가변 표시는 다음 플레이 끝부터 반영됩니다. 플레이 기록에 방금 (PlayEndWindow 안에) 끝난 플레이가 없으면 (보이지 않은 짧은 실행 등) 남기지 않습니다: 직전 플레이의 키를 덮어쓰지 않게.
-    // 방금 끝난 플레이로 보는 기준: 플레이 기록의 끝 시각이 이 안에 있어야 함 (종료 감시 틱은 30 초 간격).
+    /// 플레이가 끝날 때 한 번 게임이 쓰는 파일의 크기를 남깁니다: 추적 기록을 수집하지 않은 플레이 (학습이 끝난 게임은 몇 플레이에 한 번만 수집함) 도 이력이 쌓여야 매핑 유지가 동작합니다.
+    /// 대상 파일은 이전 추적 기록이 남긴 가변 표시 (volatile.json) 에서 얻고, 하는 일은 파일 속성 조회와 작은 이력 파일 읽기·쓰기뿐이라 같은 디스크의 다른 게임이 실행 중이어도 합니다.
+    /// 게임 종료 처리를 지연시키지 않게 낮은 우선순위 스레드에서 폴더 잠금 안에 돌고, 크기 기록은 이 한 곳에서만 남깁니다 (추적 기록 저장 쪽은 남기지 않음): 저장은 플레이 기록이 끝 시각을 쓰기 전에 돌 수 있어 그 플레이의 식별자를 모르므로, 두 곳이 남기면 한 플레이가 두 번 세집니다.
+    /// 추적 기록을 수집한 플레이의 새 가변 표시는 다음 플레이 끝부터 반영됩니다. 플레이 기록에 방금 (PlayEndWindow 안에) 끝난 플레이가 없으면 (보이지 않은 짧은 실행 등) 남기지 않습니다: 직전 플레이의 키를 덮어쓰지 않게.
+    // 방금 끝난 플레이로 보는 기준: 플레이 기록의 끝 시각이 이 안에 있어야 함 (종료 감시 주기는 30 초 간격).
     private static readonly TimeSpan PlayEndWindow = TimeSpan.FromMinutes(10);
 
     internal void RecordWrittenSizesAtPlayEnd(GameSettings g)
@@ -3500,7 +3500,7 @@ public sealed class AutoTracer
         DateTime recent = _env.Now().UtcDateTime - PlayEndWindow;
         if (TraceBlocker(g) is not null || !_env.FileExists(VolatilePath(g)) || _env.PlaySessions(g.Name).Where(s => s.EndUtc >= recent).Select(s => s.Session).LastOrDefault() is not { Length: > 0 } session)
         {
-            return; // 트레이스를 막는 게임·가변 표시를 만든 적이 없는 게임·방금 끝난 플레이 기록이 없음
+            return; // 추적 기록을 막는 게임·가변 표시를 만든 적이 없는 게임·방금 끝난 플레이 기록이 없음
         }
 
         bool traced;
@@ -3571,7 +3571,7 @@ public sealed class AutoTracer
         }
     }
 
-    // 미룬 크기 기록을 낮은 우선순위 스레드에서 한 번 더 시도합니다 (잠금을 기다리지 않음: 바쁘면 다음 Step).
+    // 미룬 크기 기록을 낮은 우선순위 스레드에서 한 번 더 시도합니다 (잠금을 기다리지 않음: 사용 중이면 다음 Step).
     private void TryStartWrittenSizeWorker(ProcessSample? tick)
     {
         lock (_lock)
@@ -3582,7 +3582,7 @@ public sealed class AutoTracer
             }
         }
 
-        if (AnyRegisteredGameRunning(tick)) // 게임이 떠 있는 동안은 건너뜀: 다음 플레이가 파일을 바꾸면 크기가 앞 플레이의 것이 아니게 됨
+        if (AnyRegisteredGameRunning(tick)) // 게임이 실행 중인 동안은 건너뜀: 다음 플레이가 파일을 바꾸면 크기가 앞 플레이의 것이 아니게 됨
         {
             return;
         }
@@ -3652,7 +3652,7 @@ public sealed class AutoTracer
         thread.Start();
     }
 
-    // 미룬 I/O 집계를 만듭니다: 같은 디스크의 게임이 더는 떠 있지 않을 때만 (조회가 그 게임과 디스크를 다투지 않게). 만든 집계는 단독 집계로 저장해 목록 (로드 재채움·캐시 없이 읽는 파일·순위) 을 갱신합니다.
+    // 미룬 I/O 집계를 만듭니다: 같은 디스크의 게임이 더는 실행 중이 아닐 때만 (조회가 그 게임과 디스크를 경쟁하지 않게). 만든 집계는 단독 집계로 저장해 목록 (로드 재채움·캐시 없이 읽는 파일·순위) 을 갱신합니다.
     private void BuildDeferredIoSummaries()
     {
         Run[] pending;
@@ -3700,7 +3700,7 @@ public sealed class AutoTracer
 
             if (!deferredAgain && run.Finished.Task.IsCompleted)
             {
-                SettlePerReadLog(run); // 배치가 풀렸거나 끝내 풀리지 않음: 이제 게시 (못 풀었으면 디스크 오프셋만)
+                SettlePerReadLog(run); // 배치 조회가 끝났거나 끝내 끝나지 않음: 이제 게시 (못 구했으면 디스크 오프셋만)
             }
 
             if (run.IoSummary is null)
@@ -3713,7 +3713,7 @@ public sealed class AutoTracer
             {
                 lock (_lock)
                 {
-                    _ = DeferIoSummary(run); // 폴더 잠금이 바쁨: 다음 Step 에서 다시
+                    _ = DeferIoSummary(run); // 폴더 잠금이 사용 중: 다음 Step 에서 다시
                 }
 
                 continue;
@@ -3728,7 +3728,7 @@ public sealed class AutoTracer
         }
     }
 
-    // 원시 기록·집계 저장 뒤의 파생 단계 (목록·순위·구간 집합, ORBIT 예약, 그림자 계획). 등록 게임이 떠 있거나 잠금이 바쁘면 단계 앞에서 멈추고 미룬 목록에 넣어, 끝난 뒤 이어서 함 (끝낸 단계는 표시돼 결과는 끊기지 않은 경우와 같음).
+    // 원시 기록·집계 저장 뒤의 파생 단계 (목록·순위·구간 범위 목록, ORBIT 예약, 계산만 하는 계획). 등록 게임이 실행 중이거나 잠금이 사용 중이면 단계 앞에서 멈추고 미룬 목록에 넣어, 끝난 뒤 이어서 함 (끝낸 단계는 표시돼 결과는 끊기지 않은 경우와 같음).
     private void FinishDerived(Run run, TimeSpan? lockWait, string logSuffix = "", CancellationToken cancellationToken = default)
     {
         GameSettings g = run.Game;
@@ -3766,7 +3766,7 @@ public sealed class AutoTracer
             }
             else
             {
-                _shadow.Schedule(g.Name, run.Canonical ?? [], _env.TraceBlocker(g), generation); // 병합 뒤 메모리의 이번 회차 읽기로 그림자 계획 (계산은 낮은 우선순위 별도 스레드)
+                _shadow.Schedule(g.Name, run.Canonical ?? [], _env.TraceBlocker(g), generation); // 병합 뒤 메모리의 이번 회차 읽기로 계산만 하는 계획 (계산은 낮은 우선순위 별도 스레드)
                 Volatile.Write(ref _shadowFlushTicks, ShadowFlushTicks);
                 run.ShadowScheduled = true;
             }
@@ -3778,7 +3778,7 @@ public sealed class AutoTracer
             return;
         }
 
-        run.Canonical = null; // 미룬 동안 읽기 목록을 쥐면 게임이 끝날 때까지 메모리가 남으므로 놓고, 진단용인 이 회차의 그림자 계획은 건너뜀
+        run.Canonical = null; // 미룬 동안 읽기 목록을 참조하고 있으면 게임이 끝날 때까지 메모리가 남으므로 참조를 해제하고, 진단용인 이 회차의 계산만 하는 계획은 건너뜀
         if (run.ReplanGeneration is not null && !run.ShadowScheduled)
         {
             run.ShadowScheduled = true;
@@ -3801,7 +3801,7 @@ public sealed class AutoTracer
         }
     }
 
-    // 구간 집합을 만드는 게임인가 (기능이 꺼졌거나 자동 트레이스를 막는 게임은 아님)
+    // 구간 범위 목록을 만드는 게임인가 (기능이 꺼졌거나 자동 추적 기록을 막는 게임은 아님)
     private bool LoadPhasesApplicable(GameSettings g) => (_recordOnly || _settings().Auto.LoadPhasePrewarmEnabled) && _env.AutoTraceBlocker(g) is null;
 
     private void LogLoadPhasesNotRebuilt(GameSettings g, string logSuffix) =>
@@ -3814,7 +3814,7 @@ public sealed class AutoTracer
             return true;
         }
 
-        if (!LoadPhasesApplicable(run.Game)) // 구간 집합을 만들지 않는 게임은 취소 확인 없이 끝난 것으로 봄 (RebuildLoadPhases 의 Skipped 와 같음)
+        if (!LoadPhasesApplicable(run.Game)) // 구간 범위 목록을 만들지 않는 게임은 취소 확인 없이 끝난 것으로 봄 (RebuildLoadPhases 의 Skipped 와 같음)
         {
             run.LoadPhasesRebuilt = true;
             return true;
@@ -3869,7 +3869,7 @@ public sealed class AutoTracer
             }
             catch (OperationCanceledException)
             {
-                LogLoadPhasesNotRebuilt(run.Game, logSuffix); // 사전 검사 중 게임이 떠서 취소되면 끝내지 않고 다시 미룸
+                LogLoadPhasesNotRebuilt(run.Game, logSuffix); // 사전 검사 중 게임이 실행돼서 취소되면 끝내지 않고 다시 미룸
                 return;
             }
 
@@ -3884,7 +3884,7 @@ public sealed class AutoTracer
         return complete;
     }
 
-    // 미룬 파생 단계에는 게임·식별자·단계 표시만 필요합니다: 저장이 끝난 기록과 집계 목록, 다른 보관 (_ioDeferred·읽기별 기록) 이 쓰지 않는 요청 표는 놓아 게임이 끝날 때까지 메모리를 쥐지 않게 함. _lock 안에서 부름.
+    // 미룬 파생 단계에는 게임·식별자·단계 표시만 필요합니다: 저장이 끝난 기록과 집계 목록, 다른 보관 (_ioDeferred·읽기별 기록) 이 쓰지 않는 요청 표는 해제해 게임이 끝날 때까지 메모리를 차지하지 않게 함. _lock 안에서 부름.
     private void ReleaseDerivedDeferredBuffers(Run run)
     {
         run.Records.Clear();
@@ -3909,7 +3909,7 @@ public sealed class AutoTracer
         {
             if (_derivedDeferred.Count == 0 || _shutdown || _run is not null)
             {
-                return; // 열린 기록 (종료 유예 포함) 이 있으면 이 틱의 금지 게임 확인이 끝나기 전에 무거운 단계를 돌리지 않음
+                return; // 열린 기록 (종료 유예 포함) 이 있으면 이 주기의 금지 게임 확인이 끝나기 전에 무거운 단계를 돌리지 않음
             }
         }
 
@@ -3934,10 +3934,10 @@ public sealed class AutoTracer
 
     // 변경 저널 (NTFS USN) 로 플레이마다 게임이 쓰는 파일이 잘라내어지거나 교체됐는지 판정해 크기 기록에 더합니다: 세션 끝의 크기만 보면 줄였다 다시 늘린 것을 놓칩니다.
     // 읽기는 게임 영역 잠금 밖의 낮은 우선순위 스레드에서 돌고 (최대 30 초), 결과를 이력에 반영할 때만 잠급니다. 등록된 게임 중 어느 것이든 실행 중이면 읽지 않고 다음 플레이 끝으로 미룹니다.
-    // 구간은 플레이 기록 (play_samples.json) 에 남은 끝난 플레이 전부 (과거 플레이 포함, 트레이스를 켜지 않은 플레이도) 이고, 이미 판정한 플레이는 건너뜁니다. 저널을 못 읽으면 (권한·저널 없음·상한 초과·일부만 읽음) 그 플레이는 저널로 판정되지 않습니다.
+    // 구간은 플레이 기록 (play_samples.json) 에 남은 끝난 플레이 전부 (과거 플레이 포함, 추적 기록을 켜지 않은 플레이도) 이고, 이미 판정한 플레이는 건너뜁니다. 저널을 못 읽으면 (권한·저널 없음·상한 초과·일부만 읽음) 그 플레이는 저널로 판정되지 않습니다.
     private void QueueJournalFill(GameSettings g, IReadOnlyList<string> paths) => QueueJournalFills([new JournalWork(g, paths)]);
 
-    // 여러 게임의 미룬 읽기는 한 스레드에서 차례로 합니다: 동시에 띄우면 _journalGate 를 못 잡은 쪽이 밀려남.
+    // 여러 게임의 미룬 읽기는 한 스레드에서 차례로 합니다: 동시에 실행하면 _journalGate 를 못 잡은 쪽이 밀려남.
     private void QueueJournalFills(JournalWork[] work)
     {
         var thread = new Thread(() =>
@@ -3962,7 +3962,7 @@ public sealed class AutoTracer
         thread.Start();
     }
 
-    // 게임이 떠 있어 저널을 못 읽거나 반영하지 못했으면 버리지 않고 같은 게임의 대상 파일을 합쳐 두었다가 등록 게임이 모두 끝난 뒤 다시 읽습니다.
+    // 게임이 실행 중이어서 저널을 못 읽거나 반영하지 못했으면 버리지 않고 같은 게임의 대상 파일을 합쳐 두었다가 등록 게임이 모두 끝난 뒤 다시 읽습니다.
     private void DeferJournalFill(GameSettings g, IReadOnlyList<string> paths)
     {
         lock (_lock)
@@ -4098,7 +4098,7 @@ public sealed class AutoTracer
         }
     }
 
-    // 플레이가 끝났을 때 게임이 쓰는 파일 (트레이스가 가변으로 표시한 것) 의 크기를 남깁니다: 붙들기가 크기가 줄어든 적이 없는 파일만 고르는 근거 (WrittenFileHistory). 부가 정보라 실패해도 기록 저장은 계속.
+    // 플레이가 끝났을 때 게임이 쓰는 파일 (추적 기록이 가변으로 표시한 것) 의 크기를 남깁니다: 매핑 유지가 크기가 줄어든 적이 없는 파일만 고르는 근거 (WrittenFileHistory). 부가 정보라 실패해도 기록 저장은 계속.
     private int RecordWrittenSizes(GameSettings g, string session)
     {
         try
@@ -4127,7 +4127,7 @@ public sealed class AutoTracer
             history.Record(session, seen, ViewHold.MinFileBytes);
             if (_env.GameRunningOnDisk?.Invoke(PlanFile.SplitDrive(g.OriginRoot).ToUpperInvariant()) != true)
             {
-                history.GameState = PrewarmEnv.GameStateMark(g); // 이 플레이가 끝났을 때의 게임 상태: 다음 플레이가 업데이트 직후인지 가리는 기준. 계획의 모든 파일 속성을 조회하므로 같은 디스크의 다른 게임이 도는 동안은 하지 않음 (기존 표지 유지: 게임이 바뀌었으면 다음 판정이 업데이트로 보아 붙들지 않는 쪽)
+                history.GameState = PrewarmEnv.GameStateMark(g); // 이 플레이가 끝났을 때의 게임 상태: 다음 플레이가 업데이트 직후인지 가리는 기준. 계획의 모든 파일 속성을 조회하므로 같은 디스크의 다른 게임이 실행 중인 동안은 하지 않음 (기존 표지 유지: 게임이 바뀌었으면 다음 판정이 업데이트로 보아 매핑을 유지하지 않는 쪽)
             }
             history.Write(file);
             QueueJournalFill(g, [.. seen.Select(x => x.Path)]);
@@ -4155,7 +4155,7 @@ public sealed class AutoTracer
             bool unbufferedStale = UnbufferedFiles.IsStale(g, _env.FileWriteTime);
             bool rankedStale = LoadRefillPlans.RankedIsStale(g, _env.FileWriteTime);
             bool phaseStale = PhaseSetIsStale(g);
-            bool running = _env.AnyRunning(g.ExeNames); // 실행 중이면 집합 파일도 안티치트 판정도 보지 않음
+            bool running = _env.AnyRunning(g.ExeNames); // 실행 중이면 범위 목록 파일도 안티치트 판정도 보지 않음
             bool phaseUpgrade = !running && PhaseSetsNeedStartupRebuild(g);
             if (running || !(refillStale || unbufferedStale || rankedStale || phaseStale || phaseUpgrade))
             {
@@ -4169,7 +4169,7 @@ public sealed class AutoTracer
                 {
                     _log.Info($"{g.Name}: load refill list not built at service start (zone lock busy)");
                 }
-                else if (!_env.AnyRunning(g.ExeNames)) // 잠금을 기다리는 사이 게임이 떴으면 만들지 않음
+                else if (!_env.AnyRunning(g.ExeNames)) // 잠금을 기다리는 사이 게임이 실행됐으면 만들지 않음
                 {
                     if (ct.IsCancellationRequested)
                     {
@@ -4206,7 +4206,7 @@ public sealed class AutoTracer
                         {
                             lock (_lock)
                             {
-                                _residentRebuildTried.Add(g.Name); // 실제로 시도한 뒤에만: 이 서비스 실행에서 그 게임은 한 번 (다시 만든 뒤에도 없으면 되풀이하지 않음)
+                                _residentRebuildTried.Add(g.Name); // 실제로 시도한 뒤에만: 이 서비스 실행에서 그 게임은 한 번 (다시 만든 뒤에도 없으면 반복하지 않음)
                             }
                         }
                     }
@@ -4215,7 +4215,7 @@ public sealed class AutoTracer
         }
     }
 
-    // 이전 판이 만든 구간별 집합 파일: 첫 로딩 열쇠가 있는데 지시 파일 전용 블록이나 경기 블록이 없으면 서비스 시작 때 다시 만듦.
+    // 이전 버전이 만든 구간별 범위 목록 파일: 첫 로딩 키가 있는데 계획 파일 전용 블록이나 경기 블록이 없으면 서비스 시작 때 다시 만듦.
     private bool PhaseSetsNeedStartupRebuild(GameSettings g)
     {
         GameSettings latest = _settings().Games.FirstOrDefault(x => string.Equals(x.Name, g.Name, StringComparison.OrdinalIgnoreCase)) ?? g;
@@ -4253,13 +4253,13 @@ public sealed class AutoTracer
         }
     }
 
-    // 구간별 집합 파일 (기록 전용 서비스는 늘, 일반 경로는 auto.load_phase_prewarm_enabled 가 켜졌을 때만): 같은 때 새로 만들고, 마지막 구간마다 그 플레이의 제때 비율 한 줄을 남김. 실패해도 기록 저장은 계속.
-    // upgrade: 이전 판의 집합을 서비스 시작 때 다시 만드는 경우. 그 게임 자신이 떠도 물러나고, 만들 구간이 하나도 없으면 기존 파일을 지우지 않음.
+    // 구간별 범위 목록 파일 (기록 전용 서비스는 늘, 일반 경로는 auto.load_phase_prewarm_enabled 가 켜졌을 때만): 같은 때 새로 만들고, 마지막 구간마다 그 플레이의 제때 비율 한 줄을 남김. 실패해도 기록 저장은 계속.
+    // upgrade: 이전 버전의 범위 목록을 서비스 시작 때 다시 만드는 경우. 그 게임 자신이 실행돼도 물러나고, 만들 구간이 하나도 없으면 기존 파일을 지우지 않음.
     // 반환: 저장했으면 Built, 설정·안티치트 또는 저장할 결과가 없어 건너뛰었으면 Skipped, 게임이 시작돼 물러났으면 Cancelled, 저장 실패는 Failed.
     private LoadPhaseOutcome RebuildLoadPhases(GameSettings g, string logSuffix = "", string? sessionId = null, bool upgrade = false, bool matchOnly = false,
         CancellationToken cancellationToken = default)
     {
-        if (!LoadPhasesApplicable(g)) // 자동 트레이스를 막는 게임은 집합을 만들지 않음 (쓰는 쪽도 같은 게이트)
+        if (!LoadPhasesApplicable(g)) // 자동 추적 기록을 막는 게임은 범위 목록을 만들지 않음 (쓰는 쪽도 같은 게이트)
         {
             return LoadPhaseOutcome.Skipped;
         }
@@ -4315,7 +4315,7 @@ public sealed class AutoTracer
         }
     }
 
-    // 집계가 바뀔 때마다 플레이 전체 기록의 블록 순위 목록도 새로 만듦 (부가 정보라 실패해도 기록 저장은 계속). 목록 구성은 붙들기 키 (keep_hold·keep_sparse) 와 무관하고, 붙들 대상 고르기만 그 키를 따름.
+    // 집계가 바뀔 때마다 플레이 전체 기록의 블록 순위 목록도 새로 만듦 (부가 정보라 실패해도 기록 저장은 계속). 목록 구성은 매핑 유지 키 (keep_hold·keep_sparse) 와 무관하고, 매핑을 유지할 대상 고르기만 그 키를 따름.
     private void RebuildRanked(GameSettings g, string logSuffix = "")
     {
         try
@@ -4512,7 +4512,7 @@ public sealed class AutoTracer
         }
     }
 
-    // 표시 파일에 합칩니다 (임시 파일을 거쳐 한 번에 바꿔 씀). 실패해도 이미 저장한 트레이스는 그대로: 표시는 힌트일 뿐.
+    // 표시 파일에 합칩니다 (임시 파일을 거쳐 한 번에 바꿔 씀). 실패해도 이미 저장한 추적 기록은 그대로: 표시는 힌트일 뿐.
     private void SaveVolatile(GameSettings g, Dictionary<string, string> marks)
     {
         if (marks.Count == 0)
@@ -4624,7 +4624,7 @@ public sealed class AutoTracer
         InvalidateStageIndex(g);
         DeleteIoSidecar(IoSummaryStore.RunPath(raw));
         string first = TraceWriter.RunPath(raw, 1);
-        bool legacy = number == 2 && !_env.FileExists(first); // run 파일 없이 원시 트레이스만 있던 게임: 그 트레이스가 run1 (호환: 크기와 무관하게 유효)
+        bool legacy = number == 2 && !_env.FileExists(first); // run 파일 없이 원시 추적 기록만 있던 게임: 그 추적 기록이 run1 (호환: 크기와 무관하게 유효)
         if (legacy)
         {
             File.Copy(raw, first, true);
@@ -5007,7 +5007,7 @@ public sealed class AutoTracer
         private IAutoTrace? _session = session;
         private bool _ringReleased;
 
-        /// 세션 (없으면 null). 세션을 버리는 모든 경로 (정상 종료, 시작 실패 뒤 정리, 실행 중 안티치트 차단, 서비스 종료) 가 null 로 두므로, 그때 요청 고리를 닫고 보관소에서 뺍니다 (남은 고리로 다음 플레이에 기록이 생기지 않게).
+        /// 세션 (없으면 null). 세션을 버리는 모든 경로 (정상 종료, 시작 실패 뒤 정리, 실행 중 안티치트 차단, 서비스 종료) 가 null 로 두므로, 그때 요청 링 버퍼를 닫고 보관소에서 제거합니다 (남은 링 버퍼로 다음 플레이에 기록이 생기지 않게).
         public IAutoTrace? Session
         {
             get => _session;
@@ -5027,7 +5027,7 @@ public sealed class AutoTracer
             }
         }
 
-        /// 이 실행의 디스크 요청 고리 (입출력 요약을 켠 실행만) 와 그것을 닫고 빼는 동작.
+        /// 이 실행의 디스크 요청 링 버퍼 (입출력 요약을 켠 실행만) 와 그것을 닫고 제거하는 동작.
         public DiskRequestRing? Ring { get; init; }
 
         public Action<DiskRequestRing>? ReleaseRing { get; init; }
@@ -5087,12 +5087,12 @@ public sealed class AutoTracer
 
         public long PerReadDroppedReads { get; set; }
 
-        /// 읽기별 기록의 버퍼를 쥔 스냅샷: 쓰기 스레드나 버리는 쪽이 Interlocked 로 한 번만 가져가 예산을 돌려줌 (그래서 필드).
+        /// 읽기별 기록의 버퍼를 보유한 스냅샷: 쓰기 스레드나 버리는 쪽이 Interlocked 로 한 번만 가져가 예산을 돌려줌 (그래서 필드).
         public PerReadDiskReadSnapshot? PerReadDiskReads;
 
         public IoReadLayout? IoReadLayout { get; set; }
 
-        /// 이 플레이가 회차 (원시 트레이스·병합) 로 저장됐는가: 읽기별 기록은 저장된 회차에만 붙음.
+        /// 이 플레이가 회차 (원시 추적 기록·병합) 로 저장됐는가: 읽기별 기록은 저장된 회차에만 붙음.
         public bool TraceSaved { get; set; }
 
         /// 읽기별 기록 쓰기를 이미 맡겼는지 (_lock 으로 보호).
@@ -5151,7 +5151,7 @@ public sealed class AutoTracer
         /// 이 플레이가 몇 번째 기록인가 (1 = 첫 기록).
         public int Number { get; init; } = 1;
 
-        /// 시작할 때 원시 트레이스의 수정 시각 (없으면 null). 저장할 때 달라졌으면 그 사이 정리가 파일을 고친 것이라 이 회차 기록은 쓰지 않습니다.
+        /// 시작할 때 원시 추적 기록의 수정 시각 (없으면 null). 저장할 때 달라졌으면 그 사이 정리가 파일을 고친 것이라 이 회차 기록은 쓰지 않습니다.
         public DateTimeOffset? RawWrittenAtStart { get; set; }
 
         /// 잠금이 바빠 저장을 미룬 적이 있는지 (알림은 처음 한 번만).
@@ -5177,7 +5177,7 @@ public sealed class AutoTracer
         /// 세션을 멈추고 단일 커널 슬롯을 놓았을 때 알립니다 (디스크 진단을 원시 추적이 선점할 때).
         public TaskCompletionSource<bool> SlotReleased { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        /// 원시 트레이스 파일을 만들지 않는 디스크 진단 세션인가.
+        /// 원시 추적 기록 파일을 만들지 않는 디스크 진단 세션인가.
         public bool DiskReadLogOnly { get; init; }
 
         /// 허용된 원시 추적이 이 세션의 슬롯을 선점하려고 합니다.
@@ -5194,7 +5194,7 @@ public sealed class AutoTracer
 
         public void RequestEnd() => Interlocked.Exchange(ref _endRequested, 1);
 
-        /// 등록 실행 파일이 새로 시작함 (트레이스 루프가 TakeTargetStart 로 가져가 후반 창을 엽니다).
+        /// 등록 실행 파일이 새로 시작함 (추적 기록 루프가 TakeTargetStart 로 가져가 후반 창을 엽니다).
         public void NoteTargetStart(string exe) => Volatile.Write(ref _targetStart, exe);
 
         public string? TakeTargetStart() => Interlocked.Exchange(ref _targetStart, null);

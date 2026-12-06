@@ -14,7 +14,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace AsterCache.Service;
 
-/// C# 서비스가 상주 서비스에 넘길 지시 파일을 만듭니다.
+/// C# 서비스가 상주 서비스에 넘길 계획 파일을 만듭니다.
 public sealed class ResidentPlanExporter(string dataDir, string configPath, Func<AsterSettings> settings, ILog log,
     Func<(IReadOnlyList<(int Pid, string Exe)> Processes, bool Complete)>? processes = null, Func<GameSettings, AutoTraceVerdict>? verdictOf = null)
 {
@@ -47,7 +47,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
         }
     }
 
-    /// 보류된 새로 만들기가 있으면 다시 시도합니다 (등록 게임이 모두 끝난 첫 틱).
+    /// 보류된 새로 만들기가 있으면 다시 시도합니다 (등록 게임이 모두 끝난 첫 주기).
     public void RetryPending()
     {
         if (_pending)
@@ -186,11 +186,11 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
             string? detected = verdictOf(game).Blocked; // 허용하지 않는 종류 (없으면 null): 등록값과 폴더·Riot 탐지값을 모두 반영
             bool traceAllowed = Capabilities.Decide(CapabilityFeature.AutoTrace, game.AntiCheat).Outcome == CapabilityOutcome.Allow
                 && Capabilities.Decide(CapabilityFeature.AutoTrace, detected).Outcome == CapabilityOutcome.Allow;
-            // 집합을 쓸 수 없는 게임(게임별 예열이 꺼짐, 게임이 없을 때의 읽기가 막힘)은 집합이 필요 없으므로 파일 목록·메타데이터를 조회하지 않습니다.
+            // 범위 목록을 쓸 수 없는 게임(게임별 예열이 꺼짐, 게임이 실행 중이 아닐 때의 읽기가 막힘)은 범위 목록이 필요 없으므로 파일 목록·메타데이터를 조회하지 않습니다.
             string? noSetReason = !GamePolicy.AllowsPrewarm(game) ? "game settings disable prewarm"
                 : new[] { Capabilities.Decide(CapabilityFeature.BaselineRead, game.AntiCheat), Capabilities.Decide(CapabilityFeature.BaselineRead, detected) }
                     .FirstOrDefault(decision => decision.Outcome != CapabilityOutcome.Allow)?.Reason;
-            // 첫 로딩 열쇠가 없는 집합 (경기 블록만 있는 것) 은 쓰지 않고 기존 예열 범위 (prior_ranges) 를 그대로 둡니다.
+            // 첫 로딩 키가 없는 범위 목록 (경기 블록만 있는 것) 은 쓰지 않고 기존 예열 범위 (prior_ranges) 를 그대로 둡니다.
             LoadPhaseSetFile? setFile = noSetReason is null && traceAllowed && LoadPhasePlans.Load(game) is { Keys.Count: > 0 } phaseSet ? phaseSet : null;
             (List<TraceEvent>? priorRows, long? priorBuiltAt, string? priorProblem) = noSetReason is not null ? (null, null, noSetReason)
                 : setFile is null ? LoadPriorRanges(game, queries, gameStarted)
@@ -214,7 +214,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
 
                     try
                     {
-                        // 가변 파일은 어느 경우에도 뺍니다. 쥐기 판정을 만들 수 없는 (원시 추적이 없는) 게임의 파일과 쥐면 손해인 (캐시 없는 읽기가 느려지는) 파일은 빼지 않고 올리기 전용으로 둡니다.
+                        // 가변 파일은 어느 경우에도 뺍니다. 매핑 유지 판정을 만들 수 없는 (원시 추적이 없는) 게임의 파일과 매핑을 유지하면 손해인 (캐시 없는 읽기가 느려지는) 파일은 빼지 않고 예열 전용으로 둡니다.
                         string? reason = rules?.Reason(path);
                         if (VolatileFiles.Reason(path, marked) is { } volatileWhy)
                         {
@@ -237,7 +237,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
 
             if (priorRows is not null)
             {
-                // 옛 예열 범위로 만든 집합은 게임이 뜬 뒤 매핑하지 않으므로 쥐기 판정(원시 추적 필요, 순위 뒤 수정, 캐시 없는 읽기)은 쓰지 않고 가변 파일 표시와 이름 규칙만 봅니다.
+                // 옛 예열 범위로 만든 범위 목록은 게임이 시작된 뒤 매핑하지 않으므로 매핑 유지 판정(원시 추적 필요, 순위 뒤 수정, 캐시 없는 읽기)은 쓰지 않고 가변 파일 표시와 이름 규칙만 봅니다.
                 IReadOnlyDictionary<string, string> marked = AutoTracer.ReadVolatile(AutoTracer.VolatilePath(game));
                 foreach (string path in priorRows.Select(row => row.Path).Distinct(StringComparer.OrdinalIgnoreCase))
                 {
@@ -246,7 +246,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                 }
             }
 
-            // 유휴 전용 범위 (게임이 쓰는 파일을 게임이 없을 때만 올림): 설정이 켜진 때만 내보내고, 이름·가변 표시·캐시 없는 읽기 목록으로 넣을 수 없는 파일을 가려 둠.
+            // 게임이 실행 중이 아닐 때만 예열하는 범위 (게임이 쓰는 파일을 게임이 실행 중이 아닐 때만 예열함): 설정이 켜진 때만 내보내고, 이름·가변 표시·캐시 없는 읽기 목록으로 넣을 수 없는 파일을 가려 둠.
             Dictionary<string, string?>? idleLiftExclusions = null;
             if (settings.Memory.IdleLiftWrittenFiles && setFile?.IdleBlocks is { Count: > 0 } idleBlocks)
             {
@@ -306,7 +306,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
         }
         catch (OperationCanceledException)
         {
-            throw new PlanAbortedException(); // 긴 목록을 처리하는 도중 등록 게임이 뜸
+            throw new PlanAbortedException(); // 긴 목록을 처리하는 도중 등록 게임이 시작됨
         }
     }
 
@@ -446,11 +446,11 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
         return false;
     }
 
-    /// 상주 서비스가 게임이 뜬 순간과 플레이 중에 지시 파일이 같은 내용인지 다시 읽어 확인하는 크기 상한 (rust/resident/src/constants.rs PLAN_START_REREAD_MAX_BYTES).
+    /// 상주 서비스가 게임이 시작된 순간과 플레이 중에 계획 파일이 같은 내용인지 다시 읽어 확인하는 크기 상한 (rust/resident/src/constants.rs PLAN_START_REREAD_MAX_BYTES).
     public const long StartRereadBytes = 4L << 20;
 
-    /// 들여쓰기 없는 UTF-8 JSON 으로 직렬화하고, maxBytes 를 넘으면 먼저 유휴 전용 항목 (set.idle_only) 을 마지막 플레이가 가장 오래된 게임부터 버리고, 그래도 넘으면 마지막 플레이가 가장 오래된 게임부터 set 을 비워 집합에 의존하는 허락만 끄고 한도 안에 들 때까지 줄입니다. 게임 목록과 trace 허락은 그대로 둡니다.
-    /// 유휴 전용 항목 때문에 startRereadBytes 를 새로 넘게 되면 (항목을 뺀 크기는 안에 드는 경우) 그 항목의 뒤쪽 범위를 덜어 내 경계 안에 둡니다: 기존 집합의 시작 접근·다시 읽기가 지시 파일을 확인하지 못해 멈추지 않게.
+    /// 들여쓰기 없는 UTF-8 JSON 으로 직렬화하고, maxBytes 를 넘으면 먼저 게임이 실행 중이 아닐 때만 예열하는 항목 (set.idle_only) 을 마지막 플레이가 가장 오래된 게임부터 버리고, 그래도 넘으면 마지막 플레이가 가장 오래된 게임부터 set 을 비워 범위 목록에 의존하는 허락만 끄고 한도 안에 들 때까지 줄입니다. 게임 목록과 trace 허락은 그대로 둡니다.
+    /// 게임이 실행 중이 아닐 때만 예열하는 항목 때문에 startRereadBytes 를 새로 넘게 되면 (항목을 뺀 크기는 안에 드는 경우) 그 항목의 뒤쪽 범위를 덜어 내 경계 안에 둡니다: 기존 범위 목록의 시작 접근·다시 읽기가 계획 파일을 확인하지 못해 멈추지 않게.
     internal static byte[] FitToLimit(JObject document, long maxBytes, long startRereadBytes = StartRereadBytes)
     {
         byte[] bytes = Serialize(document);
@@ -545,7 +545,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
             return bytes;
         }
 
-        // 항목을 뺀 크기가 경계 안일 때만 (이미 경계를 넘은 지시 파일은 항목 탓이 아님) 항목의 뒤쪽 범위를 덜어 냄
+        // 항목을 뺀 크기가 경계 안일 때만 (이미 경계를 넘은 계획 파일은 항목 탓이 아님) 항목의 뒤쪽 범위를 덜어 냄
         JObject[] remaining = [.. withIdle.Where(game => game["set"] is JObject set && set.ContainsKey("idle_only"))];
         var removed = remaining.Select(game => (Set: (JObject)game["set"]!, Idle: ((JObject)game["set"]!)["idle_only"])).ToArray();
         foreach (var item in removed)
@@ -754,7 +754,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
         }
     }
 
-    /// 열거가 불완전하면 떠 있는 게임을 놓칠 수 있어 실행 중으로 봅니다(게임 중 전체 새로 만들기를 막기 위해).
+    /// 열거가 불완전하면 실행 중인 게임을 놓칠 수 있어 실행 중으로 봅니다(게임 중 전체 새로 만들기를 막기 위해).
     internal static bool AnyGameRunning(IReadOnlyList<GameSettings> games, (IReadOnlyList<(int Pid, string Exe)> Processes, bool Complete) snapshot)
     {
         if (!snapshot.Complete)

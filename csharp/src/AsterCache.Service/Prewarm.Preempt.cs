@@ -7,7 +7,7 @@ namespace AsterCache.Service;
 /// 트리거 경로가 예열 락을 기다릴 때는 취소할 수 있게 합니다.
 public sealed partial class Prewarmer
 {
-    /// 선점으로 멈춘 읽기의 사유 (취소 로그·PrewarmResult.CancelDetail). 보충 예열과 대기 예열 재시도는 이 사유를 디스크 대여 취소와 같은 급으로 다룹니다 (읽은 데서 이어 읽거나 기존 재시도에 올라감).
+    /// 선점으로 멈춘 읽기의 사유 (취소 로그·PrewarmResult.CancelDetail). 보충 예열과 대기 예열 재시도는 이 사유를 디스크 대여 취소와 같은 급으로 다룹니다 (읽은 데서 이어 읽거나 기존 재시도로 넘어감).
     internal const string PreemptedByTrigger = "preempted by trigger prewarm";
 
     // 락 대기 중 취소를 보는 간격과, 이 시간 이상 기다렸을 때만 남기는 대기 로그의 기준.
@@ -18,7 +18,7 @@ public sealed partial class Prewarmer
     private volatile bool _streamFromTrigger; // 지금 도는 스트림이 트리거 예열 것인가 (선점하지 않음)
     private volatile bool _streamPreempted; // 지금 도는 스트림을 트리거가 멈추게 했는가 (묶음 점검이 사유를 남김)
 
-    /// 5 초: 보정 읽기 시간 상한 (트리거 밖의 예열). 시험이 줄여 쓸 수 있게 열어 둠.
+    /// 5 초: 보정 읽기 시간 상한 (트리거 밖의 예열). 테스트가 줄여 쓸 수 있게 열어 둠.
     internal TimeSpan CalibrationLimit { get; set; } = TimeSpan.FromSeconds(5);
 
     internal IDisposable BeginTriggerWait(IReadOnlyList<GameSettings> games)
@@ -75,8 +75,8 @@ public sealed partial class Prewarmer
     // 묶음 점검 (CheckPrewarmBatch) 이 보는 선점 조건: 표시를 세우기 전에 시작해 정지 신호를 놓친 읽기를 다음 묶음 경계에서 멈춤.
     private bool PreemptedByTriggerWait(string game) => !_streamFromTrigger && ShouldPreempt(game, TriggerWaitNames());
 
-    // 트리거가 읽기 시작 전에 부름: 돌고 있는 핫 집합 스트림 (보정 읽기·여러 게임 묶음의 앞부분 포함) 이 대상이 아닌 같은 디스크의 다른 게임 것이고
-    // 트리거에서 시작한 것이 아니면 기존 정지 신호로 멈춥니다. 기록 없는 통째·프로필 읽기는 멈추지 않음: 멈추면 다시 시도할 곳이 없어 (기록 없는 게임은 대기 재시도 대상이 아님) 그 예열을 잃음.
+    // 트리거가 읽기 시작 전에 부름: 실행 중인 핫 범위 목록 스트림 (보정 읽기·여러 게임 묶음의 앞부분 포함) 이 대상이 아닌 같은 디스크의 다른 게임 것이고
+    // 트리거에서 시작한 것이 아니면 기존 정지 신호로 멈춥니다. 기록 없는 전체·프로필 읽기는 멈추지 않음: 멈추면 다시 시도할 곳이 없어 (기록 없는 게임은 대기 재시도 대상이 아님) 그 예열을 잃음.
     private void PreemptForTrigger(IReadOnlyList<GameSettings> targets)
     {
         string? reading;
@@ -104,7 +104,7 @@ public sealed partial class Prewarmer
         }
     }
 
-    // 배경 경로 (보충·대기 재시도·트리거 재시도·파일 예열) 의 락 시도: 트리거 예열이 기다리는 동안은 잡지 않고 다음 틱으로 넘김 (Monitor 는 공정하지 않아 멈춘 직후 먼저 가져갈 수 있음).
+    // 배경 경로 (보충·대기 재시도·트리거 재시도·파일 예열) 의 락 시도: 트리거 예열이 기다리는 동안은 잡지 않고 다음 주기로 넘김 (Monitor 는 공정하지 않아 멈춘 직후 먼저 가져갈 수 있음).
     internal bool TryEnterRunIdle()
     {
         if (TriggerWaitPending() || !Monitor.TryEnter(_run))

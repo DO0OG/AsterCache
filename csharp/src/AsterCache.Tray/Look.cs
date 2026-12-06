@@ -70,7 +70,7 @@ internal static class Look
 
     public static IBrush Brush(StatusTone tone) => IconTones[tone];
 
-    /// 상태 색 모음의 리소스 키 머리 (뒤에 .Fg .Bg .Dot).
+    /// 상태 색 모음의 리소스 키 앞부분 (뒤에 .Fg .Bg .Dot).
     public static string Key(StatusTone tone) => "Aster." + tone;
 
     /// Fluent 테마에 우리 강조색·바탕색을 넣어 기본 컨트롤 (버튼·선택·포커스) 이 같은 색 체계를 따르게 합니다.

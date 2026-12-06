@@ -15,7 +15,7 @@ internal sealed class SharedProcessSnapshot(Func<IReadOnlyList<int>> pids, Func<
 
     public IReadOnlyList<(int Pid, string Exe)> Get()
     {
-        IReadOnlyList<int> ids = pids(); // 스냅샷보다 먼저 읽음: 그 사이에 뜬 프로세스는 스냅샷에는 있고 목록에는 없어 다음 호출에서 다시 찍음
+        IReadOnlyList<int> ids = pids(); // 스냅샷보다 먼저 읽음: 그 사이에 시작된 프로세스는 스냅샷에는 있고 목록에는 없어 다음 호출에서 다시 찍음
         long now = nowMs();
         if (_last is { } last && now - last.AtMs is >= 0 and < MaxAgeMs && ids.SequenceEqual(last.Pids))
         {

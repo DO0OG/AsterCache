@@ -32,7 +32,7 @@ public sealed class ScanResult(List<DiscoveredGame> games, IReadOnlyList<Skipped
     public IReadOnlyList<SkippedFolder> Skipped { get; } = skipped;
 }
 
-/// LauncherScan 이 바깥 세계에 접근하는 길 (시험에서는 가짜로 바꿈).
+/// LauncherScan 이 바깥 세계에 접근하는 길 (테스트에서는 가짜로 바꿈).
 public interface ILauncherEnv
 {
     string ProgramData { get; }
@@ -322,15 +322,15 @@ public static partial class LauncherScan
     /// 탐지를 못 한 결과 (열거가 불완전하고 아무것도 못 찾음): 없음이 아니라 모름.
     public const string AntiCheatUnknown = "unknown";
 
-    /// 설치 폴더의 안티치트 종류. 트레이스를 금지하는 값을 찾았으면 그 값, 열거가 불완전한데 그 밖이면 AntiCheatUnknown, 완전하게 훑고도 없으면 null. lister 는 시험이 접근 거부를 흉내 내려고 바꿔 끼움.
+    /// 설치 폴더의 안티치트 종류. 추적을 금지하는 값을 찾았으면 그 값, 열거가 불완전한데 그 밖이면 AntiCheatUnknown, 완전하게 훑고도 없으면 null. lister 는 테스트가 접근 거부를 흉내 내려고 바꿔 끼움.
     public static string? DetectAntiCheat(string dir, Func<string, int, (List<string> Names, bool Complete)>? lister = null, Action<string, Exception>? onFailure = null)
     {
         (List<string> names, bool complete) = lister is null ? (ListNames(dir, AntiCheatDepth, out bool c, strictDirectories: false, onFailure), c) : lister(dir, AntiCheatDepth);
         string? found = AntiCheat.Detect(names);
-        return complete || AntiCheat.ForbidsTrace(found) ? found : AntiCheatUnknown; // 불완전하면 트레이스를 금지하는 판정만 유지: 리코셰·없음은 안 보인 폴더에 더 센 안티치트가 있을 수 있어 모름
+        return complete || AntiCheat.ForbidsTrace(found) ? found : AntiCheatUnknown; // 불완전하면 추적을 금지하는 판정만 유지: 리코셰·없음은 안 보인 폴더에 더 센 안티치트가 있을 수 있어 모름
     }
 
-    /// 자동 트레이스·상주 허용 판정용: 모든 흔적을 살피고 금지 종류가 하나라도 있으면 그 종류를 우선합니다.
+    /// 자동 추적·상주 허용 판정용: 모든 흔적을 살피고 금지 종류가 하나라도 있으면 그 종류를 우선합니다.
     public static string? DetectAutoTraceAntiCheat(string dir, Func<string, int, (List<string> Names, bool Complete)>? lister = null, Action<string, Exception>? onFailure = null)
     {
         (IReadOnlyList<string> kinds, bool complete) = DetectAutoTraceKinds(dir, lister, onFailure);
@@ -355,7 +355,7 @@ public static partial class LauncherScan
         return (AntiCheat.DetectKinds(names), complete);
     }
 
-    /// 자동 기록·상주 시작 만지기·쥐기 중 하나라도 허용하지 않는 종류인가.
+    /// 자동 기록·상주 시작 시 접근·매핑 유지 중 하나라도 허용하지 않는 종류인가.
     public static bool IsScopedReadBlocked(string kind) =>
         Capabilities.Decide(CapabilityFeature.AutoTrace, kind).Outcome != CapabilityOutcome.Allow
         || Capabilities.Decide(CapabilityFeature.ResidentStartTouch, kind).Outcome != CapabilityOutcome.Allow
@@ -485,7 +485,7 @@ public static partial class LauncherScan
         private const long MaxTextBytes = 4 << 20;
         private const int SizeDepth = 6;
         private static readonly EnumerationOptions SizeScan = new() { IgnoreInaccessible = true, RecurseSubdirectories = true, MaxRecursionDepth = SizeDepth, AttributesToSkip = FileAttributes.ReparsePoint };
-        private const int SizeEntries = 20_000; // shortcut: 파일이 이만큼 넘게 잘게 쪼개진 폴더는 크기를 못 채우면 작다고 봄, 느려지는 게 문제되면 올림
+        private const int SizeEntries = 20_000; // shortcut: 파일이 이만큼 넘게 잘게 쪼개진 폴더는 크기를 못 채우면 작다고 봄, 느려지는 게 문제되면 늘림
 
         public string ProgramData => Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
 

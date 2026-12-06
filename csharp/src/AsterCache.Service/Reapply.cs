@@ -31,7 +31,7 @@ public enum ReapplyVerdict
     Cancelled,
     Failed,
 
-    /// 원본이 그대로인데 다시 놓은 회차가 7일에 3번이라 그 게임의 재배치를 쉼 (AutoRelocator.Repeat).
+    /// 원본이 그대로인데 다시 놓은 회차가 7일에 3번이라 그 게임의 재배치를 일시 중지함 (AutoRelocator.Repeat).
     ReapplyLimit,
 
     /// 아래는 자동 모드와 같은 게이트가 미룬 이유 (같은 디스크 게임·다른 게임 실행은 GameRunning, 디스크 바쁨은 DiskBusy 를 씀).
@@ -118,7 +118,7 @@ public static class ReapplyPolicy
     }
 }
 
-/// 재적용 검사가 바깥 세계에 닿는 곳 전부. 시험은 가짜로 바꿉니다.
+/// 재적용 검사가 외부 시스템에 닿는 곳 전부. 테스트는 가짜로 바꿉니다.
 public sealed class ReapplyEnv
 {
     public required bool CanApply { get; init; }
@@ -131,7 +131,7 @@ public sealed class ReapplyEnv
 
     public required Func<string, IReadOnlyList<Extent>?> Extents { get; init; }
 
-    /// 적용이 건너뛰는 파일 (스파스·압축·암호화 …): 배치 판정에서 남은 이동으로 세지 않음. 시험 기본값은 없음.
+    /// 적용이 건너뛰는 파일 (스파스·압축·암호화 …): 배치 판정에서 남은 이동으로 세지 않음. 테스트 기본값은 없음.
     public Func<string, bool> Unmovable { get; init; } = _ => false;
 
     /// 스파스 속성인가: 계획이 할당 기준값을 모르는 스파스 파일은 배치 검사에서 뺌.
@@ -143,13 +143,13 @@ public sealed class ReapplyEnv
 
     public required Func<GameSettings, PlanFile, ApplyOptions?, CancellationToken, ApplyReport> Apply { get; init; }
 
-    /// 이 게임에 SSD 보조 저장 링크가 살아 있는가: 링크가 낀 파일은 배치를 읽을 수 없고 허용 루트 밖으로 풀리므로 그동안 배치 검사를 건너뜁니다 (링크는 재배치 전·업데이트 때 되돌려짐).
+    /// 이 게임에 SSD 보조 저장 링크가 살아 있는가: 링크가 낀 파일은 배치를 읽을 수 없고 허용 루트 밖으로 해석되므로 그동안 배치 검사를 건너뜁니다 (링크는 재배치 전·업데이트 때 되돌려짐).
     public Func<GameSettings, bool> TierActive { get; init; } = _ => false;
 
-    /// 자동 모드와 같은 재적용 게이트 (서비스가 자동 모드를 만든 뒤 연결): 막는 이유 또는 null. 연결 전·시험 기본값은 막지 않음.
+    /// 자동 모드와 같은 재적용 게이트 (서비스가 자동 모드를 만든 뒤 연결): 막는 이유 또는 null. 연결 전·테스트 기본값은 막지 않음.
     public Func<GameSettings, ReapplyVerdict?> Gate { get; set; } = _ => null;
 
-    /// 존 점유(zone_not_free)로 재적용이 거절됐을 때 자동 재배치의 잔여 재계획에 넘길 수 있는가 (넘겼으면 true; 연결 전·시험 기본값은 넘기지 않음).
+    /// 재배치 영역 점유(zone_not_free)로 재적용이 거절됐을 때 자동 재배치의 잔여 재계획에 넘길 수 있는가 (넘겼으면 true; 연결 전·테스트 기본값은 넘기지 않음).
     public Func<GameSettings, bool> ZoneBlocked { get; set; } = _ => false;
 
     /// 재적용을 시작하기 전에 예정 바이트를 일일 상한·예산 집계에 알림 (자동 재배치와 같이 실행 전에 셈).
@@ -158,7 +158,7 @@ public sealed class ReapplyEnv
     /// 재적용이 끝난 뒤 (예외로 끝나도) 실제로 쓴 바이트를 일일 예산·회복 추적에 알림.
     public Action<GameSettings, long> Spent { get; set; } = (_, _) => { };
 
-    /// 성공적으로 돌아온 재적용 회차의 실제 이동량, 회차 시작 때 옮길 것이 남은 양, 회당 쓰기 상한·취소로 멈춰 남은 몫이 있는지 (나뉜 회차) 를 알림.
+    /// 성공적으로 돌아온 재적용 회차의 실제 이동량, 회차 시작 때 옮길 것이 남은 양, 회당 쓰기 상한·취소로 멈춰 남은 양이 있는지 (나뉜 회차) 를 알림.
     public Action<GameSettings, long, long, bool> Reapplied { get; set; } = (_, _, _, _) => { };
 
     /// 배치 검사가 연속으로 나옴: 나뉜 회차의 이어 옮기기 표시를 내리는 데 씀.
@@ -167,7 +167,7 @@ public sealed class ReapplyEnv
     /// 서비스가 정한 재적용 옵션 (회당 쓰기 상한·하루 잔여 예산 반영, 서비스가 자동 모드를 만든 뒤 연결): null 이면 OptionsFor 의 기본.
     public Func<GameSettings, ApplyOptions?> Options { get; set; } = _ => null;
 
-    /// 배치 풀림 경고를 낼 만한 때인가 (연결 전·시험 기본값은 허용).
+    /// 배치 해제 경고를 낼 만한 때인가 (연결 전·테스트 기본값은 허용).
     public Func<GameSettings, bool> WarnDegraded { get; set; } = _ => true;
 
     /// 서비스가 본 가장 최근 드라이브 최적화 실행이 끝난 시각 (본 적 없으면 null, 배치 풀림 경고에 덧붙임).
@@ -250,7 +250,7 @@ public sealed class ReapplyEnv
     public static ApplyReport RunLocked(string journalDir, GameSettings g, PlanFile plan, ApplyOptions options, CancellationToken ct, ILog? log = null) =>
         RunLocked(journalDir, g, plan, options, o => Run(journalDir, g, plan, o, ct, log));
 
-    /// 위 RunLocked 의 실행 부분을 바꿔 끼울 수 있는 형태 (run 은 잠금 안에서 예약을 다시 채운 옵션을 받음). 시험이 씁니다.
+    /// 위 RunLocked 의 실행 부분을 바꿔 끼울 수 있는 형태 (run 은 잠금 안에서 예약을 다시 채운 옵션을 받음). 테스트가 씁니다.
     public static ApplyReport RunLocked(string journalDir, GameSettings g, PlanFile plan, ApplyOptions options, Func<ApplyOptions, ApplyReport> run)
     {
         using DataLock? gate = Lock(journalDir, g);
@@ -277,7 +277,7 @@ public sealed class ReapplyEnv
     /// 이 게임이 놓인 디스크가 SMR 로 보이는 HDD 인가 (자동 재배치와 같은 판정, 실패하면 아님).
     public static bool IsSmr(GameSettings g) => DiskInfo.Query(PlanFile.SplitDrive(g.OriginRoot)) is var d && DiskInfo.Kind(d.IncursSeekPenalty, d.Trim) == "HDD (looks like SMR)";
 
-    /// 재적용의 동시 수: 자동 재배치와 같은 규칙 (명시값, SMR 이면 1, 느린 버스 2, 그 밖에 8). 디스크 질의는 시험이 바꿔 끼울 수 있음.
+    /// 재적용의 동시 수: 자동 재배치와 같은 규칙 (명시값, SMR 이면 1, 느린 버스 2, 그 밖에 8). 디스크 질의는 테스트가 바꿔 끼울 수 있음.
     public static int ParallelFor(AutoSettings auto, GameSettings g, Func<GameSettings, bool>? slowBus = null, Func<GameSettings, bool>? smr = null) =>
         auto.ParallelFor((slowBus ?? IsSlowBus)(g), (smr ?? IsSmr)(g));
 
@@ -299,7 +299,7 @@ public sealed class ReapplyEnv
         Directory.CreateDirectory(journalDir);
         if (lowIoLog is not null && hint is not null && options.Execute)
         {
-            options = WithRest(options, g, lowIoLog, ct); // 서비스의 백그라운드 경로만: 쓰기 조각 사이마다 다른 프로그램의 디스크 활동을 보고 쉼
+            options = WithRest(options, g, lowIoLog, ct); // 서비스의 백그라운드 경로만: 쓰기 조각 사이마다 다른 프로그램의 디스크 활동을 보고 일시 중지함
         }
 
         return Applier.Apply(plan, vol, g.AllowedRoots, JournalPath(journalDir, g), Hooks(hint), options, ct);
@@ -316,7 +316,7 @@ public sealed class ReapplyEnv
         return options with { CanIssue = () => (inner?.Invoke() ?? true) && rest.MayIssue(ct) };
     }
 
-    /// 저널대로 되돌립니다 (skipRows 줄 뒤부터만, 게임이 뜨면 조각 사이에서 멈춤). 저널이 없으면 (아무것도 옮기지 않았음) null.
+    /// 저널대로 되돌립니다 (skipRows 줄 뒤부터만, 게임이 시작되면 조각 사이에서 멈춤). 저널이 없으면 (아무것도 옮기지 않았음) null.
     public static RevertReport? Revert(string journalDir, GameSettings g, int skipRows = 0, CancellationToken ct = default)
     {
         string journal = JournalPath(journalDir, g);
@@ -477,7 +477,7 @@ public sealed class ReapplyGate
     private readonly object _lock = new();
     private CancellationTokenSource? _current;
 
-    /// gameRunning 판정을 다시 보는 간격 (기본 2 초): 시험이 줄임.
+    /// gameRunning 판정을 다시 보는 간격 (기본 2 초): 테스트가 줄임.
     public TimeSpan RunningPoll { get; init; } = TimeSpan.FromSeconds(2);
 
     /// 시작 알림이 놓친 등록 exe 를 잡으려고, gameRunning 을 주면 RunningPoll 마다 불러 참이면 같은 취소를 겁니다 (한 조각을 끝낸 뒤 멈춤, 저널은 그대로).
@@ -623,7 +623,7 @@ public sealed class ReapplyChecker
         }
     }
 
-    /// auto.relocate 가 꺼진 채 남은 중단된 이동의 뒤처리: 새 이동이나 다시 놓기 없이 저널의 미검증 항목만 검증하고 (불일치면 그 실행이 쓴 줄만 되돌림), 까닭과 결과를 로그 한 줄로 남깁니다.
+    /// auto.relocate 가 꺼진 채 남은 중단된 이동의 뒤처리: 새 이동이나 다시 놓기 없이 저널의 미검증 항목만 검증하고 (불일치면 그 실행이 쓴 줄만 되돌림), 이유와 결과를 로그 한 줄로 남깁니다.
     /// 게임이 돌면 아무것도 읽지 않고 GameRunning (다음 검사에서 다시), 존 잠금이 쥐여 있으면 DiskBusy, 불일치·오류는 Failed, 끝났으면 Healthy.
     public ReapplyVerdict FinishInterrupted(GameSettings game, CancellationToken cancellationToken = default, Func<GameSettings, bool>? diskRunning = null)
     {
@@ -730,7 +730,7 @@ public sealed class ReapplyChecker
             bool changed = stamps.Contains(true);
             bool unknown = !changed && stamps.Contains(null);
             LayoutReport? layout = applied && !changed ? LayoutVerifier.Verify(plan, p => Guarded(_env.Extents, p), _env.Unmovable, _env.IsSparse, holdChangedSparse: true) : null;
-            // 할당 구간이 계획 뒤 바뀐 (조회 실패 포함) 스파스 파일은 검사와 적용에서 빠짐 (적용도 그 파일을 건너뜀): 나머지 파일은 평소대로. 보류 수가 바뀔 때만 로그.
+            // 할당 구간이 계획 뒤 바뀐 (조회 실패 포함) 스파스 파일은 검사와 적용에서 제외됨 (적용도 그 파일을 건너뜀): 나머지 파일은 평소대로. 보류 수가 바뀔 때만 로그.
             long heldSparse = layout?.SparseHeldFiles ?? 0;
             if (heldSparse != _sparseHeldLogged.GetValueOrDefault(game.Name))
             {
@@ -795,7 +795,7 @@ public sealed class ReapplyChecker
                 ApplyOptions? injected = _env.Options(game); // Started 가 집계를 늘리기 전에 한 번만 계산해 Apply 에도 그대로 넘김
                 ApplyOptions limits = injected ?? new ApplyOptions();
                 long planned = Applier.EstimateWrite(plan, plan.Tasks.Sum(t => t.Clusters) * plan.ClusterBytes, limits.WriteCap, limits.RaiseLimit);
-                _env.Started(game, planned); // 예정 바이트 (근사: 계획 전체, 회당 상한까지, 통째 계획은 큰 첫 파일 크기까지)
+                _env.Started(game, planned); // 예정 바이트 (근사: 계획 전체, 회당 상한까지, 파일 단위 계획은 큰 첫 파일 크기까지)
                 ApplyReport rep;
                 try
                 {
@@ -827,7 +827,7 @@ public sealed class ReapplyChecker
                 }
 
                 _env.Spent(game, rep.MovedBytes);
-                _env.Reapplied(game, rep.MovedBytes, rep.BytesTodo, rep.Stopped is "write_cap" or "cancelled"); // 되풀이 횟수 (이어 옮기는 회차를 거르는 일은 기록이 함)
+                _env.Reapplied(game, rep.MovedBytes, rep.BytesTodo, rep.Stopped is "write_cap" or "cancelled"); // 반복 횟수 (이어 옮기는 회차를 거르는 일은 기록이 함)
 
                 if (rep.Stopped == DataLock.BusyReason)
                 {
@@ -852,9 +852,9 @@ public sealed class ReapplyChecker
                 }
 
                 _cancelled.Remove(game.Name);
-                if (rep.Stopped == "write_cap" && !(rep.DeferredFiles > 0 && rep.MovedBytes == 0)) // 하루 남은 예산이 다음 파일보다 작아 아무것도 못 옮긴 회는 짧게 되풀이하지 않음
+                if (rep.Stopped == "write_cap" && !(rep.DeferredFiles > 0 && rep.MovedBytes == 0)) // 하루 남은 예산이 다음 파일보다 작아 아무것도 못 옮긴 회는 짧게 반복하지 않음
                 {
-                    _shortRetryPending.Add(game.Name); // 회당 쓰기 상한에서 멈춤: 남은 부분을 하루 뒤가 아니라 회복 대기가 풀리는 대로 이어 옮김
+                    _shortRetryPending.Add(game.Name); // 회당 쓰기 상한에서 멈춤: 남은 부분을 하루 뒤가 아니라 회복 대기가 해제되는 대로 이어 옮김
                     _lastShortRetryLog[game.Name] = ReapplyVerdict.Reapply;
                 }
                 else
@@ -867,7 +867,7 @@ public sealed class ReapplyChecker
         }
         catch (GameStartedException)
         {
-            return ReapplyVerdict.GameRunning; // 조회 중에 게임이 떴음: 나머지는 게임이 끝난 뒤 다음 검사에서
+            return ReapplyVerdict.GameRunning; // 조회 중에 게임이 시작됐음: 나머지는 게임이 끝난 뒤 다음 검사에서
         }
         catch (ShaMismatchException e)
         {

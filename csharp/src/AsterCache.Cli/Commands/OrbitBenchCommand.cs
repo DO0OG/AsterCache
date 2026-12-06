@@ -71,7 +71,7 @@ internal static class OrbitBenchCommand
         }
     }
 
-    /// 게임이 도는지 (기본: TierCommand.Running). 벤치 시험이 TierCommand 의 seam 을 바꾸면 그 시험과 섞이므로 따로 둡니다.
+    /// 게임이 도는지 (기본: TierCommand.Running). 벤치 테스트가 TierCommand 의 seam 을 바꾸면 그 테스트와 섞이므로 따로 둡니다.
     internal static Func<GameSettings, bool> GameRunning { get; set; } = g => TierCommand.Running(g);
 
     /// 중단 이유 (서비스가 도는 중이거나 등록 게임이 실행 중), 없으면 null. 벤치 run 과 orbit calibrate 가 같이 씁니다.
@@ -582,7 +582,7 @@ internal static class OrbitBenchCommand
         return (candidate, forced);
     }
 
-    /// ReadTimed 결과: op 별 완료 시각 (열지 못한 op 는 빠짐), 열지 못한 op 수, EOF 로 짧게 읽힌 op 수.
+    /// ReadTimed 결과: op 별 완료 시각 (열지 못한 op 는 없음), 열지 못한 op 수, EOF 로 짧게 읽힌 op 수.
     internal sealed record ReadTimedResult(List<(ReadOp Op, double DoneMs)> Done, int Errors, int ShortReads);
 
     /// 예열 순서를 동기 읽기로 읽고, op 마다 시작 이후 완료 시각 (ms) 을 돌려줍니다. 준비 시각은 읽기 반환 시점입니다.

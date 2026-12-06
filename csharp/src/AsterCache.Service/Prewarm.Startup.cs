@@ -10,7 +10,7 @@ namespace AsterCache.Service;
 /// Prewarmer 의 서비스 시작 예열과 묶음 예열: 시작 게이트, 재예열, 머리 부분 예열.
 public sealed partial class Prewarmer
 {
-    // roomMib: WarmBudget 가 이 게임에 배정한 양 (핫 집합이 더 크면 앞쪽 이만큼만 읽음: 일반 부분 예열 경로).
+    // roomMib: WarmBudget 가 이 게임에 배정한 양 (핫 범위 목록이 더 크면 앞쪽 이만큼만 읽음: 일반 부분 예열 경로).
     internal PrewarmResult RewarmGame(GameSettings game, CancellationToken ct = default, long? roomMib = null) => Guarded(game, "rewarm", pin: true, ignoreCooldown: true, ct, roomMib: roomMib);
 
     internal bool RewarmAlreadyCovered(GameSettings game)
@@ -27,9 +27,9 @@ public sealed partial class Prewarmer
 
     /// 서비스 시작 뒤: on_service_start 인 게임을 차례로 (started 를 주면 그 조건을 만족하는 게임만: 자동 모드의 플레이한 게임).
     /// recent (최근순) 를 주면 한 묶음으로 합칩니다: on_service_start 게임 먼저, 그다음 최근순 (중복 제거) — RAM 예산을 한 번만 씁니다.
-    /// 부팅 PrewarmBootDelay 뒤 + 게임 드라이브 PrewarmIdleNeeded 유휴까지 기다린 다음 (그동안 ct 가 취소되면 아무것도 하지 않음), 핫 집합이 이미 파일 캐시에 있는 게임은 읽지 않고 건너뜁니다.
+    /// 부팅 PrewarmBootDelay 뒤 + 게임 드라이브 PrewarmIdleNeeded 유휴까지 기다린 다음 (그동안 ct 가 취소되면 아무것도 하지 않음), 핫 범위 목록이 이미 파일 캐시에 있는 게임은 읽지 않고 건너뜁니다.
     /// lastPlayed (게임 이름 → 마지막 플레이) 를 주면 (자동 모드가 켜진 경우) 대상을 최근 <see cref="StartupPlayedWithin"/> 안에 플레이한 게임으로 좁혀 마지막 플레이 순 상위 auto.startup_warm_games 개만 남기고
-    /// (on_service_start 게임도 같은 순위), 합계 읽기량이 auto.startup_warm_max_mib 를 넘는 부분은 읽지 않습니다 (넘는 게임은 앞부분만, 이미 다 쓴 뒤의 게임은 건너뜀). 합계 상한은 기록이 없는 게임 (통째 예열) 도 포함해 항상 적용합니다.
+    /// (on_service_start 게임도 같은 순위), 합계 읽기량이 auto.startup_warm_max_mib 를 넘는 부분은 읽지 않습니다 (넘는 게임은 앞부분만, 이미 다 쓴 뒤의 게임은 건너뜀). 합계 상한은 기록이 없는 게임 (설치 폴더 전체 예열) 도 포함해 항상 적용합니다.
     public IReadOnlyList<PrewarmResult> RunServiceStart(IEnumerable<GameSettings>? recent = null, CancellationToken ct = default, Func<GameSettings, bool>? started = null,
         Func<string, DateTimeOffset?>? lastPlayed = null)
     {
@@ -63,7 +63,7 @@ public sealed partial class Prewarmer
                 skipped.Add(new PrewarmResult(g.Name, false, "already warm", null, _now()));
                 lock (_gate)
                 {
-                    _ = _warmAtServiceStart.Add(g.Name); // 시작 만지기가 서비스 시작 사다리와 같은 게임에서 돌게
+                    _ = _warmAtServiceStart.Add(g.Name); // 게임 시작 시 접근이 서비스 시작 때 역순 다시 읽기를 하는 게임에서도 실행되게
                 }
             }
             else if (_env.ZoneBytes(g) is not null && !IsCold(g) && WillSkipReason(g, availNow) is { } why)
@@ -82,7 +82,7 @@ public sealed partial class Prewarmer
         foreach (GameSettings g in candidates)
         {
             long? zone = _env.ZoneBytes(g);
-            long mib = ((zone ?? (long)DefaultFullPrewarmMib << 20) + (1 << 20) - 1) >> 20; // 기록이 없으면 통째 예열의 기본 상한만큼으로 셈
+            long mib = ((zone ?? (long)DefaultFullPrewarmMib << 20) + (1 << 20) - 1) >> 20; // 기록이 없으면 설치 폴더 전체 예열의 기본 상한만큼으로 셈
             totalMib[g.Name] = mib;
             observedMib[g.Name] = zone is null || IsCold(g) ? mib : ObservedMib(g, mib, allowSourceRead: !DriveHasRunningGame(g));
         }
@@ -95,7 +95,7 @@ public sealed partial class Prewarmer
             {
                 long portion = observedPhase ? observedMib[g.Name] : totalMib[g.Name] - observedMib[g.Name];
                 long remaining = Math.Max(0, a.StartupWarmMaxMib - plannedMib);
-                long take = _env.ZoneBytes(g) is null && portion > remaining ? 0 : Math.Min(portion, remaining); // 기록 없는 게임은 통째로 들어갈 때만 (건너뛰면서 상한을 쓰지 않음)
+                long take = _env.ZoneBytes(g) is null && portion > remaining ? 0 : Math.Min(portion, remaining); // 기록 없는 게임은 전체가 들어갈 때만 (건너뛰면서 상한을 쓰지 않음)
                 startupAlloc[g.Name] = startupAlloc.GetValueOrDefault(g.Name) + take;
                 plannedMib += take;
             }
@@ -115,7 +115,7 @@ public sealed partial class Prewarmer
             }
             else if (zone is not null && allocation < mib)
             {
-                // 상한을 넘는 만큼은 읽지 않음: 핫 집합의 앞부분만 (max_stream_mib 를 남은 양으로 줄인 사본)
+                // 상한을 넘는 만큼은 읽지 않음: 핫 범위 목록의 앞부분만 (max_stream_mib 를 남은 양으로 줄인 사본)
                 trimmed[g.Name] = (allocation, mib);
                 cold.Add(g with { MaxStreamMib = (int)Math.Min(allocation, int.MaxValue), MaxStreamSet = true });
             }
@@ -164,7 +164,7 @@ public sealed partial class Prewarmer
     /// 서비스 시작 예열 대상이 되는 마지막 플레이의 최대 경과.
     public static readonly TimeSpan StartupPlayedWithin = TimeSpan.FromDays(14);
 
-    /// 부팅 BootDelay 가 지났는가: 자동 재배치·새 트레이스 예열과 대기 예열 재시도가 보는 조건 (서비스 시작 예열 게이트는 더 짧은 PrewarmBootDelay).
+    /// 부팅 BootDelay 가 지났는가: 자동 재배치·새 추적 예열과 대기 예열 재시도가 보는 조건 (서비스 시작 예열 게이트는 더 짧은 PrewarmBootDelay).
     public bool BootSettled() => _env.UptimeMs() >= BootDelay.TotalMilliseconds;
 
     /// 서비스 시작 예열과 같은 조건 (부팅 PrewarmBootDelay 뒤 + 게임 드라이브 PrewarmIdleNeeded 유휴) 을 기다립니다. 취소되면 false.
@@ -275,7 +275,7 @@ public sealed partial class Prewarmer
             LogPrepared(why, sampled.TotalSeconds, ordered, planned, heads, Lap()); // 앞부분 도중 취소·예외로 나가도 준비에 쓴 시간은 남김
         }
 
-        long used = 0; // 핫 집합 예열의 MiB (기록 없는 예열은 _coldMib 가 셈)
+        long used = 0; // 핫 범위 목록 예열의 MiB (기록 없는 예열은 _coldMib 가 셈)
         for (int i = 0; i < list.Count; i++)
         {
             GameSettings g = list[i];
@@ -294,7 +294,7 @@ public sealed partial class Prewarmer
             }
 
             long zoneMib = ZoneMib(g);
-            long held = used + ColdMib(null); // 이미 올린 양 (기록 없는 예열 포함): 기록 없는 예열이 먼저 돌아도 새 사용량이 바로 셈에 들어감
+            long held = used + ColdMib(null); // 이미 예열한 양 (기록 없는 예열 포함): 기록 없는 예열이 먼저 돌아도 새 사용량이 바로 셈에 들어감
             long room = RoomKeepingLaterObserved(BatchRoomMib(physCap, avail, g.Prewarm.MinFreeRamMib, held), observed[i], later[i]); // 묶음에 남은 예산: 전체가 들어가지 않으면 들어가는 만큼만 읽음 (부분 예열)
             bool fits = zoneMib <= room;
             if (!fits && room < MinPartialMib)
@@ -326,7 +326,7 @@ public sealed partial class Prewarmer
     }
 
     // 읽기 전 준비 (표본·순서 계산·목록 읽기와 배치 조회·앞부분 읽기) 가 PrepareLogAbove 를 넘으면 단계별 시간을 한 줄로: 취소된 실행은 prewarm phases 줄이 없어 어디서 시간이 갔는지 보이지 않음.
-    internal TimeSpan PrepareLogAbove = TimeSpan.FromSeconds(5); // 시험이 낮춤
+    internal TimeSpan PrepareLogAbove = TimeSpan.FromSeconds(5); // 테스트가 낮춤
 
     /// 앞부분 읽기 준비에 쓴 시간: 목록 계산·배치 조회 (첫 읽기를 내기 전)와 실제 읽기. 게임마다 StreamHead 가 더함.
     internal sealed class HeadTimes
@@ -411,7 +411,7 @@ public sealed partial class Prewarmer
             string? skip = PrewarmPolicy.SkipReason(hotBytes, _env.TraceExists(g), DriveHasRunningGame(g), avail, g.Prewarm.MinFreeRamMib, since, TimeSpan.FromMinutes(g.Prewarm.CooldownMin));
             if (skip?.StartsWith("low memory", StringComparison.Ordinal) == true && ReadSetBytes(g) is { } readBytes && readBytes < hotBytes)
             {
-                skip = PrewarmPolicy.SkipReason(readBytes, _env.TraceExists(g), DriveHasRunningGame(g), avail, g.Prewarm.MinFreeRamMib, since, TimeSpan.FromMinutes(g.Prewarm.CooldownMin)); // Run 과 같은 재판단: 읽을 집합이 들어가면 진행
+                skip = PrewarmPolicy.SkipReason(readBytes, _env.TraceExists(g), DriveHasRunningGame(g), avail, g.Prewarm.MinFreeRamMib, since, TimeSpan.FromMinutes(g.Prewarm.CooldownMin)); // Run 과 같은 재판단: 읽을 범위 목록이 들어가면 진행
                 hotBytes = readBytes;
             }
 
@@ -421,7 +421,7 @@ public sealed partial class Prewarmer
             GameSettings head = g;
             if (lowMemory || hotMib > room)
             {
-                // 전체가 안 들어가도 Run 의 부분 예열이 읽으면 앞부분도 올림 (RunBatch 와 같은 판단, 상한은 Run 과 같게 전체 입장 때는 남은 예산을 씀)
+                // 전체가 안 들어가도 Run 의 부분 예열이 읽으면 앞부분도 예열함 (RunBatch 와 같은 판단, 상한은 Run 과 같게 전체 입장 때는 남은 예산을 씀)
                 if (PartialCapMib(g, hotMib, WindowAvailableMib(avail), physCap, zoneMib <= room ? long.MaxValue : room, FootprintOf(g)?.Mib) is not { } cap)
                 {
                     Skipped(g, "batch memory budget");

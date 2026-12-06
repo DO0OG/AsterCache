@@ -9,10 +9,10 @@ public sealed record WrittenSession(string Session, long Size, long MTimeTicks);
 public sealed record WrittenJournalSession(string Session, char Verdict);
 
 /// 파일 하나의 기록. Shrank 는 한 번이라도 크기가 줄었거나 변경 저널에 잘라내기가 있었다는 표시이고 기록이 밀려나도 남습니다 (줄어든 적이 있는 파일은 영구히 조건 밖).
-/// Frn 은 마지막으로 본 파일 참조 번호 (0 이면 모름), Journal 은 변경 저널이 온전히 덮은 플레이의 판정입니다 (옛 형식에는 없음).
+/// Frn 은 마지막으로 본 파일 참조 번호 (0 이면 모름), Journal 은 변경 저널이 온전히 포함한 플레이의 판정입니다 (옛 형식에는 없음).
 public sealed record WrittenFile(string Path, bool Shrank, IReadOnlyList<WrittenSession> Sessions, long Frn = 0, IReadOnlyList<WrittenJournalSession>? Journal = null);
 
-/// 크기 기록으로 본 판정: 붙들어도 되는 파일, 기록이 모자란 파일, 줄어든 적이 있는 파일.
+/// 크기 기록으로 본 판정: 매핑을 유지해도 되는 파일, 기록이 모자란 파일, 줄어든 적이 있는 파일.
 public enum WrittenVerdict
 {
     Ok,
@@ -20,15 +20,15 @@ public enum WrittenVerdict
     Shrank,
 }
 
-/// 게임이 플레이 중에 쓰는 파일 (xpak_cache 의 데이터 파일 같은 것) 의 플레이별 크기 기록 (계획 폴더, 원시 트레이스 옆 한 파일).
-/// 붙들기는 사용자 매핑 뷰가 있는 파일의 크기 줄이기가 오류 1224 로 실패하므로 크기가 줄어든 적이 없는 파일만 대상으로 삼고, 그것을 알려면 플레이마다 크기를 남겨야 합니다.
-/// 플레이가 끝날 때마다 Record 로 더하고 (파일당 MaxSessionsPerFile 개, 파일 MaxFiles 개까지만 남김), 붙들기 시작 때 Judge 로 묻습니다. 기록이 없거나 읽을 수 없으면 빈 기록이라 아무것도 붙들지 않습니다.
+/// 게임이 플레이 중에 쓰는 파일 (xpak_cache 의 데이터 파일 같은 것) 의 플레이별 크기 기록 (계획 폴더, 원시 추적 기록 옆 한 파일).
+/// 매핑 유지는 사용자 매핑 뷰가 있는 파일의 크기 줄이기가 오류 1224 로 실패하므로 크기가 줄어든 적이 없는 파일만 대상으로 삼고, 그것을 알려면 플레이마다 크기를 남겨야 합니다.
+/// 플레이가 끝날 때마다 Record 로 더하고 (파일당 MaxSessionsPerFile 개, 파일 MaxFiles 개까지만 남김), 매핑 유지를 시작할 때 Judge 로 묻습니다. 기록이 없거나 읽을 수 없으면 빈 기록이라 아무것도 매핑을 유지하지 않습니다.
 public sealed class WrittenFileHistory
 {
     public const int Version = 1;
     public const string Suffix = ".written.json";
 
-    /// 붙들려면 필요한 기록된 플레이 수: 크기가 줄지 않은 플레이가 이만큼 쌓여야 합니다. 근거: 한 번의 크기 비교로는 파일이 줄어드는 경우를 가려낼 수 없고, 세 플레이면 두 번의 플레이 사이 변화를 봅니다.
+    /// 매핑을 유지하려면 필요한 기록된 플레이 수: 크기가 줄지 않은 플레이가 이만큼 쌓여야 합니다. 근거: 한 번의 크기 비교로는 파일이 줄어드는 경우를 가려낼 수 없고, 세 플레이면 두 번의 플레이 사이 변화를 봅니다.
     public const int MinSessions = 3;
 
     /// 파일당 남기는 플레이 수와 파일 수: 기록이 한 파일 (수십 KiB 이하) 로 유지되게 하는 상한입니다. 줄어든 적이 있다는 표시는 이 상한과 무관하게 남습니다.
@@ -42,13 +42,13 @@ public sealed class WrittenFileHistory
 
     public IReadOnlyList<WrittenFile> Files => _files;
 
-    /// 마지막으로 끝난 플레이가 끝났을 때의 게임 상태 표지 (게임 파일의 크기·수정 시각을 합친 값, 계산할 수 없었으면 null): 다음 플레이에서 붙들기 전에 같은 표지를 다시 계산해 다르거나 없으면 업데이트 직후로 보고 붙들지 않습니다.
+    /// 마지막으로 끝난 플레이가 끝났을 때의 게임 상태 표지 (게임 파일의 크기·수정 시각을 합친 값, 계산할 수 없었으면 null): 다음 플레이에서 매핑을 유지하기 전에 같은 표지를 다시 계산해 다르거나 없으면 업데이트 직후로 보고 매핑을 유지하지 않습니다.
     public string? GameState { get; set; }
 
     public static string PathFor(string rawTracePath) => rawTracePath + Suffix;
 
     /// 이 플레이 (session) 에 본 파일들의 크기를 더합니다. 크기 0 은 없어진 파일입니다 (줄어든 것으로 셈).
-    /// 기록한 적이 없는 파일은 minBytes 보다 작으면 건너뜁니다 (작은 파일은 붙들지 않으므로 기록할 까닭이 없음). 같은 플레이를 다시 더하면 그 줄만 바뀝니다.
+    /// 기록한 적이 없는 파일은 minBytes 보다 작으면 건너뜁니다 (작은 파일은 매핑을 유지하지 않으므로 기록할 이유가 없음). 같은 플레이를 다시 더하면 그 줄만 바뀝니다.
     public void Record(string session, IEnumerable<(string Path, long Size, long MTimeTicks)> seen, long minBytes)
     {
         foreach ((string path, long size, long ticks) in seen)
@@ -89,8 +89,8 @@ public sealed class WrittenFileHistory
         }
     }
 
-    /// 지금 크기가 currentSize 인 파일을 붙들어도 되는가: 줄어든 적이 있거나 (또는 마지막 기록보다 지금 작음) 아니면 근거가 모자라면 아님.
-    /// recentPlays 는 가장 최근에 끝난 플레이부터의 번호들 (최신이 뒤): 그 가운데 마지막 MinSessions 개가 모두 변경 저널로 판정돼 있어야 저널 근거로 충분하고 (판정이 빠진 플레이가 끼면 저널 근거는 버림), 아니면 크기 기록 MinSessions 개로 갈음합니다.
+    /// 지금 크기가 currentSize 인 파일의 매핑을 유지해도 되는가: 줄어든 적이 있거나 (또는 마지막 기록보다 지금 작음) 아니면 근거가 모자라면 아님.
+    /// recentPlays 는 가장 최근에 끝난 플레이부터의 번호들 (최신이 뒤): 그 가운데 마지막 MinSessions 개가 모두 변경 저널로 판정돼 있어야 저널 근거로 충분하고 (판정이 없는 플레이가 끼면 저널 근거는 버림), 아니면 크기 기록 MinSessions 개로 갈음합니다.
     public WrittenVerdict Judge(string path, long currentSize, IReadOnlyList<string>? recentPlays = null)
     {
         WrittenFile? file = _files.Find(f => string.Equals(f.Path, path, StringComparison.OrdinalIgnoreCase));
@@ -104,7 +104,7 @@ public sealed class WrittenFileHistory
             return WrittenVerdict.Shrank;
         }
 
-        // 변경 저널이 온전히 덮은 플레이가 MinSessions 개 이상이고 잘라내기가 없으면 (있으면 위에서 Shrank) 설치 직후부터도 충분합니다. 저널을 읽지 못한 파일은 크기 기록의 플레이 수로 갈음합니다.
+        // 변경 저널이 온전히 포함한 플레이가 MinSessions 개 이상이고 잘라내기가 없으면 (있으면 위에서 Shrank) 설치 직후부터도 충분합니다. 저널을 읽지 못한 파일은 크기 기록의 플레이 수로 갈음합니다.
         if (recentPlays is { Count: >= MinSessions } && recentPlays.Skip(recentPlays.Count - MinSessions).All(p => (file.Journal ?? []).Any(j => j.Session == p)))
         {
             return WrittenVerdict.Ok;
@@ -121,7 +121,7 @@ public sealed class WrittenFileHistory
         && !(file.Journal ?? []).Any(j => j.Verdict == 'r');
 
     /// 변경 저널에서 읽은 기록 (read, 못 읽었으면 null → 아무것도 바꾸지 않음) 으로 sessions 의 플레이들을 파일마다 판정해 더합니다. files 는 (경로, 파일 참조 번호) 이고 번호를 모르는 파일은 판정 불가라 건너뜁니다.
-    /// 플레이의 판정 구간은 앞 플레이가 끝난 때 (저널에 남은 가장 오래된 기록 시각 이후) 부터 이 플레이가 끝날 때까지입니다 (플레이 사이의 잘라내기도 잡음, 첫 플레이는 자기 시작부터). 플레이가 저널이 덮는 범위 안에서 시작하지 않았으면 (시작이 가장 오래된 기록보다 앞) 그 플레이는 세지 않습니다.
+    /// 플레이의 판정 구간은 앞 플레이가 끝난 때 (저널에 남은 가장 오래된 기록 시각 이후) 부터 이 플레이가 끝날 때까지입니다 (플레이 사이의 잘라내기도 잡음, 첫 플레이는 자기 시작부터). 플레이가 저널이 포함하는 범위 안에서 시작하지 않았으면 (시작이 가장 오래된 기록보다 앞) 그 플레이는 세지 않습니다.
     /// 이미 판정한 플레이는 다시 하지 않고, 잘라내기가 있으면 Shrank 를 켭니다. 저장된 번호와 다른 번호의 파일은 바뀌어 끼워진 것이라 마지막 플레이를 교체로 셉니다. 더한 판정 수를 돌려줍니다.
     public int RecordJournal(UsnRead? read, IEnumerable<(string Path, ulong? Frn)> files, IReadOnlyList<SessionSpan> sessions)
     {
@@ -157,7 +157,7 @@ public sealed class WrittenFileHistory
                     continue;
                 }
 
-                from = from > read.OldestUtc ? from : read.OldestUtc; // 저널이 덮지 못하는 플레이 사이의 앞부분은 알 수 없으므로 덮는 만큼만 봄
+                from = from > read.OldestUtc ? from : read.OldestUtc; // 저널이 포함하지 못하는 플레이 사이의 앞부분은 알 수 없으므로 포함하는 만큼만 봄
 
                 JournalVerdict? verdict = UsnReasons.Judge(mine, from, s.EndUtc, read.OldestUtc);
                 if (verdict is null)
@@ -192,7 +192,7 @@ public sealed class WrittenFileHistory
         return added;
     }
 
-    /// 없거나 읽을 수 없거나 형식이 다르면 빈 기록 (부가 정보라 없으면 붙들지 않을 뿐).
+    /// 없거나 읽을 수 없거나 형식이 다르면 빈 기록 (부가 정보라 없으면 매핑을 유지하지 않을 뿐).
     public static WrittenFileHistory Read(string path)
     {
         try

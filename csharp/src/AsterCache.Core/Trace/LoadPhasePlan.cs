@@ -20,8 +20,8 @@ public readonly record struct LoadPhaseSegment(long Start, long Length)
     public long End => Start + Length;
 }
 
-/// 한 번에 올리는 읽기 단위. Segments 는 실제로 낼 읽기 범위이고 (한 파일 안, 빈 곳 포함, 조각난 블록은 조각마다 따로) 읽는 시간·올라가는 양·헛읽기·메모리는 모두 이 범위에서 셉니다.
-/// Keys 는 이 범위가 메모리에 올리는 모든 블록 (고른 블록과 사이에 낀 빈 곳의 블록), TauMinS 는 고른 블록 가운데 가장 이른 첫 읽기 시각입니다.
+/// 한 번에 예열하는 읽기 단위. Segments 는 실제로 낼 읽기 범위이고 (한 파일 안, 빈 곳 포함, 조각난 블록은 조각마다 따로) 읽는 시간·예열되는 양·쓰이지 않은 읽기·메모리는 모두 이 범위에서 셉니다.
+/// Keys 는 이 범위가 메모리에 예열하는 모든 블록 (고른 블록과 사이에 낀 빈 곳의 블록), TauMinS 는 고른 블록 가운데 가장 이른 첫 읽기 시각입니다.
 public sealed record LoadPhaseChunk(IReadOnlyList<LoadPhaseSegment> Segments, double TauMinS, long[] Keys)
 {
     public long Start => Segments[0].Start;
@@ -31,7 +31,7 @@ public sealed record LoadPhaseChunk(IReadOnlyList<LoadPhaseSegment> Segments, do
     public long Length => Segments.Sum(s => s.Length);
 }
 
-/// 집합을 덩어리로 묶고 틈 안에 읽을 앞부분을 정하는 순수 계산.
+/// 범위 목록을 덩어리로 묶고 틈 안에 읽을 앞부분을 정하는 순수 계산.
 public static class LoadPhasePlanner
 {
     /// 블록을 파일마다 놓고, 블록 번호 사이 빈 곳이 ChunkMergeBytes 이하이고 그 빈 곳이 물리적으로도 이어져 있으면 (조각 경계가 없으면) 한 덩어리로 묶습니다.
@@ -140,8 +140,8 @@ public static class LoadPhasePlanner
     }
 }
 
-/// 구간 읽기의 메모리 예산: 이 구간에 올린 누계 L 은 min(상한, 가용 − 게임이 더 가져갈 양 − 여유) 를 넘지 못합니다.
-/// 대기 목록으로 올리는 읽기는 가용을 줄이지 않으므로 (가용 = 대기 + 빈 + 0 목록) 남은 집합이 아니라 올린 누계에 겁니다.
+/// 구간 읽기의 메모리 예산: 이 구간에 예열한 누계 L 은 min(상한, 가용 − 게임이 더 가져갈 양 − 여유) 를 넘지 못합니다.
+/// 대기 목록으로 예열하는 읽기는 가용을 줄이지 않으므로 (가용 = 대기 + 빈 + 0 목록) 남은 범위 목록이 아니라 예열한 누계에 겁니다.
 public static class LoadPhaseBudget
 {
     /// 게임이 더 가져갈 양: 이 게임의 지난 플레이들이 구간 안에서 쓴 작업 집합 최댓값의 중앙값 − 지금 작업 집합. 기록이 없으면 물리 메모리의 40%.
@@ -157,10 +157,10 @@ public static class LoadPhaseBudget
         return Math.Max(0, median - wsNowMib);
     }
 
-    /// 올린 누계가 넘지 말아야 할 한도 (MiB).
+    /// 예열한 누계가 넘지 말아야 할 한도 (MiB).
     public static double LimitMib(double availMib, double growthMib, double capMib) =>
         Math.Max(0, Math.Min(capMib, availMib - growthMib - LoadPhaseRules.ReserveMib));
 
-    /// 다음 묶음까지 올려도 한도 안인가.
+    /// 다음 묶음까지 예열해도 한도 안인가.
     public static bool CanRead(double loadedMib, double nextMib, double limitMib) => loadedMib + nextMib <= limitMib;
 }

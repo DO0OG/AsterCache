@@ -7,7 +7,7 @@ using AsterCache.Prefetch;
 
 namespace AsterCache.Cli.Commands;
 
-/// scripts/game_launch.ps1: 핫 세트를 존 순서로 RAM 에 읽어 들이는 스트림을 먼저 시작하고, 게임을 바로 시작한 뒤 스트림이 끝나기를 기다립니다.
+/// scripts/game_launch.ps1: 핫 세트를 재배치 영역 순서로 RAM 에 읽어 들이는 스트림을 먼저 시작하고, 게임을 바로 시작한 뒤 스트림이 끝나기를 기다립니다.
 /// 일반 사용자 권한. 게임은 이 프로그램이 끝나도 계속 실행됩니다. --no-prefetch 는 게임만 시작합니다 (비교 실행용).
 internal static partial class LaunchCommand
 {
@@ -66,7 +66,7 @@ internal static partial class LaunchCommand
         });
         Process? started = StartGame(game, a.List("game-arg"));
         double gameDelay = watch.Elapsed.TotalSeconds;
-        StreamStats s = stream.GetAwaiter().GetResult(); // 읽기 실패 (트레이스 오류 포함) 는 게임을 시작한 뒤에 오류로 알림
+        StreamStats s = stream.GetAwaiter().GetResult(); // 읽기 실패 (추적 오류 포함) 는 게임을 시작한 뒤에 오류로 알림
         double wall = watch.Elapsed.TotalSeconds;
         if (s.Errors != 0)
         {

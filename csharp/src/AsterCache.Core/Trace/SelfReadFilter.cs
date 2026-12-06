@@ -2,13 +2,13 @@ using AsterCache.Core.Prefetch;
 
 namespace AsterCache.Core.Trace;
 
-/// 트레이스에 남은 대상 프로세스의 파일 읽기 하나.
+/// 추적 기록에 남은 대상 프로세스의 파일 읽기 하나.
 public readonly record struct GameRead(string Path, DateTimeOffset TimeUtc, long Offset, long Length);
 
 /// 서비스가 스스로 읽은 구간 (SelfReadLog) 과 겹치는 디스크 읽기를 가려냅니다. 관찰 시작 (originUtc) 을 0 으로 한 마이크로초로 시각을 비교합니다.
 /// 서비스의 읽기는 시작 시각부터 끝난 뒤 Slack 안에 디스크로 내려갑니다 (매핑 읽기는 호출이 끝난 뒤에도 이어질 수 있음).
 /// 같은 시간대에 게임도 같은 구간을 읽은 기록이 있으면 서비스 읽기로 보지 않습니다 (게임이 읽은 블록을 잃지 않는 쪽이 안전).
-/// 서비스 구간이 질의 구간 전체를 덮을 때만 서비스 읽기로 봅니다: 일부만 겹치면 나머지는 서비스가 읽지 않은 바이트라 (게임의 큰 읽기가 서비스 구간 끝에 걸친 경우 등) 통째로 빼면 게임 읽기를 잃습니다.
+/// 서비스 구간이 질의 구간 전체를 포함할 때만 서비스 읽기로 봅니다: 일부만 겹치면 나머지는 서비스가 읽지 않은 바이트라 (게임의 큰 읽기가 서비스 구간 끝에 걸친 경우 등) 통째로 빼면 게임 읽기를 잃습니다.
 /// 서비스 구간은 4 KiB 페이지 경계로 넓혀 둡니다 (캐시·매핑 읽기는 페이지 단위).
 public sealed class SelfReadFilter
 {

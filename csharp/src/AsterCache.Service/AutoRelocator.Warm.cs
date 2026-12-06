@@ -6,12 +6,12 @@ namespace AsterCache.Service;
 /// AutoRelocator 의 예열 요청 큐와 진행 표시: 예열 대기열, 단계 표시 갱신, 예열 완료·스트림 종료 알림.
 public sealed partial class AutoRelocator
 {
-    /// 게임이 떴을 때 (감시기 스레드에서 바로): 돌고 있거나 기다리는 예열을 취소합니다. 핫 집합 스트림은 묶음 경계에서 멈춥니다 (그 게임을 읽던 스트림은 Prewarmer.NoteGameStart 가 끝까지 읽게 함).
+    /// 게임이 실행됐을 때 (감시기 스레드에서 바로): 실행 중이거나 기다리는 예열을 취소합니다. 핫 범위 목록 스트림은 묶음 경계에서 멈춥니다 (그 게임을 읽던 스트림은 Prewarmer.NoteGameStart 가 끝까지 읽게 함).
     public void CancelWarm()
     {
         lock (_warmLock)
         {
-            _warmQueue.ToList().ForEach(q => _ = _traceWarmTried.TryRemove(q.Game.Name, out _) | _coldTried.TryRemove(q.Game.Name, out _)); // 줄 서 있던 트레이스 예열은 게임이 끝난 뒤 다시 요청되게
+            _warmQueue.ToList().ForEach(q => _ = _traceWarmTried.TryRemove(q.Game.Name, out _) | _coldTried.TryRemove(q.Game.Name, out _)); // 줄 서 있던 추적 기록 예열은 게임이 끝난 뒤 다시 요청되게
             _warmQueue.Clear();
             _warmCts.Cancel();
             _warmCts = new CancellationTokenSource();
@@ -30,7 +30,7 @@ public sealed partial class AutoRelocator
         }
     }
 
-    /// 요청된 예열이 모두 끝나면 완료되는 작업 (시험용).
+    /// 요청된 예열이 모두 끝나면 완료되는 작업 (테스트용).
     public Task WaitWarmAsync()
     {
         lock (_warmLock)
@@ -57,7 +57,7 @@ public sealed partial class AutoRelocator
         }
     }
 
-    /// 핫 집합 예열의 진행 (읽은 MiB, 총 MiB): 단계는 그대로 두고 detail 에 "prewarming x/y MiB" 를 붙입니다 (로그에는 남기지 않음).
+    /// 핫 범위 목록 예열의 진행 (읽은 MiB, 총 MiB): 단계는 그대로 두고 detail 에 "prewarming x/y MiB" 를 붙입니다 (로그에는 남기지 않음).
     public void NoteProgress(GameSettings g, long doneMib, long totalMib)
     {
         lock (_noteLock)
@@ -67,7 +67,7 @@ public sealed partial class AutoRelocator
         }
     }
 
-    /// 핫 집합 스트림이 끝남: 진행 표시를 지우고, 끝까지 읽었으면 "prewarmed" 를 바로 붙입니다 (재배치 대기·완료 단계만, WarmNow 와 같음).
+    /// 핫 범위 목록 스트림이 끝남: 진행 표시를 지우고, 끝까지 읽었으면 "prewarmed" 를 바로 붙입니다 (재배치 대기·완료 단계만, WarmNow 와 같음).
     public void NoteStreamEnded(GameSettings g, bool complete)
     {
         lock (_noteLock)
@@ -85,7 +85,7 @@ public sealed partial class AutoRelocator
         }
     }
 
-    // 진행 표시가 보일 수 있는 단계: 학습 중 (선행 읽기 양 표시)·트레이스·재배치·실패·건너뜀의 detail 은 건드리지 않음.
+    // 진행 표시가 보일 수 있는 단계: 학습 중 (선행 읽기 양 표시)·추적·재배치·실패·건너뜀의 detail 은 건드리지 않음.
     private static bool ShowsProgress(string stage) => stage is AutoStage.Discovered or AutoStage.WaitingIdle or AutoStage.Done;
 
     private void Retag(GameSettings g)
@@ -116,16 +116,16 @@ public sealed partial class AutoRelocator
         }
 
         rest = ShowsProgress(stage) && _progress.TryGetValue(game, out string? tag) ? (rest is null ? tag : rest + ", " + tag) : rest;
-        return stage is AutoStage.Done or AutoStage.WaitingIdle && ReapplyPaused(g, _settings().Auto) ? WithRepeatTag(rest) : rest; // 쉬는 중이면 기존 표시 뒤에 사유를 이어 붙임
+        return stage is AutoStage.Done or AutoStage.WaitingIdle && ReapplyPaused(g, _settings().Auto) ? WithRepeatTag(rest) : rest; // 일시 중지 중이면 기존 표시 뒤에 사유를 이어 붙임
     }
 
-    // 원시 트레이스가 아직 예열된 적 없거나 마지막 예열보다 새로우면 한 번 예열합니다 (같은 트레이스로는 한 번만 시도: 메모리가 모자라 건너뛰어도 30 초마다 다시 부르지 않음).
+    // 원시 추적 기록이 아직 예열된 적 없거나 마지막 예열보다 새로우면 한 번 예열합니다 (같은 추적 기록으로는 한 번만 시도: 메모리가 모자라 건너뛰어도 30 초마다 다시 부르지 않음).
     private void WarmNewTrace(GameSettings g, List<(GameSettings Game, string Why)> warms)
     {
         if (_prewarm is null || !HeavyWorkAllowed(g) || !GamePolicy.AllowsPrewarm(g) || AutoTracer.PlanTracePath(g, _env) is not { } tracePath || _env.FileWriteTime(tracePath) is not { } traced
             || _traceWarmTried.TryGetValue(g.Name, out DateTimeOffset tried) && tried >= traced
             || _prewarm.LastWarmed(g.Name) is { } last && last >= traced
-            || ReplanKept(_status, g.Name) // 업데이트 재계획이 끝나기 전의 트레이스는 새 계획이 아님: 시도로 치지 않고 끝난 뒤 새 계획 파일로 예열
+            || ReplanKept(_status, g.Name) // 업데이트 재계획이 끝나기 전의 추적 기록은 새 계획이 아님: 시도로 치지 않고 끝난 뒤 새 계획 파일로 예열
             || AnyGameRunning(g))
         {
             return;
@@ -135,7 +135,7 @@ public sealed partial class AutoRelocator
         Warm(g, "new trace", warms);
     }
 
-    // g 와 같은 드라이브에 설치된 등록 게임 (g 포함) 이 도는 중인지: 다른 드라이브의 게임은 g 의 디스크 읽기와 겹치지 않으므로 보지 않습니다.
+    // g 와 같은 드라이브에 설치된 등록 게임 (g 포함) 이 실행 중인지: 다른 드라이브의 게임은 g 의 디스크 읽기와 겹치지 않으므로 보지 않습니다.
     private bool AnyGameRunning(GameSettings g)
     {
         List<GameSettings> games = [.. SameDriveGames(_settings().Games, [g], _env.SameDisk)];
@@ -162,7 +162,7 @@ public sealed partial class AutoRelocator
         return games.Where(x => roots.Any(r => sameDisk(r, x.OriginRoot)));
     }
 
-    // 게임이 도는 중이면 디스크를 건드리지 않습니다. 쿨다운은 무시합니다 (트레이스나 배치가 새로 바뀐 뒤의 예열이므로).
+    // 게임이 실행 중이면 디스크를 건드리지 않습니다. 쿨다운은 무시합니다 (추적 기록이나 배치가 새로 바뀐 뒤의 예열이므로).
     private void Warm(GameSettings g, string why, List<(GameSettings Game, string Why)> warms)
     {
         if (_prewarm is not null && HeavyWorkAllowed(g) && GamePolicy.AllowsPrewarm(g) && !AnyGameRunning(g))
@@ -179,7 +179,7 @@ public sealed partial class AutoRelocator
         }
     }
 
-    // 같은 게임이 이미 줄에 있으면 다시 넣지 않음. 작업이 없으면 하나를 띄워 줄이 빌 때까지 차례로 돌립니다.
+    // 같은 게임이 이미 줄에 있으면 다시 넣지 않음. 작업이 없으면 하나를 시작해 줄이 빌 때까지 차례로 돌립니다.
     private void QueueWarm(GameSettings g, string why)
     {
         lock (_warmLock)
@@ -231,7 +231,7 @@ public sealed partial class AutoRelocator
     private bool CurrentAllowsPrewarm(GameSettings g) =>
         GamePolicy.AllowsPrewarm(_settings().Games.FirstOrDefault(x => string.Equals(x.Name, g.Name, StringComparison.OrdinalIgnoreCase)) ?? g);
 
-    // 게임이 돌면 디스크를 건드리지 않습니다. 쿨다운은 무시합니다 (트레이스나 배치가 새로 바뀐 뒤의 예열이므로). 취소·중단된 트레이스 예열은 다음 틱에 다시 시도합니다.
+    // 게임이 실행 중이면 디스크를 건드리지 않습니다. 쿨다운은 무시합니다 (추적 기록이나 배치가 새로 바뀐 뒤의 예열이므로). 취소·중단된 추적 기록 예열은 다음 주기에 다시 시도합니다.
     private void WarmNow(GameSettings g, string why, CancellationToken token)
     {
         if (token.IsCancellationRequested || !HeavyWorkAllowed(g) || !CurrentAllowsPrewarm(g) || AnyGameRunning(g)) // 줄에서 기다리는 동안 정책이 예열을 막았으면 읽지 않고 시도 표시를 풀어 다시 허용될 때 요청되게
@@ -241,11 +241,11 @@ public sealed partial class AutoRelocator
             return;
         }
 
-        using IDisposable? idle = why == ColdWhy ? DiskReadLedger.Scope(ReadPurpose.Idle) : null; // 자동 틱이 시작한 기록 없는 게임의 예열은 게임 실행 계기가 없는 읽기라 하루 상한을 따름 (게임·런처·서비스 시작 계기의 예열은 Prewarmer 가 직접 하며 상한 밖)
+        using IDisposable? idle = why == ColdWhy ? DiskReadLedger.Scope(ReadPurpose.Idle) : null; // 자동 주기 작업이 시작한 기록 없는 게임의 예열은 게임 실행 계기가 없는 읽기라 하루 상한을 따름 (게임·런처·서비스 시작 계기의 예열은 Prewarmer 가 직접 하며 상한 밖)
         PrewarmResult r = _prewarm!.Guarded(g, "auto " + why, pin: true, ignoreCooldown: true, token, roomMib: why == ColdWhy ? null : _prewarm.BudgetRoomMib(g)); // 재배치 뒤 예열도 재예열·보충과 같은 예산 배정을 받음
         if (why == ColdWhy)
         {
-            // 일시적인 이유 (메모리 부족, 게임 실행 중, 취소) 로 못 했으면 다음 틱에 다시, 디스크 바쁨은 BusyRetry 뒤에. 폴더가 크고 맞는 엔진이 없는 것 같은 결과는 다시 열거하지 않음.
+            // 일시적인 이유 (메모리 부족, 게임 실행 중, 취소) 로 못 했으면 다음 주기에 다시, 디스크 사용 중이면 BusyRetry 뒤에. 폴더가 크고 맞는 엔진이 없는 것 같은 결과는 다시 열거하지 않음.
             if (!r.Ran && r.SkipReason == "drive busy")
             {
                 _coldTried[g.Name] = _env.Now() - RetryEvery + BusyRetry;

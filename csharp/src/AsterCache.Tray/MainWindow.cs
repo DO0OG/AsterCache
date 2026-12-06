@@ -51,7 +51,7 @@ internal sealed class ConfirmWindow : Window
 }
 
 /// 드라이브 관리 유틸리티처럼 한눈에 보고 조작하는 메인 창. 닫으면 숨기기만 합니다 (트레이로). 계산과 aster 호출은 ManageViewModel 이 하고 여기는 배치와 버튼 연결뿐입니다.
-/// 위에서 아래로: 머리 (전체 상태 배지) · 안내 띠 · 드라이브 목록 + 탭 4개 · 아래 줄 (마지막 작업 결과).
+/// 위에서 아래로: 상단 (전체 상태 배지) · 안내 띠 · 드라이브 목록 + 탭 4개 · 아래 줄 (마지막 작업 결과).
 internal sealed class MainWindow : Window
 {
     private readonly ManageViewModel _manage;
@@ -197,7 +197,7 @@ internal sealed class MainWindow : Window
         }
     }
 
-    /// 위 머리와 (처음 읽기가 끝난 뒤) 목록·상태 탭 (트레이의 5 초 갱신이 부릅니다).
+    /// 위 상단과 (처음 읽기가 끝난 뒤) 목록·상태 탭 (트레이의 5 초 갱신이 부릅니다).
     public void UpdateStatus()
     {
         UpdateHeader();
@@ -248,7 +248,7 @@ internal sealed class MainWindow : Window
             .Fill(Border.BackgroundProperty, "Aster.Surface").Fill(Border.BorderBrushProperty, "Aster.Border");
     }
 
-    /// 머리: 전체 상태 배지 (색 + 글자) 와 한 줄 요약. 설정 오류·재설치 필요는 아래 줄에 빨갛게.
+    /// 상단: 전체 상태 배지 (색 + 글자) 와 한 줄 요약. 설정 오류·재설치 필요는 아래 줄에 빨갛게.
     private void UpdateHeader()
     {
         TraySummary sum = TrayStatus.Summarize(_tray.Service, _tray.Games, _manage.Auto, _tray.HasProblem);
@@ -338,7 +338,7 @@ internal sealed class MainWindow : Window
         return card;
     }
 
-    /// 진행 중인 트레이스가 있으면 stop-file 로 정상 종료를 요청하고 최대 10 초 기다립니다 (앱 종료·관리자 재실행 전에 부름).
+    /// 진행 중인 추적이 있으면 stop-file 로 정상 종료를 요청하고 최대 10 초 기다립니다 (앱 종료·관리자 재실행 전에 부름).
     public async Task StopTraceAsync()
     {
         if (_traceRun is not { IsCompleted: false } run)

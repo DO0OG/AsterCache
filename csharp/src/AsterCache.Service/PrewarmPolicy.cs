@@ -50,7 +50,7 @@ public static class PrewarmPolicy
     /// 지금 가용 메모리에 들어가는 범위 (MiB) = 가용 - 예비량 (0 밑으로 내려가지 않음). 예비량은 낮추지 않고 그대로 뺍니다.
     internal static long MemoryFitMib(long availableRamMib, long reserveMib) => Math.Max(0, availableRamMib - reserveMib);
 
-    /// 읽는 도중 최종 집합이 들어가는 범위 (fitMib) 를 넘었을 때: 아무것도 읽지 못했으면 들어가는 범위가 minUsableMib 이상일 때만 계속 (아니면 취소),
+    /// 읽는 도중 최종 범위 목록이 들어가는 범위 (fitMib) 를 넘었을 때: 아무것도 읽지 못했으면 들어가는 범위가 minUsableMib 이상일 때만 계속 (아니면 취소),
     /// 이미 끝까지 읽었으면 그대로 두고, 읽은 양이 들어가는 범위 이상이면 여기서 마무리, 미만이면 그 범위까지 계속 읽습니다 (취소하지 않음).
     internal static MemoryLimitAction AtMemoryLimit(long doneBytes, long totalBytes, long fitMib, long minUsableMib)
     {

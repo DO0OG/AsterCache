@@ -35,13 +35,13 @@ public sealed partial class AutoRelocator
                 PlanFile plan = _env.LoadPlan(g.Plan);
                 if (plan.Zone.StartLcn is null || plan.SparseAllocations.Count > 0 || plan.Stats.ContainsKey(SparseAllocation.RuleKey))
                 {
-                    continue; // 새 규칙으로 만든 계획 (또는 존이 아직 없는 계획) 은 대상이 아님
+                    continue; // 새 규칙으로 만든 계획 (또는 재배치 영역이 아직 없는 계획) 은 대상이 아님
                 }
 
                 if (!_env.DirectoryExists(plan.OriginRoot))
                 {
                     _ = _sparseChecked.Remove(g.Name);
-                    _sparseRetryAt[g.Name] = _env.Now() + TransientRetry; // 원본 폴더가 없음 (드라이브가 빠짐 등): 틱마다 계획을 다시 읽지 않고 잠시 쉼
+                    _sparseRetryAt[g.Name] = _env.Now() + TransientRetry; // 원본 폴더가 없음 (드라이브가 분리됨 등): 주기마다 계획을 다시 읽지 않고 잠시 일시 중지함
                     continue;
                 }
 
@@ -53,7 +53,7 @@ public sealed partial class AutoRelocator
 
                 if (stamps.Contains(null))
                 {
-                    _ = _sparseChecked.Remove(g.Name); // 읽지 못해 모름: 잠시 쉰 뒤 다시 (지문을 틱마다 다시 읽지 않음)
+                    _ = _sparseChecked.Remove(g.Name); // 읽지 못해 모름: 잠시 일시 중지한 뒤 다시 (지문을 주기마다 다시 읽지 않음)
                     _sparseRetryAt[g.Name] = _env.Now() + TransientRetry;
                     continue;
                 }
@@ -66,7 +66,7 @@ public sealed partial class AutoRelocator
                 using IDisposable? gate = _env.Lock(g);
                 if (gate is null || !PlanUnchanged(g, plan))
                 {
-                    _ = _sparseChecked.Remove(g.Name); // 못 잡았거나 기다리는 동안 계획이 바뀜: 아무것도 바꾸지 않고 다음 틱에 다시
+                    _ = _sparseChecked.Remove(g.Name); // 못 잡았거나 기다리는 동안 계획이 바뀜: 아무것도 바꾸지 않고 다음 주기에 다시
                     continue;
                 }
 
@@ -76,7 +76,7 @@ public sealed partial class AutoRelocator
             }
             catch (PlanRejectedException e) when (e.Message.StartsWith(NoFreeRun, StringComparison.Ordinal))
             {
-                // 표시를 그대로 둠: 빈 구간 부족은 곧 풀리지 않고 시도마다 볼륨 비트맵을 읽으므로 이번 서비스 실행에서는 다시 시도하지 않음
+                // 표시를 그대로 둠: 빈 구간 부족은 곧 해소되지 않고 시도마다 볼륨 비트맵을 읽으므로 이번 서비스 실행에서는 다시 시도하지 않음
                 _log.Info($"{g.Name}: legacy plan not replaced, {e.Message}; will try again on the next service start");
             }
             catch (PlanRejectedException e) when (IsTemporaryRejection(e))
@@ -84,7 +84,7 @@ public sealed partial class AutoRelocator
                 _ = _sparseChecked.Remove(g.Name); // 잠금 busy·계획 변경·미검증 파일 읽기 불가 등 일시 사유: 다시 시도
                 if (!IsLockBusy(e) && !e.Message.StartsWith(PlanChangedWhileWaiting, StringComparison.Ordinal))
                 {
-                    _sparseRetryAt[g.Name] = _env.Now() + ResourceRetry; // 읽기 불가는 곧 풀리지 않고 표본을 매번 읽게 되므로 잠시 쉼 (잠금·계획 변경은 다음 틱)
+                    _sparseRetryAt[g.Name] = _env.Now() + ResourceRetry; // 읽기 불가는 곧 해제되지 않고 표본을 매번 읽게 되므로 잠시 일시 중지함 (잠금·계획 변경은 다음 주기)
                 }
             }
             catch (Exception e) when (IsTransient(e))

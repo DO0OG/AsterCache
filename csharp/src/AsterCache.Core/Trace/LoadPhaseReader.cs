@@ -24,7 +24,7 @@ public sealed class LoadPhasePaths
     public int? Find(string path) => _ids.TryGetValue(path, out int id) ? id : null;
 }
 
-/// 플레이 하나가 연 구간 하나. Key 는 (그 플레이에서 구간을 연 순서, 실행 파일 이름) 입니다. 시각은 모두 구간을 연 실행 파일이 뜬 때를 0 으로 한 초입니다.
+/// 플레이 하나가 연 구간 하나. Key 는 (그 플레이에서 구간을 연 순서, 실행 파일 이름) 입니다. 시각은 모두 구간을 연 실행 파일이 실행된 때를 0 으로 한 초입니다.
 public sealed class LoadPhaseRecord(int run, int order, string exe)
 {
     public int Run { get; } = run;
@@ -37,7 +37,7 @@ public sealed class LoadPhaseRecord(int run, int order, string exe)
     public double? GapS { get; set; }
     public Dictionary<long, float> Need { get; } = [];
 
-    /// 유휴 전용 후보 파일 (게임이 쓰는 파일 가운데 캐시를 거쳐 읽힌 것) 의 구간 안 블록: 경로 → (블록 번호 → 그 블록의 디스크 읽기 지연 합, 마이크로초).
+    /// 게임이 실행 중이 아닐 때만 예열하는 후보 파일 (게임이 쓰는 파일 가운데 캐시를 거쳐 읽힌 것) 의 구간 안 블록: 경로 → (블록 번호 → 그 블록의 디스크 읽기 지연 합, 마이크로초).
     /// 게임이 쓰는 파일은 Need 에 들지 않으므로 여기에만 들고, 이름 규칙 등으로 후보가 된 파일은 Need 에도 그대로 듭니다.
     public Dictionary<string, Dictionary<long, long>> IdleBlocks { get; } = new(StringComparer.OrdinalIgnoreCase);
     public HashSet<long>? DiskWaited { get; set; }
@@ -67,18 +67,18 @@ public sealed record LoadPhasePlayRecord(int Run, string SessionId, DateTimeOffs
     public bool MatchWindowCovered { get; init; }
     public string? MatchSkipReason { get; init; }
 
-    /// 플레이 기록 csv 로 이어진 플레이 식별자: 같은 csv 에 이어진 두 추적은 한 플레이입니다 (SessionId 는 추적마다 달라 플레이를 가르지 못함). 경기 창을 덮지 못한 플레이는 null.
+    /// 플레이 기록 csv 로 이어진 플레이 식별자: 같은 csv 에 이어진 두 추적은 한 플레이입니다 (SessionId 는 추적마다 달라 플레이를 가르지 못함). 경기 창 전체를 포함하지 못한 플레이는 null.
     public string? MatchPlayId { get; init; }
 
     /// 추적 당시의 파일 ID·크기·수정 시각 (집계가 남긴 것만, 옛 집계에는 없음).
     public IReadOnlyDictionary<string, IoSummaryFile> TraceFiles { get; init; } = new Dictionary<string, IoSummaryFile>();
 
-    /// 디스크 읽기 기록 (.reads.bin) 에서 만든 경기 구간 전용 기록인가: 같은 플레이에 원시 트레이스 기록이 있으면 쓰지 않고, 구간 (Phases) 은 없어 첫 로딩 학습에는 들어가지 않습니다.
+    /// 디스크 읽기 기록 (.reads.bin) 에서 만든 경기 중 로딩 구간 전용 기록인가: 같은 플레이에 원시 추적 기록이 있으면 쓰지 않고, 구간 (Phases) 은 없어 첫 로딩 학습에는 들어가지 않습니다.
     public bool FromDiskLog { get; init; }
 }
 
-/// 계획 폴더의 회차별 논리 트레이스와 집계, 초 단위 기록에서 플레이마다 로딩 구간 기록을 읽습니다 (파일 시스템 조회 없음, 게임 데이터 파일은 읽지 않음).
-/// 플레이는 집계에 든 시각과 세션 식별자로 순서를 정하고, 자기 트레이스의 지문과 맞는 집계가 없으면 순서를 정할 수 없어 뺍니다. 평가 명령과 서비스의 집합 계산이 같은 코드를 씁니다.
+/// 계획 폴더의 회차별 논리 추적 기록과 집계, 초 단위 기록에서 플레이마다 로딩 구간 기록을 읽습니다 (파일 시스템 조회 없음, 게임 데이터 파일은 읽지 않음).
+/// 플레이는 집계에 든 시각과 세션 식별자로 순서를 정하고, 자기 추적 기록의 지문과 맞는 집계가 없으면 순서를 정할 수 없어 뺍니다. 평가 명령과 서비스의 범위 목록 계산이 같은 코드를 씁니다.
 public static partial class LoadPhaseReader
 {
     private const double Mib = 1048576;
@@ -92,9 +92,9 @@ public static partial class LoadPhaseReader
         public List<PlaySecond> Rows() => [.. T.Select((t, i) => new PlaySecond(t, GameRead[i], Avail[i], Ws[i], Loading[i]))];
     }
 
-    /// 번호가 가장 새 maxPlays 개의 회차를 읽어 집계의 시각 순 (오래된 순) 으로 돌려줍니다. 읽지 못한 회차와 그 까닭은 skipped 에 더합니다.
+    /// 번호가 가장 새 maxPlays 개의 회차를 읽어 집계의 시각 순 (오래된 순) 으로 돌려줍니다. 읽지 못한 회차와 그 이유는 skipped 에 더합니다.
     /// knownGameNames: 설정의 게임 이름 전체 (옛 키의 초 단위 기록이 다른 게임의 것인지 가림). 없으면 새 키 기록만 읽습니다.
-    /// collectIdle: 유휴 전용 후보 (그 플레이에서 게임이 쓴 파일 가운데 캐시를 거치지 않는 읽기가 없고 캐시 읽기나 페이징 읽기가 있는 파일의, 첫 구간에서 읽힌 블록) 를 모읍니다. 꺼져 있으면 (기본) 아무것도 모으지 않아 이 기능이 없을 때와 같습니다.
+    /// collectIdle: 게임이 실행 중이 아닐 때만 예열하는 후보 (그 플레이에서 게임이 쓴 파일 가운데 캐시를 거치지 않는 읽기가 없고 캐시 읽기나 페이징 읽기가 있는 파일의, 첫 구간에서 읽힌 블록) 를 모읍니다. 꺼져 있으면 (기본) 아무것도 모으지 않아 이 기능이 없을 때와 같습니다.
     public static List<LoadPhasePlayRecord> Read(string plans, string seriesDir, string game, int maxPlays, LoadPhasePaths table, List<(string Id, string Reason)> skipped, Func<bool>? cancelled = null, IReadOnlyCollection<string>? knownGameNames = null,
         bool collectIdle = false)
     {
@@ -219,7 +219,7 @@ public static partial class LoadPhaseReader
             CheckCancelled(cancelled);
             if (LoadPhaseKeys.Absorbed(openUntilS, startUs / 1e6))
             {
-                continue; // 열린 구간 안에서 다시 뜬 실행 파일은 새 구간을 열지 않음
+                continue; // 열린 구간 안에서 다시 실행된 실행 파일은 새 구간을 열지 않음
             }
 
             order = LoadPhaseKeys.OrderOf(order, order == 0);
@@ -267,8 +267,8 @@ public static partial class LoadPhaseReader
             if (writtenFile && collectIdle && !idleVerdict.TryGetValue(e.Path, out idleFile))
             {
                 // 쓰기가 관측된 파일 가운데 캐시를 거치지 않는 읽기 (페이징이 아닌 무캐시 읽기) 가 없고 캐시 읽기나 페이징 읽기가 하나 이상 있는 파일만 (무캐시 읽기가 섞이면 블록별로 가릴 근거가 없어 파일째 뺌).
-                // 페이징 읽기는 빼지 않습니다: 게임이 매핑해서 읽는 캐시 파일은 기록에 페이징 읽기로 잡히고, 서비스가 파일 캐시에 올려 둔 데이터는 매핑 읽기에서도 그대로 쓰입니다.
-                // 실행 이미지를 가리던 조건이었지만 후보는 이미 게임의 쓰기가 관측된 파일뿐이라 실행 이미지가 들어올 길이 사실상 없고, 들어와도 올리는 양을 낭비할 뿐 해가 없습니다.
+                // 페이징 읽기는 빼지 않습니다: 게임이 매핑해서 읽는 캐시 파일은 기록에 페이징 읽기로 잡히고, 서비스가 파일 캐시에 미리 읽어 둔 데이터는 매핑 읽기에서도 그대로 쓰입니다.
+                // 실행 이미지를 가리던 조건이었지만 후보는 이미 게임의 쓰기가 관측된 파일뿐이라 실행 이미지가 들어올 길이 사실상 없고, 들어와도 예열하는 양을 낭비할 뿐 해가 없습니다.
                 idleVerdict[e.Path] = idleFile = modes.TryGetValue(e.Path, out IoSummaryReadMode? readMode) && readMode.NoCacheRequests == 0 && readMode.CacheRequests + readMode.PagingRequests > 0;
             }
 
@@ -283,7 +283,7 @@ public static partial class LoadPhaseReader
             double t = (abs - phases[index].StartUs) / 1e6;
             if (writtenFile)
             {
-                // 쓰는 파일은 읽기 목록 (Need) 과 파일 번호표에 올리지 않습니다 (이 변경 전과 같음). 유휴 전용 후보는 첫 구간에서 읽힌 블록만 모읍니다.
+                // 쓰는 파일은 읽기 목록 (Need) 과 파일 번호표에 올리지 않습니다 (이 변경 전과 같음). 게임이 실행 중이 아닐 때만 예열하는 후보는 첫 구간에서 읽힌 블록만 모읍니다.
                 if (idleFile && phase.Order == 1)
                 {
                     if (!phase.IdleBlocks.TryGetValue(e.Path, out Dictionary<long, long>? idleBlocks))
@@ -592,7 +592,7 @@ public static partial class LoadPhaseReader
         return false;
     }
 
-    /// 캐시 없는 읽기 바이트가 그 파일 읽기의 절반 이상인 파일 (캐시로 미리 올려도 게임이 쓰지 못함). 이 플레이 자신의 집계만 씁니다.
+    /// 캐시 없는 읽기 바이트가 그 파일 읽기의 절반 이상인 파일 (캐시로 미리 읽어도 게임이 쓰지 못함). 이 플레이 자신의 집계만 씁니다.
     private static IEnumerable<string> NoCacheFiles(IoSummary io) =>
         io.ReadModes?.Where(m => m.NoCacheBytes * 2 >= m.CacheBytes + m.NoCacheBytes + m.PagingBytes && m.NoCacheBytes > 0).Select(m => m.Path) ?? [];
 

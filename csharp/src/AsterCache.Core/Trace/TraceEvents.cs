@@ -2,7 +2,7 @@ using AsterCache.Core.Json;
 
 namespace AsterCache.Core.Trace;
 
-/// 추적 한 줄 {path, offset, length, cost}. cost 가 없으면 8.0 (Python 기본값). TMs (t_ms) 는 선택: 세션 시작부터의 밀리초, 없으면 줄에도 쓰지 않습니다 (옛 파일·Python 도구와 같은 바이트). Overflow 는 예열 전용 목록에서 존 밖 블록을 덧붙인 행 표시 (선택, 거짓이면 줄에 쓰지 않음).
+/// 추적 한 줄 {path, offset, length, cost}. cost 가 없으면 8.0 (Python 기본값). TMs (t_ms) 는 선택: 세션 시작부터의 밀리초, 없으면 줄에도 쓰지 않습니다 (옛 파일·Python 도구와 같은 바이트). Overflow 는 예열 전용 목록에서 재배치 영역 밖 블록을 덧붙인 행 표시 (선택, 거짓이면 줄에 쓰지 않음).
 public readonly record struct TraceEvent(string Path, long Offset, long Length, double Cost = TraceEvents.DefaultCost, long? TMs = null, bool Observed = true, long? RangeGroup = null, bool Overflow = false)
 {
     public JObject ToJson()

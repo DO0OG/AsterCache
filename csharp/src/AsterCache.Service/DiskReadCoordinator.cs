@@ -7,7 +7,7 @@ namespace AsterCache.Service;
 /// VolumeDisks 가 알아낸 물리 디스크 단위로 배경 디스크 I/O 를 중재합니다.
 public sealed class DiskReadCoordinator
 {
-    /// 판정 불가 재조회는 볼륨마다 5 초에 한 번만 (기다리지 않고 즉시 다시 조회). 그래도 모르면 기존대로 전체 양보.
+    /// 판정 불가 재조회는 볼륨마다 5 초에 한 번만 (기다리지 않고 즉시 다시 조회). 그래도 모르면 기존대로 모든 볼륨의 배경 읽기를 멈춤.
     private const long RetryWindowMs = 5000;
 
     private readonly object _sync = new();
@@ -103,7 +103,7 @@ public sealed class DiskReadCoordinator
 
         public Dictionary<string, string> RunningGames { get; } = new(StringComparer.OrdinalIgnoreCase);
 
-        /// 종료 유예 중인 게임 키 (RunningGames 의 부분집합): 양보는 유지하되 시작 스트림 허용 판단에서만 뺍니다.
+        /// 종료 유예 중인 게임 키 (RunningGames 의 부분집합): 배경 읽기 중지는 유지하되 시작 스트림 허용 판단에서만 뺍니다.
         public HashSet<string> Exiting { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public HashSet<Lease> Active { get; } = [];
@@ -131,9 +131,9 @@ public sealed class DiskReadCoordinator
     // 등록된 게임이 모두 종료 유예 중이거나 하나도 없음: 프로세스는 이미 사라졌고 판정만 기다리는 상태.
     private static bool OnlyExiting(DiskState s) => s.RunningGames.Keys.All(s.Exiting.Contains);
 
-    /// 경로가 쓰는 볼륨 중 하나라도 양보 중이면 null.
+    /// 경로가 쓰는 볼륨 중 하나라도 배경 읽기를 멈추는 중이면 null.
     /// preserveForGameRoot: 이미 도는 스트림은 그 게임이 시작해도 유지합니다 (서비스 종료·다른 게임 시작에만 멈춤). allowWhileYielded: 새 게임 시작 스트림 전용.
-    /// allowWhileExiting: 런처 트리거 예열 전용. 양보 등록이 종료 유예 중인 게임뿐이면 거절하지 않고, 유예 중 게임이 다시 뜨거나 다른 게임이 시작하면 취소됩니다.
+    /// allowWhileExiting: 런처 트리거 예열 전용. 배경 읽기 중지 등록이 종료 유예 중인 게임뿐이면 거절하지 않고, 유예 중 게임이 다시 실행되거나 다른 게임이 시작하면 취소됩니다.
     public Lease? TryBegin(string path, string purpose, CancellationToken serviceToken = default, string? preserveForGameRoot = null, bool allowWhileYielded = false, string? preserveGameKey = null, bool allowWhileExiting = false)
     {
         if (serviceToken.IsCancellationRequested)
@@ -154,7 +154,7 @@ public sealed class DiskReadCoordinator
 
             CancellationToken[] tokens = startStream
                 ? [_serviceToken.CanBeCanceled ? _serviceToken : CancellationToken.None] // 서비스 토큰이 없으면 호출자(예열) 토큰에 묶지 않음: 같은 게임 지속 예외가 예열 취소로 끊기지 않게
-                : allowWhileExiting ? [serviceToken] // 유예 중 게임이 양보를 걸며 이미 취소한 세대에는 묶지 않음: 취소는 Yield 가 직접 함
+                : allowWhileExiting ? [serviceToken] // 유예 중 게임이 배경 읽기 중지를 걸며 이미 취소한 세대에는 묶지 않음: 취소는 Yield 가 직접 함
                 : [.. states.Select(s => s.Generation.Token), serviceToken];
             var stop = CancellationTokenSource.CreateLinkedTokenSource(tokens);
             var lease = new Lease(this, states, stop, purpose, startGameKey, startStream, allowWhileExiting);
@@ -167,7 +167,7 @@ public sealed class DiskReadCoordinator
         }
     }
 
-    /// gameRoot 가 닿는 물리 디스크마다 양보를 걸고 지금 세대의 배경 작업을 취소합니다. gameKey(게임 이름)별로 등록해 같은 설치 폴더의 두 게임도 따로 셉니다.
+    /// gameRoot 가 닿는 물리 디스크마다 배경 읽기 중지를 걸고 지금 세대의 배경 작업을 취소합니다. gameKey(게임 이름)별로 등록해 같은 설치 폴더의 두 게임도 따로 셉니다.
     public void Yield(string gameRoot, string reason, string? gameKey = null)
     {
         List<CancellationTokenSource> cancel = [];
@@ -271,7 +271,7 @@ public sealed class DiskReadCoordinator
         Cancel(cancel);
     }
 
-    /// 종료 유예 중인 게임 키 전체를 통째로 갱신합니다 (빠진 키는 유예 해제). 양보는 그대로 두고 시작 스트림 허용 판단에서만 빠집니다.
+    /// 종료 유예 중인 게임 키 전체를 한 번에 갱신합니다 (목록에 없는 키는 유예 해제). 배경 읽기 중지는 그대로 두고 시작 스트림 허용 판단에서만 빠집니다.
     /// 유예에서 빠졌는데 아직 등록된 키 (다시 뜬 게임) 가 있으면 유예 동안만 허용된 대여를 멈춥니다: 시작 이벤트 경로는 Yield 앞에서 이 호출로 유예를 먼저 풂.
     public void MarkExiting(IReadOnlySet<string> gameKeys)
     {
@@ -302,7 +302,7 @@ public sealed class DiskReadCoordinator
         state.Active.Where(lease => lease.AllowsExiting && !(lease.IsStartStream && lease.StartGameKey is { } key && returned.Contains(key, StringComparer.OrdinalIgnoreCase)))
             .Select(lease => lease.StopSource);
 
-    /// gameKey 가 어느 디스크에든 양보 등록돼 있는가.
+    /// gameKey 가 어느 디스크에든 배경 읽기 중지에 등록돼 있는가.
     public bool IsRegistered(string gameKey)
     {
         lock (_sync)
@@ -470,7 +470,7 @@ public sealed class DiskReadCoordinator
                 return matches;
             }
 
-            var fresh = new DiskState(volumeRoot); // 모를 때도 이 볼륨의 상태를 만들어 함께 양보: 뒤에 매핑되면 실제 디스크로 다시 묶이되 양보 상태는 이어받음
+            var fresh = new DiskState(volumeRoot); // 모를 때도 이 볼륨의 상태를 만들어 함께 배경 읽기를 멈춤: 뒤에 매핑되면 실제 디스크로 다시 묶이되 중지 상태는 이어받음
             _states.Add(fresh);
             return [.. matches, fresh];
         }
@@ -519,7 +519,7 @@ public sealed class DiskReadCoordinator
             }
             catch (ObjectDisposedException)
             {
-                // 양보하는 사이에 작업이 먼저 끝났음.
+                // 배경 읽기를 멈추는 사이에 작업이 먼저 끝났음.
             }
             catch (AggregateException e)
             {

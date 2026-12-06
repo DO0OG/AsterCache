@@ -1,4 +1,4 @@
-//! 서비스 멈춤 신호: 제어 관리자(또는 콘솔의 Ctrl+C)가 켜고, 한 걸음 사이의 대기를 바로 깨웁니다.
+//! 서비스 멈춤 신호: 제어 관리자(또는 콘솔의 Ctrl+C)가 켜고, 한 단계 사이의 대기를 바로 끝냅니다.
 
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;

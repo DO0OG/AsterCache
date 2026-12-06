@@ -3,7 +3,7 @@ namespace AsterCache.Core.Tier;
 /// 파일의 (크기, 마지막 수정 시각 Ticks). 링크를 따라간 대상의 값입니다.
 public readonly record struct FileStamp(long Length, long MtimeTicks);
 
-/// SSD 보조 저장이 파일 시스템에 닿는 곳 전부. 시험은 메모리 가짜로 바꿔 링크 권한 없이 논리를 확인합니다.
+/// SSD 보조 저장이 파일 시스템에 닿는 곳 전부. 테스트는 메모리 가짜로 바꿔 링크 권한 없이 논리를 확인합니다.
 public interface ITierFs
 {
     /// 파일·폴더·링크 (끊어진 링크 포함) 가 있는가.

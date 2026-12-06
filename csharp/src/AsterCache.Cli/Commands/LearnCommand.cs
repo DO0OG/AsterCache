@@ -9,7 +9,7 @@ using AsterCache.Tracer;
 
 namespace AsterCache.Cli.Commands;
 
-/// 대상 프로세스가 본 실시간 세션. 시험은 가짜로 바꿉니다.
+/// 대상 프로세스가 본 실시간 세션. 테스트는 가짜로 바꿉니다.
 internal interface ILearnSession : IDisposable
 {
     /// 대상 프로세스 트리가 지금 살아 있는가 / 한 번이라도 봤는가.
@@ -39,7 +39,7 @@ internal sealed class LearnDeps
 
     public TimeSpan Poll { get; init; } = TimeSpan.FromMilliseconds(200);
 
-    /// 수동 수집 (aster trace --live) 과 서비스의 자동 트레이스 세션 이름과 겹치지 않는 이름.
+    /// 수동 수집 (aster trace --live) 과 서비스의 자동 추적 세션 이름과 겹치지 않는 이름.
     public const string SessionName = "AsterCacheLearn";
 
     public static readonly TimeSpan FlushInterval = TimeSpan.FromMilliseconds(50);
@@ -94,7 +94,7 @@ internal static partial class LearnMemory
 }
 
 /// aster learn: 관리자 콘솔에서 게임을 하는 동안 읽기를 실시간으로 따라가며 뒤쪽을 미리 읽어 파일 캐시에 올립니다 (서비스의 첫 실행 학습과 같은 엔진).
-/// 대상 exe 가 뜨면 (이미 떠 있으면 바로) 따라가고, 프로세스가 모두 끝나거나 --seconds 가 지나거나 Ctrl+C 를 누르면 멈춥니다. --out 이면 같은 읽기를 trace.json 으로도 저장합니다.
+/// 대상 exe 가 실행되면 (이미 실행 중이면 바로) 따라가고, 프로세스가 모두 끝나거나 --seconds 가 지나거나 Ctrl+C 를 누르면 멈춥니다. --out 이면 같은 읽기를 trace.json 으로도 저장합니다.
 internal static class LearnCommand
 {
     public static readonly ArgOption[] Options =
@@ -115,7 +115,7 @@ internal static class LearnCommand
     private static readonly long DefaultWindowMib = LearnSettings.Default.WindowMib;
     private static readonly long DefaultMinFreeRamMib = PrewarmSettings.Default.MinFreeRamMib;
 
-    /// 시험이 바꿔 끼우는 바깥 세계.
+    /// 테스트가 바꿔 끼우는 바깥 세계.
     internal static LearnDeps Deps { get; set; } = new();
 
     public static int Run(ParsedArgs a, TextWriter o)

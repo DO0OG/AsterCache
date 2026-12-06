@@ -14,7 +14,7 @@ internal readonly record struct LongFrame(long StartTick, long EndTick);
 /// LongFrames: 그 초에 끝난 100 ms 이상의 간격 (1 초 이상의 멈춤 포함, 없으면 null). 끊김 수 (Over100Ms, 100 ms 초과 1 초 미만) 와 기준이 다름.
 internal readonly record struct FrameSecond(long Second, int Frames, double MaxMs, int Over50Ms, int Over100Ms, int Pauses = 0, double PauseMaxMs = 0, IReadOnlyList<LongFrame>? LongFrames = null);
 
-/// 게임 프로세스의 프레임 간격 표본 공급원. 프레임 시각을 얻는 방법 (ETW) 과 집계를 분리해 시험이 가짜로 바꿀 수 있게 합니다.
+/// 게임 프로세스의 프레임 간격 표본 공급원. 프레임 시각을 얻는 방법 (ETW) 과 집계를 분리해 테스트가 가짜로 바꿀 수 있게 합니다.
 internal interface IFrameSource : IDisposable
 {
     /// 이 프로세스 번호의 이벤트만 셉니다. 서비스가 이미 아는 값만 넘깁니다 (프로세스를 열지 않음).
@@ -40,7 +40,7 @@ internal interface IFrameSource : IDisposable
     /// 세션이 버퍼 부족으로 잃은 이벤트 수.
     long EventsLost { get; }
 
-    /// 확정된 초에 늦게 도착해 버린 이벤트 수 (그 이벤트가 끝내는 간격은 기록에서 빠짐).
+    /// 확정된 초에 늦게 도착해 버린 이벤트 수 (그 이벤트가 끝내는 간격은 기록에서 제외됨).
     long EventsLate { get; }
 
     /// 같은 프로세스의 더 늦은 시각 이벤트보다 뒤에 도착한 이벤트 수 (간격은 이벤트 시각 순서로 셈).
@@ -51,8 +51,8 @@ internal interface IFrameSource : IDisposable
 /// 이벤트 처리 스레드와 표본 루프 스레드가 함께 쓰며, 처리 경로 (`Add`) 는 고정 크기 배열에 쓰기만 하고 메모리를 할당하지 않습니다. 정렬과 집계는 표본 루프 스레드의 `Take` 에서 합니다.
 internal sealed class FrameBuckets(long originTick, long frequency, long startSecond = 0)
 {
-    public const int MaxProcesses = 16;   // shortcut: 한 게임이 16 개를 넘는 실행 파일을 띄우면 나머지는 세지 않음, 필요해지면 늘림
-    public const int MaxPending = 65536;  // 확정 전에 쥐는 이벤트 수 (300 fps 한 프로세스로 약 3.6 분어치): 넘치면 늦은 이벤트처럼 버림
+    public const int MaxProcesses = 16;   // shortcut: 한 게임이 16 개를 넘는 실행 파일을 실행하면 나머지는 세지 않음, 필요해지면 늘림
+    public const int MaxPending = 65536;  // 확정 전에 보관하는 이벤트 수 (300 fps 한 프로세스로 약 3.6 분어치): 넘치면 늦은 이벤트처럼 버림
     public const int MaxAheadSeconds = 64; // 아직 가져가지 않은 가장 이른 초보다 이만큼 이상 앞선 시각은 시계 이상으로 보고 버림
 
     /// 이 이상 걸린 간격은 프레임 간격이 아니라 Present 가 멈춘 것 (최소화·창 가림·로딩 화면·응답 없음) 으로 봅니다.
@@ -269,7 +269,7 @@ internal sealed class FrameBuckets(long originTick, long frequency, long startSe
 
 /// `Microsoft-Windows-DXGI` 의 Present 시작 이벤트 (번호 42) 만 받는 일반 ETW 실시간 세션 하나. 게임·런처·안티치트 프로세스를 열지 않고, 후킹도 없습니다.
 /// 커널 로거는 쓰지 않고 세션 이름은 서비스 전용입니다. 같은 이름의 세션이 서비스 비정상 종료로 남아 있으면 새로 만들 때 TraceEventSession 이 치웁니다 (EtwProcessWatcher 와 같음).
-/// 이벤트 머리의 프로세스 번호와 QPC 시각만 읽고 페이로드는 풀지 않습니다. 이벤트 시각은 Stopwatch 틱과 같은 시계라는 가정이며, `--frame-test` 가 이를 실측합니다.
+/// 이벤트 머리의 프로세스 번호와 QPC 시각만 읽고 페이로드는 해석하지 않습니다. 이벤트 시각은 Stopwatch 틱과 같은 시계라는 가정이며, `--frame-test` 가 이를 실측합니다.
 internal sealed class FrameTimeSession : IFrameSource
 {
     public const string SessionName = "AsterCache-FrameTimes";

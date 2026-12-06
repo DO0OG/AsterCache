@@ -60,10 +60,10 @@ public static unsafe class DiskInfo
         return (vendor + " " + product).Trim();
     }
 
-    /// DEVICE_SEEK_PENALTY_DESCRIPTOR: 8 바이트 머리 뒤의 BOOLEAN IncursSeekPenalty.
+    /// DEVICE_SEEK_PENALTY_DESCRIPTOR: 8 바이트 헤더 뒤의 BOOLEAN IncursSeekPenalty.
     internal static bool? ParseSeekPenalty(ReadOnlySpan<byte> descriptor) => descriptor.Length >= 9 ? descriptor[8] != 0 : null;
 
-    /// DEVICE_TRIM_DESCRIPTOR: 8 바이트 머리 (Version, Size) 뒤의 BOOLEAN TrimEnabled.
+    /// DEVICE_TRIM_DESCRIPTOR: 8 바이트 헤더 (Version, Size) 뒤의 BOOLEAN TrimEnabled.
     internal static bool? ParseTrim(ReadOnlySpan<byte> descriptor) => descriptor.Length >= 9 ? descriptor[8] != 0 : null;
 
     private static string AsciiAt(ReadOnlySpan<byte> buffer, uint offset)

@@ -3,7 +3,7 @@ using AsterCache.Core.Prefetch;
 
 namespace AsterCache.Core.Plan.Orbit;
 
-/// 오프라인 벤치 지표 (설계안 4.2·4.3). 블록은 64 KiB 단위이고, 블록 완료 시각은 그 블록을 덮는 op 들의 마지막 완료 시각입니다.
+/// 오프라인 벤치 지표 (설계안 4.2·4.3). 블록은 64 KiB 단위이고, 블록 완료 시각은 그 블록을 포함하는 op 들의 마지막 완료 시각입니다.
 public static class OrbitBenchMetrics
 {
     public const long BlockBytes = 65536;
@@ -13,7 +13,7 @@ public static class OrbitBenchMetrics
     /// orbit.json 의 에피소드 한 개. Weight 는 p_e = runs_seen / runs_total.
     public sealed record BenchEpisode(IReadOnlyList<(string Path, long Block)> Blocks, double Weight);
 
-    /// 에피소드 준비 시각. TReadyMs 는 덮인 블록이 하나도 없으면 null, MissingBlocks 는 목록에 없어 무시한 블록 수.
+    /// 에피소드 준비 시각. TReadyMs 는 포함된 블록이 하나도 없으면 null, MissingBlocks 는 목록에 없어 무시한 블록 수.
     public sealed record EpisodeTiming(double? TReadyMs, int MissingBlocks);
 
     /// 한 번 읽은 결과. ValueMeanMs 는 가치 가중 평균 준비 시각, CurveAreaMs 는 준비 곡선 면적 (ms).

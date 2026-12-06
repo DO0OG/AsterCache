@@ -1,4 +1,4 @@
-//! 지시 파일 읽기와 검증 (형식 문서 2·4~8절). 운영체제를 부르지 않는 순수 코드입니다.
+//! 계획 파일 읽기와 검증 (형식 문서 2·4~8절). 운영체제를 부르지 않는 순수 코드입니다.
 
 use crate::budget::GameShares;
 use crate::constants::{
@@ -7,7 +7,7 @@ use crate::constants::{
 use serde::{Deserialize, Deserializer};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// 지시 파일을 받아들이지 못한 까닭. 어느 쪽이든 모든 게임의 모든 기능을 하지 않습니다.
+/// 계획 파일을 받아들이지 못한 사유. 어느 쪽이든 모든 게임의 모든 기능을 하지 않습니다.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PlanError {
     /// 64 MiB 초과 (형식 문서 2절).
@@ -43,7 +43,7 @@ pub struct SetFile {
     pub mtime_filetime: u64,
     /// 경로가 절대 경로이고 `.`·`..` 구성 요소가 없으며 `allowed_roots` 아래인가. 아니면 건너뜁니다 (열린 뒤의 최종 경로 대조는 `os::mapping`).
     pub in_roots: bool,
-    /// 쥐어도 되는 파일인가. 거짓(스파스 파일·작은 파일·손해 판정 파일·`prior_ranges`)은 게임이 없을 때 올리기와 빠짐 확인만 하고, 어떤 경로로도 매핑하지 않습니다.
+    /// 매핑을 유지해도 되는 파일인가. 거짓(스파스 파일·작은 파일·손해 판정 파일·`prior_ranges`)은 게임이 실행 중이 아닐 때 예열과 캐시 점검만 하고, 어떤 경로로도 매핑하지 않습니다.
     pub hold: bool,
     /// 열린 핸들의 ChangeTime (FILETIME): 유휴 전용 파일의 선택 확인 값. 있으면 열 때 대조해 다르면 건너뜁니다 (없으면 ID·길이·수정 시각만 봄).
     pub change_time: Option<u64>,
@@ -54,7 +54,7 @@ pub struct Range {
     pub file: usize,
     pub offset: u64,
     pub length: u64,
-    /// 0~7, 7 이 가장 값짐. 처음 쥘 때는 높은 쪽부터, 단계 해제는 낮은 쪽부터 합니다.
+    /// 0~7, 7 이 가장 값짐. 처음 매핑을 유지할 때는 높은 쪽부터, 단계 해제는 낮은 쪽부터 합니다.
     pub grade: u8,
 }
 
@@ -74,8 +74,8 @@ impl SetSource {
     }
 }
 
-/// 게임이 없을 때의 올리기에서만 읽는 파일과 범위 (선택 필드 `idle_only`). 게임이 플레이마다 고쳐 쓰는 파일이 들어 있으므로
-/// 빠짐 확인·게임 시작 때의 접근·매핑 유지·게임 중 다시 읽기에는 쓰지 않습니다.
+/// 게임이 실행 중이 아닐 때의 예열에서만 읽는 파일과 범위 (선택 필드 `idle_only`). 게임이 플레이마다 고쳐 쓰는 파일이 들어 있으므로
+/// 캐시 점검·게임 시작 때의 접근·매핑 유지·게임 중 다시 읽기에는 쓰지 않습니다.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IdleOnly {
     pub files: Vec<SetFile>,
@@ -85,7 +85,7 @@ pub struct IdleOnly {
     pub problem: Option<String>,
 }
 
-/// 검증을 통과한 첫 로딩 집합. `ranges` 는 물리 위치 순서 그대로입니다.
+/// 검증을 통과한 첫 로딩 범위 목록. `ranges` 는 물리 위치 순서 그대로입니다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetData {
     pub source: SetSource,
@@ -95,13 +95,13 @@ pub struct SetData {
     pub bytes: u64,
     pub files: Vec<SetFile>,
     pub ranges: Vec<Range>,
-    /// 경기 구간 전용 선택 필드. 잘못된 필드는 첫 로딩 집합을 유지한 채 비웁니다.
+    /// 경기 중 로딩 구간 전용 선택 필드. 잘못된 필드는 첫 로딩 범위 목록을 유지한 채 비웁니다.
     pub match_ranges: Vec<Range>,
     /// 잘못된 `match_ranges` 한 줄 로그에 쓸 사유.
     pub match_ranges_problem: Option<String>,
-    /// 유휴 전용 선택 항목. 없거나 잘못되면 비어 있고 그 밖의 집합은 그대로입니다.
+    /// 게임이 실행 중이 아닐 때만 예열하는 선택 항목. 없거나 잘못되면 비어 있고 그 밖의 범위 목록은 그대로입니다.
     pub idle: IdleOnly,
-    /// 내용이 바뀌었는지 가리는 지문 (`generation` 이 바뀐 뒤 집합이 같은지 볼 때 씀).
+    /// 내용이 바뀌었는지 가리는 지문 (`generation` 이 바뀐 뒤 범위 목록이 같은지 볼 때 씀).
     pub fingerprint: u64,
 }
 
@@ -121,7 +121,7 @@ pub struct Game {
     pub allow: Allow,
     pub allow_reasons: BTreeMap<String, String>,
     pub set: Option<SetData>,
-    /// 집합이 있었는데 검증에서 버려졌다면 그 까닭 (그 게임은 아무것도 하지 않음).
+    /// 범위 목록이 있었는데 검증에서 버려졌다면 그 사유 (그 게임은 아무것도 하지 않음).
     pub set_problem: Option<String>,
 }
 
@@ -132,7 +132,7 @@ pub struct Plan {
     pub stamped_at_filetime: u64,
     pub built_at_filetime: u64,
     pub config_stamp: ConfigStamp,
-    /// 쥐기의 가용 메모리 바닥 (MiB, 머리의 `limits.hold_floor_mib`).
+    /// 매핑 유지의 가용 메모리 하한 (MiB, 헤더의 `limits.hold_floor_mib`).
     pub hold_floor_mib: u64,
     pub games: Vec<Game>,
 }
@@ -142,7 +142,7 @@ impl Plan {
         self.games.iter().position(|g| g.name == name)
     }
 
-    /// 게임별 하루 읽기 몫의 입력: 각 물리 디스크에 집합을 가진 게임의 수와, 게임마다 올리기 집합 바이트.
+    /// 게임별 하루 읽기 할당량의 입력: 각 물리 디스크에 범위 목록을 가진 게임의 수와, 게임마다 예열 범위 목록 바이트.
     pub fn game_shares(&self) -> GameShares {
         let mut shares = GameShares::default();
         for game in self.games.iter().filter(|g| g.set.is_some()) {
@@ -156,7 +156,7 @@ impl Plan {
 }
 
 impl SetData {
-    /// `excluded` 파일을 건너뛰게 한 복사본: 그 파일들의 `in_roots` 를 거짓으로 둡니다 (만지기·올리기·빠짐 확인이 모두 `in_roots` 거짓인 파일을 건너뜀).
+    /// `excluded` 파일을 건너뛰게 한 복사본: 그 파일들의 `in_roots` 를 거짓으로 둡니다 (게임 시작 시 접근·예열·캐시 점검이 모두 `in_roots` 거짓인 파일을 건너뜀).
     pub fn without_files(&self, excluded: &HashSet<usize>) -> SetData {
         let mut copy = self.clone();
         for &i in excluded {
@@ -171,13 +171,13 @@ impl SetData {
     /// 정규화한 경로 목록에 드는 파일의 번호.
     pub fn file_indices(&self, normalized_paths: &HashSet<String>) -> HashSet<usize> {
         if normalized_paths.is_empty() {
-            return HashSet::new(); // 쉬는 파일이 없으면 집합의 모든 경로를 정규화하지 않음
+            return HashSet::new(); // 제외할 파일이 없으면 범위 목록의 모든 경로를 정규화하지 않음
         }
 
         self.files.iter().enumerate().filter(|(_, f)| normalized_paths.contains(&normalize_path(&f.path))).map(|(i, _)| i).collect()
     }
 
-    /// 유휴 올리기와 빠짐 확인용 중복 없는 합집합. 같은 바이트는 기존 `ranges` 쪽에 귀속합니다.
+    /// 게임이 실행 중이 아닐 때의 예열과 캐시 점검용 중복 없는 합집합. 같은 바이트는 기존 `ranges` 쪽에 귀속합니다.
     pub fn warm_set(&self) -> SetData {
         let mut copy = self.clone();
         copy.ranges = warm_ranges(&self.files, &self.ranges, &self.match_ranges);
@@ -187,7 +187,7 @@ impl SetData {
         copy
     }
 
-    /// 게임이 없을 때의 올리기용 집합: `warm_set` 뒤에 유휴 전용 파일과 범위를 붙입니다 (읽는 순서는 첫 로딩 → 경기 구간 → 유휴 전용).
+    /// 게임이 실행 중이 아닐 때의 예열용 범위 목록: `warm_set` 뒤에 게임이 실행 중이 아닐 때만 예열하는 파일과 범위를 붙입니다 (읽는 순서는 첫 로딩 → 경기 중 로딩 구간 → 게임이 실행 중이 아닐 때만 예열하는 범위).
     pub fn lift_set(&self) -> SetData {
         let mut copy = self.warm_set();
         let base = copy.files.len();
@@ -197,7 +197,7 @@ impl SetData {
         copy
     }
 
-    /// 첫 로딩 범위가 참조하는 파일과 범위만 지문화해, 경기 전용 데이터가 바뀌어도 쥔 뷰를 유지합니다.
+    /// 첫 로딩 범위가 참조하는 파일과 범위만 지문화해, 경기 전용 데이터가 바뀌어도 유지 중인 뷰를 유지합니다.
     pub fn first_load_fingerprint(&self, roots: &[String]) -> u64 {
         let mut file_indexes: Vec<usize> = self.ranges.iter().map(|range| range.file).collect();
         file_indexes.sort_unstable();
@@ -208,7 +208,7 @@ impl SetData {
     }
 }
 
-/// `ranges` 우선으로 `match_ranges` 와 겹치는 바이트를 잘라 유휴 읽기 합집합을 만듭니다.
+/// `ranges` 우선으로 `match_ranges` 와 겹치는 바이트를 잘라 게임이 실행 중이 아닐 때의 읽기 합집합을 만듭니다.
 pub fn warm_ranges(files: &[SetFile], ranges: &[Range], match_ranges: &[Range]) -> Vec<Range> {
     let mut output = ranges.to_vec();
     for candidate in match_ranges {
@@ -242,7 +242,7 @@ pub fn warm_ranges(files: &[SetFile], ranges: &[Range], match_ranges: &[Range]) 
 
 impl Game {
     /// 하루 읽기 예산을 세는 물리 디스크마다의 이름 (`disk 번호`, 번호 순서·중복 없음). 게임이 디스크 여러 개에 걸치면 그 모두에 읽은 양을 더하고, 하나라도 예산이 없으면 읽지 않습니다.
-    /// 디스크 번호를 모르면 빈 목록입니다: 볼륨 이름으로 따로 예산을 열면 같은 물리 디스크가 두 몫을 받으므로, 식별하지 못한 게임에는 예산을 주지 않습니다.
+    /// 디스크 번호를 모르면 빈 목록입니다: 볼륨 이름으로 따로 예산을 열면 같은 물리 디스크가 할당량을 두 번 받으므로, 식별하지 못한 게임에는 예산을 주지 않습니다.
     pub fn disk_keys(&self) -> Vec<String> {
         let mut numbers = self.disk_numbers.clone();
         numbers.sort_unstable();
@@ -250,7 +250,7 @@ impl Game {
         numbers.iter().map(|n| format!("disk {n}")).collect()
     }
 
-    /// 이 게임의 집합과 허락이 모두 있어 올리기를 할 수 있는가 (`idle_warm` 만 봄).
+    /// 이 게임의 범위 목록과 허락이 모두 있어 예열을 할 수 있는가 (`idle_warm` 만 봄).
     pub fn warm_set(&self) -> Option<&SetData> {
         self.set.as_ref().filter(|_| self.allow.idle_warm)
     }
@@ -322,10 +322,10 @@ struct RawSet {
     files: Vec<RawFile>,
     /// [파일 번호, 오프셋, 길이, 등급]
     ranges: Vec<[u64; 4]>,
-    /// 선택 필드이므로 타입이 틀려도 집합 전체 파싱을 실패시키지 않습니다.
+    /// 선택 필드이므로 타입이 틀려도 범위 목록 전체 파싱을 실패시키지 않습니다.
     #[serde(default)]
     match_ranges: Option<serde_json::Value>,
-    /// 선택 필드: 타입이 틀려도 집합 전체 파싱을 실패시키지 않습니다.
+    /// 선택 필드: 타입이 틀려도 범위 목록 전체 파싱을 실패시키지 않습니다.
     #[serde(default)]
     idle_only: Option<serde_json::Value>,
 }
@@ -365,7 +365,7 @@ fn required<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Opti
 /// `allow_reasons` 의 필수 키 (형식 문서 5절: `allow` 와 같은 키). 모르는 키는 더 있어도 됩니다.
 const REQUIRED_REASONS: [&str; 4] = ["idle_warm", "start_touch", "hold", "trace"];
 
-/// 파일 내용을 읽어 검증합니다. 집합 하나가 검증에 실패하면 그 게임의 `set` 만 버립니다 (형식 문서 8절).
+/// 파일 내용을 읽어 검증합니다. 범위 목록 하나가 검증에 실패하면 그 게임의 `set` 만 버립니다 (형식 문서 8절).
 pub fn parse(bytes: &[u8]) -> Result<Plan, PlanError> {
     if bytes.len() as u64 > PLAN_MAX_BYTES {
         return Err(PlanError::TooLarge);
@@ -450,7 +450,7 @@ fn convert_set(raw: RawSet, roots: &[String]) -> Result<SetData, String> {
         files.push(SetFile { path: f.path, file_ref, length: f.length, mtime_filetime: f.mtime_filetime, in_roots, hold: f.hold, change_time: None });
     }
 
-    // 올리기 전용 집합(`prior_ranges`)은 쥘 수 있는 파일을 담을 수 없음: 쥐지 않으려는 근거가 없는 집합은 버림
+    // 예열 전용 범위 목록(`prior_ranges`)은 매핑을 유지할 수 있는 파일을 담을 수 없음: 매핑을 유지하지 않으려는 근거가 없는 범위 목록은 버림
     if raw.source == SetSource::PriorRanges && files.iter().any(|f| f.hold) {
         return Err("prior_ranges set has a file with hold true".into());
     }
@@ -524,8 +524,8 @@ fn convert_set(raw: RawSet, roots: &[String]) -> Result<SetData, String> {
     })
 }
 
-/// 유휴 전용 항목을 기존 범위와 같은 검사(4 KiB 정렬·파일 길이·허용 루트·겹침)로 읽습니다. 기존 집합의 파일과 같은 파일이 있으면 항목 전체를 버립니다.
-/// 기존 범위와 합친 크기·범위 수가 집합 전체 상한을 넘으면 넘는 꼬리를 버립니다.
+/// 게임이 실행 중이 아닐 때만 예열하는 항목을 기존 범위와 같은 검사(4 KiB 정렬·파일 길이·허용 루트·겹침)로 읽습니다. 기존 범위 목록의 파일과 같은 파일이 있으면 항목 전체를 버립니다.
+/// 기존 범위와 합친 크기·범위 수가 범위 목록 전체 상한을 넘으면 넘는 꼬리를 버립니다.
 fn convert_idle_only(value: serde_json::Value, roots: &[String], set_files: &[SetFile], base_bytes: u64, base_count: usize, cap_bytes: u64) -> Result<IdleOnly, String> {
     let raw: RawIdleOnly = serde_json::from_value(value).map_err(|e| format!("invalid idle_only item: {e}"))?;
     let mut files = Vec::with_capacity(raw.files.len());
@@ -669,7 +669,7 @@ fn parse_file_ref(text: &str) -> Option<u64> {
     }
 }
 
-/// 허용 폴더도 지문에 넣어, 새 세대에서 허용 폴더만 바뀌어도 집합이 바뀐 것으로 보고 쥔 뷰를 풀게 합니다.
+/// 허용 폴더도 지문에 넣어, 새 세대에서 허용 폴더만 바뀌어도 범위 목록이 바뀐 것으로 보고 유지 중인 뷰를 해제하게 합니다.
 fn fingerprint(built_at: u64, bytes: u64, roots: &[String], files: &[SetFile], ranges: &[Range], match_ranges: &[Range]) -> u64 {
     fingerprint_parts(built_at, bytes, roots, files.iter(), ranges.iter().copied(), match_ranges.iter().copied())
 }
@@ -763,7 +763,7 @@ mod tests {
         let cod = v["games"][0].clone();
         let mut second = cod.clone();
         second["name"] = json!("Second");
-        v["games"].as_array_mut().unwrap().push(second); // 한 디스크에 게임 셋: 집합이 있는 둘과 없는 하나(VALORANT)
+        v["games"].as_array_mut().unwrap().push(second); // 한 디스크에 게임 셋: 범위 목록이 있는 둘과 없는 하나(VALORANT)
         let plan = parse_value(&v).unwrap();
         assert_eq!(plan.games.len(), 3);
         let shares = plan.game_shares();
@@ -828,7 +828,7 @@ mod tests {
     #[test]
     fn r2_requires_a_known_set_source_and_keeps_it_as_metadata() {
         let mut v = example();
-        v["games"][0]["set"]["files"][0]["hold"] = json!(false); // `prior_ranges` 는 쥘 수 있는 파일을 담지 않음
+        v["games"][0]["set"]["files"][0]["hold"] = json!(false); // `prior_ranges` 는 매핑을 유지할 수 있는 파일을 담지 않음
         let original = parse_value(&v).unwrap();
         v["games"][0]["set"]["source"] = json!("prior_ranges");
         let changed_source = parse_value(&v).unwrap();
@@ -883,7 +883,7 @@ mod tests {
         let mut v = example();
         v["games"][0]["set"]["files"][0]["hold"] = json!("true");
         assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))));
-        // 등급이 없는 판 2 꼴의 범위는 형식 오류
+        // 등급이 없는 버전 2 꼴의 범위는 형식 오류
         let mut v = example();
         v["games"][0]["set"]["ranges"] = json!([[0, 0, 1_048_576], [0, 4_194_304, 65_536]]);
         assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))));
@@ -894,7 +894,7 @@ mod tests {
             assert!(matches!(parse_value(&v), Err(PlanError::Malformed(_))));
         }
 
-        // 0~7 은 받고 8 부터는 그 집합을 버림
+        // 0~7 은 받고 8 부터는 그 범위 목록을 버림
         for grade in 0..=7 {
             assert!(set_problem_of(|s| s["ranges"][0][3] = json!(grade)).is_none(), "grade {grade}");
         }
@@ -1247,7 +1247,7 @@ mod tests {
 
     const IDLE_DIR: &str = r"D:\SteamLibrary\steamapps\common\Call of Duty\sp26";
 
-    /// 예제 집합에 유휴 전용 항목 하나를 더한 지시 파일 (파일 하나, 길이 1 GiB).
+    /// 예제 범위 목록에 게임이 실행 중이 아닐 때만 예열하는 항목 하나를 더한 계획 파일 (파일 하나, 길이 1 GiB).
     fn with_idle(ranges: Value) -> Value {
         let mut v = example();
         v["games"][0]["set"]["idle_only"] = json!({
@@ -1266,7 +1266,7 @@ mod tests {
         let before = parse(EXAMPLE.as_bytes()).unwrap().games.remove(0).set.unwrap();
         assert_eq!(before.idle, IdleOnly::default());
         assert_eq!(before.lift_set(), before.warm_set(), "항목이 없으면 올리기 집합이 기존 합집합 그대로");
-        // 항목이 있어도 기존 파일·범위·지문·바이트는 그대로 (지문이 같아야 게임 중 다시 읽기가 '집합 바뀜' 으로 멈추지 않음)
+        // 항목이 있어도 기존 파일·범위·지문·바이트는 그대로 (지문이 같아야 게임 중 다시 읽기가 '범위 목록 바뀜' 으로 멈추지 않음)
         let after = parse_value(&with_idle(json!([[0, 0, 1_048_576]]))).unwrap().games.remove(0).set.unwrap();
         assert_eq!((&after.files, &after.ranges, &after.match_ranges, after.bytes, after.fingerprint), (&before.files, &before.ranges, &before.match_ranges, before.bytes, before.fingerprint));
         assert_eq!(after.idle.ranges.len(), 1);
@@ -1280,7 +1280,7 @@ mod tests {
         assert!(idle.files[0].in_roots && !idle.files[0].hold);
         assert_eq!(idle.ranges, [Range { file: 0, offset: 4096, length: 1_048_576, grade: 0 }, Range { file: 0, offset: 8_388_608, length: 65_536, grade: 0 }]);
         let set = parse_value(&with_idle(json!([[0, 4096, 1_048_576]]))).unwrap().games.remove(0).set.unwrap();
-        // 빠짐 확인·다시 읽기 후보가 읽는 `warm_set`·`files`·`ranges`·`match_ranges` 에는 유휴 전용 파일이 없음
+        // 캐시 점검·다시 읽기 후보가 읽는 `warm_set`·`files`·`ranges`·`match_ranges` 에는 게임이 실행 중이 아닐 때만 예열하는 파일이 없음
         assert_eq!(set.warm_set().files.len(), 1);
         assert!(set.warm_set().ranges.iter().all(|r| r.file == 0 && set.warm_set().files[r.file].file_ref == 0x0005_0000_0001_a2b3));
         assert_eq!((set.files.len(), set.match_ranges.len()), (1, 0));
@@ -1354,7 +1354,7 @@ mod tests {
     #[test]
     fn idle_only_ranges_over_the_set_cap_lose_their_tail() {
         let mut v = with_idle(json!([[0, 0, 1_048_576], [0, 2_097_152, 1_048_576], [0, 4_194_304, 1_048_576]]));
-        // 기존 합집합 1,114,112 바이트 + 유휴 전용 2 MiB 까지만 들어가는 상한
+        // 기존 합집합 1,114,112 바이트 + 게임이 실행 중이 아닐 때만 예열하는 범위 2 MiB 까지만 들어가는 상한
         v["games"][0]["set"]["cap_bytes"] = json!(1_114_112 + 2 * 1_048_576);
         let idle = idle_of(&v);
         assert_eq!(idle.ranges.iter().map(|r| r.offset).collect::<Vec<_>>(), [0, 2_097_152]);

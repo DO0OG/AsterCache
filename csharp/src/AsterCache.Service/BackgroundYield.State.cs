@@ -4,7 +4,7 @@ using AsterCache.Windows;
 
 namespace AsterCache.Service;
 
-/// BackgroundYield 의 상태 파일 (background_yield.json): 낮춘 프로세스의 pid·생성 시각·원래 메모리·I/O·CPU 우선순위. 이전 판이 비정상 종료해도 다음 시작 때 되돌리려고 남겨 둔 것을 읽습니다.
+/// BackgroundYield 의 상태 파일 (background_yield.json): 낮춘 프로세스의 pid·생성 시각·원래 메모리·I/O·CPU 우선순위. 이전 버전이 비정상 종료해도 다음 시작 때 되돌리려고 남겨 둔 것을 읽습니다.
 public sealed partial class BackgroundYield
 {
     private const int MaxPriority = 7;
@@ -33,7 +33,7 @@ public sealed partial class BackgroundYield
                 (IReadOnlyList<(int Pid, string Exe)> processes, bool complete) = ListProcesses();
                 if (entries.Any(e => e.LoweredAt != long.MaxValue))
                 {
-                    CatchInherited(processes); // 마지막 기록 뒤와 서비스가 내려가 있던 동안 낮춘 프로세스가 띄운 자식도 함께 되돌림 (낮춘 시각이 없는 옛 파일은 해당 없음)
+                    CatchInherited(processes); // 마지막 기록 뒤와 서비스가 내려가 있던 동안 낮춘 프로세스가 실행한 자식도 함께 되돌림 (낮춘 시각이 없는 옛 파일은 해당 없음)
                 }
 
                 var kept = new List<LoweredProcess>();

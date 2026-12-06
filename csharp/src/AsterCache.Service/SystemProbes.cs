@@ -11,7 +11,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace AsterCache.Service;
 
-/// Windows 프리페처가 켜져 있는가 (읽기만 함). 프리페치 기록 (.pf) 으로 첫 실행 없이 boot 트레이스를 만들려면 프리페처가 응용 프로그램을 기록하고 있어야 합니다.
+/// Windows 프리페처가 켜져 있는가 (읽기만 함). 프리페치 기록 (.pf) 으로 첫 실행 없이 boot 추적을 만들려면 프리페처가 응용 프로그램을 기록하고 있어야 합니다.
 public static class SystemProbes
 {
     private const string PrefetchKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters";
@@ -127,8 +127,8 @@ public static partial class DiskActivity
 
     /// 탐색이 드는 디스크 (하드디스크) 에서 % Idle Time 이 이 값 미만이면 처리량이 낮아도 바쁜 것으로 봅니다.
     /// 근거 (이 PC 의 하드디스크 실측): 아무도 안 쓸 때 표본 대부분이 98~100 (64 이상은 39개 중 38개, 순간 급증 때만 0~70), 64 KiB 를 초당 30회 읽는 다른 프로세스는 매 표본 23~64,
-    /// 하드디스크를 꽉 채우는 순차·흩어진 읽기는 0~1. 한가한 쪽의 보통 값 (88 이상) 과 읽기 30회/초의 최대 (64) 사이에서 읽는 쪽으로 여유를 두고 정함.
-    /// SSD 는 병렬로 처리해 쉬는 시간 비율이 실제 부하를 나타내지 않으므로 (NVMe 가 3 MiB/s 에서 4% 로 나옴) 쓰지 않음.
+    /// 하드디스크를 꽉 채우는 순차·흩어진 읽기는 0~1. 유휴 상태일 때의 보통 값 (88 이상) 과 읽기 30회/초의 최대 (64) 사이에서 읽는 쪽으로 여유를 두고 정함.
+    /// SSD 는 병렬로 처리해 유휴 시간 비율이 실제 부하를 나타내지 않으므로 (NVMe 가 3 MiB/s 에서 4% 로 나옴) 쓰지 않음.
     public const double BusyIdlePercent = 75;
 
     private const uint FormatDouble = 0x200;
@@ -149,18 +149,18 @@ public static partial class DiskActivity
     /// 서비스 종료 때 표본 스레드를 멈춥니다.
     public static void StopSampling() => Shared.Stop();
 
-    /// 처리량 (바이트/초) 을 부하로 바꿈: 탐색이 드는 디스크에서 쉬는 시간 비율이 BusyIdlePercent 미만이면 처리량이 낮아도 BusyBytesPerSecond 로 올려 바쁨으로 보게 함. 비율을 모르면 처리량 그대로.
+    /// 처리량 (바이트/초) 을 부하로 바꿈: 탐색이 드는 디스크에서 유휴 시간 비율이 BusyIdlePercent 미만이면 처리량이 낮아도 BusyBytesPerSecond 로 높여 바쁨으로 보게 함. 비율을 모르면 처리량 그대로.
     public static double Load(double bytesPerSecond, double? idlePercent, bool seeks) => seeks && idlePercent < BusyIdlePercent ? Math.Max(bytesPerSecond, BusyBytesPerSecond) : bytesPerSecond;
 
-    /// letter ("D:") 가 놓인 물리 디스크(들)의 부하 합 (바이트/초, 처리량이며 하드디스크는 Load 로 올린 값). 디스크를 찾지 못하거나 읽지 못하면 null.
+    /// letter ("D:") 가 놓인 물리 디스크(들)의 부하 합 (바이트/초, 처리량이며 하드디스크는 Load 로 환산한 값). 디스크를 찾지 못하거나 읽지 못하면 null.
     public static double? BytesPerSecond(string letter) => Shared.BytesPerSecond(letter);
 
-    /// 서비스 시작에서 수집을 미리 켬 (첫 표본이 없는 구간을 시작 직후 몇 초로 줄임). 시험은 부르지 않음.
+    /// 서비스 시작에서 수집을 미리 켬 (첫 표본이 없는 구간을 시작 직후 몇 초로 줄임). 테스트는 부르지 않음.
     public static void Start() => Shared.Start();
 
     /// letter 가 놓인 디스크의 처리량을 호출자 스레드에서 직접 잼: settle() 로 기다린 뒤 PDH 를 수집하고, window() 로 기다린 뒤 다시 수집해 그 사이 (window 구간) 만 잽니다.
     /// 공유 표본 (Read) 은 2 초마다 1 초 창 하나라 창이 언제 시작했는지 모르므로, 읽기를 멈춘 구간만 재야 할 때 (우리 읽기가 섞이면 안 될 때) 씁니다. 수집 실패·매핑 없음은 (null, Warming): 모름.
-    /// settle 은 멈춘 직후 진행 중이던 읽기가 빠져나가게 하는 앞부분입니다. 새 쿼리를 열고 닫는 수 ms 의 비용이 있어 틱 경로에서는 부르지 않습니다.
+    /// settle 은 멈춘 직후 진행 중이던 읽기가 빠져나가게 하는 앞부분입니다. 새 쿼리를 열고 닫는 수 ms 의 비용이 있어 주기 경로에서는 부르지 않습니다.
     public static (double? Bps, SampleState State) MeasureWindow(string letter, Action settle, Action window)
     {
         settle();
@@ -251,7 +251,7 @@ public static partial class DiskActivity
     private static readonly ConcurrentDictionary<string, byte> Reported = new(StringComparer.Ordinal);
     private static bool _namesLogged;
 
-    /// 서비스 시작에서 꽂는 서비스 로그 (없으면 기록하지 않음 — 시험·CLI).
+    /// 서비스 시작에서 꽂는 서비스 로그 (없으면 기록하지 않음 — 테스트·CLI).
     public static ILog? Log { get; set; }
 
     // 값을 못 읽게 된 뒤 양보 판단이 직전 값을 이어 쓰는 시간: 인스턴스 목록이 잠시 다시 만들어지는 정도의 끊김을 건너뜀.
@@ -272,7 +272,7 @@ public static partial class DiskActivity
     };
 
     /// 표본은 호출자 스레드에서 잡지 않습니다: 처음 부를 때 시작한 백그라운드 스레드가 CacheMs 간격으로 모든 물리 디스크 인스턴스를 잡아 최신 표본만 바꿔 두고, 호출은 그것을 읽기만 합니다 (표본 대기로 막히지 않음).
-    /// start: 수집 루프를 돌리는 방법 (기본 백그라운드 스레드, 시험은 아무것도 안 하고 Refresh·Tick 을 직접 부름). log: 수집 실패 기록 (기본 DiskActivity.Log).
+    /// start: 수집 루프를 돌리는 방법 (기본 백그라운드 스레드, 테스트는 아무것도 안 하고 Refresh·Tick 을 직접 부름). log: 수집 실패 기록 (기본 DiskActivity.Log).
     public sealed class PhysicalSampler(Func<IReadOnlyDictionary<string, double>?> sample, Func<long> nowMs, Action<Action>? start = null, Func<ILog?>? log = null)
     {
         // Seq: 게시 순번. 오래된 표본을 늦게 처리하는 호출이 더 새 표본으로 갱신된 상태를 되돌리지 못하게 비교함.
@@ -299,7 +299,7 @@ public static partial class DiskActivity
             }
         }
 
-        /// 수집 루프를 끝냅니다 (서비스 종료·시험 정리). 이미 시작한 표본 한 번은 끝까지 가고, 그 뒤 루프가 빠져나옵니다.
+        /// 수집 루프를 끝냅니다 (서비스 종료·테스트 정리). 이미 시작한 표본 한 번은 끝까지 가고, 그 뒤 루프가 빠져나옵니다.
         // shortcut: Stop 뒤에는 같은 인스턴스를 다시 시작할 수 없음 (Start 는 한 번만), 서비스 재시작은 새 프로세스라 필요해지면 새 인스턴스를 만들 것.
         public void Stop() => _stop.Cancel();
 
@@ -425,7 +425,7 @@ public static partial class DiskActivity
             return st;
         }
 
-        // 대기열을 순서대로 출력: 한 스레드만 출력하고 (나머지는 바로 돌아감, 비운 뒤 다시 확인하므로 놓치지 않음) 호출자 스레드는 _letters 를 쥔 채 쓰지 않음.
+        // 대기열을 순서대로 출력: 한 스레드만 출력하고 (나머지는 바로 돌아감, 비운 뒤 다시 확인하므로 놓치지 않음) 호출자 스레드는 _letters 를 잡은 채 쓰지 않음.
         private void Flush()
         {
             while (Interlocked.CompareExchange(ref _draining, 1, 0) == 0)
@@ -595,7 +595,7 @@ public static partial class DiskActivity
     }
 
     // wait: 두 번의 PDH 수집 사이를 기다리는 방법 (수집 스레드는 SampleMs 동안 잠, 창 측정은 호출자가 정한 멈춤).
-    // 처리량과 쉬는 시간 비율은 같은 쿼리·같은 두 번의 수집에서 읽음 (표본 주기와 수집 횟수는 그대로). 쉬는 시간 비율을 못 읽으면 처리량만으로 판정 (기존 동작).
+    // 처리량과 유휴 시간 비율은 같은 쿼리·같은 두 번의 수집에서 읽음 (표본 주기와 수집 횟수는 그대로). 유휴 시간 비율을 못 읽으면 처리량만으로 판정 (기존 동작).
     private static Dictionary<string, double>? SampleAll(Action wait)
     {
         if (PdhOpenQueryW(null, 0, out nint query) != 0)
@@ -1062,7 +1062,7 @@ public static partial class PowerProbe
     public static bool PowerOk(int minBatteryPercent) =>
         Decide(GetSystemPowerStatus(out PowerStatus s), s.AcLineStatus, s.BatteryFlag, s.BatteryLifePercent, minBatteryPercent);
 
-    /// PowerOk 의 판정 (시험용으로 분리): queried 는 GetSystemPowerStatus 가 성공했는가.
+    /// PowerOk 의 판정 (테스트용으로 분리): queried 는 GetSystemPowerStatus 가 성공했는가.
     public static bool Decide(bool queried, byte acLineStatus, byte batteryFlag, byte batteryLifePercent, int minBatteryPercent)
     {
         if (!queried)

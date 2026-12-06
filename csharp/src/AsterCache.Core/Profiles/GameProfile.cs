@@ -20,7 +20,7 @@ public sealed class GameProfile
     public const string FormatName = "astercache-profile";
     public const int FormatVersion = 1;
 
-    /// 가져온 프로필과 합성 트레이스가 plans 폴더에 쓰이는 이름의 끝 (<이름>.boot.trace.json). 실제로 수집한 원시 트레이스 (<이름>.trace.json) 와 달라서 첫 실행 기록을 막지 않습니다.
+    /// 가져온 프로필과 합성 추적 기록이 plans 폴더에 쓰이는 이름의 끝 (<이름>.boot.trace.json). 실제로 수집한 원시 추적 기록 (<이름>.trace.json) 와 달라서 첫 실행 기록을 막지 않습니다.
     public const string BootTraceSuffix = ".boot.trace.json";
 
     public const long MaxBytes = 64L << 20;
@@ -118,7 +118,7 @@ public sealed class GameProfile
 
     public static string Absolute(string relative, string originRoot) => Path.Combine(originRoot, relative.Replace('/', '\\'));
 
-    /// 트레이스 (절대 경로) 에서 프로필을 만듭니다. origin_root 밖이거나 없는 파일의 행은 뺍니다. 파일은 한 번만, 처음 본 대소문자로 담습니다.
+    /// 추적 기록 (절대 경로) 에서 프로필을 만듭니다. origin_root 밖이거나 없는 파일의 행은 뺍니다. 파일은 한 번만, 처음 본 대소문자로 담습니다.
     public static GameProfile Build(string game, IReadOnlyList<string> exeNames, string originRoot, IReadOnlyList<TraceEvent> raw, IReadOnlyList<TraceEvent> prefetch, DateTimeOffset now,
         Func<string, string, bool>? isReparse = null)
     {
@@ -280,7 +280,7 @@ public sealed class GameProfile
         return bad;
     }
 
-    /// boot 트레이스 "source" 값: 수동 가져오기 (aster profile import) 와 공유 프로필 피드. 프리페치는 PrefetchFiles.BootSource.
+    /// boot 추적 기록 "source" 값: 수동 가져오기 (aster profile import) 와 공유 프로필 피드. 프리페치는 PrefetchFiles.BootSource.
     public const string BootSourceImport = "import";
     public const string BootSourceShared = "shared";
 

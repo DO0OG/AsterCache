@@ -4,13 +4,13 @@ using AsterCache.Core.Prefetch;
 namespace AsterCache.Windows;
 
 /// 표본 몇 곳의 읽기 결과: 읽은 표본 수, 느린 (ColdThresholdMs 초과) 표본 수, 평균 시간 (ms, 로그용).
-/// 식었는가: 느린 표본이 ColdSlowSamples 곳 이상 (표본이 그보다 적으면 전부).
+/// 캐시에서 밀려났는가: 느린 표본이 ColdSlowSamples 곳 이상 (표본이 그보다 적으면 전부).
 public sealed record ProbeResult(int Samples, int Slow, double AverageMs)
 {
     public bool Cold => Samples > 0 && Slow >= Math.Min(CacheProbe.ColdSlowSamples, Samples);
 }
 
-/// 핫 집합이 파일 캐시에 있는지 몇 군데를 읽어 재 봅니다 (일반 버퍼드 읽기, 읽기 전용).
+/// 핫 범위 목록이 파일 캐시에 있는지 몇 군데를 읽어 재 봅니다 (일반 버퍼드 읽기, 읽기 전용).
 public static class CacheProbe
 {
     public const int SampleBytes = 1 << 20;
@@ -19,7 +19,7 @@ public static class CacheProbe
     /// SATA 디스크 자체 캐시 적중 (1 MiB 에 약 1.7 ms) 이 RAM 적중으로 세어지지 않도록 2 ms 보다 낮춤.
     public const double ColdThresholdMs = 0.8;
 
-    /// 느린 표본이 이만큼 (표본 8 곳 중) 이상이면 캐시에서 빠진 것으로 봅니다: 한두 곳의 일시적 지연으로 다시 예열하지 않게.
+    /// 느린 표본이 이만큼 (표본 8 곳 중) 이상이면 캐시에 없는 것으로 봅니다: 한두 곳의 일시적 지연으로 다시 예열하지 않게.
     public const int ColdSlowSamples = 2;
 
     /// 느린 표본으로 세려면 읽는 동안 시스템의 페이지 읽기 누계도 읽은 쪽 수의 1/4 (하한 16 쪽, 표본이 더 작으면 그 쪽 수) 이상 늘어야 합니다:
@@ -31,7 +31,7 @@ public static class CacheProbe
     public const int SpreadSamples = 4;
 
     /// 순서 목록에서 앞쪽 head 곳 (고정) + 나머지에서 고르게 spread 곳 (목록이 더 짧으면 전부) 의 시작 위치와 읽을 길이 (그 op 길이, 최대 SampleBytes: 짧은 op 는 이웃 데이터를 읽지 않게).
-    /// round 가 0 보다 크면 (같은 목록을 되풀이해 재는 점검) 위치를 결정적으로 옮깁니다: 앞쪽 표본은 앞쪽 head x4 곳 안에서, 나머지 표본은 각자의 구간 안에서. 앞 회차의 읽기가 그 위치를 파일 캐시에 올려 다음 회차가 따뜻하게 나오는 것을 피함.
+    /// round 가 0 보다 크면 (같은 목록을 반복해서 재는 점검) 위치를 결정적으로 옮깁니다: 앞쪽 표본은 앞쪽 head x4 곳 안에서, 나머지 표본은 각자의 구간 안에서. 앞 회차의 읽기가 그 위치를 파일 캐시에 남겨 다음 회차가 캐시 적중으로 나오는 것을 피함.
     public static List<(string Path, long Offset, int Bytes)> PickSamples(IReadOnlyList<ReadOp> ordered, int head = HeadSamples, int spread = SpreadSamples, int round = 0)
     {
         var picked = new List<(string, long, int)>();

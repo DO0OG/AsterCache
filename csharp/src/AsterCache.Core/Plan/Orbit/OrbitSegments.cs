@@ -84,7 +84,7 @@ public static class OrbitSegments
                 }
             }
 
-            // 남은 영 길이 op 는 마지막 세그먼트에 붙여 L 을 빈틈없이 덮고, 그 불연속도 셉니다.
+            // 남은 영 길이 op 는 마지막 세그먼트에 붙여 L 을 빈틈없이 채우고, 그 불연속도 셉니다.
             if (start < ops.Count && segments.Count > 0)
             {
                 var last = segments[^1];

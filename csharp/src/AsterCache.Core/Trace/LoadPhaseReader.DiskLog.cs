@@ -2,7 +2,7 @@ using System.Text.RegularExpressions;
 
 namespace AsterCache.Core.Trace;
 
-/// 플레이마다 남는 디스크 읽기 기록 (.reads.bin) 에서 경기 구간 학습 전용 기록을 읽는 쪽입니다.
+/// 플레이마다 남는 디스크 읽기 기록 (.reads.bin) 에서 경기 중 로딩 구간 학습 전용 기록을 읽는 쪽입니다.
 public static partial class LoadPhaseReader
 {
     /// 페이징 읽기 표시 (IRP_PAGING_IO): 캐시 관리자와 매핑이 내려보낸 읽기에만 있고, 캐시 없는 직접 읽기에는 없습니다.
@@ -10,10 +10,10 @@ public static partial class LoadPhaseReader
 
     private sealed record DiskLogFile(string Stem, string FilePath);
 
-    /// 디스크 읽기 기록에서 경기 구간 학습 전용 플레이 기록을 만듭니다 (최근 ReadPlays 개). 플레이 단위로 쓰는 것은 학습용 메타데이터 (판 2) 가 있고, 유실·누락·잘림이 없으며,
-    /// 같은 이름의 플레이 기록 (csv) 의 경기 창 전체를 덮는 기록뿐이고, 그 밖의 파일은 까닭을 skipped 에 적고 뺍니다. 행 단위로는 파일에 붙은 행 가운데 경기 창 안, 게임 프로세스 귀속,
+    /// 디스크 읽기 기록에서 경기 중 로딩 구간 학습 전용 플레이 기록을 만듭니다 (최근 ReadPlays 개). 플레이 단위로 쓰는 것은 학습용 메타데이터 (버전 2) 가 있고, 유실·누락·잘림이 없으며,
+    /// 같은 이름의 플레이 기록 (csv) 의 경기 창 전체를 포함하는 기록뿐이고, 그 밖의 파일은 이유를 skipped 에 적고 뺍니다. 행 단위로는 파일에 붙은 행 가운데 경기 창 안, 게임 프로세스 귀속,
     /// 서비스 자신의 읽기와 겹치지 않음, 캐시를 거치는 (페이징) 읽기, 파일 세대를 아는 파일의 범위 안인 행만 씁니다.
-    /// 이 기록은 경기 블록에만 쓰고 구간 (첫 로딩)·읽기 방식에는 넣지 않습니다 (Phases 가 비어 있음). 같은 플레이에 원시 트레이스 기록이 있으면 선택 단계에서 빠집니다 (LoadPhaseSet.MatchSessions).
+    /// 이 기록은 경기 블록에만 쓰고 구간 (첫 로딩)·읽기 방식에는 넣지 않습니다 (Phases 가 비어 있음). 같은 플레이에 원시 추적 기록이 있으면 선택 단계에서 제외됩니다 (LoadPhaseSet.MatchSessions).
     public static List<LoadPhasePlayRecord> ReadDiskLogs(string seriesDirectory, string game, LoadPhasePaths table, List<(string Id, string Reason)> skipped, Func<bool>? cancelled = null, IReadOnlyCollection<string>? knownGameNames = null)
     {
         CheckCancelled(cancelled);
@@ -198,7 +198,7 @@ public static partial class LoadPhaseReader
             MatchNeed = need,
             MatchWindowCovered = true,
             MatchSkipReason = need.Count == 0 ? "no cacheable reads in the covered match window" : null,
-            MatchPlayId = Path.GetFullPath(series.Path), // 원시 트레이스 기록과 같은 플레이 식별자 (플레이 기록 csv 경로)
+            MatchPlayId = Path.GetFullPath(series.Path), // 원시 추적 기록과 같은 플레이 식별자 (플레이 기록 csv 경로)
             TraceFiles = traceFiles,
             FromDiskLog = true,
         };

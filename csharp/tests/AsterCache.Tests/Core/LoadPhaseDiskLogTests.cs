@@ -41,8 +41,8 @@ public sealed class LoadPhaseDiskLogTests : IDisposable
     private static PerReadDiskRead Read(double seconds, long fileOffset, uint irp = 0x02, ReadProcessAttribution who = ReadProcessAttribution.GameTree) =>
         new(TickAt(seconds), DiskBase + fileOffset, 1, 4096, 100, irp, who);
 
-    private static IoReadLayout Layout(long size = 8 * Block, long mtime = 777, ulong reference = 9) =>
-        new([new IoSummaryFile(GamePath, false, reference, size, mtime)], [new IoReadLayoutRange(1, DiskBase, 0, 1 << 20, 0)]);
+    private static IoReadLayout Layout(long size = 8 * Block, long mtime = 777, ulong reference = 9, long changeTime = 888) =>
+        new([new IoSummaryFile(GamePath, false, reference, size, mtime, changeTime)], [new IoReadLayoutRange(1, DiskBase, 0, 1 << 20, 0)]);
 
     /// 판 2 (학습용 메타데이터 있음) 기록을 그 플레이의 파일 이름으로 둡니다. 관찰은 시작 뒤 observedFromUs 부터 observedUntilUs 까지.
     private void WriteLog(int play, IReadOnlyList<PerReadDiskRead> reads, long eventsLost = 0, long dropped = 0, long observedFromUs = 0, long observedUntilUs = 400_000_000,
@@ -89,7 +89,7 @@ public sealed class LoadPhaseDiskLogTests : IDisposable
         Assert.Equal(40f, play.MatchNeed[LoadPhaseSet.KeyOf(0, 0)]);
         Assert.InRange(play.MatchNeed[LoadPhaseSet.KeyOf(0, 3)], 299.8f, 300f);
         IoSummaryFile traced = play.TraceFiles[GamePath];
-        Assert.Equal((9UL, 8 * Block, 777L), (traced.FileReference, traced.Size, traced.MTimeTicks));
+        Assert.Equal((9UL, 8 * Block, 777L, 888L), (traced.FileReference, traced.Size, traced.MTimeTicks, traced.ChangeTimeTicks));
     }
 
     [Fact]
@@ -192,8 +192,8 @@ public sealed class LoadPhaseDiskLogTests : IDisposable
         };
         var current = new Dictionary<string, LoadRefillFileStat?>(StringComparer.OrdinalIgnoreCase) { [GamePath] = new LoadRefillFileStat(8 * Block, 777) };
 
-        List<LoadPhaseMatchBlock> alone = LoadPhaseSet.SelectMatchRanges(disk, table.Paths, current, long.MaxValue, null, _ => 9);
-        List<LoadPhaseMatchBlock> withRaw = LoadPhaseSet.SelectMatchRanges([.. disk, rawOfSecond], table.Paths, current, long.MaxValue, null, _ => 9);
+        List<LoadPhaseMatchBlock> alone = LoadPhaseSet.SelectMatchRanges(disk, table.Paths, current, long.MaxValue, null, _ => 9, _ => 888);
+        List<LoadPhaseMatchBlock> withRaw = LoadPhaseSet.SelectMatchRanges([.. disk, rawOfSecond], table.Paths, current, long.MaxValue, null, _ => 9, _ => 888);
 
         Assert.Equal([(0L, 2)], alone.Select(block => (block.Block, block.Appearances))); // 서로 다른 두 플레이가 같은 블록
         Assert.Empty(withRaw); // 플레이 2 는 원시 기록만 쓰므로 블록 0 은 한 플레이에서만 나옴
@@ -215,9 +215,29 @@ public sealed class LoadPhaseDiskLogTests : IDisposable
         List<LoadPhasePlayRecord> plays = ReadAll(table, []);
         var current = new Dictionary<string, LoadRefillFileStat?>(StringComparer.OrdinalIgnoreCase) { [GamePath] = new LoadRefillFileStat(8 * Block, 777) };
 
-        LoadPhaseMatchBlock block = Assert.Single(LoadPhaseSet.SelectMatchRanges(plays, table.Paths, current, long.MaxValue, null, _ => 10));
+        LoadPhaseMatchBlock block = Assert.Single(LoadPhaseSet.SelectMatchRanges(plays, table.Paths, current, long.MaxValue, null, _ => 10, _ => 888));
 
         Assert.Equal(2, block.Appearances); // 지금 ID 는 10: 플레이 1 은 교체 전 기록이라 세지 않음
-        Assert.Empty(LoadPhaseSet.SelectMatchRanges(plays, table.Paths, current, long.MaxValue, null, _ => null)); // 지금 ID 를 읽지 못하면 확인할 수 없어 모두 뺌
+        Assert.Empty(LoadPhaseSet.SelectMatchRanges(plays, table.Paths, current, long.MaxValue, null, _ => null, _ => 888)); // 지금 ID 를 읽지 못하면 확인할 수 없어 모두 뺌
+    }
+
+    [Fact]
+    public void AChangedChangeTimeOfADiskLogPlayIsLeftOutOfMatchLearning()
+    {
+        for (int play = 1; play <= 3; play++)
+        {
+            WriteSeries(play);
+        }
+
+        WriteLog(1, [Read(100, 0)], layout: Layout(changeTime: 888));
+        WriteLog(2, [Read(100, 0)], layout: Layout(changeTime: 999));
+        WriteLog(3, [Read(100, 0)], layout: Layout(changeTime: 999));
+        var table = new LoadPhasePaths();
+        List<LoadPhasePlayRecord> plays = ReadAll(table, []);
+        var current = new Dictionary<string, LoadRefillFileStat?>(StringComparer.OrdinalIgnoreCase) { [GamePath] = new LoadRefillFileStat(8 * Block, 777) };
+
+        LoadPhaseMatchBlock block = Assert.Single(LoadPhaseSet.SelectMatchRanges(plays, table.Paths, current, long.MaxValue, null, _ => 9, _ => 999));
+
+        Assert.Equal(2, block.Appearances);
     }
 }

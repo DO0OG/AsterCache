@@ -66,7 +66,7 @@ public static class VolatileFiles
     public const int BulkChangedFiles = 4;
     public static readonly TimeSpan BulkChangedWindow = TimeSpan.FromSeconds(60);
 
-    public readonly record struct FileChange(string Path, long MTimeTicks, bool Modified, bool FileReferenceChanged = false);
+    public readonly record struct FileChange(string Path, long MTimeTicks, bool Modified, bool FileReferenceChanged = false, bool ChangeTimeChanged = false);
 
     /// 쓰기·세대 교체·단독 변경을 우선순위에 따라 합쳐 가변 파일과 사유를 돌려줍니다.
     public static Dictionary<string, string> ClassifyChanges(IEnumerable<string> written, IEnumerable<string> known,
@@ -96,7 +96,7 @@ public static class VolatileFiles
         }
 
         var confirmed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (FileChange change in changes.Where(change => change.FileReferenceChanged))
+        foreach (FileChange change in changes.Where(change => change.FileReferenceChanged || change.ChangeTimeChanged))
         {
             string path = NormalizePath(change.Path);
             if (knownPaths.ContainsKey(path))
@@ -105,7 +105,7 @@ public static class VolatileFiles
             }
         }
 
-        var changedAlone = changes.Where(change => change.Modified || change.FileReferenceChanged)
+        var changedAlone = changes.Where(change => change.Modified || change.FileReferenceChanged || change.ChangeTimeChanged)
             .Select(change => (Path: NormalizePath(change.Path), change.MTimeTicks))
             .Where(change => knownPaths.ContainsKey(change.Path))
             .ToArray();
@@ -113,11 +113,17 @@ public static class VolatileFiles
         var marks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach ((string normalized, string path) in knownPaths)
         {
+            bool eligible = direct.Contains(normalized) || inferred.Contains(normalized) || changedAlonePaths.Contains(normalized);
+            if (!eligible)
+            {
+                continue; // 묶음 변경만으로는 표시하지 않지만, 다른 근거의 표시와 사유는 유지
+            }
+
             if (direct.Contains(normalized))
             {
                 marks[path] = DirectWriteReason;
             }
-            else if (confirmed.Contains(normalized) && changedAlonePaths.Contains(normalized))
+            else if (confirmed.Contains(normalized))
             {
                 marks[path] = ConfirmedReplacementReason;
             }

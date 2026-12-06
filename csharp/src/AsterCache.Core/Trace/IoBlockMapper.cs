@@ -68,8 +68,8 @@ public sealed class IoBlockMapper
 
     /// 파일 하나의 할당 구간을 더합니다. 요청이 하나도 닿지 않는 구간은 버려 메모리가 요청 수에 묶이게 합니다.
     /// convertible 이 거짓 (압축·암호화 파일) 이면 구간만 남겨 그 위치의 읽기를 "변환 안 함" 으로 셉니다.
-    /// size·fileReference·mtimeTicks 는 추적 당시의 크기·파일 ID·수정 시각입니다 (fileReference 는 요청이 닿는 파일에만 불러 파일 열기가 늘지 않음).
-    public void AddFile(string path, bool changedDuringSession, bool convertible, uint disk, IEnumerable<IoFileExtent> extents, long size = -1, Func<ulong?>? fileReference = null, long mtimeTicks = -1)
+    /// size·fileReference·mtimeTicks·changeTimeTicks 는 추적 당시의 크기·파일 ID·수정 시각·ChangeTime 입니다 (fileReference 는 요청이 닿는 파일에만 불러 파일 열기가 늘지 않음).
+    public void AddFile(string path, bool changedDuringSession, bool convertible, uint disk, IEnumerable<IoFileExtent> extents, long size = -1, Func<ulong?>? fileReference = null, long mtimeTicks = -1, long changeTimeTicks = -1)
     {
         if (!_byDisk.TryGetValue(disk, out DiskRequests? requests))
         {
@@ -89,7 +89,7 @@ public sealed class IoBlockMapper
             if (convertible && file < 0)
             {
                 file = _files.Count;
-                _files.Add(new IoSummaryFile(path, changedDuringSession, fileReference?.Invoke() ?? 0, size, mtimeTicks));
+                _files.Add(new IoSummaryFile(path, changedDuringSession, fileReference?.Invoke() ?? 0, size, mtimeTicks, changeTimeTicks));
             }
 
             _intervals.Add(new Interval(disk, extent.DiskOffset, extent.DiskOffset + extent.Length, file, extent.FileOffset));

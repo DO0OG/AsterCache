@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -265,29 +266,64 @@ internal static class LoadPhasePlans
 
     /// 가변 파일을 표시 파일에 더합니다 (새로 표시한 것이 없으면 null, 있으면 로그 한 줄).
     /// (가) 플레이 기록에서 게임이 쓴 경로가 읽은 파일의 전체 경로에 짧은 접미사가 붙은 꼴이면 (임시 파일에 써서 바꿔 넣음) 그 읽은 파일.
-    /// (나) 지난 집합을 만든 뒤 파일 ID 가 달라졌거나 크기·수정 시각이 바뀐 집합 파일.
+    /// (나) 지난 집합을 만든 뒤 파일 ID·ChangeTime 이 달라졌거나 크기·수정 시각이 바뀐 집합 파일.
     /// 업데이트인지는 같은 때에 몇 개가 바뀌었는지로만 봅니다 (VolatileFiles.BulkChangedFiles 개 이상이 BulkChangedWindow 안): 적은 수만 바뀐 작은 패치는 게임이 쓴 것으로 잘못 볼 수 있습니다.
-    private static string? MarkVolatile(GameSettings g, IReadOnlyList<LoadPhasePlayRecord> plays, IReadOnlyCollection<string> rawPaths)
+    private static string? MarkVolatile(GameSettings g, IReadOnlyList<LoadPhasePlayRecord> plays, IReadOnlyCollection<string> rawPaths, Action checkCancelled)
     {
+        checkCancelled();
         IReadOnlyDictionary<string, string> existing = AutoTracer.ReadVolatile(AutoTracer.VolatilePath(g));
         var changes = new List<VolatileFiles.FileChange>();
         if (LoadPhaseSetStore.Read(PathOf(g)) is { } previous)
         {
             foreach ((string path, LoadRefillFileStat saved) in previous.Files)
             {
+                checkCancelled();
                 try
                 {
                     var info = new FileInfo(path);
+                    checkCancelled();
                     if (info.Exists)
                     {
                         ulong? savedReference = previous.SavedFileReference(path);
-                        ulong? currentReference = savedReference is null ? null : UsnJournal.FileReference(path);
+                        long? savedChangeTime = previous.SavedChangeTime(path);
+                        ulong? currentReference = null;
+                        long? currentChangeTime = null;
+                        if (savedReference is not null || savedChangeTime is not null)
+                        {
+                            checkCancelled();
+                            using Microsoft.Win32.SafeHandles.SafeFileHandle? metadataHandle = UsnJournal.OpenAttributesOnly(path);
+                            checkCancelled();
+                            if (metadataHandle is not null)
+                            {
+                                if (savedReference is not null)
+                                {
+                                    currentReference = UsnJournal.Identity(metadataHandle)?.FileReference;
+                                }
+
+                                if (savedChangeTime is not null)
+                                {
+                                    try
+                                    {
+                                        currentChangeTime = DateTime.FromFileTimeUtc(FileTimes.ChangeTime(metadataHandle)).Ticks;
+                                    }
+                                    catch (Win32Exception)
+                                    {
+                                        currentChangeTime = null;
+                                    }
+                                }
+                            }
+
+                            checkCancelled();
+                        }
+
                         bool idChanged = savedReference is { } savedId
                             && currentReference is { } reference && savedId != reference;
+                        bool changeTimeChanged = savedChangeTime is { } savedTime
+                            && (currentChangeTime is not { } changeTime || savedTime != changeTime);
                         bool modified = info.Length != saved.Size || info.LastWriteTimeUtc.Ticks != saved.MTimeTicks;
-                        if (modified || idChanged)
+                        if (modified || idChanged || changeTimeChanged)
                         {
-                            changes.Add(new VolatileFiles.FileChange(path, info.LastWriteTimeUtc.Ticks, modified, idChanged));
+                            changes.Add(new VolatileFiles.FileChange(path, info.LastWriteTimeUtc.Ticks, modified, idChanged, changeTimeChanged));
                         }
                     }
                 }
@@ -299,9 +335,17 @@ internal static class LoadPhasePlans
 
         }
 
+        checkCancelled();
         Dictionary<string, string> marks = VolatileFiles.ClassifyChanges(
             plays.SelectMany(play => (IEnumerable<string>?)play.WrittenPaths ?? []), rawPaths,
-            path => File.Exists(path), changes);
+            path =>
+            {
+                checkCancelled();
+                bool exists = File.Exists(path);
+                checkCancelled();
+                return exists;
+            }, changes);
+        checkCancelled();
 
         foreach (string path in marks.Keys.Where(existing.ContainsKey).ToArray())
         {
@@ -315,7 +359,8 @@ internal static class LoadPhasePlans
 
         try
         {
-            return $"{marks.Count} volatile file(s) marked from the plays ({AutoTracer.MergeVolatile(g, marks)} in total): {string.Join(", ", marks.Take(8).Select(m => $"{Path.GetFileName(m.Key)} ({m.Value})"))}";
+            checkCancelled();
+            return $"{marks.Count} volatile file(s) marked from the plays ({AutoTracer.MergeVolatile(g, marks, () => { checkCancelled(); return false; })} in total): {string.Join(", ", marks.Take(8).Select(m => $"{Path.GetFileName(m.Key)} ({m.Value})"))}";
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -326,7 +371,7 @@ internal static class LoadPhasePlans
     /// 플레이 기록으로 집합 파일을 다시 만들어 저장하고 (구간을 가진 열쇠가 없으면 낡은 파일을 지움) 로그 줄들을 돌려줍니다.
     /// sessionId 가 있으면 그 세션 (방금 끝난 플레이) 의 구간마다 처음 읽을 때 메모리에 있던 비율 (prewarm-eval 과 같은 계산, 같은 입력 필터) 한 줄도 냅니다.
     /// keepIfEmpty 가 참이면 (이전 판의 집합을 올린 직후 다시 만드는 경우) 구간을 하나도 만들지 못해도 기존 파일을 지우지 않습니다.
-    /// cancelled 가 참이 되면 (다른 등록 게임이 시작됨) 읽기를 멈추고 OperationCanceledException 으로 물러납니다: 아무것도 쓰지 않음.
+    /// cancelled 가 참이 되면 (다른 등록 게임이 시작됨) 읽기·계산을 멈추고 진행 중인 집합 저장 없이 OperationCanceledException 으로 물러납니다.
     /// knownGameNames: 설정의 게임 이름 전체 (옛 키의 초 단위 기록이 다른 게임의 것인지 가림). 없으면 새 키 기록만 읽습니다.
     public static List<string> Rebuild(GameSettings g, string seriesDirectory, DateTimeOffset now, string? sessionId = null, Func<bool>? cancelled = null, bool keepIfEmpty = false, IReadOnlyCollection<string>? knownGameNames = null) =>
         Rebuild(g, seriesDirectory, now, out _, sessionId, cancelled, keepIfEmpty, knownGameNames, matchOnly: false);
@@ -343,36 +388,90 @@ internal static class LoadPhasePlans
             }
         }
 
+        CheckCancelled();
         string raw = AutoTracer.RawTracePath(g);
         LoadPhaseSetFile? matchBase = matchOnly ? LoadPhaseSetStore.Read(PathOf(g)) : null;
         matchOnly = matchBase is { Keys.Count: > 0 };
+        CheckCancelled();
         var table = new LoadPhasePaths();
         var skipped = new List<(string Id, string Reason)>();
         List<LoadPhasePlayRecord> plays = LoadPhaseReader.Read(Path.GetDirectoryName(raw) ?? string.Empty, seriesDirectory, g.Name, LoadPhaseRules.ReadPlays, table, skipped, cancelled, knownGameNames);
+        CheckCancelled();
         string[] rawPaths = [.. table.Paths];
         var diskLogSkipped = new List<(string Id, string Reason)>();
         List<LoadPhasePlayRecord> diskLogPlays = LoadPhaseReader.ReadDiskLogs(seriesDirectory, g.Name, table, diskLogSkipped, cancelled, knownGameNames); // 경기 범위에만 쓰는 입력: 첫 로딩·가변 표시·읽기 방식에는 들어가지 않음
-        string? volatileLine = matchOnly ? null : MarkVolatile(g, plays, rawPaths); // 집합을 만들기 전에 표시해야 표시한 파일이 이번 집합에서 빠짐
+        CheckCancelled();
+        string? volatileLine = matchOnly ? null : MarkVolatile(g, plays, rawPaths, CheckCancelled); // 집합을 만들기 전에 표시해야 표시한 파일이 이번 집합에서 빠짐
+        CheckCancelled();
         HashSet<string> unbuffered = UnbufferedFiles.Excluded(g);
+        CheckCancelled();
         var sparse = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         bool IsSparse(string path)
         {
+            CheckCancelled();
             if (!sparse.TryGetValue(path, out bool isSparse))
             {
                 sparse[path] = isSparse = FileGuards.IsSparse(path);
             }
 
+            CheckCancelled();
             return isSparse;
         }
 
-        Func<string, LoadRefillFileStat?> stat = LoadRefillPlans.StatOf(g);
+        Func<string, LoadRefillFileStat?> currentStat = LoadRefillPlans.StatOf(g);
+        LoadRefillFileStat? Stat(string path)
+        {
+            CheckCancelled();
+            LoadRefillFileStat? current = currentStat(path);
+            CheckCancelled();
+            return current;
+        }
+
+        var generations = new Dictionary<string, (ulong? FileReference, long? ChangeTime)>(StringComparer.OrdinalIgnoreCase);
+        (ulong? FileReference, long? ChangeTime) Generation(string path)
+        {
+            CheckCancelled();
+            if (generations.TryGetValue(path, out (ulong? FileReference, long? ChangeTime) generation))
+            {
+                return generation;
+            }
+
+            ulong? reference = null;
+            long? changeTime = null;
+            using Microsoft.Win32.SafeHandles.SafeFileHandle? metadataHandle = UsnJournal.OpenAttributesOnly(path);
+            CheckCancelled();
+            if (metadataHandle is not null)
+            {
+                reference = UsnJournal.Identity(metadataHandle)?.FileReference;
+                CheckCancelled();
+                try
+                {
+                    changeTime = DateTime.FromFileTimeUtc(FileTimes.ChangeTime(metadataHandle)).Ticks;
+                }
+                catch (Exception e) when (e is Win32Exception or ArgumentOutOfRangeException)
+                {
+                    changeTime = null;
+                }
+            }
+
+            CheckCancelled();
+            generations[path] = generation = (reference, changeTime);
+            return generation;
+        }
+
+        ulong? FileReference(string path) => Generation(path).FileReference;
+
+        long? ChangeTime(string path) => Generation(path).ChangeTime;
+
         // 읽기 목록의 블록 (Blocks) 은 지금 규칙 (Default, 스파스 파일 뺌) 그대로이고, 지시 파일 전용 블록 (ResidentBlocks) 은 빈도 순 규칙 (FillByFrequency, 한 번만 나온 블록·스파스 파일 포함) 으로 따로 고릅니다.
+        CheckCancelled();
         double ramMib = SystemMemory.TotalBytes() / 1048576d;
-        LoadPhaseSetFile file = LoadPhaseSetBuilder.Build(plays, table, stat, p => unbuffered.Contains(p) || IsSparse(p), LoadPhaseRules.CapBlocks(ramMib), LoadPhaseSetRule.Default, now,
-            LoadPhaseSetRule.FillByFrequency, LoadPhaseRules.TotalCapBlocks(ramMib), unbuffered.Contains, UsnJournal.FileReference, diskLogPlays, matchBase);
+        CheckCancelled();
+        LoadPhaseSetFile file = LoadPhaseSetBuilder.Build(plays, table, Stat, p => unbuffered.Contains(p) || IsSparse(p), LoadPhaseRules.CapBlocks(ramMib), LoadPhaseSetRule.Default, now,
+            LoadPhaseSetRule.FillByFrequency, LoadPhaseRules.TotalCapBlocks(ramMib), unbuffered.Contains, FileReference, diskLogPlays, matchBase, ChangeTime, cancelled);
         if (matchOnly && matchBase is { } firstLoad)
         {
-            file = firstLoad.WithMatchRangesFrom(file);
+            file = firstLoad.WithMatchRangesFrom(file, cancelled);
         }
 
         CheckCancelled();
@@ -380,32 +479,32 @@ internal static class LoadPhasePlans
         var lines = new List<string>();
         string path = PathOf(g);
         bool hasSet = file.Keys.Count > 0 || file.MatchBlocks is { Count: > 0 };
+        bool keepExisting = !hasSet && keepIfEmpty;
         if (!hasSet && keepIfEmpty)
         {
             lines.Add($"load phase sets: none built from {plays.Count} plays ({skipped.Count} left out), the existing file is kept");
         }
         else if (!hasSet)
         {
-            CheckCancelled();
-            File.Delete(path);
-            Forget(g);
-            saved = true;
             lines.Add($"load phase sets: none built from {plays.Count} plays ({skipped.Count} left out; a key needs {LoadPhaseSetBuilder.MinPhases} phases covered by the logical trace)");
         }
         else
         {
-            CheckCancelled();
-            LoadPhaseSetStore.Write(path, file, cancelled);
-            Forget(g);
-            saved = true;
             string summary = file.Keys.Count == 0 ? "no load phase ranges" : string.Join(", ", file.Keys.Select(k =>
                 string.Create(CultureInfo.InvariantCulture, $"{k.Key} {k.Blocks.Count} blocks/{k.Blocks.Count * 64 / 1024} MiB from {k.Phases} phases, {k.Gaps.Count} gap observations{(k.ResidentBlocks is { } resident ? $", {resident.Count} resident blocks/{resident.Count * 64 / 1024} MiB" : string.Empty)}")));
             lines.Add($"load phase sets built from {plays.Count} plays ({skipped.Count} left out): {summary}");
         }
 
+        CheckCancelled();
         int coveredMatchPlays = LoadPhaseSet.MatchSessions([.. plays, .. diskLogPlays]).Count;
+        CheckCancelled();
         IReadOnlyList<LoadPhaseMatchBlock> matchBlocks = file.MatchBlocks ?? [];
-        long matchBytes = matchBlocks.Sum(block => Math.Min(LoadBoundaries.Block, file.Files[block.Path].Size - (block.Block * LoadBoundaries.Block)));
+        long matchBytes = 0;
+        foreach (LoadPhaseMatchBlock block in matchBlocks)
+        {
+            CheckCancelled();
+            matchBytes += Math.Min(LoadBoundaries.Block, file.Files[block.Path].Size - (block.Block * LoadBoundaries.Block));
+        }
         string matchNote = matchBlocks.Count > 0 ? string.Empty
             : coveredMatchPlays < 2 ? $" (empty: needs two distinct covered plays; found {coveredMatchPlays})"
             : " (empty: no repeated eligible cacheable blocks)";
@@ -424,29 +523,54 @@ internal static class LoadPhasePlans
 
         if (sessionId is null)
         {
+            saved = SaveOutput();
             return lines;
         }
 
         var verdict = new Dictionary<string, LoadRefillFileStat?>(StringComparer.OrdinalIgnoreCase);
         bool Unusable(long key)
         {
+            CheckCancelled();
             string name = table.Paths[(int)(key >> 32)];
             if (!verdict.TryGetValue(name, out LoadRefillFileStat? v))
             {
-                verdict[name] = v = IsSparse(name) ? null : stat(name);
+                verdict[name] = v = IsSparse(name) ? null : Stat(name);
             }
 
+            CheckCancelled();
             return v is not { } s || (key & 0xFFFFFFFFL) * LoadBoundaries.Block >= s.Size;
         }
 
         foreach (LoadPhaseRecord phase in plays.Where(p => p.SessionId == sessionId).SelectMany(p => p.Phases))
         {
+            CheckCancelled();
             _ = phase.Without(Unusable);
             double? timely = LoadPhaseEval.TimelyShare(phase.Need, phase.DiskWaited);
             lines.Add(string.Create(CultureInfo.InvariantCulture,
                 $"load phase result {phase.Id}: need {phase.Need.Count * 64 / 1024} MiB, first reads in memory {(timely is { } t ? (t * 100).ToString("0.0", CultureInfo.InvariantCulture) + "%" : "n/a (" + (phase.DiskNote ?? "no disk summary") + ")")}, window {phase.WindowS:0} s, gap {(phase.GapS is { } gap ? gap.ToString("0.0", CultureInfo.InvariantCulture) + " s" : "n/a")}"));
         }
 
+        saved = SaveOutput();
         return lines;
+
+        bool SaveOutput()
+        {
+            CheckCancelled();
+            if (keepExisting)
+            {
+                return false;
+            }
+
+            if (!hasSet)
+            {
+                File.Delete(path);
+                Forget(g);
+                return true;
+            }
+
+            LoadPhaseSetStore.Write(path, file, cancelled);
+            Forget(g);
+            return true;
+        }
     }
 }

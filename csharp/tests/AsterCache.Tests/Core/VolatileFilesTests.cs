@@ -90,6 +90,33 @@ public sealed class VolatileFilesTests
         }
     }
 
+    [Theory]
+    [InlineData(10)]
+    [InlineData(20)]
+    public void AConfirmedReplacementInABulkGroupWithTempNameEvidenceKeepsTheConfirmedReason(int spacingSeconds)
+    {
+        const long first = 134_000_000_000_000_000;
+        string[] paths = [.. Enumerable.Range(0, VolatileFiles.BulkChangedFiles).Select(index => $"D:\\game\\asset{index}.bin")];
+        VolatileFiles.FileChange[] changes = [.. paths.Select((path, index) => new VolatileFiles.FileChange(
+            path, first + (index * spacingSeconds * TimeSpan.TicksPerSecond), true, index == 0))];
+
+        Dictionary<string, string> marks = VolatileFiles.ClassifyChanges([paths[0] + ".tmp"], paths, _ => false, changes);
+
+        Assert.Equal(VolatileFiles.ConfirmedReplacementReason, marks[paths[0]]);
+        Assert.Single(marks);
+    }
+
+    [Fact]
+    public void AChangeTimeChangeConfirmsAReplacementBetweenPlays()
+    {
+        const string path = @"D:\game\asset.bin";
+        var change = new VolatileFiles.FileChange(path, 134_000_000_000_000_000, false, ChangeTimeChanged: true);
+
+        Dictionary<string, string> marks = VolatileFiles.ClassifyChanges([], [path], _ => false, [change]);
+
+        Assert.Equal(VolatileFiles.ConfirmedReplacementReason, marks[path]);
+    }
+
     [Fact]
     public void CSharpVolatileRuleMatchesAllSharedCSharpCases()
     {

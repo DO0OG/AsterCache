@@ -213,6 +213,48 @@ public sealed class IoLayoutScanTests
     }
 
     [Fact]
+    public void SameSizeAndTimesReplacementAfterObservationIsDetectedByChangeTime()
+    {
+        using var dir = new TempDir();
+        string path = WriteFlushed(dir, "replace.bin", Mib);
+        DateTime oldWrite = DateTime.UtcNow.AddDays(-1);
+        DateTime oldCreation = oldWrite.AddDays(-1);
+        File.SetLastWriteTimeUtc(path, oldWrite);
+        File.SetCreationTimeUtc(path, oldCreation);
+        DateTimeOffset observed = DateTimeOffset.UtcNow.AddSeconds(-1);
+
+        string replacement = WriteFlushed(dir, "replacement.tmp", Mib);
+        File.SetLastWriteTimeUtc(replacement, oldWrite);
+        File.SetCreationTimeUtc(replacement, oldCreation);
+        File.Move(replacement, path, overwrite: true);
+        File.SetLastWriteTimeUtc(path, oldWrite);
+        File.SetCreationTimeUtc(path, oldCreation);
+
+        IReadOnlyList<Extent>? extents = FileLayout.AllocatedExtents(path);
+        IReadOnlyList<DiskExtent>? disks = VolumeDisks.DiskExtentsOf(path);
+        int? cluster = FileLayout.ClusterBytes(path);
+        DateTimeOffset? changeTime = FileTimes.ChangeTimeOf(path);
+        if (extents is not { Count: > 0 } || disks is not { Count: 1 } || cluster is not > 0
+            || !IoLayoutScan.ConvertsFileSystem(VolumeInfo.FileSystem(path[..2])) || changeTime is null)
+        {
+            return;
+        }
+
+        Assert.Equal(Mib, new FileInfo(path).Length);
+        Assert.Equal(oldWrite.Ticks, File.GetLastWriteTimeUtc(path).Ticks);
+        Assert.Equal(oldCreation.Ticks, File.GetCreationTimeUtc(path).Ticks);
+        Assert.True(changeTime > observed);
+        var request = new IoRequest(disks[0].Disk,
+            disks[0].StartingOffset + (extents[0].Lcn * cluster.Value), cluster.Value, 1, 100, 100, 0, 0);
+
+        IoSummary summary = IoLayoutScan.Build(Snapshot(observed, request), [dir.Path], CancellationToken.None);
+
+        IoSummaryFile file = Assert.Single(summary.Files);
+        Assert.True(file.ChangedDuringSession);
+        Assert.Equal(changeTime.Value.UtcDateTime.Ticks, file.ChangeTimeTicks);
+    }
+
+    [Fact]
     public void ARequestOutsideEveryFileOfTheRootIsCountedAsNoFileAndACancelledScanThrows()
     {
         using var dir = new TempDir();

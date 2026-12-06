@@ -268,6 +268,55 @@ public sealed class LoadPhaseSetTests
     private static LoadPhasePlayRecord MatchPlayWithoutId(LoadPhasePlayRecord play) => play with { MatchPlayId = null };
 
     [Fact]
+    public void SameGenerationUsesChangeTimeForFirstLoadAndMatchLearningWhenSizeTimeAndIdMatch()
+    {
+        const string path = @"D:\game\asset.bin";
+        const long block = LoadBoundaries.Block;
+        const long mtime = 10;
+        const long tracedChangeTime = 20;
+        var table = new LoadPhasePaths();
+        long key = LoadPhaseSet.KeyOf(table.Id(path), 0);
+        var currentStat = new LoadRefillFileStat(2 * block, mtime);
+        LoadPhasePlayRecord Play(int run, bool changedDuringSession = false)
+        {
+            var phase = new LoadPhaseRecord(run, 1, "game.exe");
+            phase.Need[key] = 1;
+            return new LoadPhasePlayRecord(run, $"session-{run}", DateTimeOffset.UnixEpoch.AddHours(run), [phase], new HashSet<string>())
+            {
+                MatchNeed = new Dictionary<long, float> { [key] = 1 },
+                MatchWindowCovered = true,
+                MatchPlayId = $"play-{run}",
+                TraceFiles = new Dictionary<string, IoSummaryFile>(StringComparer.OrdinalIgnoreCase)
+                {
+                    [path] = new IoSummaryFile(path, changedDuringSession, 8, currentStat.Size, mtime, tracedChangeTime),
+                },
+            };
+        }
+
+        LoadPhasePlayRecord[] plays = [Play(1), Play(2)];
+        LoadPhaseSetFile Build(long currentChangeTime) => LoadPhaseSetBuilder.Build(plays, table, _ => currentStat, _ => false, 1,
+            LoadPhaseSetRule.Default, DateTimeOffset.UnixEpoch, fileReference: _ => 8, currentChangeTime: _ => currentChangeTime);
+
+        LoadPhaseSetFile changed = Build(tracedChangeTime + 1);
+        LoadPhaseSetFile same = Build(tracedChangeTime);
+
+        Assert.Empty(changed.Keys.Single().Blocks);
+        Assert.Empty(changed.MatchBlocks!);
+        Assert.Equal(0, changed.MatchPlays);
+        Assert.Single(same.Keys.Single().Blocks);
+        Assert.Single(same.MatchBlocks!);
+        Assert.Equal(2, same.MatchPlays);
+
+        LoadPhasePlayRecord[] changedDuringSessionPlays = [Play(1, changedDuringSession: true), Play(2, changedDuringSession: true)];
+        LoadPhaseSetFile changedDuringSession = LoadPhaseSetBuilder.Build(changedDuringSessionPlays, table, _ => currentStat, _ => false, 1,
+            LoadPhaseSetRule.Default, DateTimeOffset.UnixEpoch, fileReference: _ => 8, currentChangeTime: _ => tracedChangeTime);
+
+        Assert.Empty(changedDuringSession.Keys.Single().Blocks);
+        Assert.Empty(changedDuringSession.MatchBlocks!);
+        Assert.Equal(0, changedDuringSession.MatchPlays);
+    }
+
+    [Fact]
     public void ABlockOfAFileReplacedSinceTheTraceIsLeftOutByTheTraceTimeMarkButOldRecordsFallBackToTimeAndSize()
     {
         const string path = @"D:\game\a.bin";

@@ -636,7 +636,7 @@ public sealed class AutoTracer
     }
 
     /// 읽기 방식이 담긴 I/O 집계가 있는 서로 다른 플레이 수 (같은 세션의 재저장은 한 번).
-    private static int ReadModeSessionCount(GameSettings g, AutoEnv env)
+    internal static int ReadModeSessionCount(GameSettings g, AutoEnv env)
     {
         string raw = RawTracePath(g);
         var sessions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -3803,16 +3803,33 @@ public sealed class AutoTracer
             return true;
         }
 
+        bool Cancelled() => cancellationToken.IsCancellationRequested || _shutdownSource.IsCancellationRequested || AnyRegisteredGameRunning();
+        if (Cancelled())
+        {
+            return false;
+        }
+
         bool complete = false;
         RunBelowNormal(() =>
         {
-            using AsterCache.Core.Apply.DataLock? gate = AsterCache.Core.Apply.DataLock.TryAcquire(run.Game.Plan, lockWait);
-            if (gate is null || AnyRegisteredGameRunning())
+            if (Cancelled())
             {
                 return;
             }
 
-            bool matchOnly = LoadPhasePlans.Load(run.Game) is { Keys.Count: > 0 };
+            using AsterCache.Core.Apply.DataLock? gate = AsterCache.Core.Apply.DataLock.TryAcquire(run.Game.Plan, lockWait);
+            if (gate is null || Cancelled())
+            {
+                return;
+            }
+
+            bool phaseStale = PhaseSetIsStale(run.Game);
+            if (Cancelled())
+            {
+                return;
+            }
+
+            bool matchOnly = !phaseStale && LoadPhasePlans.Load(run.Game) is { Keys.Count: > 0 } current && current.HasFirstLoadChangeTimes(Cancelled);
             LoadPhaseOutcome outcome = RebuildLoadPhases(run.Game, logSuffix, matchOnly: matchOnly, cancellationToken: cancellationToken);
             if (outcome is not (LoadPhaseOutcome.Cancelled or LoadPhaseOutcome.Failed))
             {
@@ -4094,8 +4111,7 @@ public sealed class AutoTracer
             bool refillStale = LoadRefillPlans.IsStale(g, _env.FileWriteTime);
             bool unbufferedStale = UnbufferedFiles.IsStale(g, _env.FileWriteTime);
             bool rankedStale = LoadRefillPlans.RankedIsStale(g, _env.FileWriteTime);
-            bool phaseEnabled = _recordOnly || _settings().Auto.LoadPhasePrewarmEnabled;
-            bool phaseStale = phaseEnabled && LoadRefillPlans.IsStale(g, _env.FileWriteTime, LoadPhasePlans.PathOf(g));
+            bool phaseStale = PhaseSetIsStale(g);
             bool running = _env.AnyRunning(g.ExeNames); // 실행 중이면 집합 파일도 안티치트 판정도 보지 않음
             bool phaseUpgrade = !running && PhaseSetsNeedStartupRebuild(g);
             if (running || !(refillStale || unbufferedStale || rankedStale || phaseStale || phaseUpgrade))
@@ -4132,14 +4148,17 @@ public sealed class AutoTracer
                         RebuildRanked(g, " (service start)");
                     }
 
-                    bool phaseStaleNow = (_recordOnly || _settings().Auto.LoadPhasePrewarmEnabled)
-                        && LoadRefillPlans.IsStale(g, _env.FileWriteTime, LoadPhasePlans.PathOf(g));
+                    bool phaseStaleNow = PhaseSetIsStale(g);
                     bool phaseUpgradeNow = PhaseSetsNeedStartupRebuild(g);
-                    if (phaseUpgradeNow)
+                    if (phaseStaleNow)
+                    {
+                        _ = RebuildLoadPhases(g, " (service start)", cancellationToken: ct);
+                    }
+                    else if (phaseUpgradeNow)
                     {
                         LoadPhaseSetFile? current = LoadPhasePlans.Load(g);
                         bool matchOnly = !phaseStaleNow && current is { Keys.Count: > 0, MatchBlocks: null }
-                            && current.Keys.All(key => key.ResidentBlocks is not null);
+                            && current.Keys.All(key => key.ResidentBlocks is not null) && current.HasFirstLoadChangeTimes();
                         if (RebuildLoadPhases(g, " (service start)", upgrade: true, matchOnly: matchOnly, cancellationToken: ct) == LoadPhaseOutcome.Built)
                         {
                             lock (_lock)
@@ -4147,10 +4166,6 @@ public sealed class AutoTracer
                                 _residentRebuildTried.Add(g.Name); // 실제로 시도한 뒤에만: 이 서비스 실행에서 그 게임은 한 번 (다시 만든 뒤에도 없으면 되풀이하지 않음)
                             }
                         }
-                    }
-                    else if (phaseStaleNow)
-                    {
-                        _ = RebuildLoadPhases(g, " (service start)", cancellationToken: ct);
                     }
                 }
             });
@@ -4178,6 +4193,10 @@ public sealed class AutoTracer
             && (file.MatchBlocks is null || file.Keys.All(k => k.ResidentBlocks is null));
     }
 
+    private bool PhaseSetIsStale(GameSettings g) =>
+        (_recordOnly || _settings().Auto.LoadPhasePrewarmEnabled)
+        && LoadRefillPlans.IsStale(g, _env.FileWriteTime, LoadPhasePlans.PathOf(g));
+
     // 집계가 바뀔 때마다 다음 로드에 다시 채울 블록 목록을 새로 만듦 (게임이 끝난 뒤 낮은 우선순위 스레드, 폴더 잠금 안). 부가 정보라 실패해도 기록 저장은 계속.
     private void RebuildLoadRefill(GameSettings g, string logSuffix = "")
     {
@@ -4203,8 +4222,7 @@ public sealed class AutoTracer
         }
 
         // 등록 게임이 시작되거나 서비스가 끝나면 재계산은 물러납니다.
-        bool Cancelled() => cancellationToken.IsCancellationRequested || _shutdownSource.IsCancellationRequested
-            || _env.AnyRunning(g.ExeNames) || _settings().Games.Any(other => _env.AnyRunning(other.ExeNames));
+        bool Cancelled() => cancellationToken.IsCancellationRequested || _shutdownSource.IsCancellationRequested || AnyRegisteredGameRunning();
         try
         {
             if (Cancelled())
@@ -4470,12 +4488,22 @@ public sealed class AutoTracer
     }
 
     /// 표시를 표시 파일에 합쳐 쓰고 (임시 파일을 거쳐 한 번에 바꿔 씀) 합친 뒤의 표시 수를 돌려줍니다.
-    internal static int MergeVolatile(GameSettings g, IReadOnlyDictionary<string, string> marks)
+    internal static int MergeVolatile(GameSettings g, IReadOnlyDictionary<string, string> marks, Func<bool>? cancelled = null)
     {
+        void CheckCancelled()
+        {
+            if (cancelled?.Invoke() == true)
+            {
+                throw new OperationCanceledException();
+            }
+        }
+
+        CheckCancelled();
         string path = VolatilePath(g);
         var all = new Dictionary<string, string>(ReadVolatile(path), StringComparer.OrdinalIgnoreCase);
         foreach ((string file, string why) in marks)
         {
+            CheckCancelled();
             all[file] = why;
         }
 
@@ -4486,7 +4514,19 @@ public sealed class AutoTracer
         }
 
         string temp = path + ".tmp";
-        File.WriteAllBytes(temp, PyJson.Utf8.GetBytes(PyJson.Dumps(o, indent: 1)));
+        byte[] bytes = PyJson.Utf8.GetBytes(PyJson.Dumps(o, indent: 1));
+        CheckCancelled();
+        File.WriteAllBytes(temp, bytes);
+        try
+        {
+            CheckCancelled();
+        }
+        catch (OperationCanceledException)
+        {
+            File.Delete(temp);
+            throw;
+        }
+
         File.Move(temp, path, true);
         return all.Count;
     }

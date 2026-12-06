@@ -47,13 +47,13 @@ public readonly record struct PerReadDiskReadRow(
     uint LatencyUs,
     uint Flags);
 
-/// 파일 하나의 세대: 읽을 때의 파일 ID·크기·수정 시각 (UTC 틱) 이고, 모르는 값은 0·-1·-1 입니다.
-public readonly record struct PerReadFileGeneration(ulong FileReference, long Size, long MTimeTicks);
+/// 파일 하나의 세대: 읽을 때의 파일 ID·크기·수정 시각·ChangeTime (UTC 틱) 이고, 모르는 값은 0·-1·-1·-1 입니다.
+public readonly record struct PerReadFileGeneration(ulong FileReference, long Size, long MTimeTicks, long ChangeTimeTicks = -1);
 
-/// 학습에 쓰는 플레이 메타데이터 (판 2 의 끝 부분): 그 플레이의 ETW 유실 수와 파일 표 (Files) 와 같은 순서의 파일 세대.
+/// 학습에 쓰는 플레이 메타데이터의 끝 부분: 그 플레이의 ETW 유실 수와 파일 표 (Files) 와 같은 순서의 파일 세대.
 public sealed record PerReadLearningMeta(long EventsLost, IReadOnlyList<PerReadFileGeneration> Files);
 
-/// Learning 은 판 2 에만 있습니다: 없는 판 1 은 진단에만 쓰고 학습에는 쓰지 않습니다.
+/// Learning 이 없는 판 1 은 진단에만 쓰고 학습에는 쓰지 않습니다.
 public sealed record PerReadDiskReadLog(
     string SessionId,
     DateTimeOffset PlayStartedAtUtc,
@@ -70,8 +70,9 @@ public static class PerReadDiskReadLogStore
 {
     public const int Version = 1;
 
-    /// 판 2 는 판 1 의 끝에 학습용 메타데이터 (표지 8 + ETW 유실 수 8 + 파일 수 4, 파일마다 ID 8·크기 8·수정 시각 8) 를 덧붙인 것입니다.
-    public const int LearningVersion = 2;
+    /// 판 2 는 파일별 ChangeTime 이 없고 판 3 부터 이를 저장합니다.
+    public const int PreviousLearningVersion = 2;
+    public const int LearningVersion = 3;
     public const int HeaderSize = 96;
     public const int RecordSize = 40;
     public const int MaxFileBytes = 20 * 1024 * 1024;
@@ -88,7 +89,8 @@ public static class PerReadDiskReadLogStore
     private static readonly byte[] Magic = Encoding.ASCII.GetBytes("ACRREAD1");
     private static readonly byte[] LearningMagic = Encoding.ASCII.GetBytes("ACRLEARN");
     private const int LearningFixedBytes = 20;
-    private const int LearningFileBytes = 24;
+    private const int PreviousLearningFileBytes = 24;
+    private const int LearningFileBytes = 32;
     private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
     private const string Suffix = ".reads.bin";
 
@@ -268,7 +270,7 @@ public static class PerReadDiskReadLogStore
         using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
         bool magicOk = reader.ReadBytes(Magic.Length).SequenceEqual(Magic);
         uint version = reader.ReadUInt32();
-        if (!magicOk || (version != Version && version != LearningVersion) || reader.ReadUInt32() != HeaderSize)
+        if (!magicOk || (version != Version && version != PreviousLearningVersion && version != LearningVersion) || reader.ReadUInt32() != HeaderSize)
         {
             throw new InvalidDataException("The per-read log header is not supported.");
         }
@@ -305,7 +307,9 @@ public static class PerReadDiskReadLogStore
             files.Add(Utf8.GetString(reader.ReadBytes((int)byteCount)));
         }
 
-        long learningBytes = version == LearningVersion ? LearningFixedBytes + ((long)fileCount * LearningFileBytes) : 0;
+        long learningBytes = version >= PreviousLearningVersion
+            ? LearningFixedBytes + ((long)fileCount * (version == PreviousLearningVersion ? PreviousLearningFileBytes : LearningFileBytes))
+            : 0;
         long expectedLength = stream.Position + ((long)recordCount * RecordSize) + learningBytes;
         if (expectedLength != stream.Length)
         {
@@ -326,7 +330,7 @@ public static class PerReadDiskReadLogStore
         }
 
         PerReadLearningMeta? learning = null;
-        if (version == LearningVersion)
+        if (version >= PreviousLearningVersion)
         {
             if (!reader.ReadBytes(LearningMagic.Length).SequenceEqual(LearningMagic))
             {
@@ -342,7 +346,11 @@ public static class PerReadDiskReadLogStore
             var generations = new List<PerReadFileGeneration>((int)fileCount);
             for (uint i = 0; i < fileCount; i++)
             {
-                generations.Add(new PerReadFileGeneration(reader.ReadUInt64(), reader.ReadInt64(), reader.ReadInt64()));
+                ulong reference = reader.ReadUInt64();
+                long size = reader.ReadInt64();
+                long mtime = reader.ReadInt64();
+                long changeTime = version >= LearningVersion ? reader.ReadInt64() : -1;
+                generations.Add(new PerReadFileGeneration(reference, size, mtime, changeTime));
             }
 
             learning = new PerReadLearningMeta(eventsLost, generations);
@@ -655,12 +663,14 @@ public static class PerReadDiskReadLogStore
                 writer.Write(0UL);
                 writer.Write(-1L);
                 writer.Write(-1L);
+                writer.Write(-1L);
             }
             else
             {
                 writer.Write(files[i].FileReference);
                 writer.Write(files[i].Size);
                 writer.Write(files[i].MTimeTicks);
+                writer.Write(files[i].ChangeTimeTicks);
             }
         }
     }

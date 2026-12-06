@@ -8,8 +8,6 @@ public static partial class LoadPhaseReader
     /// 페이징 읽기 표시 (IRP_PAGING_IO): 캐시 관리자와 매핑이 내려보낸 읽기에만 있고, 캐시 없는 직접 읽기에는 없습니다.
     private const uint IrpPagingIo = 0x02;
 
-    private const int CancelCheckRows = 4096;
-
     private sealed record DiskLogFile(string Stem, string FilePath);
 
     /// 디스크 읽기 기록에서 경기 구간 학습 전용 플레이 기록을 만듭니다 (최근 ReadPlays 개). 플레이 단위로 쓰는 것은 학습용 메타데이터 (판 2) 가 있고, 유실·누락·잘림이 없으며,
@@ -18,6 +16,7 @@ public static partial class LoadPhaseReader
     /// 이 기록은 경기 블록에만 쓰고 구간 (첫 로딩)·읽기 방식에는 넣지 않습니다 (Phases 가 비어 있음). 같은 플레이에 원시 트레이스 기록이 있으면 선택 단계에서 빠집니다 (LoadPhaseSet.MatchSessions).
     public static List<LoadPhasePlayRecord> ReadDiskLogs(string seriesDirectory, string game, LoadPhasePaths table, List<(string Id, string Reason)> skipped, Func<bool>? cancelled = null, IReadOnlyCollection<string>? knownGameNames = null)
     {
+        CheckCancelled(cancelled);
         var plays = new List<LoadPhasePlayRecord>();
         if (!Directory.Exists(seriesDirectory))
         {
@@ -28,9 +27,11 @@ public static partial class LoadPhaseReader
         var byStamp = new Dictionary<string, DiskLogFile>(StringComparer.Ordinal);
         foreach (string key in PlaySeriesKeys.KeysFor(game, knownGameNames))
         {
+            CheckCancelled(cancelled);
             var pattern = new Regex($@"^({Regex.Escape(key)}_(\d{{8}}-\d{{6}}))\.reads\.bin$", RegexOptions.CultureInvariant);
             foreach (string path in Directory.EnumerateFiles(seriesDirectory, key + "_*.reads.bin"))
             {
+                CheckCancelled(cancelled);
                 Match m = pattern.Match(Path.GetFileName(path));
                 if (m.Success)
                 {
@@ -47,13 +48,10 @@ public static partial class LoadPhaseReader
             return plays;
         }
 
-        List<Series> series = ReadSeries(seriesDirectory, game, knownGameNames);
+        List<Series> series = ReadSeries(seriesDirectory, game, knownGameNames, cancelled);
         foreach (DiskLogFile log in logs)
         {
-            if (cancelled?.Invoke() == true)
-            {
-                throw new OperationCanceledException(); // 게임 뒤 재계산은 다른 게임이 시작되면 물러남
-            }
+            CheckCancelled(cancelled);
 
             Series? matched = series.FirstOrDefault(s => string.Equals(Path.GetFileNameWithoutExtension(s.Path), log.Stem, StringComparison.Ordinal));
             LoadPhasePlayRecord? play = ReadDiskLog(log.FilePath, matched, table, cancelled, out string? reason);
@@ -78,6 +76,7 @@ public static partial class LoadPhaseReader
     {
         reason = null;
         PerReadDiskReadLog log;
+        CheckCancelled(cancelled);
         try
         {
             log = PerReadDiskReadLogStore.Read(logPath);
@@ -87,6 +86,7 @@ public static partial class LoadPhaseReader
             reason = $"damaged disk read log ({e.GetType().Name}): left out";
             return null;
         }
+        CheckCancelled(cancelled);
 
         if (log.Learning is not { } learning || learning.Files.Count != log.Files.Count)
         {
@@ -140,7 +140,8 @@ public static partial class LoadPhaseReader
             PerReadFileGeneration generation = learning.Files[i];
             if (generation.Size >= 0 && generation.MTimeTicks >= 0)
             {
-                _ = traceFiles.TryAdd(log.Files[i], new IoSummaryFile(log.Files[i], false, generation.FileReference, generation.Size, generation.MTimeTicks));
+                _ = traceFiles.TryAdd(log.Files[i], new IoSummaryFile(log.Files[i], false, generation.FileReference, generation.Size, generation.MTimeTicks,
+                    generation.ChangeTimeTicks));
             }
         }
 
@@ -149,9 +150,9 @@ public static partial class LoadPhaseReader
         int seen = 0;
         foreach (PerReadDiskReadRow row in log.Records)
         {
-            if (++seen % CancelCheckRows == 0 && cancelled?.Invoke() == true)
+            if (++seen % CancelCheckRows == 0)
             {
-                throw new OperationCanceledException();
+                CheckCancelled(cancelled);
             }
 
             if (row.FileNumber == 0 || row.FileNumber > log.Files.Count || row.CompletionUs < windowStartUs || row.CompletionUs >= windowEndUs
@@ -179,6 +180,11 @@ public static partial class LoadPhaseReader
             float seconds = (float)((row.CompletionUs - windowStartUs) / 1e6);
             for (long block = row.Offset / Block; block <= (end - 1) / Block; block++)
             {
+                if (((block - (row.Offset / Block)) & 4095) == 0)
+                {
+                    CheckCancelled(cancelled);
+                }
+
                 long blockKey = LoadPhaseSet.KeyOf(fileIds[index], block);
                 if (!need.TryGetValue(blockKey, out float previous) || previous > seconds)
                 {

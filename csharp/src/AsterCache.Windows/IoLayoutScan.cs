@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Enumeration;
 using AsterCache.Core.Model;
@@ -51,7 +52,7 @@ public static class IoLayoutScan
                 continue;
             }
 
-            foreach ((string path, FileAttributes attributes, DateTime createdUtc, DateTime writtenUtc, long length) in Files(root, options))
+            foreach ((string path, FileAttributes attributes, DateTime writtenUtc, long length) in Files(root, options))
             {
                 ct.ThrowIfCancellationRequested();
                 if (scanned >= MaxFiles)
@@ -84,10 +85,31 @@ public static class IoLayoutScan
                     continue;
                 }
 
-                bool changedDuringSession = writtenUtc > snapshot.ObservedAtUtc.UtcDateTime || createdUtc > snapshot.ObservedAtUtc.UtcDateTime;
+                ct.ThrowIfCancellationRequested();
+                using var metadataHandle = UsnJournal.OpenAttributesOnly(path);
+                ct.ThrowIfCancellationRequested();
+                long changeTimeTicks = -1;
+                bool changedByChangeTime = true;
+                if (metadataHandle is not null)
+                {
+                    try
+                    {
+                        DateTime changeTimeUtc = DateTime.FromFileTimeUtc(FileTimes.ChangeTime(metadataHandle));
+                        changeTimeTicks = changeTimeUtc.Ticks;
+                        changedByChangeTime = changeTimeUtc > snapshot.ObservedAtUtc.UtcDateTime;
+                        ct.ThrowIfCancellationRequested();
+                    }
+                    catch (Exception e) when (e is Win32Exception or ArgumentOutOfRangeException)
+                    {
+                        changedByChangeTime = true; // ChangeTime 을 읽지 못하면 해당 플레이의 세대로 보지 않음
+                    }
+                }
+
+                bool changedDuringSession = writtenUtc > snapshot.ObservedAtUtc.UtcDateTime || changedByChangeTime;
                 changed += changedDuringSession ? 1 : 0;
                 bool convertible = (attributes & (FileAttributes.Compressed | FileAttributes.Encrypted)) == 0;
-                mapper.AddFile(path, changedDuringSession, convertible, volume.Disk, extents.Select(e => volume.ToBytes(e)), length, () => UsnJournal.FileReference(path), writtenUtc.Ticks);
+                mapper.AddFile(path, changedDuringSession, convertible, volume.Disk, extents.Select(e => volume.ToBytes(e)), length,
+                    () => metadataHandle is null ? null : UsnJournal.Identity(metadataHandle)?.FileReference, writtenUtc.Ticks, changeTimeTicks);
             }
         }
 
@@ -100,8 +122,8 @@ public static class IoLayoutScan
         return summary;
     }
 
-    private static FileSystemEnumerable<(string Path, FileAttributes Attributes, DateTime CreatedUtc, DateTime WrittenUtc, long Length)> Files(string root, EnumerationOptions options) =>
-        new(root, (ref FileSystemEntry e) => (e.ToFullPath(), e.Attributes, e.CreationTimeUtc.UtcDateTime, e.LastWriteTimeUtc.UtcDateTime, e.Length), options)
+    private static FileSystemEnumerable<(string Path, FileAttributes Attributes, DateTime WrittenUtc, long Length)> Files(string root, EnumerationOptions options) =>
+        new(root, (ref FileSystemEntry e) => (e.ToFullPath(), e.Attributes, e.LastWriteTimeUtc.UtcDateTime, e.Length), options)
         {
             ShouldIncludePredicate = (ref FileSystemEntry e) => !e.IsDirectory,
         };

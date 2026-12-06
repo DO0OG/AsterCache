@@ -148,6 +148,42 @@ public sealed class LoadPhaseSetFileTests : IDisposable
     }
 
     [Fact]
+    public void ChangeTimesRoundTripAndMatchRangesRequireTheSameSavedChangeTimeForOverlappingPaths()
+    {
+        const string path = "D:\\g\\a.bin";
+        const long changeTime = 987_654;
+        LoadPhaseMatchBlock block = new(path, 7, 2, 123);
+        LoadPhaseSetFile source = File2(new LoadPhaseKeySet("1:cod.exe", [B(path, 0, 1)], [], 2)) with
+        {
+            MatchBlocks = [],
+            FileReferences = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase) { [path] = 17 },
+            ChangeTimes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase) { [path] = changeTime },
+        };
+        LoadPhaseSetFile update = File2() with
+        {
+            MatchPlays = 2,
+            MatchBlocks = [block],
+            FileReferences = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase) { [path] = 17 },
+            ChangeTimes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase) { [path] = changeTime },
+        };
+        string savedPath = _dir.Combine("change-time-set.json");
+
+        LoadPhaseSetStore.Write(savedPath, source);
+        LoadPhaseSetFile read = LoadPhaseSetStore.Read(savedPath)!;
+        LoadPhaseSetFile sameGeneration = read.WithMatchRangesFrom(update);
+        LoadPhaseSetFile changedGeneration = (read with
+        {
+            ChangeTimes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase) { [path] = changeTime + 1 },
+        }).WithMatchRangesFrom(update);
+
+        Assert.Equal(changeTime, read.SavedChangeTime(path));
+        Assert.Contains("change_time_ticks", File.ReadAllText(savedPath), StringComparison.Ordinal);
+        Assert.Equal([block], sameGeneration.MatchBlocks);
+        Assert.Empty(changedGeneration.MatchBlocks!);
+        Assert.Null(LoadPhaseSetStore.Read(_dir.Combine("missing-change-time.json"))?.SavedChangeTime(path));
+    }
+
+    [Fact]
     public void MatchRangesMergeAnOverlappingPathOnlyWhenBothSavedGenerationsMatch()
     {
         const string path = "D:\\g\\a.bin";
@@ -157,12 +193,14 @@ public sealed class LoadPhaseSetFileTests : IDisposable
         {
             MatchBlocks = [],
             FileReferences = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase) { [path] = reference },
+            ChangeTimes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase) { [path] = 5 },
         };
         LoadPhaseSetFile update = File2() with
         {
             MatchPlays = 2,
             MatchBlocks = [block],
             FileReferences = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase) { [path] = reference },
+            ChangeTimes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase) { [path] = 5 },
         };
 
         LoadPhaseSetFile sameGeneration = old.WithMatchRangesFrom(update);

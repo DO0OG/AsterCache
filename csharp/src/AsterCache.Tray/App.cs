@@ -329,6 +329,7 @@ internal sealed partial class App : Application
         menu.Items.Add(new NativeMenuItem(L.T("Menu_Games")) { Menu = games });
         (string serviceKey, bool serviceEnabled) = TrayStatus.ServiceAction(state);
         menu.Items.Add(Item(L.T(serviceKey), () => InBackground(state == ServiceState.Running ? Model.StopService : Model.StartService), serviceEnabled));
+        menu.Items.Add(Item(L.T("Menu_PrepareGame"), () => InBackground(Model.PrepareGame)));
         menu.Items.Add(new NativeMenuItemSeparator());
         menu.Items.Add(Item(L.T("Menu_OpenLogs"), () => Update(() => Model.OpenLogs())));
         AddUpdateItems(menu);

@@ -1331,6 +1331,10 @@ public sealed class ManageViewModelTests : IDisposable
         {
         }
 
+        public void RequestPrepareGame()
+        {
+        }
+
         public void RequestInstall(string serviceExe, string dataDir) => Installs.Add((serviceExe, dataDir));
 
         public void RequestUninstall() => Uninstalls++;

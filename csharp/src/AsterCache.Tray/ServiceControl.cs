@@ -19,6 +19,9 @@ public interface IServiceControl
 
     void RequestStop();
 
+    /// 상주 서비스에 "가장 최근에 플레이한 등록 게임을 지금 예열" 제어 코드를 보냅니다 (관리자 권한 불필요, 설치 프로그램이 부여한 사용자 정의 제어 권한 사용). 실패는 Win32Exception.
+    void RequestPrepareGame();
+
     /// 서비스 등록 (데이터 폴더 권한 설정 포함, 설치 프로그램과 같은 순서). serviceExe 는 관리자 전용 폴더에 있어야 합니다 (SYSTEM 으로 실행됨).
     void RequestInstall(string serviceExe, string dataDir);
 
@@ -76,6 +79,10 @@ public sealed class UacElevator : IElevator
 public sealed class ScmServiceControl(IElevator elevator, string serviceName = ScmServiceControl.DefaultName) : IServiceControl
 {
     public const string DefaultName = "AsterCache";
+
+    /// 상주 서비스 이름과 사용자 정의 제어 코드 (상주 서비스의 제어 처리기와 같은 값).
+    public const string ResidentName = "AsterCacheResident";
+    public const int PrepareGameCommand = 128;
     private const int ErrorServiceDoesNotExist = 1060;
     private readonly FileMetadataCache<string> _versionCache = new();
 
@@ -135,6 +142,19 @@ public sealed class ScmServiceControl(IElevator elevator, string serviceName = S
     public void RequestStart() => elevator.Run(Sc, "start " + serviceName);
 
     public void RequestStop() => elevator.Run(Sc, "stop " + serviceName);
+
+    public void RequestPrepareGame()
+    {
+        try
+        {
+            using var sc = new ServiceController(ResidentName);
+            sc.ExecuteCommand(PrepareGameCommand);
+        }
+        catch (InvalidOperationException e) when (e.InnerException is Win32Exception inner)
+        {
+            throw inner; // 호출한 쪽이 오류 번호로 안내 문구를 고르도록 Win32Exception 으로 넘김
+        }
+    }
 
     public void RequestInstall(string serviceExe, string dataDir) => elevator.Run(Cmd, InstallArguments(serviceExe, dataDir));
 

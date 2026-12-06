@@ -6,7 +6,7 @@
 
 > **Deleted setting keys.** `memory.keep_hold`, `memory.keep_sparse`, `auto.stage_stream_enabled`, `memory.background_yield`, `memory.background_io_priority`, `memory.background_cpu_priority`, `memory.background_yield_fast`, and `memory.background_in_use_memory_priority` were removed from the tables because their features were deleted from the code. They are read and ignored when they remain in a settings file; other unknown keys are rejected as before.
 
-> **The installed service in this build is record-only.** Among the keys below, those for automatic prewarm, pinning, automatic relocation, shared profiles, the start stream, and the C# read limits are settings of the old C# service. Their values are saved, but the installed service in this build does not apply them. The resident service's read budget is 12 GiB per physical disk per day; values passed to the resident service (such as `memory.hold_floor_mib`) are marked on their rows.
+> **The installed service in this build is record-only.** Among the keys below, those for automatic prewarm, pinning, automatic relocation, shared profiles, the start stream, and the C# read limits are settings of the old C# service. Their values are saved, but the installed service in this build does not apply them. The resident service's read budget is 32 GiB per physical disk per day; values passed to the resident service (such as `memory.hold_floor_mib`) are marked on their rows.
 
 The configuration file is `%ProgramData%\AsterCache\config.json`. Editing it in the management window is recommended. When editing by hand, write JSON backslashes as `\\`.
 

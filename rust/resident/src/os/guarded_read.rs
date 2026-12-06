@@ -103,6 +103,10 @@ impl Shared {
     fn new(buffer_bytes: u64, reread: bool) -> Result<Self, SkipReason> {
         let buffer_bytes = usize::try_from(buffer_bytes).map_err(|_| SkipReason::Open(ERROR_INVALID_PARAMETER))?;
         let events = create_events()?;
+        // 할당 실패는 프로세스를 죽이지 않고 호출한 쪽이 그 회차를 멈추게 오류로 돌려줍니다.
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(buffer_bytes).map_err(|_| SkipReason::OutOfMemory)?;
+        buffer.resize(buffer_bytes, 0);
         let handle = |i: usize| -> HANDLE { events[i].as_raw_handle().cast() };
         let (oplock, read) = (handle(EV_OPLOCK), handle(EV_READ));
         Ok(Self {
@@ -111,7 +115,7 @@ impl Shared {
             oplock_overlapped: UnsafeCell::new(Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: oplock }),
             read_overlapped: UnsafeCell::new(Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: read }),
             events,
-            read_buffer: UnsafeCell::new(vec![0; buffer_bytes].into_boxed_slice()),
+            read_buffer: UnsafeCell::new(buffer.into_boxed_slice()),
             read_bytes_returned: UnsafeCell::new(0),
             oplock_input: UnsafeCell::new(OplockRequestInput { structure_version: 1, structure_length: 12, requested_oplock_level: 7, flags: 1 }),
             oplock_output: UnsafeCell::new([0; 24]),
@@ -363,6 +367,9 @@ impl GuardedFile {
         let cache_hit_max_ms = if shared.reread { REREAD_SYNC_MISS_MS } else { CACHE_HIT_MAX_MS };
         let cache_hit = is_cache_hit(pending_at_return, completed_at_check, issue_ms, checked_ms, cache_hit_max_ms, shared.reread);
         let mut observation = ReadObservation { cache_hit, elapsed_ms: checked_ms, pending_at_return, issue_ms, cancel_wait_ms: 0.0 };
+        if !cache_hit {
+            stop.on_disk_read(u64::from(length)); // 취소 완료를 기다리다 서비스가 끝나도 이 요청은 청구되게 먼저 알립니다.
+        }
         let cancel_started = if cancel_pending && pending_at_return {
             let started = Instant::now();
             // SAFETY: 이번 읽기 하나만 그 OVERLAPPED 로 취소하며 완료까지 Shared 의 버퍼를 유지합니다.

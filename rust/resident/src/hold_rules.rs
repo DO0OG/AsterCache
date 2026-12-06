@@ -27,7 +27,7 @@ impl Arm {
     }
 }
 
-/// 쥐기가 허용된 게임만 팔을 배정하고, 쥐지 않은 플레이가 네 번 쌓이면 항상 쥡니다.
+/// 쥐기가 허용된 게임만 팔을 배정하고, 쥐지 않은 플레이가 `NO_HOLD_PLAY_LIMIT`(두 번) 쌓이면 항상 쥡니다.
 pub fn choose_arm(hold_allowed: bool, no_hold_plays: u32, random_byte: Option<u8>) -> Option<Arm> {
     if !hold_allowed {
         None
@@ -181,10 +181,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn four_no_hold_plays_force_hold_and_earlier_plays_keep_the_random_split() {
+    fn two_no_hold_plays_force_hold_and_earlier_plays_keep_the_random_split() {
         assert_eq!(choose_arm(true, 0, Some(0)), Some(Arm::NoHold));
-        assert_eq!(choose_arm(true, 3, Some(0)), Some(Arm::NoHold));
-        assert_eq!(choose_arm(true, 4, Some(0)), Some(Arm::Hold));
+        assert_eq!(choose_arm(true, 1, Some(0)), Some(Arm::NoHold));
+        assert_eq!(choose_arm(true, 2, Some(0)), Some(Arm::Hold));
+        assert_eq!(choose_arm(true, 3, Some(0)), Some(Arm::Hold));
         assert_eq!(choose_arm(true, 99, None), Some(Arm::Hold));
         assert_eq!(choose_arm(false, 99, Some(1)), None);
     }

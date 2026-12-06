@@ -2063,8 +2063,8 @@ impl StopCheck for WalkCheck<'_> {
         self.signals_stop(next_bundle_bytes, true)
     }
 
-    /// 유휴 전용 파일을 열기 직전: 프로세스 표본을 새로 떠서 등록 게임과 그 업데이트 프로세스가 없고 표본이 완전할 때만 엽니다 (500 ms 표본 직후에 뜬 게임과 겹치지 않게).
-    /// 표본을 뜰 수 없으면 그 파일만 건너뛰고, 게임이나 업데이트 프로세스가 보이면 순회를 멈춥니다. 기존 범위의 파일은 지금처럼 표본을 새로 뜨지 않습니다.
+    /// 유휴 전용 파일을 열기 직전: 프로세스 표본을 새로 떠서 등록 게임이 없고 표본이 완전할 때만 엽니다 (500 ms 표본 직후에 뜬 게임과 겹치지 않게).
+    /// 표본을 뜰 수 없으면 그 파일만 건너뛰고, 게임이 보이면 순회를 멈춥니다. 기존 범위의 파일은 지금처럼 표본을 새로 뜨지 않습니다.
     fn before_open(&mut self, file: usize) -> OpenGate {
         if !self.idle_from.is_some_and(|from| file >= from) {
             return OpenGate::Open;
@@ -2080,9 +2080,8 @@ impl StopCheck for WalkCheck<'_> {
         if let Some(why) = self.signals_stop(GUARDED_READ_BYTES, true) {
             return OpenGate::Stop(why);
         }
-        if self.world.tracker.has_update_process(self.game) {
-            return OpenGate::Stop(StopReason::UpdateProcess);
-        }
+        // 업데이트 프로세스 (런처) 는 보지 않습니다: 게임이 없을 때의 걸음은 업데이트 프로세스로 멈추지 않고 (런처는 올리기가 가장 필요한 때에도 떠 있음),
+        // 유휴 전용 파일은 게임이 쓰는 파일이라 런처의 업데이트가 아니라 열린 핸들의 ID·길이·수정 시각·ChangeTime 대조와 변경 알림이 지킵니다.
         OpenGate::Open
     }
 
@@ -3479,7 +3478,7 @@ mod tests {
         // 등록 게임이 떠 있지 않은 PC 에서는 새 표본이 완전해 열고, 표본을 뜰 수 없으면 건너뜀. 어느 쪽이든 게임이 없다는 새 표본 없이는 열지 않음.
         assert!(matches!(gate, OpenGate::Open | OpenGate::Skip(SkipReason::ProcessSampleUnavailable) | OpenGate::Stop(_)), "{gate:?}");
         if gate == OpenGate::Open {
-            assert_eq!(engine.world.sample, SampleState::Fresh);
+            assert!(engine.world.tracker.observed(), "열기 직전에 뜬 새 표본이 추적기에 반영됐어야 함");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

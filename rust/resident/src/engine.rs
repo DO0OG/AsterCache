@@ -256,6 +256,14 @@ impl ChangeScope {
     }
 }
 
+/// 빠짐 확인을 시작했는지: 디스크가 바빠 (또는 관측하지 못해) 못 한 게임만 같은 회차에서 다시 시도합니다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeStart {
+    Started,
+    DiskBusy,
+    Skipped,
+}
+
 /// 걸음과 한 걸음 루프가 함께 보는 바깥 세계의 상태: 프로세스 표본·추적기·사건 대기열·변경 알림.
 struct World {
     started: Instant,
@@ -1445,16 +1453,18 @@ impl<'a> Engine<'a> {
         }
 
         // 빠짐 확인은 재시도 중인 올리기와 따로 돕니다. 한 회차에 쓸 수 있는 게임을 모두 차례로 확인하고, 한 번의 호출에서는 한 게임만 확인합니다.
-        // 확인을 시작하지 못한 게임(디스크가 바쁨 등)은 그 회차에서 건너뛰고 다음 회차에 봅니다.
+        // 디스크가 바쁘거나 관측하지 못해 확인을 시작하지 못한 게임은 그 회차의 끝으로 되돌려 60초 뒤에 다시 시도하고, 예산이 없는 등 다른 까닭으로 못 한 게임은 다음 회차에 봅니다.
         if self.probe_round.due(now_ms) {
             let order = probe_order(plan, &|g| self.usable(g, now_ms));
             self.probe_round.begin(now_ms, order);
         }
 
         let exclude = warm_candidate.map(|(_, target)| target);
-        while let Some(target) = self.probe_round.take_next() {
+        while let Some(target) = self.probe_round.take_next(now_ms) {
             if Some(target) != exclude && plan.games.get(target).is_some_and(|g| self.usable(g, now_ms) && self.can_start_idle(g, now_ms)) {
-                self.probe_game(plan, target, now_ms);
+                if self.probe_game(plan, target, now_ms) == ProbeStart::DiskBusy {
+                    self.probe_round.defer(target, self.world.now_ms()); // 그 회차의 끝으로 되돌려 60초 뒤에 다시 시도
+                }
                 break;
             }
         }
@@ -1699,33 +1709,33 @@ impl<'a> Engine<'a> {
     }
 
     /// 빠짐 확인(R-3): 64 개의 4 KiB 조각을 겹친 읽기로 읽고 캐시에 없는 표본이 10% 를 넘으면 올리기로 넘깁니다.
-    fn probe_game(&mut self, plan: &Arc<Plan>, target: usize, now_ms: u64) {
+    fn probe_game(&mut self, plan: &Arc<Plan>, target: usize, now_ms: u64) -> ProbeStart {
         let game = &plan.games[target];
-        let Some(base_set) = game.warm_set() else { return };
+        let Some(base_set) = game.warm_set() else { return ProbeStart::Skipped };
         let set = base_set.warm_set();
         let game_name = game.name.clone();
         let disks = game.disk_keys();
         let Some(monitor) = DiskMonitor::open(&game.disk_numbers) else {
             self.note_wait(WaitAction::Probe, &game_name, WaitReason::DiskUnknown, now_ms, now_ms, 1);
-            return;
+            return ProbeStart::Skipped;
         };
 
         let (room, budget_stop) = self.ledger.game_room(&game_name, &disks, &self.shares);
         if room < PROBE_MISS_COST_BYTES {
             self.log_limited(&game_name, WaitAction::Probe, budget_stop.label(), &format!("{game_name}: probe skipped, {}", budget_stop.label()));
-            return;
+            return ProbeStart::Skipped;
         }
 
         let disk_state = observe_disk(&monitor, self.stop);
         if disk_state != DiskState::Idle {
             let reason = if disk_state == DiskState::Busy { WaitReason::DiskBusy(BusyCause::Observation) } else { WaitReason::DiskUnknown };
             self.note_wait(WaitAction::Probe, &game_name, reason, now_ms, self.world.now_ms(), 1);
-            return;
+            return ProbeStart::DiskBusy;
         }
         self.world.poll(plan, 0);
         let observed_at = self.world.now_ms();
         if !self.can_start_idle(game, observed_at) {
-            return;
+            return ProbeStart::Skipped;
         }
 
         self.finish_wait(WaitAction::Probe, &game_name, observed_at);
@@ -1776,6 +1786,8 @@ impl<'a> Engine<'a> {
                 );
             }
         }
+
+        ProbeStart::Started
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3422,6 +3434,11 @@ mod tests {
     }
 
     #[test]
+    fn the_probe_retry_interval_is_the_same_as_the_disk_retry_interval_of_the_lift() {
+        assert_eq!(PROBE_RETRY_MS, BUSY_RETRY_MS);
+    }
+
+    #[test]
     fn idle_only_a_change_notice_during_a_walk_skips_that_file_and_not_the_others() {
         let dir = temp_dir("idle_only_walk");
         let stop = StopSignal::new();
@@ -3808,7 +3825,7 @@ mod tests {
         let plan = two_game_plan();
         engine.warm_requests.clear();
         engine.probe_round.begin(0, probe_order(&plan, &|_| true));
-        assert_eq!(engine.probe_round.take_next(), Some(1)); // 가장 최근에 한 VALORANT 를 먼저 확인
+        assert_eq!(engine.probe_round.take_next(0), Some(1)); // 가장 최근에 한 VALORANT 를 먼저 확인
         engine.enqueue_warm(Some("VALORANT".to_string()), 0); // 확인에서 빠짐이 나옴
                                                               // 유휴 작업은 기한이 된 올리기 요청을 먼저 고르므로, 회차의 다음 게임(Call of Duty)은 그 올리기 뒤에 확인됨
         assert_eq!(engine.warm_candidate(&plan, 0), Some((0, 1)));

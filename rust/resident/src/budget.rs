@@ -50,17 +50,19 @@ pub struct Ledger {
 impl Ledger {
     pub const VERSION: u32 = 2;
 
-    /// 날이 바뀌었으면 읽기 합계를 비웁니다 (빠른 종료 횟수는 그대로).
-    pub fn roll_day(&mut self, day: u64) {
-        if self.day != day {
-            self.day = day;
-            self.version = Self::VERSION;
-            self.disks.values_mut().for_each(|d| d.read_bytes_today = 0);
-            self.games.values_mut().for_each(|g| g.read_bytes_today_by_disk.clear());
+    /// 날이 바뀌었으면 읽기 합계를 비우고 true 를 돌려줍니다 (빠른 종료 횟수는 그대로).
+    pub fn roll_day(&mut self, day: u64) -> bool {
+        if self.day == day {
+            return false;
         }
+        self.day = day;
+        self.version = Self::VERSION;
+        self.disks.values_mut().for_each(|d| d.read_bytes_today = 0);
+        self.games.values_mut().for_each(|g| g.read_bytes_today_by_disk.clear());
+        true
     }
 
-    /// 오늘 그 디스크에서 더 읽어도 되는 양: 디스크마다 12 GiB 에서 이미 읽은 양을 뺀 값.
+    /// 오늘 그 디스크에서 더 읽어도 되는 양: 디스크마다 32 GiB 에서 이미 읽은 양을 뺀 값.
     pub fn read_room(&self, disk: &str) -> u64 {
         let used = self.disks.get(disk).map_or(0, |d| d.read_bytes_today);
         DAILY_DISK_READ_BYTES.saturating_sub(used)
@@ -140,11 +142,12 @@ mod tests {
     use crate::constants::MIB;
 
     #[test]
-    fn r2_daily_room_is_12_gib_per_disk_minus_what_was_read_there() {
+    fn r2_daily_room_is_32_gib_per_disk_minus_what_was_read_there() {
         let mut l = Ledger::default();
+        assert_eq!(DAILY_DISK_READ_BYTES, 32 * 1024 * MIB);
         assert_eq!(l.read_room("disk 1"), DAILY_DISK_READ_BYTES);
-        l.add_read("disk 1", 5 * 1024 * MIB);
-        l.add_read("disk 1", 5 * 1024 * MIB);
+        l.add_read("disk 1", 15 * 1024 * MIB);
+        l.add_read("disk 1", 15 * 1024 * MIB);
         assert_eq!(l.read_room("disk 1"), 2 * 1024 * MIB);
         l.add_read("disk 1", 5 * 1024 * MIB);
         assert_eq!(l.read_room("disk 1"), 0);
@@ -155,13 +158,13 @@ mod tests {
     fn r9_a_game_on_several_disks_charges_each_and_stops_when_any_of_them_has_no_room_left() {
         let (both, one) = (["disk 0".to_string(), "disk 1".to_string()], ["disk 1".to_string()]);
         let mut l = Ledger::default();
-        l.add_read_to(&both, 5 * 1024 * MIB);
-        assert_eq!((l.read_room("disk 0"), l.read_room("disk 1")), (7 * 1024 * MIB, 7 * 1024 * MIB));
-        // 같은 물리 디스크는 어떤 게임에서 불러도 한 몫: `disk 1` 만 쓰는 게임이 12 GiB 를 더 얻지 않음
-        l.add_read_to(&one, 6 * 1024 * MIB);
-        assert_eq!((l.read_room_of(&one), l.read_room_of(&both), l.read_room("disk 0")), (MIB * 1024, MIB * 1024, 7 * 1024 * MIB));
-        l.add_read_to(&one, 6 * 1024 * MIB);
-        assert_eq!((l.read_room_of(&both), l.read_room("disk 0")), (0, 7 * 1024 * MIB), "한쪽 디스크의 예산이 없으면 걸친 게임은 읽지 않음");
+        l.add_read_to(&both, 20 * 1024 * MIB);
+        assert_eq!((l.read_room("disk 0"), l.read_room("disk 1")), (12 * 1024 * MIB, 12 * 1024 * MIB));
+        // 같은 물리 디스크는 어떤 게임에서 불러도 한 몫: `disk 1` 만 쓰는 게임이 32 GiB 를 더 얻지 않음
+        l.add_read_to(&one, 11 * 1024 * MIB);
+        assert_eq!((l.read_room_of(&one), l.read_room_of(&both), l.read_room("disk 0")), (MIB * 1024, MIB * 1024, 12 * 1024 * MIB));
+        l.add_read_to(&one, 11 * 1024 * MIB);
+        assert_eq!((l.read_room_of(&both), l.read_room("disk 0")), (0, 12 * 1024 * MIB), "한쪽 디스크의 예산이 없으면 걸친 게임은 읽지 않음");
         assert_eq!(l.read_room_of(&[]), 0, "디스크를 모르는 게임에는 예산이 없음");
     }
 
@@ -169,7 +172,7 @@ mod tests {
     fn r2_two_games_on_one_disk_share_the_room_and_do_not_cut_each_others_share_by_set_size() {
         let mut l = Ledger::default();
         l.add_read("disk 1", 3 * 1024 * MIB); // 한 게임이 읽은 양
-        assert_eq!(l.read_room("disk 1"), 9 * 1024 * MIB); // 다른 게임도 같은 몫에서 씀
+        assert_eq!(l.read_room("disk 1"), 29 * 1024 * MIB); // 다른 게임도 같은 몫에서 씀
     }
 
     fn shares(games: usize, set_bytes: &[(&str, u64)]) -> GameShares {
@@ -185,7 +188,7 @@ mod tests {
 
         for _ in 0..3 {
             let (room, _) = l.game_room("a", &disks, &shares);
-            l.add_game_read_to("a", &disks, room.min(2 * 1024 * MIB));
+            l.add_game_read_to("a", &disks, room.min(8 * 1024 * MIB));
         }
 
         assert_eq!(l.game_room("a", &disks, &shares), (0, StopReason::GameBudgetExhausted));
@@ -197,9 +200,9 @@ mod tests {
     fn a_game_whose_set_is_larger_than_its_share_can_still_lift_it_once() {
         let mut l = Ledger::default();
         let disks = ["disk 1".to_string()];
-        let shares = shares(4, &[("big", 5 * 1024 * MIB)]); // 하루 예산 ÷ 4 = 3 GiB 보다 큰 집합
-        assert_eq!(l.game_room("big", &disks, &shares).0, 5 * 1024 * MIB);
-        l.add_game_read_to("big", &disks, 5 * 1024 * MIB);
+        let shares = shares(4, &[("big", 9 * 1024 * MIB)]); // 하루 예산 ÷ 4 = 8 GiB 보다 큰 집합
+        assert_eq!(l.game_room("big", &disks, &shares).0, 9 * 1024 * MIB);
+        l.add_game_read_to("big", &disks, 9 * 1024 * MIB);
         assert_eq!(l.game_room("big", &disks, &shares), (0, StopReason::GameBudgetExhausted));
 
         // 집합 크기가 디스크 전체의 남은 예산을 넘게 하지는 못하고, 그때는 디스크 예산이 까닭입니다.
@@ -214,7 +217,7 @@ mod tests {
         let mut ledger: Ledger = serde_json::from_str(old).unwrap();
         assert!(ledger.games["g"].read_bytes_today_by_disk.is_empty());
         ledger.add_game_read_to("g", &["disk 1".into()], MIB);
-        ledger.roll_day(10);
+        assert!(ledger.roll_day(10));
         assert!(ledger.games["g"].read_bytes_today_by_disk.is_empty());
         assert_eq!(ledger.games["g"].no_hold_plays, 3);
     }
@@ -241,12 +244,12 @@ mod tests {
     #[test]
     fn r2_a_new_day_clears_the_reads_but_not_the_fast_exit_streak() {
         let mut l = Ledger::default();
-        l.roll_day(7);
+        assert!(l.roll_day(7));
         l.add_read("disk 1", 300 * MIB);
         l.note_play_end("g", true, false);
-        l.roll_day(7);
+        assert!(!l.roll_day(7), "같은 날이면 false");
         assert_eq!(l.disks["disk 1"].read_bytes_today, 300 * MIB);
-        l.roll_day(8);
+        assert!(l.roll_day(8), "날이 바뀌면 true");
         assert_eq!(l.disks["disk 1"].read_bytes_today, 0);
         assert_eq!(l.games["g"].fast_exit_streak, 1);
     }

@@ -59,9 +59,10 @@ pub const RELEASE_MAX_VIEWS_PER_STEP: usize = 1024;
 pub const COMMIT_HEADROOM_MIN_MIB: u64 = 1024;
 
 // ---- R-2 올리기, R-3 빠짐 확인 ----
-/// 하루 읽기 상한은 물리 디스크 하나마다 12 GiB (W277 R3 2.1): 이 디스크 모델의 연간 사용량 등급 55 TB 의 약 8% (12 GiB × 365 일 = 4.4 TB),
-/// 한 번의 플레이가 장치에서 읽는 4~6 GiB 의 두세 배입니다. 게임마다 따로 두지 않아 게임을 번갈아 해도 서로의 몫을 깎지 않습니다.
-pub const DAILY_DISK_READ_BYTES: u64 = 12 * 1024 * MIB;
+/// 하루 읽기 상한은 물리 디스크 하나마다 32 GiB: 이 디스크 모델의 연간 사용량 등급 55 TB 의 약 21% (32 GiB × 365 일 = 11.7 TB).
+/// 12 GiB 는 게임이 셋이면 게임당 4 GiB 라 1.4 GiB 집합을 하루 두 번밖에 다시 올리지 못했습니다. 예산은 캐시 미스 읽기만 세므로
+/// 이미 메모리에 있는 블록은 들지 않고, 같은 집합의 되풀이 올리기에 상한을 두는 것이 역할입니다. 게임마다 따로 두지 않아 게임을 번갈아 해도 서로의 몫을 깎지 않습니다.
+pub const DAILY_DISK_READ_BYTES: u64 = 32 * 1024 * MIB;
 /// 게임 시작 만지기에서 하드 폴트로 어림한 읽기의 상한. 조회 때만 검사하는 어림 값이라 마지막 조회 구간만큼(앞 8 MiB 는 1 MiB, 그 뒤는 64 MiB) 넘길 수 있습니다.
 pub const START_TOUCH_READ_CAP_BYTES: u64 = 4 * MIB;
 // 판별로 센 캐시 미스 바이트는 실제 디스크 읽기와 같았습니다: 하드디스크 D: 의 디스크 성능 누계 ÷ 센 바이트가 8회 모두 1.0005 이하
@@ -124,14 +125,20 @@ pub const VIEW_RUN_BYTES: u64 = 16 * MIB;
 pub const MAX_HELD_VIEWS: usize = 8192;
 /// 한 번의 디스크 읽기가 읽는 양의 상한 (StandbyTouch.FaultReadBytes): 폴트 수로 읽은 양을 어림할 때 씀.
 pub const FAULT_READ_BYTES: u64 = 64 * KIB;
-/// 게임이 없을 때 빠짐을 확인하는 주기 (R-3).
+/// 게임이 없을 때 빠짐 확인 회차를 시작하는 주기 (R-3): 한 회차에 올릴 집합이 있는 게임을 모두 차례로 확인합니다.
 pub const PROBE_EVERY_MS: u64 = 10 * 60_000;
+/// 확인에서 빠짐이 나와 올렸지만 끝까지 가고도 디스크에서 읽은 것이 없었던 게임은 이 시간 동안 확인이 올리기 요청을 내지 않습니다:
+/// 빠진 표본이 올리기가 읽을 수 없는 곳에 있는 경우이고, 전부 캐시에 있어도 4 GiB 집합을 한 번 도는 데 64 KiB 읽기 호출이 65,536번 들며
+/// 건너뛴 파일의 로그도 돌 때마다 남기 때문입니다. 새 세대와 런처 신호는 이 쉼을 풉니다.
+pub const NO_GAIN_LIFT_PAUSE_MS: u64 = 60 * 60_000;
+/// 플레이가 끝난 뒤 빠짐 확인 회차를 시작하기까지의 기다림: 게임 종료 직후 서비스의 종료 뒤 처리와 다시 읽기 정산(PR #482)이 끝날 시간을 줍니다.
+pub const PLAY_END_PROBE_DELAY_MS: u64 = 60_000;
 /// 표본 수와 표본 크기 (R-3).
 pub const PROBE_SAMPLES: usize = 64;
 pub const PROBE_BYTES: u64 = 4 * KIB;
 /// 캐시에 없던 4 KiB 표본 하나는 미리 읽기까지 합쳐 이만큼의 디스크 읽기로 예산에 답니다 (W262: 식은 읽기 하나가 주변 64 KiB 까지 올림).
 pub const PROBE_MISS_COST_BYTES: u64 = GUARDED_READ_BYTES;
-/// 빠진 몫이 이 비율을 넘으면 올리기로 넘깁니다 (R-3).
+/// 시작 만지기에서 메모리에 없던 몫이 이 비율을 넘으면 만지기를 멈춥니다.
 pub const MISS_RATIO_LIMIT: f64 = 0.10;
 
 // ---- 디스크 한가함 (Prewarm.DiskGate.cs, SystemProbes.cs DiskActivity 에서 옮김) ----
@@ -221,9 +228,9 @@ mod tests {
             // 쥐는 몫은 2560 MiB, 올리기 전용 몫까지 4096 MiB 를 넘지 않고, 바닥의 범위는 1~16 GiB
             assert!(HOLD_SET_CAP_BYTES <= 2560 * MIB && SET_CAP_BYTES <= 4096 * MIB);
             assert!(HOLD_FLOOR_MIN_MIB >= 1024 && HOLD_FLOOR_MAX_MIB <= 16384);
-            // 단계 해제는 한 걸음에 512 MiB 까지, 하루 읽기는 디스크마다 12 GiB
+            // 단계 해제는 한 걸음에 512 MiB 까지, 하루 읽기는 디스크마다 32 GiB
             assert!(RELEASE_BATCH_BYTES * RELEASE_MAX_BATCHES_PER_STEP as u64 <= 512 * MIB);
-            assert!(DAILY_DISK_READ_BYTES == 12 * 1024 * MIB);
+            assert!(DAILY_DISK_READ_BYTES == 32 * 1024 * MIB);
         }
     }
 }

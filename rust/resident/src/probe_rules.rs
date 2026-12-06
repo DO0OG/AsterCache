@@ -1,6 +1,6 @@
 //! 빠짐 확인(R-3)의 표본 고르기와 판정. 집합 전체에서 고르게 4 KiB 표본 64 개를 고르고 실제 읽기의 캐시 적중 여부로 판정합니다.
 
-use crate::constants::{MISS_RATIO_LIMIT, PROBE_BYTES};
+use crate::constants::PROBE_BYTES;
 use crate::plan::SetData;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,9 +45,20 @@ pub fn missing_ratio(samples: &[Option<bool>]) -> Option<f64> {
     (probed > 0 && probed * 2 >= samples.len()).then(|| missing as f64 / probed as f64)
 }
 
-/// 빠진 몫이 10% 를 넘으면 올리기로 넘깁니다 (R-3).
+/// 실제로 본 표본이 충분하고 빠진 표본이 하나라도 있으면 올리기로 넘깁니다 (R-3).
+/// 올리기는 캐시에 있는 블록을 디스크에서 다시 읽지 않으므로 드는 것은 빠진 블록의 읽기뿐이고, 몫이 작아도 첫 로딩에서 그 블록이 디스크 읽기가 됩니다.
 pub fn needs_rewarm(ratio: Option<f64>) -> bool {
-    ratio.is_some_and(|r| r > MISS_RATIO_LIMIT)
+    ratio.is_some_and(|r| r > 0.0)
+}
+
+/// 올리기가 끝까지 갔는데 디스크에서 읽은 것이 없었는가: 빠진 표본이 올리기가 읽을 수 없는 곳에 있어 되풀이해도 나아지지 않는 경우입니다.
+pub fn lift_gained_nothing(completed: bool, disk_read_bytes: u64) -> bool {
+    completed && disk_read_bytes == 0
+}
+
+/// 확인이 올리기 요청을 내도 되는가: 헛돈 올리기 뒤의 쉼(`pause_until_ms`)이 끝났을 때.
+pub fn probe_may_request_lift(pause_until_ms: Option<u64>, now_ms: u64) -> bool {
+    pause_until_ms.map_or(true, |until| now_ms >= until)
 }
 
 #[cfg(test)]
@@ -114,14 +125,31 @@ mod tests {
     }
 
     #[test]
-    fn r3_rewarm_only_above_10_percent_missing() {
-        assert!(!needs_rewarm(Some(0.10)));
-        assert!(needs_rewarm(Some(0.11)));
+    fn r3_rewarm_when_any_seen_sample_is_missing_and_at_least_half_were_seen() {
+        assert!(!needs_rewarm(Some(0.0)));
         assert!(!needs_rewarm(None));
         let mut f: Vec<Option<bool>> = vec![Some(false); 64];
-        f[..6].fill(Some(true));
-        assert!(!needs_rewarm(missing_ratio(&f))); // 6/64 = 9.4%
-        f[6] = Some(true);
-        assert!(needs_rewarm(missing_ratio(&f))); // 7/64 = 10.9%
+        assert!(!needs_rewarm(missing_ratio(&f)));
+        f[5] = Some(true);
+        assert!(needs_rewarm(missing_ratio(&f)), "빠진 표본 하나로 올리기 요청");
+        // 본 표본이 절반(32개) 미만이면 빠진 표본이 있어도 요청하지 않음
+        let mut few: Vec<Option<bool>> = vec![None; 64];
+        few[..31].fill(Some(true));
+        assert!(!needs_rewarm(missing_ratio(&few)));
+        few[31] = Some(true);
+        assert!(needs_rewarm(missing_ratio(&few)));
+    }
+
+    #[test]
+    fn a_lift_that_read_nothing_pauses_probe_requests_for_an_hour() {
+        use crate::constants::NO_GAIN_LIFT_PAUSE_MS;
+        assert!(lift_gained_nothing(true, 0));
+        assert!(!lift_gained_nothing(true, 1), "디스크에서 읽은 올리기는 쉼을 만들지 않음");
+        assert!(!lift_gained_nothing(false, 0), "중간에 멈춘 올리기도 쉼을 만들지 않음");
+        let until = 1_000 + NO_GAIN_LIFT_PAUSE_MS;
+        assert!(!probe_may_request_lift(Some(until), 1_000));
+        assert!(!probe_may_request_lift(Some(until), until - 1));
+        assert!(probe_may_request_lift(Some(until), until), "60분 뒤에는 냄");
+        assert!(probe_may_request_lift(None, 0), "쉼이 없으면 냄 (새 세대·런처 신호가 쉼을 지운 경우 포함)");
     }
 }

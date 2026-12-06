@@ -2,10 +2,11 @@
 //! 디스크 한가함 판정은 `Prewarm.DiskGate.cs`·`SystemProbes.cs` 의 `DiskActivity` 를 옮긴 것입니다.
 
 use crate::constants::{
-    DISK_BUSY_BYTES_PER_SEC, DISK_BUSY_IDLE_PERCENT, DISK_OBSERVE_EVERY_MS, FOREIGN_BUSY_BYTES_PER_SEC, FOREIGN_WINDOW_MAX_MS, FOREIGN_WINDOW_MIN_MS, MIB, READ_DELAY_LIMIT, READ_DELAY_LIMIT_MS,
-    READ_DELAY_WINDOW,
+    DISK_BUSY_BYTES_PER_SEC, DISK_BUSY_IDLE_PERCENT, DISK_OBSERVE_EVERY_MS, FOREIGN_BUSY_BYTES_PER_SEC, FOREIGN_WINDOW_MAX_MS, FOREIGN_WINDOW_MIN_MS, MIB, PROBE_EVERY_MS, READ_DELAY_LIMIT,
+    READ_DELAY_LIMIT_MS, READ_DELAY_WINDOW,
 };
 use crate::plan::{Game, Plan};
+use std::cmp::Reverse;
 use std::collections::VecDeque;
 
 /// 올릴 게임 하나: 가장 최근에 한 게임. 올릴 집합과 `idle_warm` 이 있는 게임 가운데 `usable`(변경 감시가 서 있고 쉬는 중이 아님 등)인 것만 후보입니다.
@@ -22,13 +23,52 @@ pub fn choose_target(plan: &Plan, usable: &dyn Fn(&Game) -> bool) -> Option<usiz
     best.map(|(i, _)| i)
 }
 
-/// 빠짐 확인 대상을 설정 순서로 돌아가며 고릅니다.
-pub fn choose_probe_target(plan: &Plan, start: usize, exclude: Option<usize>, usable: &dyn Fn(&Game) -> bool) -> Option<usize> {
-    let count = plan.games.len();
-    if count == 0 {
-        return None;
+/// 한 빠짐 확인 회차에서 확인할 게임을 차례대로: 올릴 집합이 있고 `usable` 인 게임 전부.
+/// 최근에 끝난 플레이가 가까운 게임부터, 플레이 기록이 없는 게임은 맨 뒤(그 안에서는 지시 파일 순서)입니다.
+pub fn probe_order(plan: &Plan, usable: &dyn Fn(&Game) -> bool) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..plan.games.len()).filter(|&i| plan.games[i].warm_set().is_some() && usable(&plan.games[i])).collect();
+    order.sort_by_key(|&i| {
+        let played = plan.games[i].last_play_end_filetime;
+        (played.is_none(), Reverse(played.unwrap_or(0)))
+    });
+    order
+}
+
+/// 빠짐 확인 회차의 진행: 회차를 시작할 때 게임 순서를 받아 두고 호출마다 하나씩 꺼냅니다.
+/// 다음 회차는 이번 회차를 시작한 때부터 `PROBE_EVERY_MS` 뒤이고, 확인을 시작하지 못한 게임은 그 회차에서 건너뜁니다.
+#[derive(Debug, Default)]
+pub struct ProbeRound {
+    pending: VecDeque<usize>,
+    next_start_ms: u64,
+}
+
+impl ProbeRound {
+    /// 새 회차를 시작할 때인가: 진행 중인 회차가 없고 시작 시각이 됨.
+    pub fn due(&self, now_ms: u64) -> bool {
+        self.pending.is_empty() && now_ms >= self.next_start_ms
     }
-    (0..count).map(|offset| (start + offset) % count).find(|&index| Some(index) != exclude && plan.games[index].warm_set().is_some() && usable(&plan.games[index]))
+
+    /// 회차를 시작합니다: 순서를 받아 두고 다음 회차 시각을 정합니다.
+    pub fn begin(&mut self, now_ms: u64, order: Vec<usize>) {
+        self.pending = order.into();
+        self.next_start_ms = now_ms.saturating_add(PROBE_EVERY_MS);
+    }
+
+    /// 진행 중인 회차에서 다음 게임을 꺼냅니다 (다 돌았으면 None).
+    pub fn take_next(&mut self) -> Option<usize> {
+        self.pending.pop_front()
+    }
+
+    /// 다음 회차 시작을 `at_ms` 보다 늦지 않게 예약합니다 (이미 더 이른 시작이 예약돼 있으면 그대로 둠).
+    pub fn schedule_by(&mut self, at_ms: u64) {
+        self.next_start_ms = self.next_start_ms.min(at_ms);
+    }
+
+    /// 서비스 시작·새 지시 파일 세대·날짜 바뀜: 진행 중인 회차를 버리고 다음 호출에서 바로 새 회차를 시작하게 합니다.
+    pub fn restart_now(&mut self, now_ms: u64) {
+        self.pending.clear();
+        self.next_start_ms = now_ms;
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -229,13 +269,42 @@ mod tests {
     }
 
     #[test]
-    fn probes_rotate_across_games_and_skip_the_current_warm_target() {
-        let plan = plan_with((true, Some(9)), (true, Some(5)));
-        assert_eq!(choose_probe_target(&plan, 0, None, &|_| true), Some(0));
-        assert_eq!(choose_probe_target(&plan, 1, None, &|_| true), Some(1));
-        assert_eq!(choose_probe_target(&plan, 0, Some(0), &|_| true), Some(1));
-        assert_eq!(choose_probe_target(&plan, 1, None, &|g| g.name == "Call of Duty"), Some(0));
-        assert_eq!(choose_probe_target(&plan, 0, None, &|_| false), None);
+    fn a_probe_round_covers_every_usable_game_most_recent_play_first_and_games_without_a_record_last() {
+        assert_eq!(probe_order(&plan_with((true, Some(9)), (true, Some(5))), &|_| true), [0, 1]);
+        assert_eq!(probe_order(&plan_with((true, Some(5)), (true, Some(9))), &|_| true), [1, 0]);
+        assert_eq!(probe_order(&plan_with((true, None), (true, Some(5))), &|_| true), [1, 0], "기록 없는 게임은 맨 뒤");
+        assert_eq!(probe_order(&plan_with((true, Some(5)), (true, None)), &|_| true), [0, 1]);
+        assert_eq!(probe_order(&plan_with((true, None), (true, None)), &|_| true), [0, 1], "둘 다 기록이 없으면 지시 파일 순서");
+        assert_eq!(probe_order(&plan_with((true, Some(9)), (true, Some(5))), &|g| g.name == "VALORANT"), [1]);
+        assert!(probe_order(&plan_with((true, Some(9)), (true, Some(5))), &|_| false).is_empty());
+    }
+
+    #[test]
+    fn a_probe_round_hands_out_all_games_then_waits_ten_minutes_from_its_start() {
+        let mut round = ProbeRound::default();
+        assert!(round.due(0), "서비스 시작 때는 바로 시작");
+        round.begin(1_000, vec![2, 0, 1]);
+        assert!(!round.due(1_000), "진행 중인 회차가 있으면 새 회차가 아님");
+        assert_eq!((round.take_next(), round.take_next(), round.take_next(), round.take_next()), (Some(2), Some(0), Some(1), None));
+        assert!(!round.due(1_000 + PROBE_EVERY_MS - 1));
+        assert!(round.due(1_000 + PROBE_EVERY_MS), "다음 회차는 회차 시작에서 10분 뒤");
+        round.begin(1_000 + PROBE_EVERY_MS, vec![0]);
+        round.restart_now(5);
+        assert!(round.due(5) && round.take_next().is_none(), "새 세대에서는 진행 중이던 회차를 버리고 바로 시작");
+    }
+
+    #[test]
+    fn a_play_end_schedules_the_next_round_but_never_postpones_an_earlier_start() {
+        let mut round = ProbeRound::default();
+        round.begin(0, vec![]);
+        round.schedule_by(100_000 + 60_000);
+        assert!(!round.due(159_999) && round.due(160_000), "플레이 종료 60초 뒤에 시작");
+        round.schedule_by(300_000);
+        assert!(round.due(160_000), "더 이른 예약을 늦추지 않음");
+        round.begin(160_000, vec![0]);
+        round.restart_now(200_000);
+        round.schedule_by(900_000);
+        assert!(round.due(200_000), "새 세대가 먼저 오면 그쪽이 바로 시작");
     }
 
     #[test]

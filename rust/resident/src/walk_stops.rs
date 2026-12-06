@@ -10,6 +10,36 @@ pub enum Kind {
     Idle,
 }
 
+/// 올리기·빠짐 확인이 `disk_busy` 로 멈추거나 시작을 미룰 때의 까닭: 다른 프로그램의 디스크 읽기·쓰기(100 ms 표본 창),
+/// 디스크 관측(800 ms 관측에서 바쁨), 느린 읽기(250 ms 이상 두 번).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BusyCause {
+    OtherIo,
+    Observation,
+    /// 순회 중 디스크 관측이 실패함 (바쁨 판정이 아님).
+    ObservationFailed,
+    SlowRead,
+}
+
+impl BusyCause {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OtherIo => "other_io",
+            Self::Observation => "observation",
+            Self::ObservationFailed => "observation_failed",
+            Self::SlowRead => "slow_read",
+        }
+    }
+}
+
+/// 로그 줄에 쓸 멈춘 까닭: `disk_busy` 에는 까닭을 괄호로 붙입니다 (예: `disk_busy (other_io)`).
+pub fn stop_label(stop: StopReason, cause: Option<BusyCause>) -> String {
+    match (stop, cause) {
+        (StopReason::DiskBusy, Some(cause)) => format!("{} ({})", stop.label(), cause.label()),
+        _ => stop.label().to_string(),
+    }
+}
+
 /// 이번 확인에서 프로세스 표본이 어떠했는가.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SampleState {
@@ -183,6 +213,16 @@ pub fn start_blocker(g: &StartGate) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_busy_stop_labels_carry_their_cause_and_other_stops_do_not() {
+        assert_eq!(stop_label(StopReason::DiskBusy, Some(BusyCause::OtherIo)), "disk_busy (other_io)");
+        assert_eq!(stop_label(StopReason::DiskBusy, Some(BusyCause::Observation)), "disk_busy (observation)");
+        assert_eq!(stop_label(StopReason::DiskBusy, Some(BusyCause::SlowRead)), "disk_busy (slow_read)");
+        assert_eq!(stop_label(StopReason::DiskBusy, Some(BusyCause::ObservationFailed)), "disk_busy (observation_failed)");
+        assert_eq!(stop_label(StopReason::DiskBusy, None), "disk_busy");
+        assert_eq!(stop_label(StopReason::Completed, Some(BusyCause::OtherIo)), "completed");
+    }
 
     type Mutate<T> = fn(&mut T);
 

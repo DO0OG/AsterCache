@@ -54,22 +54,6 @@ public sealed class VolatileFilesTests
     }
 
     [Fact]
-    public void AnIdleLiftCandidateIsACacheNamedOrMarkedFileThatTheIdleLiftDoesNotKeepOut()
-    {
-        var marks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            [@"D:\game\xpak_cache\data1.xpakdata"] = VolatileFiles.ChangedAloneReason,
-            [@"D:\game\shader.psolib"] = VolatileFiles.TempReplacedReason,
-        };
-
-        Assert.True(VolatileFiles.IsIdleLiftCandidate(@"D:\game\xpak_cache\data1.xpakdata", marks)); // 표시된 가변 파일
-        Assert.True(VolatileFiles.IsIdleLiftCandidate(@"D:\game\Cache_7.bin", marks)); // 이름이 cache*
-        Assert.False(VolatileFiles.IsIdleLiftCandidate(@"D:\game\data.pak", marks)); // 보통 데이터 파일은 기존 집합의 몫
-        Assert.False(VolatileFiles.IsIdleLiftCandidate(@"D:\game\shader.psolib", marks)); // 바꿔 끼우는 파일
-        Assert.False(VolatileFiles.IsIdleLiftCandidate(@"D:\game\cache.log", marks)); // 로그
-    }
-
-    [Fact]
     public void ABulkChangeWithinTheWindowCountsAsAnUpdateAndTheOthersStayAlone()
     {
         long second = TimeSpan.TicksPerSecond;

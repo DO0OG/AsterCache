@@ -446,11 +446,27 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
         return false;
     }
 
-    /// 들여쓰기 없는 UTF-8 JSON 으로 직렬화하고, maxBytes 를 넘으면 마지막 플레이가 가장 오래된 게임부터 set 을 비워 집합에 의존하는 허락만 끄고 한도 안에 들 때까지 줄입니다. 게임 목록과 trace 허락은 그대로 둡니다.
-    internal static byte[] FitToLimit(JObject document, long maxBytes)
+    /// 상주 서비스가 게임이 뜬 순간과 플레이 중에 지시 파일이 같은 내용인지 다시 읽어 확인하는 크기 상한 (rust/resident/src/constants.rs PLAN_START_REREAD_MAX_BYTES).
+    public const long StartRereadBytes = 4L << 20;
+
+    /// 들여쓰기 없는 UTF-8 JSON 으로 직렬화하고, maxBytes 를 넘으면 먼저 유휴 전용 항목 (set.idle_only) 을 마지막 플레이가 가장 오래된 게임부터 버리고, 그래도 넘으면 마지막 플레이가 가장 오래된 게임부터 set 을 비워 집합에 의존하는 허락만 끄고 한도 안에 들 때까지 줄입니다. 게임 목록과 trace 허락은 그대로 둡니다.
+    /// 유휴 전용 항목 때문에 startRereadBytes 를 새로 넘게 되면 (항목을 뺀 크기는 안에 드는 경우) 그 항목의 뒤쪽 범위를 덜어 내 경계 안에 둡니다: 기존 집합의 시작 접근·다시 읽기가 지시 파일을 확인하지 못해 멈추지 않게.
+    internal static byte[] FitToLimit(JObject document, long maxBytes, long startRereadBytes = StartRereadBytes)
     {
         byte[] bytes = Serialize(document);
-        if (bytes.Length <= maxBytes || !document.TryGetValue("games", out object? list) || list is not List<object?> games)
+        if (!document.TryGetValue("games", out object? list) || list is not List<object?> games)
+        {
+            return bytes;
+        }
+
+        JObject[] withIdle = [.. games.OfType<JObject>().Where(g => g.TryGetValue("set", out object? set) && set is JObject s && s.ContainsKey("idle_only"))
+            .OrderBy(g => g.TryGetValue("last_play_end_filetime", out object? end) && end is long at ? at : long.MinValue)];
+        if (withIdle.Length > 0)
+        {
+            bytes = FitIdleOnly(document, bytes, maxBytes, startRereadBytes, withIdle);
+        }
+
+        if (bytes.Length <= maxBytes)
         {
             return bytes;
         }
@@ -508,6 +524,86 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
         }
 
         return bytes;
+    }
+
+    /// 유휴 전용 항목만 줄입니다: 한도 (maxBytes) 를 넘으면 오래된 게임부터 항목을 버리고, 항목 때문에 경계 (startRereadBytes) 를 새로 넘으면 뒤쪽 범위를 덜어 냅니다.
+    private static byte[] FitIdleOnly(JObject document, byte[] bytes, long maxBytes, long startRereadBytes, JObject[] withIdle)
+    {
+        foreach (JObject game in withIdle)
+        {
+            if (bytes.Length <= maxBytes)
+            {
+                break;
+            }
+
+            _ = ((JObject)game["set"]!).Remove("idle_only");
+            bytes = Serialize(document);
+        }
+
+        if (bytes.Length <= startRereadBytes)
+        {
+            return bytes;
+        }
+
+        // 항목을 뺀 크기가 경계 안일 때만 (이미 경계를 넘은 지시 파일은 항목 탓이 아님) 항목의 뒤쪽 범위를 덜어 냄
+        JObject[] remaining = [.. withIdle.Where(game => game["set"] is JObject set && set.ContainsKey("idle_only"))];
+        var removed = remaining.Select(game => (Set: (JObject)game["set"]!, Idle: ((JObject)game["set"]!)["idle_only"])).ToArray();
+        foreach (var item in removed)
+        {
+            _ = item.Set.Remove("idle_only");
+        }
+
+        bool withoutFits = Serialize(document).Length <= startRereadBytes;
+        foreach (var item in removed)
+        {
+            item.Set["idle_only"] = item.Idle;
+        }
+
+        if (!withoutFits)
+        {
+            return bytes;
+        }
+
+        foreach (JObject game in remaining)
+        {
+            JObject set = (JObject)game["set"]!;
+            while (bytes.Length > startRereadBytes && set.TryGetValue("idle_only", out object? idleValue) && idleValue is JObject idle && idle["ranges"] is List<object?> { Count: > 0 } ranges)
+            {
+                long excess = bytes.Length - startRereadBytes;
+                int removeCount = (int)Math.Min(ranges.Count, Math.Max(1, (excess + 15) / 16));
+                ranges.RemoveRange(ranges.Count - removeCount, removeCount);
+                if (ranges.Count == 0)
+                {
+                    _ = set.Remove("idle_only");
+                }
+                else
+                {
+                    PruneIdleFiles(idle);
+                }
+
+                bytes = Serialize(document);
+            }
+        }
+
+        return bytes;
+    }
+
+    /// 범위가 쓰지 않는 유휴 전용 파일을 지우고 범위의 파일 번호를 다시 매깁니다.
+    private static void PruneIdleFiles(JObject idle)
+    {
+        if (idle["files"] is not List<object?> files || idle["ranges"] is not List<object?> ranges)
+        {
+            return;
+        }
+
+        int[] used = [.. ranges.OfType<List<object?>>().Select(row => (int)(long)row[0]!).Distinct().Order()];
+        var remap = used.Select((index, position) => (index, position)).ToDictionary(item => item.index, item => (long)item.position);
+        foreach (List<object?> row in ranges.OfType<List<object?>>())
+        {
+            row[0] = remap[(int)(long)row[0]!];
+        }
+
+        idle["files"] = used.Select(index => files[index]).ToList();
     }
 
     private static bool TrimMatchRanges(JObject set, int removeCount)
@@ -756,12 +852,25 @@ public sealed class ResidentFileQueries
                 return cached;
             }
 
-            var info = new ResidentPlanFileInfo(id.FileReference, length, ticks, file.LastWriteTimeUtc.ToFileTimeUtc(), FileGuards.FileAttributes(path));
+            var info = new ResidentPlanFileInfo(id.FileReference, length, ticks, file.LastWriteTimeUtc.ToFileTimeUtc(), FileGuards.FileAttributes(path), handle is null ? null : ChangeTimeOf(handle));
             return _cache[path] = new Snapshot(info, id, finalPath);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or Win32Exception or ArgumentException or NotSupportedException)
         {
             _cache.Remove(path);
+            return null;
+        }
+    }
+
+    // 속성 전용 핸들에서 ChangeTime 을 읽습니다 (읽지 못하면 null: 상주 서비스는 그 값 없이 ID·길이·수정 시각만 대조).
+    private static long? ChangeTimeOf(SafeFileHandle handle)
+    {
+        try
+        {
+            return FileTimes.ChangeTime(handle);
+        }
+        catch (Win32Exception)
+        {
             return null;
         }
     }

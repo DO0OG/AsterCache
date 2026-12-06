@@ -369,7 +369,7 @@ internal static class LoadPhasePlans
         Rebuild(g, seriesDirectory, now, out _, sessionId, cancelled, keepIfEmpty, knownGameNames, matchOnly: false);
 
     internal static List<string> Rebuild(GameSettings g, string seriesDirectory, DateTimeOffset now, out bool saved, string? sessionId = null, Func<bool>? cancelled = null,
-        bool keepIfEmpty = false, IReadOnlyCollection<string>? knownGameNames = null, bool matchOnly = false)
+        bool keepIfEmpty = false, IReadOnlyCollection<string>? knownGameNames = null, bool matchOnly = false, bool idleLift = false)
     {
         saved = false;
         void CheckCancelled()
@@ -387,9 +387,8 @@ internal static class LoadPhasePlans
         CheckCancelled();
         var table = new LoadPhasePaths();
         var skipped = new List<(string Id, string Reason)>();
-        IReadOnlyDictionary<string, string> marksBefore = AutoTracer.ReadVolatile(AutoTracer.VolatilePath(g)); // 유휴 전용 후보 (게임이 쓰는 캐시 파일) 를 알아보는 입력
-        List<LoadPhasePlayRecord> plays = LoadPhaseReader.Read(Path.GetDirectoryName(raw) ?? string.Empty, seriesDirectory, g.Name, LoadPhaseRules.ReadPlays, table, skipped, cancelled, knownGameNames,
-            path => VolatileFiles.IsIdleLiftCandidate(path, marksBefore));
+        // idleLift (설정 memory.idle_lift_written_files) 가 꺼져 있으면 유휴 전용 후보를 모으지 않고 파일 ID 도 조회하지 않으며 학습 파일에도 적지 않음: 이 기능이 없을 때와 같은 비용과 크기
+        List<LoadPhasePlayRecord> plays = LoadPhaseReader.Read(Path.GetDirectoryName(raw) ?? string.Empty, seriesDirectory, g.Name, LoadPhaseRules.ReadPlays, table, skipped, cancelled, knownGameNames, idleLift);
         CheckCancelled();
         string[] rawPaths = [.. table.Paths];
         var diskLogSkipped = new List<(string Id, string Reason)>();
@@ -444,10 +443,10 @@ internal static class LoadPhasePlans
         CheckCancelled();
         double ramMib = SystemMemory.TotalBytes() / 1048576d;
         CheckCancelled();
-        IReadOnlyDictionary<string, string> marksNow = AutoTracer.ReadVolatile(AutoTracer.VolatilePath(g)); // 이번에 새로 표시한 가변 파일까지 반영
+        IReadOnlyDictionary<string, string> marksNow = idleLift ? AutoTracer.ReadVolatile(AutoTracer.VolatilePath(g)) : new Dictionary<string, string>(); // 이번에 새로 표시한 가변 파일까지 반영
         LoadPhaseSetFile file = LoadPhaseSetBuilder.Build(plays, table, Stat, p => unbuffered.Contains(p) || IsSparse(p), LoadPhaseRules.CapBlocks(ramMib), LoadPhaseSetRule.Default, now,
             LoadPhaseSetRule.FillByFrequency, LoadPhaseRules.TotalCapBlocks(ramMib), unbuffered.Contains, FileReference, diskLogPlays, matchBase, ChangeTime, cancelled,
-            path => !unbuffered.Contains(path) && VolatileFiles.IdleLiftExclusion(path, marksNow) is null);
+            idleLift ? path => !unbuffered.Contains(path) && VolatileFiles.IdleLiftExclusion(path, marksNow) is null : null);
         if (matchOnly && matchBase is { } firstLoad)
         {
             file = firstLoad.WithMatchRangesFrom(file, cancelled);

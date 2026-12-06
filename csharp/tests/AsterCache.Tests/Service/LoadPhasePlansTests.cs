@@ -602,7 +602,12 @@ public sealed class LoadPhasePlansTests : IDisposable
         }
 
         File.WriteAllText(AutoTracer.RawTracePath(_game), "[]");
-        _ = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch);
+        _ = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch, out _, idleLift: false);
+        LoadPhaseSetFile unlearned = LoadPhasePlans.Load(_game)!;
+        Assert.Null(unlearned.IdleBlocks); // 설정이 꺼져 있으면 후보를 모으지 않고 파일 ID 도 남기지 않음
+        Assert.Null(unlearned.IdleFileReferences);
+        Assert.DoesNotContain("idle_", File.ReadAllText(LoadPhasePlans.PathOf(_game)), StringComparison.Ordinal); // 학습 파일의 모양이 이 기능이 없을 때와 같음
+        _ = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch, out _, idleLift: true);
 
         LoadPhaseSetFile learned = LoadPhasePlans.Load(_game)!;
         Assert.DoesNotContain(written, learned.Files.Keys, StringComparer.OrdinalIgnoreCase); // 읽기 목록과 파일 세대 표지에는 들어가지 않음

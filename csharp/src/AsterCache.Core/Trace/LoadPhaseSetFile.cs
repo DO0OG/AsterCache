@@ -494,11 +494,13 @@ public static class LoadPhaseSetStore
         }
 
         var blocks = new List<LoadPhaseIdleBlock>(blockRows.Count);
+        var seen = new HashSet<(long File, long Block)>();
         foreach (object? row in blockRows)
         {
             if (row is not List<object?> { Count: 4 } cells
                 || cells[0] is not long file || file < 0 || file >= paths.Count
-                || cells[1] is not long block || block < 0
+                || cells[1] is not long block || block < 0 || block > long.MaxValue / LoadBoundaries.Block // 바이트 오프셋으로 곱할 때 넘치지 않게
+                || !seen.Add((file, block)) // 같은 블록이 두 번 나오면 깨진 것
                 || cells[2] is not long plays || plays < LoadPhaseRules.IdleMinPlays
                 || cells[3] is not long latencyUs || latencyUs < 0)
             {

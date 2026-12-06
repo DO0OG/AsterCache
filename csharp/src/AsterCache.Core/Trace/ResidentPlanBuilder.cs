@@ -6,7 +6,8 @@ namespace AsterCache.Core.Trace;
 
 public sealed record ResidentPlanConfigStamp(long Length, long MTimeFileTime);
 
-public sealed record ResidentPlanFileInfo(ulong FileReference, long Length, long MTimeTicks, long MTimeFileTime, uint Attributes);
+/// ChangeTimeFileTime: 속성 전용 핸들에서 읽은 ChangeTime (FILETIME, 읽지 못했으면 null). 유휴 전용 파일의 확인 값으로만 내보냅니다.
+public sealed record ResidentPlanFileInfo(ulong FileReference, long Length, long MTimeTicks, long MTimeFileTime, uint Attributes, long? ChangeTimeFileTime = null);
 
 public sealed record ResidentPlanGameInput(
     string Name,
@@ -414,14 +415,14 @@ public static class ResidentPlanBuilder
         HashSet<string> holdPaths = new(graded.Select(g => g.Range.Path).Where(path => holdOf[path]), StringComparer.OrdinalIgnoreCase);
         // 유휴 전용 범위: 첫 로딩·경기 구간 범위를 채우고 남는 몫 안에서만 (집합 전체 상한과 범위 수 상한을 같이 지킴). 기존 집합의 파일과 겹치는 파일은 넣지 않음.
         JObject? idleOnly = BuildIdleOnly(game, source, Math.Min(LoadPhaseRules.IdleCapBytes, Math.Max(0, totalCap - bytes - matchBytes)), Math.Max(0, MaxGradedRanges - graded.Count - matchRanges.Count),
-            metadata, fileInfo, headBytes, layout, fileAllowed, cancelled);
+            metadata, fileInfo, layout, fileAllowed, cancelled);
         return (BuildSetDocument("load_phases", source.BuiltAtUtc.UtcDateTime.ToFileTimeUtc(), (long)source.Plays, totalCap, bytes,
             InPhysicalOrder(ranges, physical, [.. graded.Select(g => g.Grade)]), metadata, holdPaths, matchRanges, idleOnly), null);
     }
 
     /// 지시 파일 set.idle_only: 게임이 제자리에서 고쳐 쓰는 파일의 되풀이 블록을 우선순위 (플레이 수 → 읽기 지연 합) 순으로 byteCap·entryCap 까지 고르고, 파일 배치 순으로 정렬해 [파일 번호, 오프셋, 길이] 로 냅니다.
-    /// 파일 확인 값 (ID·길이·수정 시각) 은 지금 파일에서 찍으며, 집합을 만든 때의 파일 ID 와 다르거나 (새로 만들어진 파일) 기존 집합에 든 파일, 압축·스파스·실행 이미지인 파일은 그 파일의 후보를 버립니다.
-    /// 등록 게임이 떠 있으면 (cancelled) 파일을 조회하지 않고 이 항목을 비웁니다. 고를 블록이 없으면 null.
+    /// 파일 확인 값 (ID·길이·수정 시각·ChangeTime) 은 속성 전용 핸들로 지금 파일에서 찍으며, 집합을 만든 때의 파일 ID 와 다르거나 (새로 만들어진 파일) 기존 집합에 든 파일, 압축·스파스 파일은 그 파일의 후보를 버립니다.
+    /// 파일의 데이터는 읽지 않습니다: 실행 이미지가 아니라는 근거는 학습 때 기록 (쓰기가 관측되고 페이징 읽기가 없는 파일) 에서 이미 가렸습니다. 등록 게임이 떠 있으면 (cancelled) 파일을 조회하지 않고 이 항목을 비웁니다. 고를 블록이 없으면 null.
     private static JObject? BuildIdleOnly(
         ResidentPlanGameInput game,
         LoadPhaseSetFile source,
@@ -429,7 +430,6 @@ public static class ResidentPlanBuilder
         int entryCap,
         IReadOnlyDictionary<string, ResidentPlanFileInfo> setFiles,
         Func<string, ResidentPlanFileInfo?> fileInfo,
-        Func<string, byte[]?> headBytes,
         Func<string, FileLayoutInfo?> layout,
         Func<ResidentPlanGameInput, string, bool>? fileAllowed,
         Func<bool>? cancelled)
@@ -455,7 +455,6 @@ public static class ResidentPlanBuilder
                 && IsAllowed(game, path, fileAllowed) && !AntiCheat.IsProcessName(Path.GetFileName(path))
                 && fileInfo(path) is { FileReference: not 0, Length: > 0 } info && info.FileReference == savedReference && usedReferences.Add(info.FileReference)
                 && !FileHoldRules.IsCompressed(info.Attributes) && !FileHoldRules.IsSparse(info.Attributes)
-                && headBytes(path) is { Length: 2 } head && !FileHoldRules.IsExecutableImage(head)
                 && IsAllowed(game, path, fileAllowed) && layout(path) is { ClusterBytes: > 0, Extents.Count: > 0 } placement)
             {
                 verdict = (info, placement);
@@ -466,10 +465,12 @@ public static class ResidentPlanBuilder
         }
 
         var selected = new List<(string Path, long Block, long Length)>();
+        var chosen = new HashSet<(string Path, long Block)>(new BlockKeyComparer());
         long bytes = 0;
+        int runs = 0; // 이어진 블록을 한 범위로 합친 뒤의 범위 수: 이웃 블록이 이미 골라져 있으면 늘지 않음
         foreach (LoadPhaseIdleBlock block in blocks.OrderByDescending(block => block.Plays).ThenByDescending(block => block.LatencyUs))
         {
-            if (selected.Count >= entryCap || bytes >= byteCap)
+            if (bytes >= byteCap)
             {
                 break;
             }
@@ -480,11 +481,13 @@ public static class ResidentPlanBuilder
             }
 
             long length = Math.Min(LoadBoundaries.Block, file.Info.Length - (block.Block * LoadBoundaries.Block));
-            if (bytes + length > byteCap)
+            int joined = (chosen.Contains((block.Path, block.Block - 1)) ? 1 : 0) + (chosen.Contains((block.Path, block.Block + 1)) ? 1 : 0);
+            if (bytes + length > byteCap || runs + 1 - joined > entryCap || !chosen.Add((block.Path, block.Block)))
             {
                 continue;
             }
 
+            runs += 1 - joined;
             selected.Add((block.Path, block.Block, length));
             bytes += length;
         }
@@ -519,7 +522,7 @@ public static class ResidentPlanBuilder
                 "files", files.Select(path =>
                 {
                     ResidentPlanFileInfo info = usable[path]!.Value.Info;
-                    return (object?)new JObject
+                    var row = new JObject
                     {
                         { "path", path },
                         { "file_ref", "0x" + info.FileReference.ToString("x16", System.Globalization.CultureInfo.InvariantCulture) },
@@ -527,6 +530,12 @@ public static class ResidentPlanBuilder
                         { "mtime_filetime", info.MTimeFileTime },
                         { "hold", false },
                     };
+                    if (info.ChangeTimeFileTime is { } changeTime)
+                    {
+                        row.Add("change_time_filetime", changeTime); // 선택 필드: 상주 서비스가 열린 핸들의 ChangeTime 과 대조
+                    }
+
+                    return (object?)row;
                 }).ToList()
             },
             { "ranges", ordered.Select(op => (object?)new List<object?> { (long)indexes[op.Op.Path], op.Op.Offset, op.Op.Length }).ToList() },
@@ -1037,6 +1046,15 @@ public static class ResidentPlanBuilder
         }
 
         return set;
+    }
+
+    private sealed class BlockKeyComparer : IEqualityComparer<(string Path, long Block)>
+    {
+        public bool Equals((string Path, long Block) left, (string Path, long Block) right) =>
+            left.Block == right.Block && string.Equals(left.Path, right.Path, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((string Path, long Block) value) =>
+            HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(value.Path), value.Block);
     }
 
     private static bool IsAllowed(ResidentPlanGameInput game, string path, Func<ResidentPlanGameInput, string, bool>? fileAllowed) =>

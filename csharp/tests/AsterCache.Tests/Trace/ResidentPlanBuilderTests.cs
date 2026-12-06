@@ -700,12 +700,16 @@ public sealed class ResidentPlanBuilderTests
     };
 
     private static JObject IdleDocument(LoadPhaseSetFile source, IReadOnlyDictionary<string, string?>? idleExclusions, long capBytes = 64 * BlockBytes, Func<string, ResidentPlanFileInfo?>? info = null,
-        Func<string, byte[]?>? head = null, Func<bool>? cancelled = null)
+        Func<bool>? cancelled = null, Action<string>? onHead = null)
     {
         const string held = @"D:\game\a.pak";
         var exclusions = new Dictionary<string, string?> { [held] = null };
         ResidentPlanGameInput game = Game(source, exclusions, capBytes) with { IdleLiftExclusions = idleExclusions };
-        return ResidentPlanBuilder.Build(Input(game), info ?? (path => Info(path, 32 * Mib)), head ?? (_ => [0, 0]), _ => Layout(1), cancelled: cancelled);
+        return ResidentPlanBuilder.Build(Input(game), info ?? (path => Info(path, 32 * Mib)), path =>
+        {
+            onHead?.Invoke(path);
+            return [0, 0];
+        }, _ => Layout(1), cancelled: cancelled);
     }
 
     private static LoadPhaseSetFile SourceWithIdle(params (long Block, int Plays, long LatencyUs)[] blocks) =>
@@ -738,7 +742,7 @@ public sealed class ResidentPlanBuilderTests
     {
         // 블록 0·1·2 는 이어져 한 범위, 블록 9 는 떨어진 범위. 우선순위 (플레이 수, 지연 합) 는 범위 합침과 상관없이 선택에만 쓰임.
         LoadPhaseSetFile source = SourceWithIdle((9, 2, 10), (0, 4, 5), (1, 3, 5), (2, 3, 6));
-        JObject set = ExportedSet(IdleDocument(source, AllowIdle(Written), info: path => path == Written ? new ResidentPlanFileInfo(ReferenceOf(path), 10 * Mib, 77, 134090208000000099, 0) : Info(path, 32 * Mib)));
+        JObject set = ExportedSet(IdleDocument(source, AllowIdle(Written), info: path => path == Written ? new ResidentPlanFileInfo(ReferenceOf(path), 10 * Mib, 77, 134090208000000099, 0, 555) : Info(path, 32 * Mib)));
         JObject idle = Assert.IsType<JObject>(set["idle_only"]);
         AssertTheResidentServiceAccepts(set);
 
@@ -748,6 +752,7 @@ public sealed class ResidentPlanBuilderTests
         Assert.Equal(10 * Mib, file["length"]);
         Assert.Equal(134090208000000099L, file["mtime_filetime"]);
         Assert.Equal(false, file["hold"]);
+        Assert.Equal(555L, file["change_time_filetime"]); // 속성 전용 핸들에서 읽은 ChangeTime
         List<List<object?>> ranges = [.. Assert.IsType<List<object?>>(idle["ranges"]).Select(row => Assert.IsType<List<object?>>(row))];
         Assert.Equal([(0L, 0L, 3 * BlockBytes), (0L, 9 * BlockBytes, BlockBytes)], ranges.Select(range => (Assert.IsType<long>(range[0]), Assert.IsType<long>(range[1]), Assert.IsType<long>(range[2]))).OrderBy(range => range.Item2));
         Assert.All(ranges, range => Assert.Equal(3, range.Count)); // [파일 번호, 오프셋, 길이] (등급 없음)
@@ -778,13 +783,36 @@ public sealed class ResidentPlanBuilderTests
         Assert.False(ExportedSet(IdleDocument(source, AllowIdle(Written), info: path => path == Written ? new ResidentPlanFileInfo(ReferenceOf(path) + 1, 10 * Mib, 1, 2, 0) : Info(path, 32 * Mib))).ContainsKey("idle_only")); // 파일이 새로 만들어짐
         Assert.False(ExportedSet(IdleDocument(source, AllowIdle(Written), info: path => path == Written ? new ResidentPlanFileInfo(ReferenceOf(path), 10 * Mib, 1, 2, 0x800) : Info(path, 32 * Mib))).ContainsKey("idle_only")); // 압축
         Assert.False(ExportedSet(IdleDocument(source, AllowIdle(Written), info: path => path == Written ? new ResidentPlanFileInfo(ReferenceOf(path), 10 * Mib, 1, 2, 0x200) : Info(path, 32 * Mib))).ContainsKey("idle_only")); // 스파스
-        Assert.False(ExportedSet(IdleDocument(source, AllowIdle(Written), head: path => path == Written ? [(byte)'M', (byte)'Z'] : [0, 0])).ContainsKey("idle_only")); // 실행 이미지
         Assert.False(ExportedSet(IdleDocument(source, AllowIdle(Written), info: path => path == Written ? null : Info(path, 32 * Mib))).ContainsKey("idle_only")); // 파일을 조회할 수 없음
 
         // 기존 집합에 든 파일 (같은 경로) 은 항목에 넣지 않음
         LoadPhaseSetFile overlapping = WithIdleBlocks(SetOf([(a, 0L, 1.0)]), a, (5, 3, 1));
         Assert.False(ExportedSet(IdleDocument(overlapping, AllowIdle(a))).ContainsKey("idle_only"));
         Assert.True(ExportedSet(IdleDocument(overlapping, AllowIdle(a))).ContainsKey("files"));
+    }
+
+    [Fact]
+    public void IdleOnlyNeverReadsTheDataOfAFileAndHasNoChangeTimeFieldWhenItCouldNotBeRead()
+    {
+        var headReads = new List<string>();
+        JObject set = ExportedSet(IdleDocument(SourceWithIdle((0, 3, 1)), AllowIdle(Written), onHead: headReads.Add));
+        JObject file = Assert.IsType<JObject>(Assert.Single(Assert.IsType<List<object?>>(Assert.IsType<JObject>(set["idle_only"])["files"])));
+
+        Assert.DoesNotContain(Written, headReads); // 유휴 전용 후보는 실행 이미지 판정용 2바이트도 읽지 않음
+        Assert.False(file.ContainsKey("change_time_filetime")); // ChangeTime 을 읽지 못한 파일 정보에는 필드를 적지 않음 (상주 서비스는 ID·길이·수정 시각만 대조)
+    }
+
+    [Fact]
+    public void IdleOnlyCountsTheRangesAfterNeighbouringBlocksAreJoined()
+    {
+        // 이어진 블록 20,000 개는 한 범위로 합쳐지므로 범위 수 한도 (16,384 - 기존 범위) 에 걸리지 않고 모두 들어감
+        LoadPhaseSetFile source = SourceWithIdle([.. Enumerable.Range(100, 20_000).Select(block => ((long)block, 2, 1L))]);
+        JObject set = ExportedSet(IdleDocument(source, AllowIdle(Written), capBytes: 40_000 * BlockBytes, info: path => path == Written ? new ResidentPlanFileInfo(ReferenceOf(path), 4L << 30, 77, 1, 0) : Info(path, 32 * Mib)));
+
+        JObject idle = Assert.IsType<JObject>(set["idle_only"]);
+        List<object?> ranges = Assert.IsType<List<object?>>(idle["ranges"]);
+        Assert.Equal([0L, 100 * BlockBytes, 16_384 * BlockBytes], Assert.IsType<List<object?>>(Assert.Single(ranges))); // 크기 상한 1 GiB 까지 한 범위
+        AssertTheResidentServiceAccepts(set);
     }
 
     [Fact]

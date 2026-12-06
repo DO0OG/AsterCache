@@ -59,10 +59,6 @@ public static class VolatileFiles
         return marked.TryGetValue(path, out string? why) && why is TempReplacedReason or ConfirmedReplacementReason ? why : null;
     }
 
-    /// 쓰기로 집계되지 않았어도 게임이 쓰는 캐시 파일로 보는 파일인가: 위 제외에 걸리지 않고, 이름이 cache* 이거나 트레이스가 가변으로 표시한 파일.
-    public static bool IsIdleLiftCandidate(string path, IReadOnlyDictionary<string, string> marked) =>
-        IdleLiftExclusion(path, marked) is null && (Path.GetFileName(path).StartsWith("cache", StringComparison.OrdinalIgnoreCase) || marked.ContainsKey(path));
-
     /// 계획 stats 에 계획을 만들 때 반영한 트레이스 가변 표시 수를 남기는 키: 표시가 이보다 늘면 계획이 새 표시 파일을 들고 있는지 다시 봅니다.
     public const string MarksKey = "volatile_marks";
 

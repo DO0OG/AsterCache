@@ -256,4 +256,79 @@ public sealed class ResidentPlanExporterTests
         List<object?> matchRanges = Assert.IsType<List<object?>>(keptSet["match_ranges"]);
         Assert.Equal([1L, 0L, 65_536L, 7L], Assert.IsType<List<object?>>(matchRanges[0]));
     }
+
+    private static JObject GameWithIdleOnly(long lastPlay, int idleRanges, int matchRanges = 0, int pad = 0)
+    {
+        var set = new JObject
+        {
+            { "source", "load_phases" },
+            { "bytes", 65_536L },
+            { "files", new List<object?> { new JObject { { "path", "base.pak" }, { "hold", true } }, new JObject { { "path", new string('p', pad) }, { "hold", false } } } },
+            { "ranges", new List<object?> { new List<object?> { 0L, 0L, 65_536L, 7L } } },
+        };
+        if (matchRanges > 0)
+        {
+            set["match_ranges"] = Enumerable.Range(0, matchRanges).Select(i => (object?)new List<object?> { 1L, i * 65_536L, 65_536L, 3L }).ToList();
+        }
+
+        set["idle_only"] = new JObject
+        {
+            { "files", new List<object?> { new JObject { { "path", "idle-a.bin" }, { "hold", false } }, new JObject { { "path", "idle-b.bin" }, { "hold", false } } } },
+            { "ranges", Enumerable.Range(0, idleRanges).Select(i => (object?)new List<object?> { i % 2 == 0 ? 0L : 1L, i * 65_536L, 65_536L }).ToList() },
+        };
+        return new JObject { { "name", $"g{lastPlay}" }, { "last_play_end_filetime", lastPlay }, { "set", set } };
+    }
+
+    [Fact]
+    public void AnOversizedPlanDropsTheIdleOnlyItemsBeforeAnyMatchRangeOrSetAndOldestPlayFirst()
+    {
+        JObject plan = new() { { "games", new List<object?> { GameWithIdleOnly(200, 40, matchRanges: 3), GameWithIdleOnly(100, 40, matchRanges: 3) } } };
+        int full = ResidentPlanExporter.FitToLimit(plan, long.MaxValue).Length;
+        int oneIdleGone = Serialized(plan, dropIdleOf: 1);
+
+        byte[] fitted = ResidentPlanExporter.FitToLimit(plan, oneIdleGone); // 항목 하나를 버리면 한도 안
+
+        Assert.True(fitted.Length <= oneIdleGone && oneIdleGone < full);
+        JObject newer = Assert.IsType<JObject>(Assert.IsType<JObject>(Assert.IsType<List<object?>>(plan["games"])[0])["set"]);
+        JObject older = Assert.IsType<JObject>(Assert.IsType<JObject>(Assert.IsType<List<object?>>(plan["games"])[1])["set"]);
+        Assert.True(newer.ContainsKey("idle_only") && !older.ContainsKey("idle_only"), "마지막 플레이가 오래된 게임의 항목부터 버림");
+        Assert.Equal(3, Assert.IsType<List<object?>>(older["match_ranges"]).Count); // 경기 범위는 그대로
+        Assert.NotNull(older["ranges"]);
+
+        ResidentPlanExporter.FitToLimit(plan, 1);
+        Assert.All(Assert.IsType<List<object?>>(plan["games"]).OfType<JObject>(), game => Assert.Null(game["set"])); // 항목을 모두 버려도 넘으면 지금처럼 집합을 비움
+    }
+
+    private static int Serialized(JObject plan, int dropIdleOf)
+    {
+        JObject copy = Assert.IsType<JObject>(JsonRead.Parse(PyJson.Dumps(plan, ensureAscii: false, compact: true)));
+        JObject game = Assert.IsType<JObject>(Assert.IsType<List<object?>>(copy["games"])[dropIdleOf]);
+        _ = Assert.IsType<JObject>(game["set"]).Remove("idle_only");
+        return PyJson.Utf8.GetBytes(PyJson.Dumps(copy, ensureAscii: false, compact: true)).Length;
+    }
+
+    [Fact]
+    public void AnIdleOnlyItemThatWouldPushThePlanOverTheStartRereadLimitIsTrimmedInsideItAndOnlyThenAndNeverWhenTheLimitWasAlreadyPassed()
+    {
+        JObject plan = new() { { "games", new List<object?> { GameWithIdleOnly(100, 400) } } };
+        JObject withoutIdle = new() { { "games", new List<object?> { GameWithIdleOnly(100, 400) } } };
+        _ = Assert.IsType<JObject>(Assert.IsType<JObject>(Assert.IsType<List<object?>>(withoutIdle["games"])[0])["set"]).Remove("idle_only");
+        int bare = ResidentPlanExporter.FitToLimit(withoutIdle, long.MaxValue, long.MaxValue).Length;
+        long limit = bare + 3_000; // 항목을 빼면 경계 안, 더하면 경계를 넘는 경계
+
+        byte[] fitted = ResidentPlanExporter.FitToLimit(plan, long.MaxValue, limit);
+
+        Assert.True(fitted.Length <= limit);
+        JObject idle = Assert.IsType<JObject>(Assert.IsType<JObject>(Assert.IsType<JObject>(Assert.IsType<List<object?>>(plan["games"])[0])["set"])["idle_only"]);
+        List<object?> ranges = Assert.IsType<List<object?>>(idle["ranges"]);
+        Assert.InRange(ranges.Count, 1, 399);
+        Assert.All(ranges.OfType<List<object?>>(), row => Assert.InRange((long)row[0]!, 0, Assert.IsType<List<object?>>(idle["files"]).Count - 1)); // 파일 번호가 남은 파일 목록 안
+
+        // 항목 없이도 경계를 넘은 지시 파일은 항목 탓이 아니므로 줄이지 않음
+        JObject big = new() { { "games", new List<object?> { GameWithIdleOnly(100, 400, pad: 6_000) } } };
+        byte[] kept = ResidentPlanExporter.FitToLimit(big, long.MaxValue, 5_000);
+        JObject bigIdle = Assert.IsType<JObject>(Assert.IsType<JObject>(Assert.IsType<JObject>(Assert.IsType<List<object?>>(big["games"])[0])["set"])["idle_only"]);
+        Assert.Equal(400, Assert.IsType<List<object?>>(bigIdle["ranges"]).Count);
+        Assert.True(kept.Length > 5_000);
+    }
 }

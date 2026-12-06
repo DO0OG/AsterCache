@@ -45,7 +45,7 @@ public sealed class FileEventCollectorTests
     public void AReadWithoutACompletionEventIsCountedAndSavedWithZeroEndTime()
     {
         (FileEventCollector c, _) = Create();
-        c.OnName(5, Game); // 열기 이벤트를 못 본 파일은 이름 이벤트 (파일 열쇠) 로 풂
+        c.OnName(5, Game); // 열기 이벤트를 못 본 파일은 이름 이벤트 (파일 키) 로 풂
         c.OnRead(200, GamePid, 0xA, 0xF1, 5, 0, 4096, 0);
         c.OnRead(210, GamePid, 0xB, 0xF1, 5, 4096, 4096, 0);
         c.OnOperationEnd(250, 0xB, 0, 4096);

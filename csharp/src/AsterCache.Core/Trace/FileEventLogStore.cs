@@ -13,7 +13,7 @@ public enum FileEventKind : byte
 
 /// 플레이 전체의 파일 수준 이벤트 하나 (고정 48 바이트). Qpc 는 이벤트 시각의 QPC 틱 (Stopwatch 와 같은 시계)입니다.
 /// 종류별 칸의 뜻:
-/// - Open: Offset 은 파일 객체 주소 (닫기와 짝지을 열쇠), Flags 는 열기 옵션 (CreateOptions 원값, 캐시 없는 열기 비트 0x8 포함), Status 는 공유 방식 (FileShare 원값), ExtraInfo 는 생성 방식 (CreateDisposition 원값).
+/// - Open: Offset 은 이 파일 안에서만 쓰는 열기 번호 (닫기와 짝지을 키), Flags 는 열기 옵션 (CreateOptions 원값, 캐시 없는 열기 비트 0x8 포함), Status 는 공유 방식 (FileShare 원값), ExtraInfo 는 생성 방식 (CreateDisposition 원값).
 /// - Read: Qpc 는 요청 시각, EndQpc 는 완료 시각 (완료 이벤트를 받지 못했으면 0), Offset 은 파일 안 위치, Size 는 요청 바이트, Flags 는 IoFlags 원값, Status 는 완료 상태 코드 (NtStatus, 완료가 없으면 0), ExtraInfo 는 완료 이벤트가 알린 처리 바이트의 하위 32 비트.
 /// - Close: Offset 은 파일 객체 주소.
 /// NameId 는 파일 이름 표의 번호 (1 부터, 0 은 이름을 모름). Process 는 ReadProcessAttribution 값 (1 은 게임 프로세스 트리, 2 는 그 밖).
@@ -41,11 +41,13 @@ public sealed record FileEventLogData(
     IReadOnlyList<string> Names,
     ulong DroppedRecords,
     long? LimitReachedTick,
-    long EventsLost);
+    long EventsLost,
+    long? ObservationEndTick = null,
+    long CompletionUnknownReads = 0);
 
 /// 파일에서 읽은 기록 (시각은 플레이 시작 기준 마이크로초). 완료 시각이 없는 읽기의 EndUs 는 NoCompletion 입니다.
 public readonly record struct FileEventRow(
-    long Us, long EndUs, long Offset, uint NameId, uint Size, uint Flags, uint Status, uint ExtraInfo, FileEventKind Kind, ReadProcessAttribution Process);
+    long Us, long EndUs, long Offset, uint NameId, uint Size, uint Flags, uint Status, uint ExtraInfo, FileEventKind Kind, ReadProcessAttribution Process, bool CompletionUnknown = false);
 
 public sealed record FileEventLog(
     string SessionId,
@@ -57,14 +59,15 @@ public sealed record FileEventLog(
     long EventsLost,
     ulong ReadsWithoutCompletion,
     IReadOnlyList<string> Names,
-    IReadOnlyList<FileEventRow> Records);
+    IReadOnlyList<FileEventRow> Records,
+    uint CompletionUnknownReads = 0);
 
-/// 플레이별 파일 수준 이벤트 (열기·읽기 요청과 완료·닫기) 를 이진 파일 `<플레이 파일 줄기>.fileio.bin` 으로 저장하고 읽습니다.
+/// 플레이별 파일 수준 이벤트 (열기·읽기 요청과 완료·닫기) 를 이진 파일 `<플레이 파일 이름>.fileio.bin` 으로 저장하고 읽습니다.
 /// 형식 (버전 1, 모든 수는 little endian):
 /// - 머리 128 바이트: 0 `ACFILEV1`(8), 8 버전 u32, 12 머리 크기 u32 (128), 16 플레이 세션 ID ASCII 32 바이트, 48 플레이 시작 UTC 틱 i64, 56 관찰 시작 µs i64, 64 관찰 끝 µs i64 (모두 플레이 시작 기준),
-///   72 기록 수 u64, 80 이름 수 u32, 84 예약 u32, 88 이름 표 시작 위치 u64, 96 버린 기록 수 u64 (쓰기 지연 또는 상한), 104 상한에 닿아 멈춘 시각 µs i64 (없으면 -1),
+///   72 기록 수 u64, 80 이름 수 u32, 84 완료 여부를 알 수 없는 읽기 수 u32, 88 이름 표 시작 위치 u64, 96 버린 기록 수 u64 (쓰기 지연·쓰기 실패·상한), 104 상한에 닿아 멈춘 시각 µs i64 (없으면 -1),
 ///   112 ETW 이벤트 유실 수 i64, 120 완료 이벤트를 받지 못한 읽기 수 u64.
-/// - 기록 48 바이트씩: 시각 i64 µs (요청 또는 열기·닫기), 완료 시각 i64 µs (읽기만, 없으면 NoCompletion), 위치 i64 (읽기는 파일 안 위치, 열기·닫기는 파일 객체 주소), 이름 번호 u32, 크기 u32, 플래그 u32, 상태 u32, 추가 정보 u32, 종류 u8 (1 열기 2 읽기 3 닫기), 프로세스 u8 (1 게임 2 그 밖), 예약 u16.
+/// - 기록 48 바이트씩: 시각 i64 µs (요청 또는 열기·닫기), 완료 시각 i64 µs (읽기만, 없으면 NoCompletion), 위치 i64 (읽기는 파일 안 위치, 열기·닫기는 이 파일 안에서만 쓰는 열기 번호), 이름 번호 u32, 크기 u32, 플래그 u32, 상태 u32, 추가 정보 u32, 종류 u8 (1 열기 2 읽기 3 닫기), 프로세스 u8 (1 게임 2 그 밖), 표시 u16 (1 이면 요청·완료 짝짓기 대기 표가 넘치거나 같은 IRP 가 겹쳐 완료 여부를 알 수 없는 읽기, 그 밖은 0).
 ///   종류별 칸의 뜻은 FileEventRecord 의 주석과 같습니다.
 /// - 이름 표 (기록 뒤): 이름마다 u32 바이트 수 + UTF-8. 번호는 1 부터 표 순서입니다.
 public static class FileEventLogStore
@@ -77,8 +80,8 @@ public static class FileEventLogStore
     /// 완료 이벤트가 없는 읽기의 완료 시각 표시.
     public const long NoCompletion = long.MinValue;
 
-    /// 이 파일 하나의 상한 (플레이 하나당 512 MiB).
-    public const long MaxFileBytes = 512L * 1024 * 1024;
+    /// 파일 이벤트 기록 하나의 상한 (256 MiB): 임시 원본과 변환본 각각의 상한입니다.
+    public const long MaxFileBytes = 256L * 1024 * 1024;
 
     private static readonly byte[] Magic = Encoding.ASCII.GetBytes("ACFILEV1");
     private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
@@ -107,6 +110,7 @@ public static class FileEventLogStore
                 writer.Write(new byte[HeaderSize]); // 머리는 기록을 다 쓴 뒤 채움
                 ulong written = 0;
                 ulong noCompletion = 0;
+                ulong afterEnd = 0;
                 long originTick = data.Origin.StartedTick;
                 for (int i = 0; i < data.Records.Count && written < (ulong)maxRecords; i++)
                 {
@@ -116,10 +120,21 @@ public static class FileEventLogStore
                     }
 
                     FileEventRecord r = data.Records[i];
-                    bool read = r.Kind == FileEventKind.Read;
-                    if (read && r.EndQpc == 0)
+                    if (data.ObservationEndTick is { } end && r.Qpc > end)
                     {
-                        noCompletion++;
+                        afterEnd++;
+                        continue; // 관찰이 끝난 시각 뒤의 이벤트는 목록 중간에 섞여 있어도 저장하지 않음
+                    }
+
+                    if (r.Kind == FileEventKind.Read && data.ObservationEndTick is { } readEnd && r.EndQpc > readEnd)
+                    {
+                        r = r with { EndQpc = 0, Status = 0, ExtraInfo = 0 }; // 종료 뒤에 완료된 읽기는 요청만 남기고 완료는 저장하지 않음
+                    }
+
+                    bool read = r.Kind == FileEventKind.Read;
+                    if (read && r.EndQpc == 0 && r.Reserved == 0)
+                    {
+                        noCompletion++; // 완료 여부를 알 수 없는 읽기 (Reserved 1) 는 따로 세므로 뺌
                     }
 
                     writer.Write(RelativeUs(r.Qpc, originTick));
@@ -132,7 +147,7 @@ public static class FileEventLogStore
                     writer.Write(r.ExtraInfo);
                     writer.Write((byte)r.Kind);
                     writer.Write((byte)r.Process);
-                    writer.Write((ushort)0);
+                    writer.Write(r.Reserved);
                     written++;
                 }
 
@@ -144,7 +159,7 @@ public static class FileEventLogStore
                     writer.Write(bytes);
                 }
 
-                ulong dropped = data.DroppedRecords + (ulong)Math.Max(0, data.Records.Count - (long)written);
+                ulong dropped = data.DroppedRecords + (ulong)Math.Max(0, data.Records.Count - (long)written - (long)afterEnd); // 종료 뒤의 기록은 누락이 아님
                 stream.Position = 0;
                 writer.Write(Magic);
                 writer.Write((uint)Version);
@@ -155,7 +170,7 @@ public static class FileEventLogStore
                 writer.Write(RelativeUs(data.EndedAtUtc, data.Origin.StartedAtUtc));
                 writer.Write(written);
                 writer.Write((uint)data.Names.Count);
-                writer.Write(0u);
+                writer.Write((uint)Math.Min(uint.MaxValue, Math.Max(0, data.CompletionUnknownReads)));
                 writer.Write((ulong)namesAt);
                 writer.Write(dropped);
                 writer.Write(data.LimitReachedTick is { } limit ? RelativeUs(limit, originTick) : -1L);
@@ -202,7 +217,7 @@ public static class FileEventLogStore
         long observationEndedUs = reader.ReadInt64();
         ulong recordCount = reader.ReadUInt64();
         uint nameCount = reader.ReadUInt32();
-        _ = reader.ReadUInt32();
+        uint completionUnknown = reader.ReadUInt32();
         ulong namesAt = reader.ReadUInt64();
         ulong dropped = reader.ReadUInt64();
         long limitUs = reader.ReadInt64();
@@ -227,8 +242,8 @@ public static class FileEventLogStore
             uint extra = reader.ReadUInt32();
             var kind = (FileEventKind)reader.ReadByte();
             var process = (ReadProcessAttribution)reader.ReadByte();
-            _ = reader.ReadUInt16();
-            rows.Add(new FileEventRow(us, endUs, offset, nameId, size, flags, status, extra, kind, process));
+            ushort reserved = reader.ReadUInt16();
+            rows.Add(new FileEventRow(us, endUs, offset, nameId, size, flags, status, extra, kind, process, reserved == 1));
         }
 
         var names = new List<string>((int)nameCount);
@@ -243,7 +258,7 @@ public static class FileEventLogStore
             names.Add(Utf8.GetString(reader.ReadBytes((int)length)));
         }
 
-        return new FileEventLog(sessionId, new DateTimeOffset(startedTicks, TimeSpan.Zero), observationStartedUs, observationEndedUs, dropped, limitUs, eventsLost, noCompletion, names, rows);
+        return new FileEventLog(sessionId, new DateTimeOffset(startedTicks, TimeSpan.Zero), observationStartedUs, observationEndedUs, dropped, limitUs, eventsLost, noCompletion, names, rows, completionUnknown);
     }
 
     private static long RelativeUs(DateTimeOffset value, DateTimeOffset origin) => (value.UtcDateTime.Ticks - origin.UtcDateTime.Ticks) / TimeSpan.TicksPerMicrosecond;
@@ -253,7 +268,8 @@ public static class FileEventLogStore
 
 /// 수집이 끝난 파일 수준 이벤트 (Release 는 임시 파일을 지움).
 public sealed class FileEventSnapshot(
-    SpooledRecords<FileEventRecord> records, IReadOnlyList<string> names, ulong droppedRecords, long? limitReachedTick, long readsWithoutCompletion) : IDisposable
+    SpooledRecords<FileEventRecord> records, IReadOnlyList<string> names, ulong droppedRecords, long? limitReachedTick, long readsWithoutCompletion, long? observationEndTick = null,
+    long completionUnknownReads = 0) : IDisposable
 {
     public SpooledRecords<FileEventRecord> Records { get; } = records;
 
@@ -266,6 +282,12 @@ public sealed class FileEventSnapshot(
 
     /// 완료 이벤트를 받지 못한 읽기 수 ("파일 수준 읽기 완료 이벤트가 오지 않는 읽기" 의 실측).
     public long ReadsWithoutCompletion { get; } = readsWithoutCompletion;
+
+    /// 관찰이 끝난 시각 (QPC 틱), 없으면 null: 이 시각 뒤의 이벤트는 저장하지 않습니다.
+    public long? ObservationEndTick { get; } = observationEndTick;
+
+    /// 요청과 완료를 짝짓는 대기 표가 넘치거나 같은 IRP 가 겹쳐 완료 여부를 알 수 없게 된 읽기 수 (완료가 오지 않은 읽기와 구분).
+    public long CompletionUnknownReads { get; } = completionUnknownReads;
 
     public void Dispose() => Records.Dispose();
 }

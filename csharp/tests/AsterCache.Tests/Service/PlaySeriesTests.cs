@@ -927,6 +927,23 @@ public sealed class PlaySeriesTests
     }
 
     [Fact]
+    public async Task TheFrameAndNetworkSessionsAreStoppedBeforeTheLastSecondsAreSettledSoEventsDeliveredDuringTheStopAreKept()
+    {
+        using var dir = new TempDir();
+        using var counter = new DiskCounter();
+        var frames = new FakeFrames { OnStop = f => f.Seconds.Add(new FrameSecond(0, 7, 20, 0, 0)) }; // 정지 중에 도착한 마지막 이벤트
+        var network = new FakeNetwork { OnStop = n => n.Seconds.Add(new NetworkSecond(0, 1234, 0, 1, 0)) };
+        var recorder = new PlayRecorder(dir.Combine("play_samples.json"), new ListLog(), _ => counter, () => 8192, TimeSpan.FromMilliseconds(10), openFrames: (_, _) => frames, frameBlocker: _ => null,
+            openSeries: _ => new FakeSeries(), seriesDirectory: dir.Combine("play_series"), openNetwork: (_, _) => network);
+
+        _ = await Play(recorder, counter, "Stop Order Game", 63);
+
+        string main = Assert.Single(SeriesFiles(dir, ".csv"), f => !f.EndsWith(".lists.csv", StringComparison.Ordinal));
+        string second0 = Assert.Single(Lines(main), l => l.StartsWith("0,", StringComparison.Ordinal));
+        Assert.Equal(("7", "1234"), (Cell(second0, "frames"), Cell(second0, "net_recv_bytes")));
+    }
+
+    [Fact]
     public async Task APlayWhoseNetworkSessionCannotOpenKeepsTheFrameRecordAndLeavesTheNetworkColumnsEmpty()
     {
         using var dir = new TempDir();
@@ -1432,7 +1449,10 @@ public sealed class PlaySeriesTests
         private readonly object _gate = new();
         private readonly TaskCompletionSource<bool> _processAdded = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        public Action<FakeFrames>? OnStop { get; init; }
         public List<FrameSecond> Seconds { get; } = [];
+
+        public void Stop() => OnStop?.Invoke(this);
 
         public long AcceptedEvents => 1;
         public long EventsLost => 0;
@@ -1486,6 +1506,7 @@ public sealed class PlaySeriesTests
     {
         private readonly object _gate = new();
 
+        public Action<FakeNetwork>? OnStop { get; init; }
         public List<NetworkSecond> Seconds { get; } = [];
         public List<int> Processes { get; } = [];
         public bool Disposed { get; private set; }
@@ -1503,6 +1524,8 @@ public sealed class PlaySeriesTests
         public void EndProcess(int pid)
         {
         }
+
+        public void Stop() => OnStop?.Invoke(this);
 
         public IReadOnlyList<NetworkSecond> TakeSettled(long throughSecond)
         {

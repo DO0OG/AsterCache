@@ -1694,6 +1694,26 @@ public sealed class AutoTracerTests : IDisposable
     }
 
     [Fact]
+    public void AnInterventionFreeGameKeepsTheDiskReadLogWhenALaterExecutableWantsARawTrace()
+    {
+        EnableIoSummary();
+        GameSettings recordOnly = _game with { Mode = GameMode.RelocateOnly };
+        _rig.Settings = _rig.Settings with { Games = [recordOnly] };
+        _rig.World.Running = true;
+        _rig.World.StartTraceFactory = _ => new FakeTrace();
+        var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0 };
+        Assert.True(tracer.StartDiskReadLog(recordOnly, out _));
+
+        Assert.False(tracer.Start(recordOnly, out Task? slotReleased));
+        tracer.Step();
+
+        Assert.Null(slotReleased); // 디스크 기록 전용 세션을 멈추지 않음
+        Assert.Equal([true], _rig.World.DiskReadLogOnlyStarts);
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("raw trace skipped for this play (the game has no service intervention", StringComparison.Ordinal));
+        Assert.DoesNotContain(_rig.Log.Lines, line => line.Contains("handed off to a raw trace", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void AQuickRestartUsesANewPlayRingAndPreservesThePriorPlayCutoff()
     {
         EnableIoSummary();

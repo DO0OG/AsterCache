@@ -17,6 +17,9 @@ internal interface INetworkSource : IDisposable
     /// 이 프로세스 번호가 끝났음을 알립니다 (그 뒤 같은 번호를 다른 프로세스가 쓰면 세지 않음).
     void EndProcess(int pid);
 
+    /// 세션을 멈추고 전달 중이던 이벤트까지 처리합니다 (집계는 그대로 남아 TakeSettled 로 읽을 수 있음). 집계를 마지막으로 읽기 전에 부릅니다.
+    void Stop() { }
+
     /// `throughSecond` 이하의 확정된 초를 한 번씩만 돌려줍니다 (표본 루프 스레드에서만 부름).
     IReadOnlyList<NetworkSecond> TakeSettled(long throughSecond);
 
@@ -50,10 +53,38 @@ internal static class NetworkEventDecoder
         size = BitConverter.ToUInt32(payload.Slice(4, 4));
         return true;
     }
+
+    /// `Microsoft-Windows-Kernel-Process` 의 프로세스 시작 (번호 1) 과 종료 (번호 2) 해석. 프로세스 번호는 페이로드 앞 4 바이트, 부모 프로세스 번호는 버전 2 이하에서 12 바이트째, 버전 3 이상에서 20 바이트째입니다 (등록 정보로 확인).
+    /// 종료 이벤트는 parentPid 를 -1 로 돌려줍니다.
+    public static bool TryDecodeProcess(int eventId, int version, ReadOnlySpan<byte> payload, out int pid, out int parentPid)
+    {
+        pid = 0;
+        parentPid = -1;
+        if (eventId is not (1 or 2) || payload.Length < 4)
+        {
+            return false;
+        }
+
+        pid = unchecked((int)BitConverter.ToUInt32(payload[..4]));
+        if (eventId == 2)
+        {
+            return true;
+        }
+
+        int offset = version >= 3 ? 20 : 12;
+        if (payload.Length < offset + 4)
+        {
+            return false;
+        }
+
+        parentPid = unchecked((int)BitConverter.ToUInt32(payload.Slice(offset, 4)));
+        return true;
+    }
 }
 
 /// 게임 프로세스 번호의 네트워크 이벤트를 초별로 합산합니다. 이벤트 처리 스레드가 Add, 표본 루프 스레드가 Take 를 부릅니다 (잠금으로 보호).
-/// 프로세스 번호는 재사용되므로 끝났다고 알린 번호의 이벤트는 세지 않습니다 (시작·끝을 틱으로 가리는 프레임 집계보다 단순한 규칙: 같은 번호의 새 프로세스는 AddProcess 로 다시 셈).
+/// 게임 프로세스의 자식 프로세스도 셉니다: 프로세스 시작 이벤트 (StartProcess) 의 부모가 집계 대상이면 그 프로세스를 더하고, 프로세스 종료 이벤트 (StopProcess) 에서 뺍니다. 그래서 종료 뒤 같은 번호를 다른 프로그램이 쓰면 세지 않습니다.
+/// 프로세스 종료 이벤트 (EndProcess) 와 알림으로 끝난 번호는 세지 않습니다.
 /// 이미 가져간 초에 늦게 도착한 이벤트는 버리고 Late 로 셉니다.
 internal sealed class NetworkBuckets(long originTick, long frequency, long startSecond = 0)
 {
@@ -85,6 +116,21 @@ internal sealed class NetworkBuckets(long originTick, long frequency, long start
             _ = _pids.Remove(pid);
         }
     }
+
+    /// 프로세스 시작 이벤트: 부모가 집계 대상이면 이 프로세스도 대상으로 더합니다. 부모가 대상이 아니어도 이미 등록된 게임 프로세스는 빼지 않습니다 (등록 알림이 시작 이벤트보다 먼저 올 수 있음).
+    public void StartProcess(int pid, int parentPid)
+    {
+        lock (_gate)
+        {
+            if (_pids.Contains(parentPid))
+            {
+                _ = _pids.Add(pid);
+            }
+        }
+    }
+
+    /// 프로세스 종료 이벤트: 대상에서 뺍니다 (번호가 재사용돼도 새 프로세스는 시작 이벤트로 다시 판정).
+    public void StopProcess(int pid) => EndProcess(pid);
 
     /// 게임 프로세스의 이벤트면 true (다른 프로세스는 버림).
     public bool Add(int pid, long qpc, bool receive, uint size)
@@ -154,6 +200,8 @@ internal sealed class NetworkReceiveSession : INetworkSource
     public static readonly TimeSpan FlushInterval = TimeSpan.FromMilliseconds(500);
 
     private static readonly Guid KernelNetwork = new("7DD42A49-5329-4832-8DFD-43D979153A88");
+    private static readonly Guid KernelProcess = new("22FB2CD6-0E7B-422B-A0C7-2FAD1FD0E716"); // 프로세스 시작·종료 (자식 프로세스 추적): 이 PC 의 공급자 등록 정보로 확인한 번호 1 (시작), 2 (종료)
+    private const ulong ProcessKeyword = 0x10; // WINEVENT_KEYWORD_PROCESS
     private const ulong Ipv4AndIpv6Keywords = 0x30; // 공급자의 IPv4 키워드 (0x10) 와 IPv6 키워드 (0x20)
     private const int BufferSizeMb = 4;
 
@@ -163,6 +211,7 @@ internal sealed class NetworkReceiveSession : INetworkSource
     private readonly Task _pump;
     private long _lost;
     private int _disposed;
+    private int _stopped;
 
     private NetworkReceiveSession(string name, long originTick)
     {
@@ -171,6 +220,7 @@ internal sealed class NetworkReceiveSession : INetworkSource
         try
         {
             _ = _session.EnableProvider(KernelNetwork, TraceEventLevel.Informational, Ipv4AndIpv6Keywords);
+            _ = _session.EnableProvider(KernelProcess, TraceEventLevel.Informational, ProcessKeyword);
             _session.Source.AllEvents += OnEvent;
             _flusher = new Timer(_ => _ = EtwFlush.Flush(name), null, FlushInterval, FlushInterval);
             _pump = Task.Run(_session.Source.Process);
@@ -227,6 +277,12 @@ internal sealed class NetworkReceiveSession : INetworkSource
 
     private void OnEvent(Microsoft.Diagnostics.Tracing.TraceEvent data)
     {
+        if (data.ProviderGuid == KernelProcess)
+        {
+            OnProcessEvent((int)data.ID, data.Version, data.EventData());
+            return;
+        }
+
         if (data.ProviderGuid != KernelNetwork)
         {
             return;
@@ -235,6 +291,41 @@ internal sealed class NetworkReceiveSession : INetworkSource
         if (NetworkEventDecoder.TryDecode((int)data.ID, data.EventData(), out bool receive, out int pid, out uint size))
         {
             _ = _buckets.Add(pid, QpcOf(data), receive, size);
+        }
+    }
+
+    private void OnProcessEvent(int eventId, int version, ReadOnlySpan<byte> payload)
+    {
+        if (NetworkEventDecoder.TryDecodeProcess(eventId, version, payload, out int pid, out int parentPid))
+        {
+            if (parentPid < 0)
+            {
+                _buckets.StopProcess(pid);
+            }
+            else
+            {
+                _buckets.StartProcess(pid, parentPid);
+            }
+        }
+    }
+
+    /// 세션을 멈추고 처리 스레드가 남은 이벤트를 모두 처리하기를 기다립니다 (집계는 남음). 여러 번 불러도 한 번만 멈춥니다.
+    public void Stop()
+    {
+        if (Interlocked.Exchange(ref _stopped, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            _session.Stop();
+            _ = _pump.Wait(TimeSpan.FromSeconds(3));
+            Interlocked.Exchange(ref _lost, _session.EventsLost);
+        }
+        catch (Exception e) when (e is not (StackOverflowException or OutOfMemoryException))
+        {
+            // 정지 실패는 세션 정리를 막지 않음
         }
     }
 
@@ -251,16 +342,7 @@ internal sealed class NetworkReceiveSession : INetworkSource
         }
 
         _flusher.Dispose();
-        try
-        {
-            _session.Stop();
-            _ = _pump.Wait(TimeSpan.FromSeconds(3));
-        }
-        catch (Exception e) when (e is not (StackOverflowException or OutOfMemoryException))
-        {
-            // 정지 실패는 세션 정리를 막지 않음
-        }
-
+        Stop();
         _session.Dispose();
     }
 }

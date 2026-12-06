@@ -62,6 +62,9 @@ public sealed class RecordSpool<T> : IDisposable where T : unmanaged
     /// 쓰기가 실패해 이후 기록이 파일에 남지 않았는가.
     public bool WriteFailed => Volatile.Read(ref _writeFailed);
 
+    /// 받았지만 파일 쓰기 실패 (디스크 공간 소진 등) 로 저장하지 못한 기록 수. Complete 뒤에 확정됩니다 (받은 수 - 파일에 쓴 수).
+    public long WriteFailedDrops { get; private set; }
+
     /// 기록 하나를 쌓습니다. 저장하지 못했으면 false. stamp 는 상한에 처음 닿을 때 CapStamp 로 남길 시각 값입니다.
     public bool Add(in T item, long stamp = 0)
     {
@@ -160,6 +163,7 @@ public sealed class RecordSpool<T> : IDisposable where T : unmanaged
             _count = 0;
         }
 
+        WriteFailedDrops = Math.Max(0, _total - _fileItems);
         return new SpooledRecords<T>(default, _path, _fileItems);
     }
 

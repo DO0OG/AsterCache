@@ -66,6 +66,40 @@ public sealed class NetworkReceiveTests
     }
 
     [Fact]
+    public void AChildProcessOfAGameProcessIsCountedAndAStoppedProcessIsNot()
+    {
+        var buckets = new NetworkBuckets(0, Freq);
+        buckets.AddProcess(7);
+        buckets.StartProcess(8, parentPid: 7); // 게임이 띄운 자식
+        buckets.StartProcess(9, parentPid: 1); // 게임과 무관한 프로세스
+
+        Assert.True(buckets.Add(8, 0, true, 100));
+        Assert.False(buckets.Add(9, 0, true, 100));
+        buckets.StopProcess(8);
+        Assert.False(buckets.Add(8, 0, true, 100)); // 번호가 재사용돼도 종료 뒤에는 세지 않음
+        buckets.StartProcess(8, parentPid: 1); // 다른 프로그램이 같은 번호를 새로 씀
+        Assert.False(buckets.Add(8, 0, true, 100));
+    }
+
+    [Fact]
+    public void ProcessEventsOfTheKernelProcessProviderAreDecodedByVersion()
+    {
+        byte[] v0 = new byte[24];
+        BitConverter.TryWriteBytes(v0.AsSpan(0, 4), 50u);
+        BitConverter.TryWriteBytes(v0.AsSpan(12, 4), 7u);
+        byte[] v3 = new byte[32];
+        BitConverter.TryWriteBytes(v3.AsSpan(0, 4), 51u);
+        BitConverter.TryWriteBytes(v3.AsSpan(20, 4), 8u);
+
+        Assert.True(NetworkEventDecoder.TryDecodeProcess(1, 0, v0, out int pid0, out int parent0));
+        Assert.True(NetworkEventDecoder.TryDecodeProcess(1, 4, v3, out int pid3, out int parent3));
+        Assert.True(NetworkEventDecoder.TryDecodeProcess(2, 2, v3, out int stopped, out int stopParent));
+        Assert.False(NetworkEventDecoder.TryDecodeProcess(3, 0, v0, out _, out _));
+
+        Assert.Equal((50, 7, 51, 8, 51, -1), (pid0, parent0, pid3, parent3, stopped, stopParent));
+    }
+
+    [Fact]
     public void AnEndedProcessNumberIsNotCountedUntilItIsAddedAgainAndLateEventsAreCounted()
     {
         var buckets = new NetworkBuckets(0, Freq);

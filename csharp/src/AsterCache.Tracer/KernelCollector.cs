@@ -195,6 +195,13 @@ internal sealed class KernelCollector
             CloseRawWindow(observationEndUtc);
             FlushPendingReadModes();
             DiskIoSeriesSnapshot? diskIo = _diskIo?.Snapshot(ObservationEndUtc(observedUntilUtc ?? endedAtUtc), eventsLost);
+            if (diskIo is not null && Interlocked.Read(ref _observationEndUtcTicks) > 0)
+            {
+                // 이미 집계한 초별 행도 관찰 종료 시각으로 다시 거름: 종료가 속한 초까지만 남김 (그 뒤 초의 이벤트는 저장하지 않음)
+                long lastSecond = (long)(new DateTimeOffset(Interlocked.Read(ref _observationEndUtcTicks), TimeSpan.Zero) - diskIo.OriginUtc).TotalSeconds;
+                diskIo = diskIo with { Rows = [.. diskIo.Rows.Where(row => row.T <= lastSecond)] };
+            }
+
             if (diskIo is not null)
             {
                 diskIo = diskIo with { StopReason = Volatile.Read(ref _observationStopReason) ?? _requestRing?.StopReason };
@@ -225,7 +232,7 @@ internal sealed class KernelCollector
 
         SpooledRecords<PerReadDiskRead> reads = spool.Complete();
         // 관찰이 끝난 시각 뒤에 들어온 기록은 뒤에서부터 잘라냄 (완료 순서가 거의 시각 순이라 뒤쪽만 보면 됨)
-        // shortcut: 완료 순서가 시각 순서에서 어긋난 기록은 잘라내지 못함, 어긋남이 문제가 되면 전체를 훑어 거름
+        // 한계: 여기서는 끝쪽만 잘라냄. 목록 중간에 섞인 종료 이후 행은 저장 단계 (읽기별 기록·파일 이벤트 기록 쓰기) 가 관찰 종료 틱으로 다시 거름
         if (endTick != long.MaxValue)
         {
             int keep = reads.Count;
@@ -237,7 +244,8 @@ internal sealed class KernelCollector
             reads.Truncate(keep);
         }
 
-        return new PerReadDiskReadSnapshot(_originUtc, observationEndUtc, reads, _perReadDropped + spool.StalledDrops + spool.CapDrops, _perReadLease, spool.CapStamp);
+        return new PerReadDiskReadSnapshot(_originUtc, observationEndUtc, reads, _perReadDropped + spool.StalledDrops + spool.CapDrops + spool.WriteFailedDrops, _perReadLease, spool.CapStamp,
+            endTick == long.MaxValue ? null : endTick); // 파일 쓰기 실패로 저장하지 못한 읽기도 누락 수에 포함
     }
 
     /// 처리 스레드가 끝난 뒤 파일 수준 이벤트를 내줍니다 (파일 이벤트를 켜지 않았으면 null).
@@ -261,7 +269,8 @@ internal sealed class KernelCollector
             records.Truncate(keep);
         }
 
-        return new FileEventSnapshot(records, events.Names, (ulong)(events.Spool.StalledDrops + events.Spool.CapDrops), events.Spool.CapStamp, withoutCompletion);
+        return new FileEventSnapshot(records, events.Names, (ulong)(events.Spool.StalledDrops + events.Spool.CapDrops + events.Spool.WriteFailedDrops), events.Spool.CapStamp, withoutCompletion,
+            endTick == long.MaxValue ? null : endTick, events.CompletionUnknownReads);
     }
 
     /// 게임 프로세스가 사라진 시각 이후의 완료 이벤트를 플레이 진단에서 제외합니다.

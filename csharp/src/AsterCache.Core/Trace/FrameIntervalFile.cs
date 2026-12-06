@@ -8,7 +8,7 @@ public readonly record struct FrameIntervalRow(long EndUs, uint DeltaUs);
 
 public sealed record FrameIntervalLog(string SessionId, DateTimeOffset PlayStartedAtUtc, bool Capped, IReadOnlyList<FrameIntervalRow> Rows);
 
-/// 플레이 전체의 프레임 간격을 프레임마다 한 줄씩 남기는 이진 파일 `<플레이 파일 줄기>.frames.bin` 의 쓰기 쪽입니다.
+/// 플레이 전체의 프레임 간격을 프레임마다 한 줄씩 남기는 이진 파일 `<플레이 파일 이름>.frames.bin` 의 쓰기 쪽입니다.
 /// 형식 (버전 1, little endian):
 /// - 머리 64 바이트: 0 `ACFRAME1`(8), 8 버전 u32, 12 머리 크기 u32 (64), 16 플레이 세션 ID ASCII 32 바이트, 48 플레이 시작 UTC 틱 i64, 56 간격 수 u64 (정상 종료 때 채움, 0 이면 파일 길이로 셈).
 /// - 기록 12 바이트씩: 프레임 (Present 시작) 의 시각 i64 µs (플레이 시작 기준), 앞 프레임과의 간격 u32 µs (4,294 초 넘으면 최댓값).

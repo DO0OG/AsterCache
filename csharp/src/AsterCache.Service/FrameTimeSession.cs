@@ -45,6 +45,9 @@ internal interface IFrameSource : IDisposable
     /// 세션이 버퍼 부족으로 잃은 이벤트 수.
     long EventsLost { get; }
 
+    /// 세션을 멈추고 전달 중이던 이벤트까지 처리합니다 (집계는 남아 TakeSettled 로 읽을 수 있음). 집계를 마지막으로 읽기 전에 부릅니다.
+    void Stop() { }
+
     /// 확정된 초에 늦게 도착해 버린 이벤트 수 (그 이벤트가 끝내는 간격은 기록에서 제외됨).
     long EventsLate { get; }
 
@@ -309,6 +312,7 @@ internal sealed class FrameTimeSession : IFrameSource
     private long _lastDeltaTicks = long.MinValue;
     private long _maxLagTicks;
     private int _disposed;
+    private int _stopped;
 
     private FrameTimeSession(string name, long originTick, bool diagnostic)
     {
@@ -382,6 +386,26 @@ internal sealed class FrameTimeSession : IFrameSource
     /// 진단용: 가장 큰 전달 지연 (틱, 양수): 이벤트 시각에서 받은 순간까지.
     public long MaxLagTicks => Interlocked.Read(ref _maxLagTicks);
 
+    /// 세션을 멈추고 처리 스레드가 남은 이벤트를 모두 처리하기를 기다립니다 (여러 번 불러도 한 번만).
+    public void Stop()
+    {
+        if (Interlocked.Exchange(ref _stopped, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            _session.Stop();
+            _ = _pump.Wait(TimeSpan.FromSeconds(3));
+            Interlocked.Exchange(ref _lost, _session.EventsLost);
+        }
+        catch (Exception e) when (e is not (StackOverflowException or OutOfMemoryException))
+        {
+            // 정지 실패는 세션 정리를 막지 않음
+        }
+    }
+
     public void AddProcess(int pid) => _buckets.AddProcess(pid);
 
     public void AddProcess(int pid, long startTick) => _buckets.AddProcess(pid, startTick);
@@ -450,16 +474,7 @@ internal sealed class FrameTimeSession : IFrameSource
         }
 
         _flusher.Dispose();
-        try
-        {
-            _session.Stop();
-            _ = _pump.Wait(TimeSpan.FromSeconds(3));
-        }
-        catch (Exception e) when (e is not (StackOverflowException or OutOfMemoryException))
-        {
-            // 정지 실패는 세션 정리를 막지 않음
-        }
-
+        Stop();
         _session.Dispose();
     }
 }

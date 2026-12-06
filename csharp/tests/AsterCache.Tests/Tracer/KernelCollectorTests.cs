@@ -236,6 +236,23 @@ public sealed class KernelCollectorTests
     }
 
     [Fact]
+    public void ThePerSecondDiskRowsAfterTheObservationEndAreDroppedFromTheSnapshot()
+    {
+        var summary = new IoSummaryCollector(new DateTimeOffset(T0), new HashSet<uint> { 3 });
+        var c = new KernelCollector(["game.exe"], new DevicePaths([]), ioSummary: summary);
+        c.StartProcess(T0, 10, 1, "game.exe");
+        for (int i = 0; i < 6; i++)
+        {
+            c.AddDiskWrite(3, 10, 4096, 1.0, T0.AddSeconds(i + 0.5));
+        }
+
+        c.StopObservationAt(new DateTimeOffset(T0.AddSeconds(2.5)), endedAtTick: 5, "game exit");
+        IoRequestSnapshot requests = Assert.IsType<IoRequestSnapshot>(c.FinishIoRequests(new DateTimeOffset(T0.AddSeconds(10)), 0));
+
+        Assert.Equal([0L, 1, 2], Assert.IsType<DiskIoSeriesSnapshot>(requests.DiskIo).Rows.Select(r => r.T));
+    }
+
+    [Fact]
     public void ReadsCompletedAfterTheObservationEndAreCutFromTheEndOfTheSpooledList()
     {
         using var dir = new TempDir();

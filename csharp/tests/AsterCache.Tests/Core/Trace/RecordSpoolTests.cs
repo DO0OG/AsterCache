@@ -79,6 +79,39 @@ public sealed class RecordSpoolTests
     }
 
     [Fact]
+    public void RecordsThatCouldNotBeWrittenBecauseTheDiskFailedAreCountedAsLost()
+    {
+        using var dir = new TempDir();
+        string path = Path.Combine(dir.Path, "play.spool");
+        using var spool = new RecordSpool<long>(new long[8], path, long.MaxValue);
+        for (long i = 0; i < 5; i++)
+        {
+            _ = spool.Add(i); // 앞 절반 (0~3) 은 정상으로 쓰임
+        }
+
+        spool.DrainWrites();
+        SpooledRecords<long> records;
+        using (var blocker = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) // 이후의 쓰기는 모두 실패함 (디스크 공간 소진과 같은 실패 경로)
+        {
+            for (long i = 5; i < 20; i++)
+            {
+                _ = spool.Add(i);
+                spool.DrainWrites();
+            }
+
+            records = spool.Complete();
+        }
+
+        using (records)
+        {
+            Assert.True(spool.WriteFailed);
+            Assert.Equal(spool.Count, records.Count + spool.WriteFailedDrops); // 받은 수 = 저장한 수 + 쓰기 실패로 잃은 수
+            Assert.True(spool.WriteFailedDrops > 0);
+            Assert.Equal([0L, 1, 2, 3], records); // 저장된 앞부분은 그대로
+        }
+    }
+
+    [Fact]
     public void WithoutAFileTheSpoolStopsWhenTheBufferIsFullLikeTheOldBuffer()
     {
         using var spool = new RecordSpool<long>(new long[3], null, long.MaxValue);

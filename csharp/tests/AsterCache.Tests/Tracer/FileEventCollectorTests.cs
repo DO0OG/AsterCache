@@ -17,7 +17,7 @@ public sealed class FileEventCollectorTests
         var tree = new ProcessTree(["game.exe"], trackAttribution: true);
         _ = tree.Start(GamePid, 1, "game.exe");
         _ = tree.Start(OtherPid, 1, "other.exe");
-        var spool = new RecordSpool<FileEventRecord>(new FileEventRecord[64], null, long.MaxValue);
+        var spool = new RecordSpool<FileEventRecord>(new FileEventRecord[20_000], null, long.MaxValue);
         return (new FileEventCollector(spool, tree, name => name.Replace(@"\Device\HarddiskVolume3", "D:", StringComparison.Ordinal)), spool);
     }
 
@@ -56,6 +56,76 @@ public sealed class FileEventCollectorTests
         Assert.Equal([210L, 200L], records.Select(r => r.Qpc)); // 완료 순서: 완료된 것이 먼저, 완료 없는 것은 끝에서
         Assert.Equal(0L, records[1].EndQpc);
         Assert.All(records, r => Assert.Equal(1u, r.NameId));
+    }
+
+    [Fact]
+    public void AReusedIrpAndAFullPendingTableMarkTheReadsWhoseCompletionCannotBeKnownSeparatelyFromReadsWithoutCompletion()
+    {
+        (FileEventCollector c, _) = Create();
+        c.OnRead(100, GamePid, irp: 0xA, 1, 5, 0, 10, 0);
+        c.OnRead(110, GamePid, irp: 0xA, 1, 5, 10, 10, 0); // 같은 IRP 주소가 겹침: 앞 요청의 완료를 짝지을 수 없음
+        for (int i = 0; i < FileEventCollector.MaxPendingReads; i++)
+        {
+            c.OnRead(200 + i, GamePid, irp: 0x1000UL + (ulong)i, 1, 5, 0, 1, 0); // 대기 표를 채워 넘침
+        }
+
+        using SpooledRecords<FileEventRecord> records = c.Complete(out long withoutCompletion);
+
+        // 겹친 요청 하나 + 표가 넘칠 때 내보낸 8,192건 (겹친 둘째 요청 포함) 은 완료 여부를 알 수 없음, 넘친 뒤 들어온 마지막 한 건만 끝까지 완료가 오지 않음
+        Assert.Equal(1 + FileEventCollector.MaxPendingReads, c.CompletionUnknownReads);
+        Assert.Equal(1, withoutCompletion);
+        Assert.Equal(1 + FileEventCollector.MaxPendingReads, records.Count(r => r.Reserved == 1));
+    }
+
+    [Fact]
+    public void ACompletionAfterTheObservationEndKeepsTheRequestWithoutACompletionTime()
+    {
+        (FileEventCollector c, _) = Create();
+        c.OnRead(100, GamePid, 0xA, 1, 5, 0, 10, 0);
+        c.StopObservationAt(150);
+        c.OnOperationEnd(200, 0xA, 0, 10);
+
+        using SpooledRecords<FileEventRecord> records = c.Complete(out long withoutCompletion);
+
+        FileEventRecord read = Assert.Single(records);
+        Assert.Equal((100L, 0L, 0L), (read.Qpc, read.EndQpc, withoutCompletion));
+    }
+
+    [Fact]
+    public void TheOpenAndCloseOfAFileShareAnOpenNumberInsteadOfTheKernelObjectAddress()
+    {
+        (FileEventCollector c, _) = Create();
+        c.OnCreate(100, GamePid, 0xFFFF_AAAA_0000_1234, Game, 0, 1, 1);
+        c.OnCreate(110, GamePid, 0xFFFF_AAAA_0000_5678, Game, 0, 1, 1);
+        c.OnClose(200, 0xFFFF_AAAA_0000_5678);
+        c.OnClose(210, 0xFFFF_AAAA_0000_1234);
+
+        using SpooledRecords<FileEventRecord> records = c.Complete(out _);
+
+        Assert.Equal([1L, 2, 2, 1], records.Select(r => r.Offset));
+    }
+
+    [Fact]
+    public void EventsMixedIntoTheMiddleOfTheListAfterTheObservationEndAreNotWrittenAndAreNotCountedAsLost()
+    {
+        using var dir = new TempDir();
+        string path = Path.Combine(dir.Path, "play.fileio.bin");
+        var origin = new PlayOrigin(new DateTimeOffset(2026, 12, 7, 9, 0, 0, TimeSpan.Zero), 0);
+        long f = System.Diagnostics.Stopwatch.Frequency;
+        FileEventRecord[] records =
+        [
+            new(f, 0, 1, 1, 0, 0, 0, 0, FileEventKind.Open, ReadProcessAttribution.GameTree),
+            new(5 * f, 0, 0, 1, 10, 0, 0, 0, FileEventKind.Read, ReadProcessAttribution.GameTree), // 종료 (3 초) 뒤: 목록 중간에 섞임
+            new(2 * f, 3 * f + 1, 0, 1, 10, 0, 0, 10, FileEventKind.Read, ReadProcessAttribution.GameTree), // 종료 뒤에 완료
+            new(2 * f, 0, 1, 1, 0, 0, 0, 0, FileEventKind.Close, ReadProcessAttribution.GameTree),
+        ];
+
+        FileEventLogStore.Write(path, new FileEventLogData(Guid.NewGuid().ToString("N"), origin, origin.StartedAtUtc, origin.StartedAtUtc.AddSeconds(3), records, ["a"], 0, null, 0, ObservationEndTick: 3 * f, CompletionUnknownReads: 4), CancellationToken.None);
+        FileEventLog log = FileEventLogStore.Read(path);
+
+        Assert.Equal([1_000_000L, 2_000_000, 2_000_000], log.Records.Select(r => r.Us));
+        Assert.Equal(FileEventLogStore.NoCompletion, log.Records[1].EndUs);
+        Assert.Equal((0UL, 4u), (log.DroppedRecords, log.CompletionUnknownReads));
     }
 
     [Fact]

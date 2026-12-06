@@ -647,7 +647,7 @@ public sealed class PlayRecorder : IDisposable
         }
     }
 
-    // 프레임 간격 기록 파일 (플레이 기록 CSV 와 같은 줄기, `.frames.bin`): 초 단위 기록 설정이 꺼졌거나 폴더가 없으면 null
+    // 프레임 간격 기록 파일 (플레이 기록 CSV 와 같은 파일 이름, `.frames.bin`): 초 단위 기록 설정이 꺼졌거나 폴더가 없으면 null
     private FrameIntervalFileWriter? OpenFrameIntervalLog(string gameName, DateTimeOffset startedAt, long startedTick, string sessionId)
     {
         if (_seriesDirectory is null || !_seriesEnabled())
@@ -862,6 +862,7 @@ public sealed class PlayRecorder : IDisposable
         int slot = -1;
         try
         {
+            session.StopSources(); // 세션을 먼저 멈춰 전달 중이던 이벤트까지 집계에 넣은 뒤 마지막 초를 확정함
             session.FlushFrames(); // 남은 초도 확정 (더 기다리지 않음)
             (source, slot) = session.DetachFrames(_timestamp());
             source?.Dispose();
@@ -1424,6 +1425,20 @@ public sealed class PlayRecorder : IDisposable
 
                 return source;
             }
+        }
+
+        /// 프레임·네트워크 ETW 세션을 멈춥니다 (집계는 남음): 마지막 초를 확정하기 전에 불러, 정지 중에 도착한 이벤트가 파일에 반영되게 합니다.
+        public void StopSources()
+        {
+            IFrameSource? frames;
+            INetworkSource? network;
+            lock (_gate)
+            {
+                (frames, network) = (_frames, _network);
+            }
+
+            frames?.Stop();
+            network?.Stop();
         }
 
         /// 남은 확정 대기 초를 모두 확정합니다 (세션이 끝날 때).

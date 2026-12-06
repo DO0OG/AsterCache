@@ -865,7 +865,7 @@ public sealed class AutoEnv
     }
 
     /// 읽기 기록을 디스크에 흘려 쓸 임시 파일 경로. 게임이 있는 디스크와 같은 디스크에는 쓰지 않으므로 (null) 그 경우 버퍼가 찰 때까지만 기록합니다.
-    /// 앞 서비스가 비정상 종료해 남긴 6 시간 넘은 임시 파일은 여기서 지웁니다.
+    /// 앞 서비스가 비정상 종료해 남긴 6 시간 넘은 임시 파일 (임시 원본과 저장 단계의 임시 파일) 은 여기서 지웁니다.
     internal static string? SpillPath(string journalDir, IReadOnlyCollection<string>? roots, string kind)
     {
         if (roots is not { Count: > 0 })
@@ -882,7 +882,7 @@ public sealed class AutoEnv
             }
 
             _ = Directory.CreateDirectory(directory);
-            foreach (string stale in Directory.EnumerateFiles(directory, ".spool-*.tmp"))
+            foreach (string stale in Directory.EnumerateFiles(directory, ".*.tmp")) // 임시 원본 (.spool-*) 과 저장 단계의 임시 파일 (.<플레이 ID>.reads.tmp 등) 모두
             {
                 if (DateTime.UtcNow - File.GetLastWriteTimeUtc(stale) > TimeSpan.FromHours(6))
                 {

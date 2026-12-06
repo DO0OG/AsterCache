@@ -169,6 +169,21 @@ public sealed class PerReadDiskReadLogStoreTests
     }
 
     [Fact]
+    public void ReadsCompletedAfterTheObservationEndAreNotWrittenEvenWhenTheyAreMixedIntoTheMiddleOfTheList()
+    {
+        using var dir = new TestDirectory();
+        string runPath = Path.Combine(dir.Path, "foo.trace.run1.json");
+        PerReadDiskRead Read(long us) => new(Ticks(us), 100, 3, 4096, 10, 0, ReadProcessAttribution.GameTree);
+        var snapshot = new PerReadDiskReadSnapshot(PlayStart, PlayStart.AddSeconds(5), [Read(1_000_000), Read(4_000_000), Read(2_000_000)], 0, null, null, Ticks(3_000_000));
+
+        PerReadDiskReadLogStore.WriteForRun(runPath, snapshot, Guid.NewGuid().ToString("N"), Origin, [], null);
+        PerReadDiskReadLog log = PerReadDiskReadLogStore.Read(PerReadDiskReadLogStore.RunPath(runPath));
+
+        Assert.Equal([1_000_000L, 2_000_000], log.Records.Select(r => r.CompletionUs));
+        Assert.Equal(0UL, log.TruncatedRecords);
+    }
+
+    [Fact]
     public void ReadingMoreRowsThanTheCallerCanHoldInMemoryIsRejected()
     {
         using var dir = new TestDirectory();

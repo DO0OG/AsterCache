@@ -33,7 +33,8 @@ public sealed record PerReadDiskReadSnapshot(
     IReadOnlyList<PerReadDiskRead> Reads,
     long DroppedReads,
     PerReadBufferLease? Lease = null,
-    long? LimitReachedTick = null)
+    long? LimitReachedTick = null,
+    long? ObservationEndTick = null)
 {
     /// 디스크에 흘려 쓴 읽기 목록의 임시 파일은 같이 지우고, 서비스 전체 버퍼 예산을 돌려줍니다.
     public void Release()
@@ -84,8 +85,8 @@ public static class PerReadDiskReadLogStore
     public const int HeaderSize = 96;
     public const int RecordSize = 40;
 
-    /// 플레이 하나의 기록 파일 상한 (512 MiB, 한 플레이의 게임 디스크 읽기 약 350만 건이 약 140 MiB). 넘으면 그 시각을 남기고 멈춥니다.
-    public const int MaxFileBytes = 512 * 1024 * 1024;
+    /// 플레이 하나의 읽기별 기록 상한 (256 MiB, 한 플레이의 게임 디스크 읽기 약 350만 건이 약 140 MiB): 임시 원본과 변환본 각각의 상한입니다. 넘으면 그 시각을 남기고 멈춥니다.
+    public const int MaxFileBytes = 256 * 1024 * 1024;
 
     /// 한 게임의 읽기별 기록 파일을 이 합계 아래로 유지합니다 (최신 한 개는 항상 남김).
     public const long RetainedTotalBytes = 2L * 1024 * 1024 * 1024;
@@ -211,6 +212,11 @@ public static class PerReadDiskReadLogStore
                     cancellationToken.ThrowIfCancellationRequested();
                     requestNumber++;
                     PerReadDiskRead read = snapshot.Reads[i];
+                    if (snapshot.ObservationEndTick is { } observationEnd && read.CompletionTimestamp > observationEnd)
+                    {
+                        continue; // 관찰이 끝난 시각 뒤에 완료된 읽기는 목록 중간에 섞여 있어도 저장하지 않음
+                    }
+
                     rows.Clear();
                     RowsOf(rows, read, requestNumber, RelativeUs(read.CompletionTimestamp, origin.StartedTick), rangesByDisk, fileNumbers, cancellationToken, layout, learning?.IsServiceRead);
                     if (writtenRows + (long)rows.Count > maxRows)

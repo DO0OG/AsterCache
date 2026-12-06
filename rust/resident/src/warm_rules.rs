@@ -2,12 +2,17 @@
 //! 디스크 유휴 상태 판정은 `Prewarm.DiskGate.cs`·`SystemProbes.cs` 의 `DiskActivity` 를 옮긴 것입니다.
 
 use crate::constants::{
-    DISK_BUSY_BYTES_PER_SEC, DISK_BUSY_IDLE_PERCENT, DISK_OBSERVE_EVERY_MS, FOREIGN_BUSY_BYTES_PER_SEC, FOREIGN_WINDOW_MAX_MS, FOREIGN_WINDOW_MIN_MS, MIB, PROBE_EVERY_MS, PROBE_RETRY_MS,
-    READ_DELAY_LIMIT, READ_DELAY_LIMIT_MS, READ_DELAY_WINDOW,
+    AVAIL_MARGIN_MIB, DISK_BUSY_BYTES_PER_SEC, DISK_BUSY_IDLE_PERCENT, DISK_OBSERVE_EVERY_MS, FOREIGN_BUSY_BYTES_PER_SEC, FOREIGN_WINDOW_MAX_MS, FOREIGN_WINDOW_MIN_MS, MIB, PROBE_EVERY_MS,
+    PROBE_RETRY_MS, READ_DELAY_LIMIT, READ_DELAY_LIMIT_MS, READ_DELAY_WINDOW,
 };
 use crate::plan::{Game, Plan};
 use std::cmp::Reverse;
 use std::collections::VecDeque;
+
+/// 예열 묶음을 읽기 전에: `가용 >= 하한 + 묶음 + 1,024 MiB`. 조회 실패는 거짓.
+pub fn may_prewarm(available_mib: Option<u64>, bundle_bytes: u64, floor_mib: u64) -> bool {
+    available_mib.is_some_and(|avail| avail >= floor_mib + bundle_bytes.div_ceil(MIB) + AVAIL_MARGIN_MIB)
+}
 
 /// 예열할 게임 하나: 가장 최근에 한 게임. 예열할 범위 목록과 `idle_warm` 이 있는 게임 가운데 `usable`(변경 감시가 서 있고 일시 중지 중이 아님 등)인 것만 후보입니다.
 pub fn choose_target(plan: &Plan, usable: &dyn Fn(&Game) -> bool) -> Option<usize> {

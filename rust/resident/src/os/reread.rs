@@ -2,14 +2,15 @@
 
 use super::guarded_read::GuardedFile;
 use crate::constants::{
-    GUARDED_READ_BYTES, REREAD_CANCEL_MAX_MS, REREAD_PLAY_OPEN_FAILURE_CAP, REREAD_PLAY_REQUEST_CAP_BYTES, REREAD_ROUND_CAP_BYTES, REREAD_ROUND_CPU_MS, REREAD_ROUND_MAX_OPENS, REREAD_SAMPLE_EVERY_MS,
+    GUARDED_READ_BYTES, REREAD_CANCEL_MAX_MS, REREAD_PLAY_OPEN_FAILURE_CAP, REREAD_PLAY_REQUEST_CAP_BYTES, REREAD_ROUND_CAP_BYTES, REREAD_ROUND_CPU_MS, REREAD_ROUND_MAX_OPENS, REREAD_SAMPLE_BYTES,
+    REREAD_SAMPLE_EVERY_MS,
 };
 use crate::guarded_walk::{ReadObservation, ReadResult};
+use crate::guarded_walk::{SkipReason, StopCheck, StopReason};
 use crate::os::memory::standby_sample;
 use crate::plan::{Range, SetFile};
 use crate::reread_rules::StandbySample;
 use crate::stop::PublishGate;
-use crate::touch_walk::{SkipReason, StopCheck, StopReason};
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -466,6 +467,8 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
         for (range_index, &range) in ranges.iter().enumerate() {
             let mut offset = range.offset;
             let end = range.offset.saturating_add(range.length);
+            // 범위마다 먼저 4 KiB 표본 하나를 읽어 캐시에 있는지 봅니다: 없으면 그 범위는 더 읽지 않아 디스크로 가는 바이트가 표본 하나로 끝납니다.
+            let mut sampled = end - offset <= REREAD_SAMPLE_BYTES;
             while offset < end {
                 if !is_current(&job) {
                     outcome.stopped_reason = Some("generation_invalidated");
@@ -485,7 +488,8 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
                     outcome.resume_ranges.extend(grouped.iter().skip(group_index + 1).flat_map(|(file, ranges)| ranges.iter().map(|range| Range { file: *file, ..*range })));
                     break;
                 }
-                let length = GUARDED_READ_BYTES.min(end - offset).min(round_remaining);
+                let sampling = !sampled;
+                let length = if sampling { REREAD_SAMPLE_BYTES } else { GUARDED_READ_BYTES.min(end - offset).min(round_remaining) };
                 if miss_bytes_used.saturating_add(length) > REREAD_PLAY_REQUEST_CAP_BYTES {
                     outcome.stopped_reason = Some("play_miss_budget");
                     outcome.stop_play = true;
@@ -521,7 +525,7 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
                 if let Some(observation) = observation {
                     let missed_range = Range { file: file_index, offset, length: end - offset, grade: range.grade };
                     skip_range_remainder =
-                        account_observation(&mut outcome, &mut daily_remaining, &mut miss_bytes_used, &observation, matches!(result, ReadResult::Completed(_)), length, missed_range);
+                        account_observation(&mut outcome, &mut daily_remaining, &mut miss_bytes_used, &observation, matches!(result, ReadResult::Completed(_)) && !sampling, length, missed_range);
                 } else if !matches!(result, ReadResult::Stopped { .. }) {
                     outcome.open_errors += 1;
                 }
@@ -545,6 +549,12 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
                     || outcome.stopped_reason == Some("round_read_limit")
                 {
                     break;
+                }
+                if sampling {
+                    // 표본이 캐시에 있었음: 같은 위치부터 범위를 1 MiB 씩 읽습니다 (표본 바이트는 회차 한도에서 돌려줌).
+                    sampled = true;
+                    round_remaining = round_remaining.saturating_add(length);
+                    continue;
                 }
                 offset = offset.saturating_add(length);
                 if round_remaining == 0 && offset < end {
@@ -811,5 +821,32 @@ mod tests {
         assert!(record_open_failure(&mut outcome, &mut failures_used));
         assert_eq!(outcome.open_failures, 2);
         assert_eq!(failures_used, REREAD_PLAY_OPEN_FAILURE_CAP);
+    }
+
+    #[test]
+    fn r4_a_range_is_sampled_first_and_costs_only_the_sample_when_it_is_not_cached() {
+        let dir = std::env::temp_dir().join(format!("astercache_resident_reread_sample_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cached.bin");
+        std::fs::write(&path, vec![7u8; 4 << 20]).unwrap();
+        let _ = std::fs::read(&path).unwrap(); // 방금 쓴 파일을 한 번 읽어 파일 캐시에 둠
+        let (file_ref, length, mtime_filetime) = crate::os::guarded_read::file_identity(&std::fs::File::open(&path).unwrap()).unwrap();
+        let file = SetFile { path: path.to_string_lossy().into_owned(), file_ref, length, mtime_filetime, in_roots: true, hold: false, change_time: None };
+        let roots = vec![crate::plan::normalize_path(&dir.to_string_lossy())];
+        let mut worker = RereadWorker::spawn(Instant::now()).unwrap();
+        let ranges = vec![Range { file: 0, offset: 0, length: 4 << 20, grade: 1 }];
+        worker.start_round(roots, vec![(0, file)], ranges, 1 << 30, 0, 0, Arc::new(PublishGate::new())).expect("회차 시작");
+        let outcome = wait_outcome(&mut worker);
+        if outcome.misses == 0 {
+            // 표본이 캐시에서 끝남: 범위 전체를 읽고, 표본 바이트는 캐시 적중 바이트에 세지 않음
+            assert_eq!(outcome.cache_hits, 4 << 20);
+            assert_eq!(outcome.requested_bytes, (4 << 20) + REREAD_SAMPLE_BYTES);
+        } else {
+            // 표본이 캐시에 없다고 나옴(볼륨에 따라 다름): 디스크로 간 바이트는 표본 하나뿐이고 범위 전체가 건너뛰어짐
+            assert_eq!((outcome.requested_bytes, outcome.miss_bytes, outcome.misses), (REREAD_SAMPLE_BYTES, REREAD_SAMPLE_BYTES, 1));
+            assert_eq!(outcome.excluded_ranges, vec![Range { file: 0, offset: 0, length: 4 << 20, grade: 1 }]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

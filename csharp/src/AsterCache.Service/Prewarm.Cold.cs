@@ -10,7 +10,7 @@ using AsterCache.Windows;
 
 namespace AsterCache.Service;
 
-/// Prewarmer 의 기록 없는 (프로필·통째) 예열과 그 상주 표본, 프로필 없음 기억.
+/// Prewarmer 의 기록 없는 (프로필·통째) 예열과 그 상주 표본.
 public sealed partial class Prewarmer
 {
     /// 기록 없이 예열한 게임의 재예열 점검 표본 (그 게임이 지금도 기록 없는 예열 대상이고 예열한 적이 있을 때만), 아니면 null.
@@ -80,7 +80,7 @@ public sealed partial class Prewarmer
         long ram = Math.Min(availBudget, PhysCapMib() - held); // min(예열 예산, 가용 RAM - 여유) - 이미 올린 양
         long fullMib = !a.FullPrewarm ? 0 : Math.Min(a.FullPrewarmMaxMib > 0 ? a.FullPrewarmMaxMib : DefaultFullPrewarmMib, availBudget);
         long profileMib = !a.EngineProfiles ? 0 : a.FullPrewarm && a.FullPrewarmMaxMib > 0 ? Math.Min(ram, fullMib) : ram;
-        string windowKey = string.Empty; // 계기 없는 읽기의 남은 양이 계획 창을 줄였으면 그 크기: 줄어든 창에서 못 맞춘 프로필을 그 창에서만 "프로필 없음" 으로 기억해, 더 큰 창으로 읽는 시작 예열이 다시 계획하게 함
+        string windowKey = string.Empty; // 계기 없는 읽기의 남은 양이 계획 창을 줄였으면 그 크기: 줄어든 창에서 못 맞춘 프로필을 _coldReduced 에 기억해, 시작 계기의 예열은 쿨다운을 적용하지 않고 더 큰 범위를 읽게 함
         if (skip is null && DiskReadLedger.Current == ReadPurpose.Idle)
         {
             // 계기 없는 읽기 (자동 틱, 주기 재예열) 는 게임 몫과 드라이브 남은 양 가운데 작은 값까지만 읽음: 기록이 없어 목록 크기를 모르는 게임은 IdleReadRoom 이 줄이지 못하므로 계획 창을 여기서 줄임
@@ -106,15 +106,9 @@ public sealed partial class Prewarmer
         {
             try
             {
-                string key = Directory.GetLastWriteTimeUtc(game.OriginRoot).Ticks + windowKey; // shortcut: 설치 폴더 자신의 mtime 만 봄 (하위 변경은 놓칠 수 있음), 폴더 mtime 이 바뀌면 다시 열거
-                ColdPlan? plan = ProfileMissed(game.Name, key) ? null : _env.ColdPlanner!(game, Math.Max(0, fullMib) << 20, Math.Max(0, profileMib) << 20, ct);
-                if (plan is null)
+                ColdPlan? plan = _env.ColdPlanner!(game, Math.Max(0, fullMib) << 20, Math.Max(0, profileMib) << 20, ct);
+                if (plan is null || plan.Skip == FolderWarm.NoEngineProfile)
                 {
-                    skip = ProfileSkip(game);
-                }
-                else if (plan.Skip == FolderWarm.NoEngineProfile)
-                {
-                    RememberProfileMiss(game.Name, key);
                     skip = ProfileSkip(game);
                 }
                 else if (plan.Skip is not null)
@@ -123,7 +117,6 @@ public sealed partial class Prewarmer
                 }
                 else
                 {
-                    ForgetProfileMiss(game.Name);
                     _log.Info($"{game.Name}: prewarm triggered by {TriggerCause(why)}");
                     if (ColdReadMarked(game, plan.Ops, ct, trigger, why) is not { } cold)
                     {
@@ -231,30 +224,6 @@ public sealed partial class Prewarmer
         {
             FinishYield(readYield, game.Name);
             _coldReading = null;
-        }
-    }
-
-    private bool ProfileMissed(string game, string key)
-    {
-        lock (_gate)
-        {
-            return _profileMiss.TryGetValue(game, out string? known) && known == key;
-        }
-    }
-
-    private void RememberProfileMiss(string game, string key)
-    {
-        lock (_gate)
-        {
-            _profileMiss[game] = key;
-        }
-    }
-
-    private void ForgetProfileMiss(string game)
-    {
-        lock (_gate)
-        {
-            _profileMiss.Remove(game);
         }
     }
 

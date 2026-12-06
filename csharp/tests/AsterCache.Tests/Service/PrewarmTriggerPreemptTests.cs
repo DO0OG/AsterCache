@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Reflection;
-using AsterCache.Core.Prefetch;
 using AsterCache.Core.Settings;
 using AsterCache.Prefetch;
 using AsterCache.Service;
@@ -27,13 +26,12 @@ public sealed class PrewarmTriggerPreemptTests
 
     private Prewarmer Make(PrewarmEnv? env = null, params GameSettings[] games) => new(games, _streamer, env ?? Env(), _log, null, () => Now);
 
-    private static PrewarmEnv Env(Action<GameSettings, IReadOnlyList<ReadOp>, string?, DiskReadCoordinator.Lease?, CancellationToken, CancellationToken>? calibration = null, Func<long>? available = null) => new()
+    private static PrewarmEnv Env(Func<long>? available = null) => new()
     {
         AvailableRamMib = available ?? (() => 16000),
         GameRunning = _ => false,
         ZoneBytes = _ => 100L << 20,
         TraceExists = _ => true,
-        DeviceCalibration = calibration,
     };
 
     // 배경 경로의 락 시도: 잡히면 바로 놓고 true (Monitor 는 잡은 스레드에서 놓아야 해서 같은 스레드에서 처리).
@@ -212,34 +210,6 @@ public sealed class PrewarmTriggerPreemptTests
         Assert.Equal(Prewarmer.PreemptedByTrigger, r.CancelDetail);
         Assert.Empty(_streamer.Calls);
         Assert.True(p.HasPendingWarm("a"));
-    }
-
-    [Fact]
-    public void CalibrationIsSkippedForTheTriggerAndRunsForOtherReasons()
-    {
-        int calls = 0;
-        GameSettings b = Game("b", "launcher.exe");
-        Prewarmer p = Make(Env((_, _, _, _, _, _) => calls++), b);
-
-        Assert.True(Assert.Single(p.OnProcessStart(Launcher())).Ran);
-        Assert.Equal(0, calls);
-
-        Assert.True(p.Run(b, "test", ignoreCooldown: true).Ran);
-        Assert.Equal(1, calls);
-    }
-
-    [Fact]
-    public void CalibrationThatReachesTheLimitIsCutOffAndThePrewarmContinues()
-    {
-        GameSettings b = Game("b");
-        Prewarmer p = Make(Env((_, _, _, _, _, limit) => limit.WaitHandle.WaitOne(Bound)), b); // 상한까지 읽는 표본
-        p.CalibrationLimit = TimeSpan.FromMilliseconds(50);
-
-        PrewarmResult r = p.Run(b, "test");
-
-        Assert.True(r.Ran);
-        Assert.Contains(_log.Lines, l => l.Contains("b: device calibration stopped at the", StringComparison.Ordinal));
-        Assert.Contains(_log.Lines, l => l.Contains("prewarm phases (test)", StringComparison.Ordinal) && l.Contains("(capped)", StringComparison.Ordinal));
     }
 
     // 지정한 게임의 스트림은 멈추라는 신호나 해제까지 읽는 척하며 기다립니다 (멈춘 게임 이름을 기록).

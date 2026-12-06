@@ -14,7 +14,7 @@ namespace AsterCache.Tests.Service;
 public sealed class RecordOnlyLifecycleTests
 {
     private sealed record Outcome(
-        int StreamCalls, int ReapplyEnvCalls, int PrewarmEnvCalls, int YieldSets, int PlanCalls, int TraceStarts, string PlaySamples);
+        int StreamCalls, int ReapplyEnvCalls, int PrewarmEnvCalls, int YieldSets, int PlanCalls, int TraceStarts, string PlaySamples, int ColdPlans = 0, int Scans = 0);
 
     [Fact]
     public async Task RecordOnlyServiceMakesNoGameDiskReadCallThroughTheWholeLifecycle()
@@ -40,7 +40,20 @@ public sealed class RecordOnlyLifecycleTests
         Assert.Equal(normal.PlaySamples, recordOnly.PlaySamples);
     }
 
-    private static async Task<Outcome> RunLifecycle(bool recordOnly)
+    [Fact]
+    public async Task RecordOnlyServiceNeverEnumeratesProfilesEvenWhenAPrewarmerIsHandedToWorkerAndAutoMode()
+    {
+        // 대조: 같은 틀 (같은 발견·주기 틱 반복) 의 일반 모드는 프로필을 열거함 (가짜가 열거를 세지 못하면 아래 0 이 아무것도 고정하지 못함)
+        Outcome control = await RunLifecycle(recordOnly: false, handPrewarm: true);
+        Outcome recordOnly = await RunLifecycle(recordOnly: true, handPrewarm: true);
+
+        Assert.True(control.Scans > 0 && recordOnly.Scans > 0, "발견이 실제로 불리지 않았음"); // 기록 전용도 게임이 꺼져 있으면 발견은 돎
+        Assert.True(control.ColdPlans > 0, "일반 모드가 발견·주기 틱을 반복해도 프로필 열거를 세지 못함");
+        Assert.Equal(0, recordOnly.ColdPlans); // 발견 주기 (AutoRelocator.RetryEvery) 를 여러 번 넘겨도 열거 0
+        Assert.Equal(0, recordOnly.StreamCalls); // 예열 읽기
+    }
+
+    private static async Task<Outcome> RunLifecycle(bool recordOnly, bool handPrewarm = false)
     {
         using var dir = new TempDir();
         using var rig = new AutoRig();
@@ -49,14 +62,20 @@ public sealed class RecordOnlyLifecycleTests
         var watcher = new Capturing();
         int reapplyCalls = 0;
         int prewarmCalls = 0;
+        int coldPlans = 0;
         GameSettings game = Games.Make("record only", "record-only-game.exe") with { OriginRoot = @"D:\Games\record-only" };
-        AsterSettings settings = new AsterSettings(1000, [game]) with { Memory = new MemorySettings(BackgroundYield: true), Auto = AutoSettings.Default with { Relocate = true } };
+        AsterSettings settings = new AsterSettings(1000, [game]) with { Auto = AutoSettings.Default with { Relocate = true } };
 
         rig.Editor.Add(rig.Input("record-only", "record-only-game.exe", @"D:\Games\record-only", "auto"));
         rig.Reload();
+        if (handPrewarm)
+        {
+            rig.Settings = rig.Settings with { Auto = rig.Settings.Auto with { Enabled = true, Discover = true, Relocate = true, FullPrewarm = true } }; // 발견·재배치·기록 없는 예열을 모두 켬
+            rig.Status.MarkPlayed("record-only", "auto", AutoStage.WaitingIdle, rig.World.Now - TimeSpan.FromDays(1)); // 콜드 예열은 플레이한 게임만 대상
+        }
+
         rig.World.Session = new FakeTrace();
         rig.World.Running = true;
-        var auto = new AutoMode(rig.Editor, rig.World.Env(), rig.Status, rig.Log, rig.Settings, recordOnly: recordOnly);
         GameSettings registered = rig.Settings.Games[0];
         settings = settings with { Games = [registered] };
 
@@ -76,9 +95,18 @@ public sealed class RecordOnlyLifecycleTests
             TraceExists = game =>
             {
                 _ = Interlocked.Increment(ref prewarmCalls);
-                return true;
+                return !handPrewarm; // 손에 쥐여 주는 시험은 추적이 없는 (차가운) 게임으로 만들어 프로필 열거를 부르게 함
             },
+            ColdPlanner = handPrewarm
+                ? (_, _, _, _) =>
+                {
+                    _ = Interlocked.Increment(ref coldPlans);
+                    return AsterCache.Prefetch.ColdPlan.None("no engine profile matched");
+                }
+            : null,
         }, log);
+        prewarm.SetAuto(rig.Settings.Auto);
+        var auto = new AutoMode(rig.Editor, rig.World.Env(), rig.Status, rig.Log, rig.Settings, handPrewarm ? prewarm : null, recordOnly: recordOnly);
         var yieldWorld = new YieldWorld();
         _ = yieldWorld.Add(50, "big.exe", wsMib: 500);
         BackgroundYield yielder = yieldWorld.Yielder(() => settings, log);
@@ -97,10 +125,10 @@ public sealed class RecordOnlyLifecycleTests
         var recorder = new PlayRecorder(dir.Combine("play_samples.json"), log, _ => null, () => 16000, sampleInterval: TimeSpan.FromMilliseconds(5), timestamp: () => 1000);
         var reloader = new SettingsReloader(() => null, () => settings, _ => (watcher, null), log, null);
         var quiet = new BootQuiet(() => (long)TimeSpan.FromDays(1).TotalMilliseconds, () => false, log);
-        Worker worker = recordOnly
-            ? LegacyServiceMode.CreateWorker(settings, log, watcher, null, streamer, checker, prewarm, auto, reloader, new DispatchEnv(), coordinator, recorder, yielder, null, null)
+        Worker worker = recordOnly && !handPrewarm
+            ? LegacyServiceMode.CreateWorker(settings, log, watcher, null, streamer, checker, auto, reloader, new DispatchEnv(), coordinator, recorder, yielder, null, null)
             : new Worker(settings, log, watcher, null, streamer, checker, prewarm: prewarm, auto: auto, reload: reloader, dispatchEnv: new DispatchEnv(), coordinator: coordinator,
-                playRecorder: recorder, backgroundYield: yielder, quiet: quiet);
+                playRecorder: recorder, backgroundYield: yielder, quiet: quiet, recordOnly: recordOnly);
         Assert.Equal(recordOnly, worker.IsRecordOnly);
 
         try
@@ -117,6 +145,17 @@ public sealed class RecordOnlyLifecycleTests
             Tick(worker); // 종료 뒤 주기 점검
             worker.Apply(settings with { PollMs = 250 }); // 설정 다시 읽기
             Tick(worker);
+            rig.World.Running &= !handPrewarm; // 발견 시험은 가짜 게임을 종료 상태로 둠 (기록 전용은 게임이 도는 동안 발견을 미룸)
+            rig.World.Now = handPrewarm ? DateTimeOffset.UtcNow : rig.World.Now; // 종료 추적기는 실제 시계로 종료 시각을 적으므로, 가짜 시계를 그 뒤로 옮겨 놓아야 재예열 대기가 풀림
+            for (int i = 0; handPrewarm && i < 3; i++)
+            {
+                rig.World.Now += AutoRelocator.RetryEvery + TimeSpan.FromMinutes(1); // 발견 주기를 넘김
+                auto.DiscoverAndFeed(); // 실제 발견 루프가 주기마다 부르는 한 번
+                auto.RelocateTick(new ReapplyGate(), CancellationToken.None);
+                Tick(worker);
+                await Task.Delay(100);
+            }
+
             await Task.Delay(300);
         }
         finally
@@ -125,7 +164,7 @@ public sealed class RecordOnlyLifecycleTests
         }
 
         return new Outcome(streamer.Calls.Count, Volatile.Read(ref reapplyCalls), Volatile.Read(ref prewarmCalls), yieldWorld.Sets.Count,
-            rig.World.PlanZones.Count + rig.World.PlanStarts.Count, rig.World.TraceStarts, Normalize(File.ReadAllText(dir.Combine("play_samples.json"))));
+            rig.World.PlanZones.Count + rig.World.PlanStarts.Count, rig.World.TraceStarts, Normalize(File.ReadAllText(dir.Combine("play_samples.json"))), Volatile.Read(ref coldPlans), rig.World.ScanCalls);
     }
 
     private static InvalidOperationException Counted(ref int counter)

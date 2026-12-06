@@ -176,53 +176,6 @@ public sealed class PendingPrewarmTests
     }
 
     [Fact]
-    public void SupplementThatFindsNothingNewToReadClearsThePendingWarm()
-    {
-        GameSettings game = Game("a");
-        _zones["a"] = 8000;
-        _available = 6000; // 핫 집합 8000 MiB 중 들어가는 앞부분만 읽는 부분 예열
-        Prewarmer prewarmer = Make(null, game);
-        prewarmer.SetAuto(Auto());
-        Assert.True(prewarmer.Run(game, "test").Ran);
-        Assert.NotNull(prewarmer.PartialInfo("a"));
-        _now += TimeSpan.FromMinutes(2);
-        _streamer.IncompleteNext = true;
-        Assert.Equal(Prewarmer.Cancelled, prewarmer.RewarmGame(game).SkipReason);
-        Assert.True(prewarmer.HasPendingWarm("a"));
-        int calls = _streamer.Calls.Count;
-
-        Assert.False(prewarmer.Supplement(game, CancellationToken.None)); // 들어가는 만큼은 이미 읽음
-
-        Assert.Equal(calls, _streamer.Calls.Count);
-        Assert.Contains(_log.Lines, line => line.Contains("supplement prewarm skipped (the", StringComparison.Ordinal));
-        Assert.False(prewarmer.HasPendingWarm("a"));
-    }
-
-    [Fact]
-    public void PendingSupplementCanContinueAfterSixtyIdleSecondsWhileDriveRecovers()
-    {
-        GameSettings game = Game("a");
-        _zones["a"] = 8000;
-        _available = 6000 + Prewarmer.FinalShrinkHeadroomMib; // 창을 잡을 때 두는 여유를 더해 1904 MiB 창
-        Prewarmer prewarmer = Make(null, game);
-        AutoSettings auto = Auto();
-        prewarmer.SetAuto(auto);
-        Assert.True(prewarmer.Run(game, "test").Ran);
-        Assert.Equal((1904L, 8000L), prewarmer.PartialInfo("a"));
-        prewarmer.Recovery = new TestRecovery { Recovering = true };
-        _available = 10000 + Prewarmer.FinalShrinkHeadroomMib;
-
-        Assert.False(prewarmer.SupplementWhenIdle(game, CancellationToken.None));
-        Assert.Single(_streamer.Calls);
-        _now += TimeSpan.FromSeconds(61);
-
-        Assert.True(prewarmer.SupplementWhenIdle(game, CancellationToken.None));
-
-        Assert.Equal(["a", "a"], _streamer.Calls);
-        Assert.Equal((5904L, 8000L), prewarmer.PartialInfo("a"));
-    }
-
-    [Fact]
     public void StartupCapSkippedGameIsRetriedWithoutChangingStartupCap()
     {
         GameSettings a = Game("a"), b = Game("b");
@@ -607,50 +560,6 @@ public sealed class PendingPrewarmTests
 
         Assert.Equal(calls, _streamer.Calls.Count);
         Assert.True(prewarmer.HasPendingWarm("b"));
-    }
-
-    [Fact]
-    public void PendingWarmUsesTheRemainingBudgetAfterTheHigherRankedGameIsSupplemented()
-    {
-        GameSettings a = Game("a") with
-        {
-            Prewarm = Game("a").Prewarm with { MaxCacheMib = 16347 },
-        };
-        GameSettings b = Game("b");
-        _zones["a"] = 10026;
-        _zones["b"] = 8182;
-        _rank = ["a", "b"];
-        Prewarmer prewarmer = Make(null, a, b);
-        AutoSettings auto = Auto(startupCap: 1024);
-        prewarmer.SetAuto(auto);
-        Rank(prewarmer);
-
-        IReadOnlyList<PrewarmResult> started = prewarmer.RunServiceStart([a, b]);
-
-        Assert.True(started.Single(result => result.Game == "a").Ran);
-        Assert.Equal("startup byte cap", started.Single(result => result.Game == "b").SkipReason);
-        Assert.Contains(("a", 1024), _streamer.Limits);
-        Assert.True(prewarmer.SupplementPending("a"));
-        Assert.True(prewarmer.HasPendingWarm("b"));
-
-        Assert.False(prewarmer.SupplementWhenIdle(a, CancellationToken.None));
-        _now += TimeSpan.FromSeconds(61);
-        Assert.True(prewarmer.SupplementWhenIdle(a, CancellationToken.None));
-        Assert.False(prewarmer.SupplementPending("a"));
-
-        var budget = prewarmer.WarmBudget()!.Value;
-        Assert.Equal(16347, budget.CapMib);
-        Assert.Equal(16347, budget.UsedMib);
-        Assert.Equal(6321, budget.AllocMib["b"]);
-
-        prewarmer.Tick(auto); // b 의 유휴 시계를 시작
-        _now += TimeSpan.FromSeconds(61);
-        prewarmer.Tick(auto);
-
-        Assert.Contains(("b", 6321), _streamer.Limits);
-        Assert.Equal((6321L, 8182L), prewarmer.PartialInfo("b"));
-        Assert.False(prewarmer.HasPendingWarm("b"));
-        Assert.Equal(16347, prewarmer.WarmBudget()!.Value.UsedMib);
     }
 
     [Fact]

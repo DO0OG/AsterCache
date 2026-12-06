@@ -1925,7 +1925,7 @@ public sealed partial class AutoRelocatorTests : ApplyTestBase
 
         _w.Now += Step;
         Tick();
-        Assert.Equal(1, plans); // 프로필 미일치는 폴더 mtime 이 같으면 주기가 돌아도 다시 열거하지 않음 (캐시)
+        Assert.Equal(2, plans); // 주기가 돌아오면 프로필을 다시 열거함
     }
 
     [Fact]
@@ -2042,11 +2042,6 @@ public sealed partial class AutoRelocatorTests : ApplyTestBase
         Assert.True(prewarm.Run(_game, "test").Ran);
 
         Assert.Equal((AutoStage.Done, "prewarmed (partial 1904/8000 MiB)"), (Entry.Stage, Entry.Detail));
-
-        available = 20000; // 이제 전체가 들어감: 보충이 끝나면 부분 표시가 남지 않음
-        Assert.True(prewarm.Supplement(_game, default));
-
-        Assert.Equal((AutoStage.Done, "prewarmed"), (Entry.Stage, Entry.Detail));
     }
 
     [Fact]

@@ -24,9 +24,6 @@ public sealed partial class Rewarmer
     private static readonly TimeSpan AfterExitSpan = TimeSpan.FromHours(24); // 게임 종료 표시를 이어 두는 최대 시간 (막힌 게임이 영영 표시를 붙들지 않게)
     private readonly object _checkLock = new();
     private readonly Dictionary<string, string> _checkState = new(StringComparer.OrdinalIgnoreCase); // 게임별 마지막 재확인 결과 (로그를 바뀔 때만 남김)
-    private readonly Dictionary<string, (bool Reread, int Streak)> _coldRuns = new(StringComparer.OrdinalIgnoreCase); // 게임별: 직전 점검이 식은 캐시를 다시 읽었는가, 다시 읽은 뒤 또 식은 횟수의 연속 (그 게임이 식지 않은 점검이 있으면 지움), _nextLock 으로 보호, 메모리에만 둠
-    private readonly Dictionary<string, DateTimeOffset> _gameDue = new(StringComparer.OrdinalIgnoreCase); // 간격을 늘린 게임의 다음 점검 시각 (그전의 점검 틱은 그 게임을 건너뜀, 게임 종료로 당긴 점검은 지움), _nextLock 으로 보호
-    private const int MaxCheckIntervalMinutes = 60; // 늘린 점검 간격의 상한 (rewarm_minutes 가 이보다 길면 그 값)
     private readonly Dictionary<string, DateTimeOffset> _missingTriedAt = new(StringComparer.OrdinalIgnoreCase); // 게임별로 사다리의 다시 채움 표시로 재예열을 마지막 시도한 시각 (성공·실패·건너뜀 모두), _checkLock 으로 보호, 메모리에만 둠
 
     public Rewarmer(Prewarmer prewarm, PrewarmEnv env, ILog log, Func<DateTimeOffset> now)
@@ -55,15 +52,6 @@ public sealed partial class Rewarmer
             }
         }
 
-        lock (_nextLock)
-        {
-            foreach (string gone in _coldRuns.Keys.Where(k => !live.Contains(k)).ToList())
-            {
-                _ = _coldRuns.Remove(gone);
-                _ = _gameDue.Remove(gone);
-            }
-        }
-
         _prewarm.Solar.Prune(live);
     }
 
@@ -88,7 +76,6 @@ public sealed partial class Rewarmer
             if (_next is not { } next || due < next)
             {
                 _next = due;
-                _gameDue.Clear(); // 당겨진 점검은 늘린 간격 때문에 건너뛰지 않음
             }
         }
     }
@@ -111,8 +98,6 @@ public sealed partial class Rewarmer
                 _next = null;
                 _afterExitAt = null;
                 _afterExitDone.Clear();
-                _coldRuns.Clear();
-                _gameDue.Clear();
             }
 
             return;
@@ -167,11 +152,6 @@ public sealed partial class Rewarmer
                 return;
             }
 
-            if (GameCheckDeferred(g.Name, now))
-            {
-                continue; // 식은 것을 다시 읽는 일이 되풀이돼 이 게임의 점검 간격을 늘린 중
-            }
-
             if (ReadBlock(g, now, auto, budget) is { } block)
             {
                 if (block.Due is { } gateDue && (nextGateDue is null || gateDue < nextGateDue))
@@ -205,8 +185,6 @@ public sealed partial class Rewarmer
                     }
                 }
             }
-
-            NoteColdRun(g.Name, checkedResult, auto, now);
         }
 
         if (afterExit)
@@ -230,71 +208,6 @@ public sealed partial class Rewarmer
                     _next = due;
                 }
             }
-        }
-    }
-
-    // 게임별 점검 간격 (분): 다시 읽은 캐시가 또 식는 일이 되풀이되는 동안 (다른 프로그램이 캐시를 계속 쓰는 중) 첫 번째는 rewarm_minutes 그대로, 되풀이마다 두 배씩 (10 → 20 → 40) MaxCheckIntervalMinutes 까지 늘립니다.
-    // 게임·런처가 시작해 거는 예열, 서비스 시작 예열, 재배치 뒤 예열은 이 점검을 거치지 않고, 게임 종료로 당긴 점검 (PullIn) 은 늘린 간격을 지우고 제때 돕니다.
-    private int GameIntervalMinutes(string game, AutoSettings auto)
-    {
-        int streak;
-        lock (_nextLock)
-        {
-            streak = _coldRuns.TryGetValue(game, out (bool Reread, int Streak) run) ? run.Streak : 0;
-        }
-
-        return Math.Max(auto.RewarmMinutes, (int)Math.Min(MaxCheckIntervalMinutes, (long)auto.RewarmMinutes << streak));
-    }
-
-    private bool GameCheckDeferred(string game, DateTimeOffset now)
-    {
-        lock (_nextLock)
-        {
-            return _gameDue.TryGetValue(game, out DateTimeOffset due) && now < due;
-        }
-    }
-
-    // 점검 한 번의 결과를 그 게임의 연속 횟수에 반영합니다 (Check 의 반환값: true 는 식은 캐시를 실제로 다시 읽음, false 는 식지 않음, null 은 그 밖이라 그대로).
-    // 직전 점검도 다시 읽었는데 또 식었으면 횟수를 늘리고 (첫 식음은 늘리지 않음), 식지 않은 점검이 있으면 이 게임의 횟수를 지웁니다 (다른 게임의 결과는 무관). 간격이 바뀔 때만 로그 한 줄.
-    private void NoteColdRun(string game, bool? result, AutoSettings auto, DateTimeOffset now)
-    {
-        if (result is null)
-        {
-            return;
-        }
-
-        int before = GameIntervalMinutes(game, auto);
-        lock (_nextLock)
-        {
-            (bool reread, int streak) = _coldRuns.TryGetValue(game, out (bool Reread, int Streak) run) ? run : (false, 0);
-            if (result == true)
-            {
-                _coldRuns[game] = (true, reread ? Math.Min(streak + 1, 8) : streak); // 8 이면 어떤 rewarm_minutes 도 상한에 닿음 (시프트가 넘치지 않게)
-            }
-            else
-            {
-                _ = _coldRuns.Remove(game);
-            }
-        }
-
-        int minutes = GameIntervalMinutes(game, auto);
-        lock (_nextLock)
-        {
-            if (minutes > auto.RewarmMinutes)
-            {
-                _gameDue[game] = now + TimeSpan.FromMinutes(minutes);
-            }
-            else
-            {
-                _ = _gameDue.Remove(game);
-            }
-        }
-
-        if (minutes != before)
-        {
-            _log.Info(minutes > before
-                ? $"{game}: rewarm check interval raised to {minutes} min: the cache went cold again right after it was read"
-                : $"{game}: rewarm check interval back to {minutes} min: the cache stayed warm for a whole check period");
         }
     }
 
@@ -393,7 +306,7 @@ public sealed partial class Rewarmer
             return null;
         }
 
-        // 사다리가 목록의 일부가 메모리에 없는 것을 찾았으면 표본이 warm 이어도 식은 것으로 봅니다 (표본은 8 곳뿐). 보충 대기 게임은 보충이 사다리를 다시 만들고, 트리거가 기다리는 동안은 표시를 둔 채 미룸.
+        // 사다리가 목록의 일부가 메모리에 없는 것을 찾았으면 표본이 warm 이어도 식은 것으로 봅니다 (표본은 8 곳뿐). 부분 예열 대기 게임과 트리거가 기다리는 동안은 표시를 둔 채 미룸.
         Solar solar = _prewarm.Solar;
         if (solar.HasMissing(g.Name) && !_prewarm.SupplementPending(g.Name) && !_prewarm.TriggerWaitPending())
         {
@@ -408,7 +321,7 @@ public sealed partial class Rewarmer
                 }
             }
 
-            int waitMinutes = GameIntervalMinutes(g.Name, auto); // 되풀이되면 점검과 같은 규칙으로 늘어난 간격
+            int waitMinutes = auto.RewarmMinutes;
             if (last is { } since && now >= since && now - since < TimeSpan.FromMinutes(waitMinutes))
             {
                 NoteCheck(g, "ladder-missing-wait", $"{g.Name}: rewarm check: part of the list is not in memory (found by the ladder), waiting until {waitMinutes} min after the last prewarm attempt");
@@ -432,14 +345,11 @@ public sealed partial class Rewarmer
             return Read(result);
         }
 
-        // 식은 앞부분 다시 읽기를 쉬는 게임은 표본도 읽지 않습니다 (표본도 식은 구간의 디스크 읽기). 보충은 그대로 진행.
+        // 식은 앞부분 다시 읽기를 쉬는 게임은 표본도 읽지 않습니다 (표본도 식은 구간의 디스크 읽기).
         if (_prewarm.SupplementPending(g.Name) && _prewarm.PartialRewarmPause(g.Name) is { } pause)
         {
             NoteCheck(g, pause.Resting ? "partial-rewarm-rest" : "partial-rewarm-limit", PartialRewarmRestMessage(g, pause.Until,
                 pause.Resting ? "it went cold again soon after the last read" : $"it was already read again {Prewarmer.MaxPartialRewarmsPerDay} times in the last 24 h"));
-            _prewarm.MarkTick("rewarm check");
-            _ = _prewarm.SupplementWhenIdle(g, ct);
-            _prewarm.MarkTick("rewarm supplement");
             return null;
         }
 
@@ -455,17 +365,13 @@ public sealed partial class Rewarmer
         }
         else if (_prewarm.SupplementPending(g.Name))
         {
-            NoteCheck(g, "supplement", $"{g.Name}: rewarm check: the rest of the hot set is not read yet, supplementing once the drive has stayed idle"); // 부분 예열 뒤에는 표본이 cold 든 warm 이든 전체 재예열로 가지 않고, 보충은 SupplementTick 과 같은 연속 유휴 판정을 거침
-            _prewarm.MarkTick("rewarm check");
-            bool supplemented = _prewarm.SupplementWhenIdle(g, ct);
-            _prewarm.MarkTick("rewarm supplement");
-            if (!supplemented && !probe.Cold)
+            NoteCheck(g, "supplement", $"{g.Name}: rewarm check: the rest of the hot set is not read yet"); // 부분 예열 뒤에는 표본이 cold 든 warm 이든 전체 재예열로 가지 않음
+            if (!probe.Cold)
             {
-                LadderWaitingSupplement(g, ct); // 보충이 메모리를 기다리는 중이면 (곧 더 읽을 수 있는 상태가 아니면) 읽은 범위의 첫 사다리를 만듦
                 return false;
             }
 
-            if (!supplemented && probe.Cold && _prewarm.PartialRewarmReadable(g.Name))
+            if (_prewarm.PartialRewarmReadable(g.Name))
             {
                 if (_prewarm.NotePartialColdAgain(g.Name, TimeSpan.FromMinutes(2L * auto.RewarmMinutes)) is { } restUntil)
                 {
@@ -481,7 +387,6 @@ public sealed partial class Rewarmer
         {
             NoteCheck(g, "warm", $"{g.Name}: rewarm check: warm ({probe.Slow}/{probe.Samples} samples over {CacheProbe.ColdThresholdMs:F1} ms, average {probe.AverageMs:F2} ms)");
             solar.ClearOverlooked(g.Name);
-            LadderUnmarked(g, ct); // 서비스를 다시 시작한 뒤 표식이 없는 게임은 warm 일 때 첫 사다리를 만듦
             return false;
         }
         else

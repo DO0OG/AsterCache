@@ -373,45 +373,6 @@ public sealed partial class Prewarmer
         return (inBudget, cap, used, alloc);
     }
 
-    private readonly HashSet<string> _sparseOut = new(StringComparer.OrdinalIgnoreCase); // 마지막 예열 판정이 스파스 범위를 뺀 게임, _gate 로 보호
-
-    internal void SetSparseOut(string game, bool on)
-    {
-        lock (_gate)
-        {
-            _ = on ? _sparseOut.Add(game) : _sparseOut.Remove(game);
-        }
-    }
-
-    // 마지막 예열 판정이 스파스 범위를 뺐으면 그 표시를 단 사본, 아니면 그대로: 재예열·사다리 표본, 보충, 고정이 예열이 읽은 목록과 같은 범위를 보게 함.
-    internal GameSettings WithSparseMark(GameSettings g)
-    {
-        lock (_gate)
-        {
-            return !g.SkipSparse && _sparseOut.Contains(g.Name) ? g with { SkipSparse = true } : g;
-        }
-    }
-
-    // 계획한 예열 목록에서 스파스 파일이 차지하는 양 (MiB): 사다리가 만지지 못하는 범위. 목록을 계획할 수 없으면 0.
-    private long SparseMib(GameSettings game)
-    {
-        try
-        {
-            if (_streamer.PlannedPrewarmReads(game) is not { Count: > 0 } planned)
-            {
-                return 0;
-            }
-
-            var sparse = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-            long bytes = planned.Where(op => sparse.TryGetValue(op.Path, out bool s) ? s : sparse[op.Path] = _env.IsSparse(op.Path)).Sum(op => op.Length);
-            return bytes >> 20;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or PlanRejectedException or PyValueException or Win32Exception)
-        {
-            return 0;
-        }
-    }
-
     /// 예산 안에서 이 게임이 읽어도 되는 양 (MiB), 제한 없으면 null: 재배치 뒤 예열처럼 묶음 예산 없이 도는 예열이 다른 게임의 몫을 잠식하지 않게 재예열·보충과 같은 배정 (WarmBudget) 을 받습니다.
     /// 순위가 없으면 (예산을 나누지 않는 설정) 제한 없음. 예산에 든 게임은 배정량 (0 은 크기를 모르는 게임이라 제한 없음), 든 적 없는 게임은 남은 예산.
     internal long? BudgetRoomMib(GameSettings game)
@@ -467,9 +428,9 @@ public sealed partial class Prewarmer
         }
     }
 
-    // 메모리 부분 예열 상태를 실제 읽은 양으로 확정 (_gate 안에서 부름): 완전 예열로 기록하지 않고, 나머지는 메모리가 날 때 보충 예열이 읽고, 재예열 점검은 읽은 앞부분만 잼.
+    // 메모리 부분 예열 상태를 실제 읽은 양으로 확정 (_gate 안에서 부름): 완전 예열로 기록하지 않고, 재예열 점검은 읽은 앞부분만 잼.
     // listEnded: 계획 목록을 끝까지 읽었음 (메모리로 멈추거나 한도로 마무리해 창 앞쪽만 읽은 것이 아님). 이때 창보다 적게 읽었으면 목록이 창보다 짧은 것이라 창 크기를 남김.
-    private void SetMemoryPartialLocked(GameSettings game, StreamStats stats, long windowMib, long hotMib, string? inputs, bool listEnded = false)
+    private void SetMemoryPartialLocked(GameSettings game, StreamStats stats, long windowMib, long hotMib, bool listEnded = false)
     {
         (long WarmedMib, long HotMib) actual = (ActualMib(stats, windowMib), hotMib);
         if (listEnded && windowMib > actual.WarmedMib)
@@ -484,17 +445,14 @@ public sealed partial class Prewarmer
         _ = listEnded ? _rangeUnknown.Remove(game.Name) : _rangeUnknown.Add(game.Name); // 메모리로 멈추거나 한도로 마무리하면 읽은 범위는 창 앞쪽이라 같은 창으로 다시 만든 목록과 다름
 
         (_memoryPartial[game.Name], _partial[game.Name]) = (actual, actual);
-        _supplementReadProgress[game.Name] = new(stats.Bytes, inputs, game);
-        _supplementRetry.Remove(game.Name);
     }
 
-    // 읽는 도중 메모리 판정으로 멈춘 예열: 멈춘 시각을 기억하고, 줄여 읽던 창 (plan) 이 틈·오류·순서 바꿈 없이 읽은 만큼을 부분 예열로 남김. 남긴 양 (MiB), 안 남겼으면 null.
-    // 전체 계획 경로 (plan 없음) 와 0 MiB 는 남기지 않음: 읽은 곳이 목록 앞쪽과 같다고 보장할 수 없음 (보충의 NoteProgress 규칙과 같게).
+    // 읽는 도중 메모리 판정으로 멈춘 예열: 멈춘 시각을 기억하고, 줄여 읽던 창 (plan) 이 틈·오류 없이 읽은 만큼을 부분 예열로 남김. 남긴 양 (MiB), 안 남겼으면 null.
+    // 전체 계획 경로 (plan 없음) 와 0 MiB 는 남기지 않음: 읽은 곳이 목록 앞쪽과 같다고 보장할 수 없음.
     // shortcut: 위치는 창 스케줄 기준의 근사 (접근 순서 head 를 넘는 구간은 물리 순서라 목록 앞쪽과 다를 수 있음), 어긋난 구간은 재예열 점검의 표본이 식은 것으로 잡아 다시 읽음.
     private long? NoteMemoryStop(GameSettings game, StreamStats stats, (long WarmedMib, long HotMib)? plan)
     {
-        bool positional = plan is not null && stats.Bytes > 0 && stats.GapBytes == 0 && stats.Errors == 0 && !_streamer.WasPrewarmReordered(game);
-        string? inputs = positional ? PrewarmRun.InputStamp(game) : null;
+        bool positional = plan is not null && stats.Bytes > 0 && stats.GapBytes == 0 && stats.Errors == 0;
         lock (_gate)
         {
             _memoryStopAt[game.Name] = _now();
@@ -510,9 +468,8 @@ public sealed partial class Prewarmer
                 return null;
             }
 
-            _supplementNothingNew.Remove(game.Name);
-            _resume.Remove(game.Name); // 부분 상태를 새로 정함: 보충의 옛 이어 읽기 위치는 낡음
-            SetMemoryPartialLocked(game, stats, windowMib, hotMib, inputs);
+            _resume.Remove(game.Name); // 부분 상태를 새로 정함: 옛 이어 읽기 위치는 낡음
+            SetMemoryPartialLocked(game, stats, windowMib, hotMib);
             return warmedMib;
         }
     }
@@ -527,14 +484,6 @@ public sealed partial class Prewarmer
             {
                 _pendingWarm[game] = pending with { RetryAt = soon };
             }
-        }
-    }
-
-    private bool HasMemoryStop(string game)
-    {
-        lock (_gate)
-        {
-            return _memoryStopAt.ContainsKey(game);
         }
     }
 

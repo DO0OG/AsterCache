@@ -4,13 +4,13 @@ using AsterCache.Windows;
 
 namespace AsterCache.Service;
 
-/// BackgroundYield 의 상태 파일 (background_yield.json): 낮춘 프로세스의 pid·생성 시각·원래 메모리·I/O·CPU 우선순위. 직전 실행이 비정상 종료해도 다음 시작 때 되돌리려고 남깁니다.
+/// BackgroundYield 의 상태 파일 (background_yield.json): 낮춘 프로세스의 pid·생성 시각·원래 메모리·I/O·CPU 우선순위. 이전 판이 비정상 종료해도 다음 시작 때 되돌리려고 남겨 둔 것을 읽습니다.
 public sealed partial class BackgroundYield
 {
     private const int MaxPriority = 7;
     private const int MaxIoPriority = 3;
 
-    /// 서비스 시작 때 한 번: 직전 실행이 남긴 상태 파일이 있으면 그 프로세스의 우선순위를 되돌리고 파일을 지웁니다 (설정이 꺼져 있어도). 깨진 파일은 지우고 넘어갑니다.
+    /// 서비스 시작 때 한 번: 직전 실행이 남긴 상태 파일이 있으면 그 프로세스의 우선순위를 되돌리고 파일을 지웁니다 (설정과 무관하게). 깨진 파일은 지우고 넘어갑니다.
     public void Recover()
     {
         lock (_lock)
@@ -33,7 +33,7 @@ public sealed partial class BackgroundYield
                 (IReadOnlyList<(int Pid, string Exe)> processes, bool complete) = ListProcesses();
                 if (entries.Any(e => e.LoweredAt != long.MaxValue))
                 {
-                    CatchInheritedKeepingParents(processes); // 마지막 기록 뒤와 서비스가 내려가 있던 동안 낮춘 프로세스가 띄운 자식도 함께 되돌림 (낮춘 시각이 없는 옛 파일은 해당 없음)
+                    CatchInherited(processes); // 마지막 기록 뒤와 서비스가 내려가 있던 동안 낮춘 프로세스가 띄운 자식도 함께 되돌림 (낮춘 시각이 없는 옛 파일은 해당 없음)
                 }
 
                 var kept = new List<LoweredProcess>();
@@ -41,14 +41,12 @@ public sealed partial class BackgroundYield
                 (int restored, _, int ioRestored, int cpuRestored) = Restore([.. _lowered.Values], processes, kept, tally, complete: complete);
                 _lowered.Clear();
                 _targets.Clear();
-                _skipped.Clear();
                 foreach (LoweredProcess k in kept)
                 {
                     _lowered[k.Pid] = k; // 같은 프로세스인데 쓰기에 실패한 항목은 파일에 남겨 다음 End·Recover 가 다시 시도
                 }
 
                 _ = SaveState();
-                ScheduleRestoreRetry();
                 if (restored > 0 || ioRestored > 0 || cpuRestored > 0 || tally.RestoreText.Length > 0)
                 {
                     log.Info($"background yield: restored memory priority for {restored} processes left by the previous run, I/O priority for {ioRestored}, CPU priority for {cpuRestored}{tally.RestoreText}");
@@ -56,7 +54,6 @@ public sealed partial class BackgroundYield
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
-                _recoverFailed = true;
                 log.Error("background yield failed", e);
             }
         }
@@ -100,8 +97,8 @@ public sealed partial class BackgroundYield
     private static int? ReadPriority(JObject o, string key, int min, int max) =>
         !o.TryGetValue(key, out object? value) ? NotLowered : value is long v && v >= min && v <= max ? (int)v : null;
 
-    // 낮춘 프로세스가 있으면 상태 파일에 쓰고 없으면 지웁니다. 파일 오류는 경고를 남기고 false (호출자가 낮추기를 포기할 수 있게).
-    private bool SaveState(bool durable = true)
+    // 낮춘 프로세스가 있으면 상태 파일에 쓰고 없으면 지웁니다. 파일 오류는 경고를 남기고 false.
+    private bool SaveState()
     {
         try
         {
@@ -153,7 +150,7 @@ public sealed partial class BackgroundYield
                 items.Add(item);
             }
 
-            (durable ? env.WriteState : env.WriteStateCached ?? env.WriteState)(PyJson.Dumps(new JObject { { "lowered", items } }, indent: 2, ensureAscii: false) + "\n");
+            env.WriteState(PyJson.Dumps(new JObject { { "lowered", items } }, indent: 2, ensureAscii: false) + "\n");
             return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)

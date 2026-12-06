@@ -66,12 +66,4 @@ public static class PrewarmPolicy
 
         return fitMib <= doneBytes >> 20 ? MemoryLimitAction.Finish : MemoryLimitAction.Continue;
     }
-
-    /// 보충 예열을 시작할 만큼 들어가는 범위 (fitMib) 가 이미 읽은 양 (readMib) 보다 의미 있게 큰가: fit - read >= max(minMib, read 의 5%).
-    /// 남은 구간 자체가 그보다 작으면 (hot - read) 그 남은 구간 전부가 들어갈 때 시작합니다 (마지막 조각이 영영 안 읽히지 않게).
-    internal static bool SupplementHasRoom(long fitMib, long readMib, long hotMib, long minMib)
-    {
-        long need = Math.Min(Math.Max(minMib, readMib / 20), hotMib - readMib);
-        return need > 0 && fitMib - readMib >= need;
-    }
 }

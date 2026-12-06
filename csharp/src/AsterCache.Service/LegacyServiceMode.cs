@@ -9,8 +9,8 @@ internal static class LegacyServiceMode
     public const bool RecordOnly = true;
 
     public static Worker CreateWorker(AsterSettings settings, ILog log, IProcessWatcher primary, IProcessWatcher? fallback, IGameStreamer streamer, ReapplyChecker checker,
-        Prewarmer? prewarm, AutoMode? auto, SettingsReloader reload, DispatchEnv dispatchEnv, DiskReadCoordinator coordinator, PlayRecorder playRecorder,
-        BackgroundYield? backgroundYield, QuickExitGuard? quickExit, ResidentPlanExporter? residentPlan) =>
-        new(settings, log, primary, fallback, streamer, checker, prewarm: prewarm, auto: auto, reload: reload, dispatchEnv: dispatchEnv, coordinator: coordinator,
-            playRecorder: playRecorder, backgroundYield: backgroundYield, quickExit: quickExit, residentPlan: residentPlan, recordOnly: RecordOnly);
+        AutoMode? auto, SettingsReloader reload, DispatchEnv dispatchEnv, DiskReadCoordinator coordinator, PlayRecorder playRecorder,
+        BackgroundYield? backgroundYield, QuickExitGuard? quickExit, ResidentPlanExporter? residentPlan, Action<CancellationToken>? cleanTraceArchives = null) =>
+        new(settings, log, primary, fallback, streamer, checker, prewarm: null, auto: auto, reload: reload, dispatchEnv: dispatchEnv, coordinator: coordinator,
+            playRecorder: playRecorder, backgroundYield: backgroundYield, quickExit: quickExit, residentPlan: residentPlan, recordOnly: RecordOnly, cleanTraceArchives: cleanTraceArchives);
 }

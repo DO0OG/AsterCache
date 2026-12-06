@@ -36,7 +36,7 @@ public sealed class RewarmCancelCountTests : IDisposable
         public StreamStats Stream(GameSettings game) => throw new NotSupportedException();
 
         public (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue,
-            bool allowReorder, Action<string, long, bool>? noteIssue, Action<IReadOnlyList<ReadOp>>? afterBatch)
+            Action<string, long, bool>? noteIssue, Action<IReadOnlyList<ReadOp>>? afterBatch)
         {
             Streams++;
             long total = (game.MaxStreamSet ? game.MaxStreamMib : 1000) * Mib;

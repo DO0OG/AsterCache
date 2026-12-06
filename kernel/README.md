@@ -81,7 +81,7 @@ This assumes an environment where the host is not changed. Turning Hyper-V on is
 
 ## 6. K3 design (no code; only after the K1 and K2 results and the user's decision)
 
-Start conditions: from the E4/E5 measurements, either (1) long-tail misses outside the hot zone account for most of the load time, or (2) in concurrent mode game reads and read-ahead compete and increase disk head movement, while rate control based on ETW latency would be too late. It is not built until these conditions are measured.
+Start conditions: from the E4/E5 measurements, either (1) long-tail misses outside the relocation area account for most of the load time, or (2) in concurrent mode game reads and read-ahead compete and increase disk head movement, while rate control based on ETW latency would be too late. It is not built until these conditions are measured.
 
 - Policy table: (volume GUID, file ID, VCN range, SSD copy location). The service computes it and sends it down the communication port; the driver does not interpret the plan.
 - Reads it catches: only non-cached and paging reads. Pre-Read looks up the table, and on a match reads from the SSD copy with `FltReadFile`, fills the user buffer, and returns `FLT_PREOP_COMPLETE`. If it cannot fill the buffer or things do not line up, it sends the read down the original path (`SUCCESS_NO_CALLBACK`).

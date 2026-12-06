@@ -90,6 +90,17 @@ internal static class LoadPhasePlans
             return null;
         }
 
+        return ValidatedRows(g, file, null, current, currentFileReference, abort);
+    }
+
+    private static List<TraceEvent>? ValidatedRows(GameSettings g, LoadPhaseSetFile file, LoadPhaseKeySet? only,
+        Func<string, LoadRefillFileStat?> current, Func<string, ulong?> currentFileReference, Func<bool>? abort)
+    {
+        if ((only is null && file.Keys.Count == 0) || (only is not null && !file.Keys.Contains(only)))
+        {
+            return null;
+        }
+
         bool cacheWhileRunning;
         try
         {
@@ -170,7 +181,7 @@ internal static class LoadPhasePlans
         {
             CheckAbort();
             return Current(path);
-        }, null, path =>
+        }, only, path =>
         {
             CheckAbort();
             return CurrentReference(path); // 크기·수정 시각이 같은 교체 파일은 ID 로만 가려짐
@@ -217,8 +228,10 @@ internal static class LoadPhasePlans
     /// 한 열쇠 (구간) 가 읽을 목록: 지금 파일 상태로 거른 행을 디스크 위치 순으로 (캐시 없이만 읽히는 파일과 스파스 파일은 지금 예열 목록처럼 뜸). 쓸 블록이 없으면 null.
     public static List<ReadOp>? Ops(GameSettings g, LoadPhaseSetFile file, LoadPhaseKeySet key, Func<string, FileLayoutInfo?>? layout, CancellationToken stop)
     {
-        List<TraceEvent> rows = file.Rows(LoadRefillPlans.StatOf(g), key, UsnJournal.FileReference);
-        if (rows.Count == 0)
+        stop.ThrowIfCancellationRequested();
+        List<TraceEvent>? validated = ValidatedRows(g, file, key, LoadRefillPlans.StatOf(g), UsnJournal.FileReference, null);
+        stop.ThrowIfCancellationRequested();
+        if (validated is not { Count: > 0 } rows)
         {
             return null;
         }
@@ -245,14 +258,16 @@ internal static class LoadPhasePlans
     public static void Forget(GameSettings g)
     {
         _ = Loaded.TryRemove(g.Name, out _);
-        _ = RowValidation.TryRemove(g.Name, out _);
+        ForgetRows(g);
     }
+
+    internal static void ForgetRows(GameSettings g) => _ = RowValidation.TryRemove(g.Name, out _);
 
     /// 가변 파일을 표시 파일에 더합니다 (새로 표시한 것이 없으면 null, 있으면 로그 한 줄).
     /// (가) 플레이 기록에서 게임이 쓴 경로가 읽은 파일의 전체 경로에 짧은 접미사가 붙은 꼴이면 (임시 파일에 써서 바꿔 넣음) 그 읽은 파일.
     /// (나) 지난 집합을 만든 뒤 파일 ID 가 달라졌거나 크기·수정 시각이 바뀐 집합 파일.
     /// 업데이트인지는 같은 때에 몇 개가 바뀌었는지로만 봅니다 (VolatileFiles.BulkChangedFiles 개 이상이 BulkChangedWindow 안): 적은 수만 바뀐 작은 패치는 게임이 쓴 것으로 잘못 볼 수 있습니다.
-    private static string? MarkVolatile(GameSettings g, IReadOnlyList<LoadPhasePlayRecord> plays, LoadPhasePaths table)
+    private static string? MarkVolatile(GameSettings g, IReadOnlyList<LoadPhasePlayRecord> plays, IReadOnlyCollection<string> rawPaths)
     {
         IReadOnlyDictionary<string, string> existing = AutoTracer.ReadVolatile(AutoTracer.VolatilePath(g));
         var changes = new List<VolatileFiles.FileChange>();
@@ -285,7 +300,7 @@ internal static class LoadPhasePlans
         }
 
         Dictionary<string, string> marks = VolatileFiles.ClassifyChanges(
-            plays.SelectMany(play => (IEnumerable<string>?)play.WrittenPaths ?? []), table.Paths,
+            plays.SelectMany(play => (IEnumerable<string>?)play.WrittenPaths ?? []), rawPaths,
             path => File.Exists(path), changes);
 
         foreach (string path in marks.Keys.Where(existing.ContainsKey).ToArray())
@@ -320,15 +335,24 @@ internal static class LoadPhasePlans
         bool keepIfEmpty = false, IReadOnlyCollection<string>? knownGameNames = null, bool matchOnly = false)
     {
         saved = false;
+        void CheckCancelled()
+        {
+            if (cancelled?.Invoke() == true)
+            {
+                throw new OperationCanceledException();
+            }
+        }
+
         string raw = AutoTracer.RawTracePath(g);
         LoadPhaseSetFile? matchBase = matchOnly ? LoadPhaseSetStore.Read(PathOf(g)) : null;
         matchOnly = matchBase is { Keys.Count: > 0 };
         var table = new LoadPhasePaths();
         var skipped = new List<(string Id, string Reason)>();
         List<LoadPhasePlayRecord> plays = LoadPhaseReader.Read(Path.GetDirectoryName(raw) ?? string.Empty, seriesDirectory, g.Name, LoadPhaseRules.ReadPlays, table, skipped, cancelled, knownGameNames);
+        string[] rawPaths = [.. table.Paths];
         var diskLogSkipped = new List<(string Id, string Reason)>();
         List<LoadPhasePlayRecord> diskLogPlays = LoadPhaseReader.ReadDiskLogs(seriesDirectory, g.Name, table, diskLogSkipped, cancelled, knownGameNames); // 경기 범위에만 쓰는 입력: 첫 로딩·가변 표시·읽기 방식에는 들어가지 않음
-        string? volatileLine = matchOnly ? null : MarkVolatile(g, plays, table); // 집합을 만들기 전에 표시해야 표시한 파일이 이번 집합에서 빠짐
+        string? volatileLine = matchOnly ? null : MarkVolatile(g, plays, rawPaths); // 집합을 만들기 전에 표시해야 표시한 파일이 이번 집합에서 빠짐
         HashSet<string> unbuffered = UnbufferedFiles.Excluded(g);
         var sparse = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         bool IsSparse(string path)
@@ -350,6 +374,9 @@ internal static class LoadPhasePlans
         {
             file = firstLoad.WithMatchRangesFrom(file);
         }
+
+        CheckCancelled();
+
         var lines = new List<string>();
         string path = PathOf(g);
         bool hasSet = file.Keys.Count > 0 || file.MatchBlocks is { Count: > 0 };
@@ -359,6 +386,7 @@ internal static class LoadPhasePlans
         }
         else if (!hasSet)
         {
+            CheckCancelled();
             File.Delete(path);
             Forget(g);
             saved = true;
@@ -366,7 +394,8 @@ internal static class LoadPhasePlans
         }
         else
         {
-            LoadPhaseSetStore.Write(path, file);
+            CheckCancelled();
+            LoadPhaseSetStore.Write(path, file, cancelled);
             Forget(g);
             saved = true;
             string summary = file.Keys.Count == 0 ? "no load phase ranges" : string.Join(", ", file.Keys.Select(k =>

@@ -1,5 +1,5 @@
-using AsterCache.Core.Plan;
 using System.Text.Json;
+using AsterCache.Core.Plan;
 using Xunit;
 
 namespace AsterCache.Tests.Core;
@@ -68,6 +68,26 @@ public sealed class VolatileFilesTests
 
         Assert.Equal(VolatileFiles.ConfirmedReplacementReason, inferredAndConfirmed[path]);
         Assert.Equal(VolatileFiles.DirectWriteReason, directAndConfirmed[path]);
+    }
+
+    [Theory]
+    [InlineData(3, 10, true)]
+    [InlineData(4, 10, false)]
+    [InlineData(4, 61, true)]
+    public void AConfirmedReplacementUsesTheSameBulkWindowRuleAsOtherChanges(int count, int spacingSeconds, bool expected)
+    {
+        const long first = 134_000_000_000_000_000;
+        string[] paths = [.. Enumerable.Range(0, count).Select(index => $"D:\\game\\asset{index}.bin")];
+        VolatileFiles.FileChange[] changes = [.. paths.Select((path, index) => new VolatileFiles.FileChange(
+            path, first + (index * spacingSeconds * TimeSpan.TicksPerSecond), true, index == 0))];
+
+        Dictionary<string, string> marks = VolatileFiles.ClassifyChanges([], paths, _ => false, changes);
+
+        Assert.Equal(expected, marks.TryGetValue(paths[0], out string? reason));
+        if (expected)
+        {
+            Assert.Equal(VolatileFiles.ConfirmedReplacementReason, reason);
+        }
     }
 
     [Fact]

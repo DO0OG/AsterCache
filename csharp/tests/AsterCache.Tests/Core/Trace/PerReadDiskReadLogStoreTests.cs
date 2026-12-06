@@ -164,7 +164,7 @@ public sealed class PerReadDiskReadLogStoreTests
         Assert.Empty(Directory.GetFiles(dir.Path));
     }
 
-    private static string StageLearningFile(string directory, string name, long eventsLost = 5)
+    private static string StageLearningFile(string directory, string name, long eventsLost = 5, bool changedDuringSession = false)
     {
         string path = Path.Combine(directory, name);
         var snapshot = new PerReadDiskReadSnapshot(PlayStart, PlayStart.AddSeconds(3),
@@ -173,7 +173,7 @@ public sealed class PerReadDiskReadLogStoreTests
             new PerReadDiskRead(Ticks(2_000_000), 108, 3, 4, 10, 0x02, ReadProcessAttribution.GameTree),
         ], 0);
         var layout = new IoReadLayout(
-            [new IoSummaryFile(@"D:\Games\a.bin", false, 0xABCDUL, 70_000, 123_456), new IoSummaryFile(@"D:\Games\b.bin")],
+            [new IoSummaryFile(@"D:\Games\a.bin", changedDuringSession, 0xABCDUL, 70_000, 123_456), new IoSummaryFile(@"D:\Games\b.bin")],
             [new IoReadLayoutRange(3, 100, 0, 16, 0)]);
 
         Assert.True(PerReadDiskReadLogStore.StageForPlay(path, snapshot, Guid.NewGuid().ToString("N"), Origin, [@"D:\Games"], layout, eventsLost,
@@ -196,6 +196,19 @@ public sealed class PerReadDiskReadLogStoreTests
         Assert.Equal([0u, PerReadDiskReadLogStore.ServiceReadFlag], log.Records.Select(row => row.Flags & PerReadDiskReadLogStore.ServiceReadFlag));
         Assert.All(log.Records, row => Assert.Equal(0x02u, PerReadDiskReadLogStore.IrpFlagsOf(row.Flags)));
         Assert.All(log.Records, row => Assert.Equal(ReadProcessAttribution.GameTree, PerReadDiskReadLogStore.ProcessOf(row.Flags)));
+    }
+
+    [Fact]
+    public void AFileChangedDuringLayoutObservationHasAnUnknownLearningGeneration()
+    {
+        using var dir = new TestDirectory();
+        string path = StageLearningFile(dir.Path, "changed.reads.bin", changedDuringSession: true);
+
+        PerReadDiskReadLog log = PerReadDiskReadLogStore.Read(path);
+
+        PerReadLearningMeta learning = Assert.IsType<PerReadLearningMeta>(log.Learning);
+        Assert.Equal(new PerReadFileGeneration(0, -1, -1), learning.Files[0]);
+        Assert.Equal(new PerReadFileGeneration(0, -1, -1), learning.Files[1]);
     }
 
     [Fact]

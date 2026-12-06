@@ -148,6 +148,37 @@ public sealed class LoadPhaseSetFileTests : IDisposable
     }
 
     [Fact]
+    public void MatchRangesMergeAnOverlappingPathOnlyWhenBothSavedGenerationsMatch()
+    {
+        const string path = "D:\\g\\a.bin";
+        const ulong reference = 17;
+        LoadPhaseMatchBlock block = new(path, 7, 2, 123);
+        LoadPhaseSetFile old = File2(new LoadPhaseKeySet("1:cod.exe", [B(path, 0, 1)], [], 2)) with
+        {
+            MatchBlocks = [],
+            FileReferences = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase) { [path] = reference },
+        };
+        LoadPhaseSetFile update = File2() with
+        {
+            MatchPlays = 2,
+            MatchBlocks = [block],
+            FileReferences = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase) { [path] = reference },
+        };
+
+        LoadPhaseSetFile sameGeneration = old.WithMatchRangesFrom(update);
+        LoadPhaseSetFile changedGeneration = (old with
+        {
+            FileReferences = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase) { [path] = reference + 1 },
+        }).WithMatchRangesFrom(update);
+        LoadPhaseSetFile unknownGeneration = (old with { FileReferences = null }).WithMatchRangesFrom(update);
+
+        Assert.Equal([block], sameGeneration.MatchBlocks);
+        Assert.Equal(reference, sameGeneration.SavedFileReference(path));
+        Assert.Empty(changedGeneration.MatchBlocks!);
+        Assert.Empty(unknownGeneration.MatchBlocks!);
+    }
+
+    [Fact]
     public void ForKeyPrefersTheExactExecutableThenTheUnknownOneOfTheSameOrder()
     {
         LoadPhaseSetFile file = File2(new LoadPhaseKeySet("1:cod.exe", [], [], 2), new LoadPhaseKeySet("2:?", [], [], 2));

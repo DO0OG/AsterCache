@@ -165,7 +165,7 @@ public static partial class LoadPhaseReader
 
             int index = (int)row.FileNumber - 1;
             PerReadFileGeneration traced = learning.Files[index];
-            if (traced.Size < 0 || traced.MTimeTicks < 0 || row.Offset >= traced.Size)
+            if (traced.Size < 0 || traced.MTimeTicks < 0 || row.Offset > traced.Size - row.Length)
             {
                 continue;
             }
@@ -175,7 +175,7 @@ public static partial class LoadPhaseReader
                 fileIds[index] = table.Id(log.Files[index]);
             }
 
-            long end = Math.Min(row.Offset + row.Length, traced.Size);
+            long end = row.Offset + row.Length;
             float seconds = (float)((row.CompletionUs - windowStartUs) / 1e6);
             for (long block = row.Offset / Block; block <= (end - 1) / Block; block++)
             {

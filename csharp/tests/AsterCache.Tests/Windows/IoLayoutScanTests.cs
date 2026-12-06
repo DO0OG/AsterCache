@@ -190,6 +190,29 @@ public sealed class IoLayoutScanTests
     }
 
     [Fact]
+    public void AFileCreatedAfterTheObservationStartedIsMarkedChangedEvenWhenItsLastWriteIsOlder()
+    {
+        using var dir = new TempDir();
+        string path = WriteFlushed(dir, "j.bin", Mib);
+        IReadOnlyList<Extent>? extents = FileLayout.AllocatedExtents(path);
+        IReadOnlyList<DiskExtent>? disks = VolumeDisks.DiskExtentsOf(path);
+        int? cluster = FileLayout.ClusterBytes(path);
+        if (extents is not { Count: > 0 } || disks is not { Count: 1 } || cluster is not > 0)
+        {
+            return;
+        }
+
+        DateTimeOffset observed = DateTimeOffset.UtcNow.AddMinutes(-5);
+        File.SetLastWriteTimeUtc(path, observed.UtcDateTime.AddSeconds(-30));
+        var request = new IoRequest(disks[0].Disk, disks[0].StartingOffset + (extents[0].Lcn * cluster.Value), cluster.Value, 1, 100, 100, 0, 0);
+
+        IoSummary summary = IoLayoutScan.Build(Snapshot(observed, request), [dir.Path], CancellationToken.None);
+
+        Assert.True(Assert.Single(summary.Files).ChangedDuringSession);
+        Assert.Equal(1, summary.Quality.FilesChanged);
+    }
+
+    [Fact]
     public void ARequestOutsideEveryFileOfTheRootIsCountedAsNoFileAndACancelledScanThrows()
     {
         using var dir = new TempDir();

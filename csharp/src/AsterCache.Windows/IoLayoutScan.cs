@@ -51,7 +51,7 @@ public static class IoLayoutScan
                 continue;
             }
 
-            foreach ((string path, FileAttributes attributes, DateTime writtenUtc, long length) in Files(root, options))
+            foreach ((string path, FileAttributes attributes, DateTime createdUtc, DateTime writtenUtc, long length) in Files(root, options))
             {
                 ct.ThrowIfCancellationRequested();
                 if (scanned >= MaxFiles)
@@ -84,7 +84,7 @@ public static class IoLayoutScan
                     continue;
                 }
 
-                bool changedDuringSession = writtenUtc > snapshot.ObservedAtUtc.UtcDateTime;
+                bool changedDuringSession = writtenUtc > snapshot.ObservedAtUtc.UtcDateTime || createdUtc > snapshot.ObservedAtUtc.UtcDateTime;
                 changed += changedDuringSession ? 1 : 0;
                 bool convertible = (attributes & (FileAttributes.Compressed | FileAttributes.Encrypted)) == 0;
                 mapper.AddFile(path, changedDuringSession, convertible, volume.Disk, extents.Select(e => volume.ToBytes(e)), length, () => UsnJournal.FileReference(path), writtenUtc.Ticks);
@@ -100,8 +100,8 @@ public static class IoLayoutScan
         return summary;
     }
 
-    private static FileSystemEnumerable<(string Path, FileAttributes Attributes, DateTime WrittenUtc, long Length)> Files(string root, EnumerationOptions options) =>
-        new(root, (ref FileSystemEntry e) => (e.ToFullPath(), e.Attributes, e.LastWriteTimeUtc.UtcDateTime, e.Length), options)
+    private static FileSystemEnumerable<(string Path, FileAttributes Attributes, DateTime CreatedUtc, DateTime WrittenUtc, long Length)> Files(string root, EnumerationOptions options) =>
+        new(root, (ref FileSystemEntry e) => (e.ToFullPath(), e.Attributes, e.CreationTimeUtc.UtcDateTime, e.LastWriteTimeUtc.UtcDateTime, e.Length), options)
         {
             ShouldIncludePredicate = (ref FileSystemEntry e) => !e.IsDirectory,
         };

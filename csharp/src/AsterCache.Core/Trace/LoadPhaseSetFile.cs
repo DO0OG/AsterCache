@@ -117,25 +117,40 @@ public sealed record LoadPhaseSetFile(
         var references = FileReferences is null
             ? new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase)
             : FileReferences.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
+        var matchBlocks = new List<LoadPhaseMatchBlock>();
         foreach (LoadPhaseMatchBlock block in update.MatchBlocks ?? [])
         {
-            if (files.ContainsKey(block.Path) || !update.Files.TryGetValue(block.Path, out LoadRefillFileStat stat))
+            if (!update.Files.TryGetValue(block.Path, out LoadRefillFileStat stat))
             {
                 continue;
             }
 
-            files[block.Path] = stat;
-            if (update.SavedFileReference(block.Path) is { } reference)
+            if (Files.TryGetValue(block.Path, out LoadRefillFileStat saved))
             {
-                references[block.Path] = reference;
+                ulong? savedReference = SavedFileReference(block.Path);
+                ulong? updateReference = update.SavedFileReference(block.Path);
+                if (saved != stat || savedReference is null || updateReference is null || savedReference != updateReference)
+                {
+                    continue;
+                }
             }
+            else
+            {
+                files[block.Path] = stat;
+                if (update.SavedFileReference(block.Path) is { } reference)
+                {
+                    references[block.Path] = reference;
+                }
+            }
+
+            matchBlocks.Add(block);
         }
 
         return this with
         {
             Files = files,
             MatchPlays = update.MatchPlays,
-            MatchBlocks = update.MatchBlocks ?? [],
+            MatchBlocks = matchBlocks,
             FileReferences = references.Count == 0 ? null : references,
         };
     }
@@ -153,7 +168,7 @@ public static class LoadPhaseSetStore
 
     public static string PathFor(string rawTracePath) => rawTracePath + Suffix;
 
-    public static void Write(string path, LoadPhaseSetFile file)
+    public static void Write(string path, LoadPhaseSetFile file, Func<bool>? cancelled = null)
     {
         string[] paths = [.. file.Files.Keys.Order(StringComparer.OrdinalIgnoreCase)];
         Dictionary<string, long> index = paths.Select((p, i) => (p, (long)i)).ToDictionary(x => x.p, x => x.Item2, StringComparer.OrdinalIgnoreCase);
@@ -181,6 +196,12 @@ public static class LoadPhaseSetStore
         string temp = path + ".tmp";
         string text = PyJson.Dumps(root, ensureAscii: false) + "\n";
         DurableFile.WriteAllBytes(temp, PyJson.Utf8.GetBytes(PyJson.ToCrlf(text)));
+        if (cancelled?.Invoke() == true)
+        {
+            File.Delete(temp);
+            throw new OperationCanceledException();
+        }
+
         File.Move(temp, path, true);
     }
 

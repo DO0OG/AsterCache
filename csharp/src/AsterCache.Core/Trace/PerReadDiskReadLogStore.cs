@@ -650,9 +650,18 @@ public static class PerReadDiskReadLogStore
                 continue;
             }
 
-            writer.Write(files[i].FileReference);
-            writer.Write(files[i].Size);
-            writer.Write(files[i].MTimeTicks);
+            if (files[i].ChangedDuringSession)
+            {
+                writer.Write(0UL);
+                writer.Write(-1L);
+                writer.Write(-1L);
+            }
+            else
+            {
+                writer.Write(files[i].FileReference);
+                writer.Write(files[i].Size);
+                writer.Write(files[i].MTimeTicks);
+            }
         }
     }
 

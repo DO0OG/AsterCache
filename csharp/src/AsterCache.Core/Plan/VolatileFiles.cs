@@ -117,7 +117,7 @@ public static class VolatileFiles
             {
                 marks[path] = DirectWriteReason;
             }
-            else if (confirmed.Contains(normalized))
+            else if (confirmed.Contains(normalized) && changedAlonePaths.Contains(normalized))
             {
                 marks[path] = ConfirmedReplacementReason;
             }

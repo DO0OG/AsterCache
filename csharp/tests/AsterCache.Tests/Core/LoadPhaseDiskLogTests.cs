@@ -163,6 +163,18 @@ public sealed class LoadPhaseDiskLogTests : IDisposable
     }
 
     [Fact]
+    public void AReadThatExtendsPastTheSavedFileEndIsNotClippedIntoALearnedBlock()
+    {
+        WriteSeries(1);
+        WriteLog(1, [Read(100, (8 * Block) - 2048)]);
+
+        LoadPhasePlayRecord play = Assert.Single(ReadAll(new LoadPhasePaths(), []));
+
+        Assert.Empty(play.MatchNeed);
+        Assert.Equal("no cacheable reads in the covered match window", play.MatchSkipReason);
+    }
+
+    [Fact]
     public void ADiskLogOnlyPlayCountsAsOneVoteAndTheRawTraceOfTheSamePlayTakesItsPlace()
     {
         // 플레이 1·2 는 디스크 기록만 (블록 0), 플레이 2 에는 원시 트레이스 기록도 있음 (블록 1 만 읽음)

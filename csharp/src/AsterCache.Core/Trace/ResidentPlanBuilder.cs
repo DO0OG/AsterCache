@@ -30,7 +30,8 @@ public sealed record ResidentPlanGameInput(
     long? PriorBuiltAtFileTime = null,
     string? PriorProblem = null,
     IReadOnlySet<string>? LiftOnlyPaths = null,
-    IReadOnlyDictionary<string, string?>? IdleLiftExclusions = null);
+    IReadOnlyDictionary<string, string?>? IdleLiftExclusions = null,
+    IReadOnlySet<string>? GameWrittenPaths = null);
 
 public sealed record ResidentPlanInput(
     long Generation,
@@ -45,6 +46,7 @@ public sealed record ResidentPlanInput(
 /// <summary>resident_plan.json의 순수 계산. 파일 정보와 앞 2바이트, 물리 배치는 호출자가 제공한다.
 /// HoldExclusions 는 경로 → 뺄 사유 (null 이면 뺄 사유 없음, 목록에 없으면 뺌), LiftOnlyPaths 는 빼지 않고 예열 전용 (hold: false) 으로만 넣을 경로 (매핑 유지 판정을 만들 수 없거나 매핑을 유지하면 손해인 파일)입니다.
 /// CapBytes 는 매핑을 유지하는 부분 (hold: true 파일의 범위) 의 상한, TotalCapBytes 는 예열 전용 부분까지 합친 전체 상한입니다.
+/// GameWrittenPaths 는 게임 프로세스 자신이 쓴 파일 (수정 시각이 바뀌어도 범위를 남기고 예열 전용으로만 넣음) 입니다.
 /// IdleLiftExclusions 는 게임이 실행 중이 아닐 때만 예열하는 범위 (게임이 쓰는 파일을 게임이 실행 중이 아닐 때만 예열함, 계획 파일 set.idle_only) 에 넣을 수 있는 경로 → 뺄 사유 (null 이면 넣을 수 있음, 목록에 없으면 뺌) 이고, null 이면 그 범위를 만들지 않습니다.</summary>
 public static class ResidentPlanBuilder
 {
@@ -69,14 +71,12 @@ public static class ResidentPlanBuilder
     public static JObject Build(
         ResidentPlanInput input,
         Func<string, ResidentPlanFileInfo?> fileInfo,
-        Func<string, byte[]?> headBytes,
         Func<string, FileLayoutInfo?> layout,
         Func<ResidentPlanGameInput, string, bool>? fileAllowed = null,
         Func<bool>? cancelled = null)
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(fileInfo);
-        ArgumentNullException.ThrowIfNull(headBytes);
         ArgumentNullException.ThrowIfNull(layout);
 
         return new JObject
@@ -89,7 +89,7 @@ public static class ResidentPlanBuilder
             { "built_at_filetime", input.BuiltAtFileTime },
             { "config_stamp", new JObject { { "length", input.ConfigStamp.Length }, { "mtime_filetime", input.ConfigStamp.MTimeFileTime } } },
             { "limits", new JObject { { "hold_floor_mib", (long)input.HoldFloorMib } } },
-            { "games", input.Games.Select(game => (object?)BuildGame(input, game, fileInfo, headBytes, layout, fileAllowed, cancelled)).ToList() },
+            { "games", input.Games.Select(game => (object?)BuildGame(input, game, fileInfo, layout, fileAllowed, cancelled)).ToList() },
         };
     }
 
@@ -110,7 +110,6 @@ public static class ResidentPlanBuilder
         ResidentPlanInput plan,
         ResidentPlanGameInput game,
         Func<string, ResidentPlanFileInfo?> fileInfo,
-        Func<string, byte[]?> headBytes,
         Func<string, FileLayoutInfo?> layout,
         Func<ResidentPlanGameInput, string, bool>? fileAllowed,
         Func<bool>? cancelled)
@@ -119,7 +118,7 @@ public static class ResidentPlanBuilder
         CapabilityDecision baseline = DecideBoth(CapabilityFeature.BaselineRead, game.RegisteredAntiCheat, game.DetectedAntiCheat);
         CapabilityDecision startTouch = DecideBoth(CapabilityFeature.ResidentStartTouch, game.RegisteredAntiCheat, game.DetectedAntiCheat);
         CapabilityDecision hold = DecideBoth(CapabilityFeature.ResidentHold, game.RegisteredAntiCheat, game.DetectedAntiCheat);
-        (JObject? set, string? noSetReason) = BuildSet(plan, game, trace.Outcome == CapabilityOutcome.Allow, fileInfo, headBytes, layout, fileAllowed, cancelled);
+        (JObject? set, string? noSetReason) = BuildSet(plan, game, trace.Outcome == CapabilityOutcome.Allow, fileInfo, layout, fileAllowed, cancelled);
 
         bool idle = set is not null && baseline.Outcome == CapabilityOutcome.Allow && game.LegacyPrewarmEnabled;
         // 옛 예열 범위로 만든 범위 목록은 매핑 유지용 제외 판정(캐시 없는 읽기, 순위 뒤 수정)을 거치지 않으므로 게임이 실행된 뒤에는 매핑하지 않습니다.
@@ -176,7 +175,6 @@ public static class ResidentPlanBuilder
         ResidentPlanGameInput game,
         bool traceAllowed,
         Func<string, ResidentPlanFileInfo?> fileInfo,
-        Func<string, byte[]?> headBytes,
         Func<string, FileLayoutInfo?> layout,
         Func<ResidentPlanGameInput, string, bool>? fileAllowed,
         Func<bool>? cancelled)
@@ -184,11 +182,11 @@ public static class ResidentPlanBuilder
         // 첫 로딩 열쇠가 없으면 경기 블록이 있어도 기존 예열 후보 (prior_ranges) 를 그대로 둡니다: 경기 범위는 첫 로딩 범위가 있는 범위 목록에만 붙고, 없는 범위 목록이 기존 예열을 지우지 않게.
         if (traceAllowed && game.SetFile is { Keys.Count: > 0 } source)
         {
-            return BuildLoadPhaseSet(plan, game, source, fileInfo, headBytes, layout, fileAllowed, cancelled);
+            return BuildLoadPhaseSet(plan, game, source, fileInfo, layout, fileAllowed, cancelled);
         }
 
         return game.PriorRows is { } priorRows
-            ? BuildPriorRangeSet(plan, game, priorRows, fileInfo, headBytes, layout, fileAllowed, cancelled)
+            ? BuildPriorRangeSet(plan, game, priorRows, fileInfo, layout, fileAllowed, cancelled)
             : (null, game.PriorProblem ?? "no set");
     }
 
@@ -200,7 +198,6 @@ public static class ResidentPlanBuilder
         ResidentPlanGameInput game,
         LoadPhaseSetFile source,
         Func<string, ResidentPlanFileInfo?> fileInfo,
-        Func<string, byte[]?> headBytes,
         Func<string, FileLayoutInfo?> layout,
         Func<ResidentPlanGameInput, string, bool>? fileAllowed,
         Func<bool>? cancelled)
@@ -230,12 +227,12 @@ public static class ResidentPlanBuilder
                 && game.HoldExclusions.TryGetValue(path, out string? excluded) && excluded is null
                 && !AntiCheat.IsProcessName(Path.GetFileName(path))
                 && fileInfo(path) is { FileReference: not 0 } info
-                && info.Length == saved.Size && info.MTimeTicks == saved.MTimeTicks
+                && info.Length == saved.Size && (game.GameWrittenPaths?.Contains(path) == true || info.MTimeTicks == saved.MTimeTicks) // 게임이 쓴 파일은 수정 시각이 바뀌어도 남김
                 && (source.SavedFileReference(path) is not { } savedReference || savedReference == info.FileReference) // 범위 목록이 채택한 파일 세대의 ID 와 같은 파일만
                 && !FileHoldRules.IsCompressed(info.Attributes)
                 && IsAllowed(game, path, fileAllowed))
             {
-                bool liftOnly = FileHoldRules.IsSmall(info.Length, plan.MinFileBytes) || FileHoldRules.IsSparse(info.Attributes) || game.LiftOnlyPaths?.Contains(path) == true;
+                bool liftOnly = FileHoldRules.IsSmall(info.Length, plan.MinFileBytes) || FileHoldRules.IsSparse(info.Attributes) || game.LiftOnlyPaths?.Contains(path) == true || game.GameWrittenPaths?.Contains(path) == true;
                 verdict = new FileVerdict(path, info, !liftOnly);
                 // 같은 파일 (하드 링크 등 file_ref 가 같은 다른 경로) 은 처음 본 경로 하나로 합쳐 계획 파일의 files[] 에 한 번만 싣습니다.
                 if (byReference.TryGetValue(info.FileReference, out FileVerdict? first))
@@ -256,6 +253,7 @@ public static class ResidentPlanBuilder
 
         var candidates = new List<(string Path, long Block, double Score, FileVerdict File)>();
         var candidateBlocks = new HashSet<(string Path, long Block)>();
+        var blockStats = new Dictionary<(string Path, long Block), (double P, double TauS)>(new BlockKeyComparer());
         int seen = 0;
         foreach (LoadPhaseCandidate candidate in source.Candidates())
         {
@@ -268,11 +266,12 @@ public static class ResidentPlanBuilder
                 && candidateBlocks.Add((file.Path, candidate.Block)))
             {
                 candidates.Add((file.Path, candidate.Block, candidate.Score, file));
+                blockStats[(file.Path, candidate.Block)] = (candidate.Score, candidate.TauS);
             }
         }
 
         // 2 단계: 점수 순 (같으면 구간·저장 순서) 으로 채웁니다. 매핑을 유지하는 부분이 먼저 차면 남은 자리는 예열 전용으로만 채웁니다.
-        // 앞 2 바이트와 물리 배치는 담을 블록이 있는 파일에서만 한 번씩 읽습니다 (실행 이미지와 배치를 모르는 파일은 뺌).
+        // 물리 배치는 담을 블록이 있는 파일에서만 한 번씩 조회합니다 (배치를 모르는 파일은 뺌). 파일 내용은 읽지 않습니다.
         var metadata = new Dictionary<string, ResidentPlanFileInfo>(StringComparer.OrdinalIgnoreCase);
         var layouts = new Dictionary<string, FileLayoutInfo>(StringComparer.OrdinalIgnoreCase);
         var vetted = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
@@ -284,8 +283,7 @@ public static class ResidentPlanBuilder
             }
 
             bool ok = false;
-            if (IsAllowed(game, path, fileAllowed) && headBytes(path) is { Length: 2 } head && !FileHoldRules.IsExecutableImage(head)
-                && IsAllowed(game, path, fileAllowed) && layout(path) is { ClusterBytes: > 0, Extents.Count: > 0 } placement)
+            if (IsAllowed(game, path, fileAllowed) && layout(path) is { ClusterBytes: > 0, Extents.Count: > 0 } placement && IsAllowed(game, path, fileAllowed))
             {
                 metadata[path] = file.Info;
                 layouts[path] = placement;
@@ -416,8 +414,9 @@ public static class ResidentPlanBuilder
         // 게임이 실행 중이 아닐 때만 예열하는 범위: 첫 로딩·경기 중 로딩 구간 범위를 채우고 남는 양 안에서만 (범위 목록 전체 상한과 범위 수 상한을 같이 지킴). 기존 범위 목록의 파일과 겹치는 파일은 넣지 않음.
         JObject? idleOnly = BuildIdleOnly(game, source, Math.Min(LoadPhaseRules.IdleCapBytes, Math.Max(0, totalCap - bytes - matchBytes)), Math.Max(0, MaxGradedRanges - graded.Count - matchRanges.Count),
             metadata, fileInfo, layout, fileAllowed, cancelled);
+        List<GradedOp> finalRanges = InPhysicalOrder(ranges, physical, [.. graded.Select(g => g.Grade)]);
         return (BuildSetDocument("load_phases", source.BuiltAtUtc.UtcDateTime.ToFileTimeUtc(), (long)source.Plays, totalCap, bytes,
-            InPhysicalOrder(ranges, physical, [.. graded.Select(g => g.Grade)]), metadata, holdPaths, matchRanges, idleOnly), null);
+            finalRanges, metadata, holdPaths, matchRanges, idleOnly, RangeStats(finalRanges, blockStats, layouts)), null);
     }
 
     /// 계획 파일 set.idle_only: 게임이 제자리에서 고쳐 쓰는 파일의 반복된 블록을 우선순위 (플레이 수 → 읽기 지연 합) 순으로 byteCap·entryCap 까지 고르고, 파일 배치 순으로 정렬해 [파일 번호, 오프셋, 길이] 로 냅니다.
@@ -540,6 +539,36 @@ public static class ResidentPlanBuilder
             },
             { "ranges", ordered.Select(op => (object?)new List<object?> { (long)indexes[op.Op.Path], op.Op.Offset, op.Op.Length }).ToList() },
         };
+    }
+
+    /// 계획 파일 set.range_stats (선택 키): ranges 와 같은 순서·같은 길이의 열 모음입니다. 파일 내용이 아니라 지난 읽기 기록과 파일 시스템 정보만 씁니다.
+    /// p: 범위 안 블록의 읽힐 확률 (가중 점수) 가운데 가장 낮은 값 (소수 셋째 자리), tau_median_s: 구간 시작 뒤 처음 읽히는 시각의 중앙값 (초) 가운데 가장 이른 값 (소수 첫째 자리),
+    /// disk_key: 범위 시작 바이트가 놓인 볼륨 클러스터 번호 (모르면 null, 디스크 위 위치 순서 정렬 키).
+    private static JObject RangeStats(IReadOnlyList<GradedOp> ordered, IReadOnlyDictionary<(string Path, long Block), (double P, double TauS)> blockStats,
+        IReadOnlyDictionary<string, FileLayoutInfo> layouts)
+    {
+        var p = new List<object?>(ordered.Count);
+        var tau = new List<object?>(ordered.Count);
+        var diskKey = new List<object?>(ordered.Count);
+        foreach (GradedOp op in ordered)
+        {
+            double lowestP = double.PositiveInfinity;
+            double earliestTau = double.PositiveInfinity;
+            for (long block = op.Op.Offset / LoadBoundaries.Block; block <= (op.Op.Offset + op.Op.Length - 1) / LoadBoundaries.Block; block++)
+            {
+                if (blockStats.TryGetValue((op.Op.Path, block), out (double P, double TauS) stat))
+                {
+                    lowestP = Math.Min(lowestP, stat.P);
+                    earliestTau = Math.Min(earliestTau, stat.TauS);
+                }
+            }
+
+            p.Add(double.IsInfinity(lowestP) ? null : Math.Round(lowestP, 3));
+            tau.Add(double.IsInfinity(earliestTau) ? null : Math.Round(earliestTau, 1));
+            diskKey.Add(layouts.TryGetValue(op.Op.Path, out FileLayoutInfo? placement) ? FileLayoutInfo.PhysicalKey(placement.Extents, op.Op.Offset, placement.ClusterBytes) : null);
+        }
+
+        return new JObject { { "p", p }, { "tau_median_s", tau }, { "disk_key", diskKey } };
     }
 
     private static List<(long Offset, long Length)> SubtractMatchOverlaps(long offset, long length, IReadOnlyList<ReadRange>? ranges)
@@ -676,7 +705,6 @@ public static class ResidentPlanBuilder
         ResidentPlanGameInput game,
         IReadOnlyList<TraceEvent> rows,
         Func<string, ResidentPlanFileInfo?> fileInfo,
-        Func<string, byte[]?> headBytes,
         Func<string, FileLayoutInfo?> layout,
         Func<ResidentPlanGameInput, string, bool>? fileAllowed,
         Func<bool>? cancelled)
@@ -720,7 +748,7 @@ public static class ResidentPlanBuilder
             return info;
         }
 
-        // 메타데이터만으로 되는 제외를 먼저 하고, 헤더와 배치는 그 파일의 범위가 상한 안에 들 때 한 번만 읽습니다.
+        // 메타데이터만으로 되는 제외를 먼저 하고, 배치는 그 파일의 범위가 상한 안에 들 때 한 번만 조회합니다.
         bool Eligible(string path)
         {
             if (eligible.TryGetValue(path, out bool result))
@@ -736,13 +764,6 @@ public static class ResidentPlanBuilder
                 || (game.HoldExclusions.TryGetValue(path, out string? excluded) && excluded is not null)
                 || AntiCheat.IsProcessName(Path.GetFileName(path))
                 || !IsAllowed(game, path, fileAllowed))
-            {
-                eligible[path] = false;
-                return false;
-            }
-
-            byte[]? head = headBytes(path);
-            if (head is not { Length: 2 } || FileHoldRules.IsExecutableImage(head) || !IsAllowed(game, path, fileAllowed))
             {
                 eligible[path] = false;
                 return false;
@@ -1001,7 +1022,7 @@ public static class ResidentPlanBuilder
     }
 
     private static JObject BuildSetDocument(string source, long builtAt, long plays, long capBytes, long bytes, IReadOnlyList<GradedOp> ordered,
-        IReadOnlyDictionary<string, ResidentPlanFileInfo> metadata, IReadOnlySet<string> holdPaths, IReadOnlyList<PlannedMatchRange>? matchRanges = null, JObject? idleOnly = null)
+        IReadOnlyDictionary<string, ResidentPlanFileInfo> metadata, IReadOnlySet<string> holdPaths, IReadOnlyList<PlannedMatchRange>? matchRanges = null, JObject? idleOnly = null, JObject? rangeStats = null)
     {
         string[] rangeFiles = [.. ordered.Select(op => op.Op.Path).Distinct(StringComparer.OrdinalIgnoreCase)];
         var rangeFileSet = new HashSet<string>(rangeFiles, StringComparer.OrdinalIgnoreCase);
@@ -1033,6 +1054,11 @@ public static class ResidentPlanBuilder
             { "files", fileRows },
             { "ranges", rangeRows },
         };
+        if (rangeStats is not null)
+        {
+            set.Add("range_stats", rangeStats);
+        }
+
         if (matchRanges is { Count: > 0 })
         {
             List<object?> matchRows = matchRanges.OrderBy(range => indexes[range.Path]).ThenBy(range => range.Offset)

@@ -30,6 +30,28 @@ public sealed class VolatileFilesTests
     }
 
     [Fact]
+    public void ThePlanReasonKeepsFilesTheGameWroteAndNeverJudgesByNameOrExtension()
+    {
+        var marks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [@"D:\game\a.dcache"] = VolatileFiles.DirectWriteReason,
+            [@"D:\game\b.psolib"] = VolatileFiles.TempReplacedReason,
+            [@"D:\game\c.xsub"] = VolatileFiles.ChangedAloneReason,
+            [@"D:\game\d.ff"] = VolatileFiles.ConfirmedReplacementReason,
+        };
+
+        Assert.Null(VolatileFiles.PlanReason(@"D:\game\a.dcache", marks)); // 게임이 쓴 파일 (직접 쓰기)
+        Assert.Null(VolatileFiles.PlanReason(@"D:\game\b.psolib", marks)); // 게임이 쓴 파일 (임시 파일에 써서 바꿔 넣음)
+        Assert.Equal(VolatileFiles.ChangedAloneReason, VolatileFiles.PlanReason(@"D:\game\c.xsub", marks));
+        Assert.Equal(VolatileFiles.ConfirmedReplacementReason, VolatileFiles.PlanReason(@"D:\game\d.ff", marks));
+        Assert.Null(VolatileFiles.PlanReason(@"D:\game\settings.json", marks)); // 이름·확장자만으로는 빼지 않음
+        Assert.Null(VolatileFiles.PlanReason(@"D:\game\run.log", marks));
+        Assert.Equal(VolatileFiles.BrowserCacheRule, VolatileFiles.PlanReason(@"D:\game\webcache\x.bin", marks));
+        Assert.True(VolatileFiles.IsWrittenByGame(@"D:\game\a.dcache", marks));
+        Assert.False(VolatileFiles.IsWrittenByGame(@"D:\game\c.xsub", marks));
+    }
+
+    [Fact]
     public void TheIdleLiftKeepsOutBrowserCachesSettingsLogsSavesAndFilesReplacedThroughAnotherNameButAllowsInPlaceWrittenCacheFiles()
     {
         var marks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)

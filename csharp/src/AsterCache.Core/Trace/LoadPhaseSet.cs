@@ -57,9 +57,9 @@ public static class LoadPhaseRules
     public const double ReserveMib = 1024;
     public const double GameShareOfRam = 0.40;
 
-    /// 계획 파일 범위 목록의 전체 상한 (매핑을 유지하는 부분 + 예열 전용 부분) 은 min(4,096 MiB, 물리 메모리의 12.5%). 매핑을 유지하는 부분은 위의 SetCapBytes·SetRamShare 그대로입니다.
-    public const long TotalCapBytes = 4096L << 20;
-    public const double TotalRamShare = 0.125;
+    /// 계획 파일 범위 목록의 전체 상한 (매핑을 유지하는 부분 + 예열 전용 부분, 등급 3 포함) 은 min(8,192 MiB, 물리 메모리의 25%). 매핑을 유지하는 부분은 위의 SetCapBytes·SetRamShare 그대로입니다.
+    public const long TotalCapBytes = 8192L << 20;
+    public const double TotalRamShare = 0.25;
 
     /// 계획 파일 범위의 등급 수 (0~7, 7 이 가장 값짐).
     public const int GradeCount = 8;
@@ -304,9 +304,16 @@ public static class LoadPhaseSet
 
     /// 플레이가 파일을 읽을 때의 세대가 지금 파일과 같은가. 추적 당시 표지 (TraceFiles) 가 있으면 크기·수정 시각·파일 ID·ChangeTime 을 대조합니다 (저장된 ID 나 ChangeTime 을 지금 알 수 없으면 다른 것으로 봄).
     /// timeRule 이면 표지가 있든 없든 지금 수정 시각이 그 플레이의 관찰 시작보다 뒤인 파일도 다른 것으로 봅니다 (표지가 없는 옛 집계의 호환 경로).
+    /// gameWritten 이 참이면 (게임 프로세스 자신이 쓴 파일) 쓸 때마다 바뀌는 크기·수정 시각·ChangeTime 은 보지 않고 파일 ID 만 대조합니다.
     internal static bool SameGeneration(LoadPhasePlayRecord play, string path, LoadRefillFileStat current, Func<string, ulong?>? currentFileReference,
-        Func<string, long?>? currentChangeTime, bool timeRule)
+        Func<string, long?>? currentChangeTime, bool timeRule, bool gameWritten = false)
     {
+        if (gameWritten)
+        {
+            return !play.TraceFiles.TryGetValue(path, out IoSummaryFile? writtenTrace) || writtenTrace.FileReference == 0
+                || (currentFileReference?.Invoke(path) is { } writtenNow && writtenNow == writtenTrace.FileReference);
+        }
+
         if (play.TraceFiles.TryGetValue(path, out IoSummaryFile? traced))
         {
             if (traced.ChangedDuringSession)

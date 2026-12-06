@@ -404,8 +404,16 @@ public sealed class DiskActivityTests
         sampler.Refresh();
         Task slow = Task.Run(() => sampler.Read("D:")); // 매핑 없음: 끊김 로그를 쓰다 막힘
         Assert.True(entered.Wait(5000));
-        Task<(double? Bps, DiskActivity.SampleState State)> other = Task.Run(() => sampler.Read("C:"));
-        Assert.Equal(DiskActivity.SampleState.Ok, (await other.WaitAsync(TimeSpan.FromSeconds(2))).State); // 로그가 막혀 있어도 다른 드라이브 읽기는 진행
+        bool otherStarted = false;
+        Task<(double? Bps, DiskActivity.SampleState State)> other = Task.Run(() =>
+        {
+            Volatile.Write(ref otherStarted, true);
+            return sampler.Read("C:");
+        });
+        Task first = await Task.WhenAny(other, Task.Delay(TimeSpan.FromSeconds(2)));
+        // 가끔 실패하는 시험: 제한 시간이 지나면 읽기가 시작조차 못 했는지 (풀 스레드 대기) 시작 뒤 막혔는지를 메시지로 남김 (이슈 #493)
+        Assert.True(first == other, $"다른 드라이브 읽기가 2 초 안에 끝나지 않음: 시작함={Volatile.Read(ref otherStarted)}, 풀 스레드 {ThreadPool.ThreadCount}개, 대기 작업 {ThreadPool.PendingWorkItemCount}개");
+        Assert.Equal(DiskActivity.SampleState.Ok, (await other).State); // 로그가 막혀 있어도 다른 드라이브 읽기는 진행
         release.Set();
         await slow.WaitAsync(TimeSpan.FromSeconds(5));
     }

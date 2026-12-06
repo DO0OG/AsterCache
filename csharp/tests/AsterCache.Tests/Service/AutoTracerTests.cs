@@ -3857,6 +3857,7 @@ public sealed class AutoTracerTests : IDisposable
         Assert.Equal(1, _rig.World.BuildIoSummaryCalls);
         Assert.Equal(1, writes);
         Assert.True(lease.Released);
+        Assert.True(HasLogLine("load refill list built from"), string.Join(" | ", _rig.Log.Lines)); // 가끔 실패하는 시험: 실패하면 그때까지 남은 로그 전체를 메시지로 남김 (이슈 #493)
         Assert.Single(_rig.Log.Lines, line => line.Contains("load refill list built from", StringComparison.Ordinal));
     }
 
@@ -4921,7 +4922,7 @@ public sealed class AutoTracerTests : IDisposable
         {
             _tracer.Step(); // 미룬 읽기를 한 스레드에서 이어서 함
             return (WrittenFileHistory.Read(historyPath).Files.Single().Journal?.Count ?? 0) == 1;
-        }, TimeSpan.FromSeconds(20)));
+        }, TimeSpan.FromSeconds(20)), string.Join(" | ", _rig.Log.Lines)); // 가끔 실패하는 시험: 실패하면 그때까지 남은 로그 전체를 메시지로 남김 (이슈 #493)
         Assert.True(SpinWait.SpinUntil(() =>
         {
             using DataLock? gateLock = DataLock.TryAcquire(_game.Plan);

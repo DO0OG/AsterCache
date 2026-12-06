@@ -422,7 +422,7 @@ public static class ResidentPlanBuilder
 
     /// 지시 파일 set.idle_only: 게임이 제자리에서 고쳐 쓰는 파일의 되풀이 블록을 우선순위 (플레이 수 → 읽기 지연 합) 순으로 byteCap·entryCap 까지 고르고, 파일 배치 순으로 정렬해 [파일 번호, 오프셋, 길이] 로 냅니다.
     /// 파일 확인 값 (ID·길이·수정 시각·ChangeTime) 은 속성 전용 핸들로 지금 파일에서 찍으며, 집합을 만든 때의 파일 ID 와 다르거나 (새로 만들어진 파일) 기존 집합에 든 파일, 압축·스파스 파일은 그 파일의 후보를 버립니다.
-    /// 파일의 데이터는 읽지 않습니다: 실행 이미지가 아니라는 근거는 학습 때 기록 (쓰기가 관측되고 페이징 읽기가 없는 파일) 에서 이미 가렸습니다. 등록 게임이 떠 있으면 (cancelled) 파일을 조회하지 않고 이 항목을 비웁니다. 고를 블록이 없으면 null.
+    /// 파일의 데이터는 읽지 않습니다: 후보는 학습 때 기록에서 이미 게임의 쓰기가 관측되고 캐시를 거치지 않는 읽기가 없는 파일로 한정했습니다 (실행 이미지는 쓰기가 관측되지 않아 들어오지 않음). 등록 게임이 떠 있으면 (cancelled) 파일을 조회하지 않고 이 항목을 비웁니다. 고를 블록이 없으면 null.
     private static JObject? BuildIdleOnly(
         ResidentPlanGameInput game,
         LoadPhaseSetFile source,

@@ -64,24 +64,25 @@ public sealed class LoadPhaseReaderMatchTests : IDisposable
             play.MatchNeed.Keys.Select(key => (Path.GetFileName(table.Paths[(int)(key >> 32)]), key & 0xFFFFFFFFL)).OrderBy(row => row.Item1).ThenBy(row => row.Item2));
     }
 
-    private IoSummaryReadMode PagingMode(string name) => new(Path.Combine(_dir.Path, name), 1, 1, 0, 0, 1, 1);
+    // 매핑해서 읽는 파일: 기록에는 페이징 읽기만 (캐시 읽기 0)
+    private IoSummaryReadMode PagingMode(string name) => new(Path.Combine(_dir.Path, name), 0, 0, 0, 0, 1, 1);
 
     [Fact]
-    public void OnlyWrittenFilesReadThroughTheCacheWithoutPagingInTheFirstPhaseAreIdleCandidatesAndTheirLatencyIsOfTheFirstPhaseOnly()
+    public void OnlyWrittenFilesWithoutUncachedReadsInTheFirstPhaseAreIdleCandidatesEvenWhenMappedAndTheirLatencyIsOfTheFirstPhaseOnly()
     {
-        string[] names = ["data.bin", "xpak.bin", "uncached-xpak.bin", "image.bin", "mixed.bin", "cache1.bin", "late.bin"];
+        string[] names = ["data.bin", "xpak.bin", "uncached-xpak.bin", "mapped.bin", "mixed.bin", "cache1.bin", "late.bin"];
         WritePlay(names, [new IoSummaryWindow(0, 360_000_000)], [
             new("data.bin", 0, 1, TMs: 10_000), // 보통 파일: 읽기 목록의 입력
             new("xpak.bin", Block, 1, TMs: 20_000), // 쓰기가 관측된 파일: 후보
             new("xpak.bin", 2 * Block, 1, TMs: 21_000),
             new("uncached-xpak.bin", 0, 1, TMs: 22_000), // 쓰지만 캐시 없이 읽음
-            new("image.bin", 0, 1, TMs: 23_000), // 쓰지만 페이징 읽기가 있음 (실행 이미지·매핑)
+            new("mapped.bin", 0, 1, TMs: 23_000), // 쓰고 페이징 읽기로만 읽힘 (게임이 매핑해서 읽음): 후보
             new("mixed.bin", 0, 1, TMs: 24_000), // 캐시 없는 읽기가 섞임
             new("cache1.bin", 0, 1, TMs: 25_000), // 이름만 cache* 이고 쓰기는 관측되지 않음
             new("late.bin", 0, 1, TMs: 340_000), // 첫 구간 (창 180초) 밖
         ], [
-            Mode("data.bin", cache: 1), Mode("xpak.bin", cache: 2), Mode("uncached-xpak.bin", noCache: 1), PagingMode("image.bin"), Mode("mixed.bin", cache: 1, noCache: 1), Mode("cache1.bin", cache: 1), Mode("late.bin", cache: 1),
-        ], written: ["xpak.bin", "uncached-xpak.bin", "image.bin", "mixed.bin", "late.bin"], rows: [
+            Mode("data.bin", cache: 1), Mode("xpak.bin", cache: 2), Mode("uncached-xpak.bin", noCache: 1), PagingMode("mapped.bin"), Mode("mixed.bin", cache: 1, noCache: 1), Mode("cache1.bin", cache: 1), Mode("late.bin", cache: 1),
+        ], written: ["xpak.bin", "uncached-xpak.bin", "mapped.bin", "mixed.bin", "late.bin"], rows: [
             new IoSummaryRow(1, 1, 1, Block, 700, 700, 20_000_000, 0), new IoSummaryRow(1, 2, 1, Block, 300, 300, 21_000_000, 0),
             new IoSummaryRow(1, 2, 1, Block, 9_999, 9_999, 300_000_000, 0), // 같은 블록의 늦은 첫 읽기 줄은 합쳐 있지 않으므로 이 줄 하나만 시험: 구간 밖이라 더하지 않음
         ]);
@@ -91,8 +92,8 @@ public sealed class LoadPhaseReaderMatchTests : IDisposable
         LoadPhaseRecord phase = Assert.Single(play.Phases);
 
         Assert.Equal(["cache1.bin", "data.bin"], phase.Need.Keys.Select(key => Path.GetFileName(table.Paths[(int)(key >> 32)])).Order()); // 쓰는 파일은 Need 에 없음
-        Assert.DoesNotContain(table.Paths, path => Path.GetFileName(path) is "xpak.bin" or "image.bin" or "mixed.bin" or "late.bin"); // 파일 번호표에도 오르지 않음
-        Assert.Equal(["xpak.bin"], phase.IdleBlocks.Keys.Select(Path.GetFileName));
+        Assert.DoesNotContain(table.Paths, path => Path.GetFileName(path) is "xpak.bin" or "mapped.bin" or "mixed.bin" or "late.bin"); // 파일 번호표에도 오르지 않음
+        Assert.Equal(["mapped.bin", "xpak.bin"], phase.IdleBlocks.Keys.Select(Path.GetFileName).Order());
         Assert.Equal(new Dictionary<long, long> { [1] = 700, [2] = 300 }, phase.IdleBlocks[Path.Combine(_dir.Path, "xpak.bin")]); // 블록 번호 → 첫 구간의 디스크 읽기 지연 합
     }
 

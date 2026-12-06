@@ -94,7 +94,7 @@ public static partial class LoadPhaseReader
 
     /// 번호가 가장 새 maxPlays 개의 회차를 읽어 집계의 시각 순 (오래된 순) 으로 돌려줍니다. 읽지 못한 회차와 그 까닭은 skipped 에 더합니다.
     /// knownGameNames: 설정의 게임 이름 전체 (옛 키의 초 단위 기록이 다른 게임의 것인지 가림). 없으면 새 키 기록만 읽습니다.
-    /// collectIdle: 유휴 전용 후보 (그 플레이에서 게임이 쓴 파일 가운데 캐시를 거친 읽기만 있고 페이징 읽기가 없는 파일의, 첫 구간에서 읽힌 블록) 를 모읍니다. 꺼져 있으면 (기본) 아무것도 모으지 않아 이 기능이 없을 때와 같습니다.
+    /// collectIdle: 유휴 전용 후보 (그 플레이에서 게임이 쓴 파일 가운데 캐시를 거치지 않는 읽기가 없고 캐시 읽기나 페이징 읽기가 있는 파일의, 첫 구간에서 읽힌 블록) 를 모읍니다. 꺼져 있으면 (기본) 아무것도 모으지 않아 이 기능이 없을 때와 같습니다.
     public static List<LoadPhasePlayRecord> Read(string plans, string seriesDir, string game, int maxPlays, LoadPhasePaths table, List<(string Id, string Reason)> skipped, Func<bool>? cancelled = null, IReadOnlyCollection<string>? knownGameNames = null,
         bool collectIdle = false)
     {
@@ -266,8 +266,10 @@ public static partial class LoadPhaseReader
             bool idleFile = false;
             if (writtenFile && collectIdle && !idleVerdict.TryGetValue(e.Path, out idleFile))
             {
-                // 쓰기가 관측된 파일 가운데 이 플레이의 읽기가 모두 캐시를 거쳤고 (캐시 없는 읽기가 섞이면 블록별로 가릴 근거가 없어 파일째 뺌) 페이징 읽기 (실행 이미지·매핑) 가 없는 파일만
-                idleVerdict[e.Path] = idleFile = modes.TryGetValue(e.Path, out IoSummaryReadMode? readMode) && readMode.CacheRequests > 0 && readMode.NoCacheRequests == 0 && readMode.PagingRequests == 0;
+                // 쓰기가 관측된 파일 가운데 캐시를 거치지 않는 읽기 (페이징이 아닌 무캐시 읽기) 가 없고 캐시 읽기나 페이징 읽기가 하나 이상 있는 파일만 (무캐시 읽기가 섞이면 블록별로 가릴 근거가 없어 파일째 뺌).
+                // 페이징 읽기는 빼지 않습니다: 게임이 매핑해서 읽는 캐시 파일은 기록에 페이징 읽기로 잡히고, 서비스가 파일 캐시에 올려 둔 데이터는 매핑 읽기에서도 그대로 쓰입니다.
+                // 실행 이미지를 가리던 조건이었지만 후보는 이미 게임의 쓰기가 관측된 파일뿐이라 실행 이미지가 들어올 길이 사실상 없고, 들어와도 올리는 양을 낭비할 뿐 해가 없습니다.
+                idleVerdict[e.Path] = idleFile = modes.TryGetValue(e.Path, out IoSummaryReadMode? readMode) && readMode.NoCacheRequests == 0 && readMode.CacheRequests + readMode.PagingRequests > 0;
             }
 
             long abs = (tMs * 1000) + zeroUs;

@@ -45,7 +45,6 @@ public sealed class ResidentPlanBuilderTests
         });
         JObject document = ResidentPlanBuilder.Build(input,
             path => path.EndsWith("unknown.pak", StringComparison.Ordinal) ? null : Info(path),
-            path => path.EndsWith("image.pak", StringComparison.Ordinal) ? [(byte)'M', (byte)'Z'] : [0, 0],
             path => path.EndsWith("layout-unknown.pak", StringComparison.Ordinal) ? null : Layout(100));
 
         Assert.Equal("astercache-resident-plan", document["format"]);
@@ -68,18 +67,18 @@ public sealed class ResidentPlanBuilderTests
         Assert.Equal("load_phases", set["source"]);
         Assert.Null(game["set_problem"]);
         Assert.Equal(5L, set["plays"]);
-        Assert.Equal(5 * BlockBytes, set["bytes"]); // good 2 + sparse + judged + small (작은 파일과 스파스 파일도 빼지 않음)
+        Assert.Equal(6 * BlockBytes, set["bytes"]); // good 2 + sparse + judged + small + image (작은 파일과 스파스 파일도, 실행 파일처럼 보이는 이름도 빼지 않음)
         Assert.Equal(8 * BlockBytes, set["cap_bytes"]);
         List<JObject> files = [.. Assert.IsType<List<object?>>(set["files"]).Select(row => Assert.IsType<JObject>(row))];
         Assert.Equal(
-            [(@"D:\game\good.pak", true), (@"D:\game\judged.pak", false), (@"D:\game\small.pak", false), (@"D:\game\sparse.pak", false)],
+            [(@"D:\game\good.pak", true), (@"D:\game\image.pak", true), (@"D:\game\judged.pak", false), (@"D:\game\small.pak", false), (@"D:\game\sparse.pak", false)],
             files.Select(file => ((string)file["path"]!, (bool)file["hold"]!)).Order());
         JObject savedFile = files.Single(file => file["path"] is @"D:\game\good.pak");
         Assert.Equal($"0x{ReferenceOf(@"D:\game\good.pak"):x16}", savedFile["file_ref"]);
         Assert.Equal(32 * Mib, savedFile["length"]);
         Assert.Equal(134090208000000000L, savedFile["mtime_filetime"]);
         List<List<object?>> ranges = [.. Assert.IsType<List<object?>>(set["ranges"]).Select(row => Assert.IsType<List<object?>>(row))];
-        Assert.Equal(5, ranges.Count);
+        Assert.Equal(6, ranges.Count);
         Assert.All(ranges, range => Assert.Equal(4, range.Count));
     }
 
@@ -100,7 +99,7 @@ public sealed class ResidentPlanBuilderTests
             LiftOnlyPaths = new HashSet<string>([lifted], StringComparer.OrdinalIgnoreCase),
         };
 
-        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, 32 * Mib), _ => [0, 0], _ => Layout(1)));
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, 32 * Mib), _ => Layout(1)));
 
         Assert.Equal(4 * BlockBytes, set["bytes"]);
         Assert.Equal(4 * BlockBytes, set["cap_bytes"]);
@@ -117,7 +116,7 @@ public sealed class ResidentPlanBuilderTests
         // 블록 0~15 의 점수가 낮아지는 순서 = 채우는 순서: 두 블록씩 같은 등급 (7,7,6,6,...,0,0)
         LoadPhaseSetFile source = SetOf([.. Enumerable.Range(0, 16).Select(b => (path, (long)b, 16d - b))]);
 
-        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(Game(source, new Dictionary<string, string?> { [path] = null }, 16 * BlockBytes)), path => Info(path, 32 * Mib), _ => [0, 0], _ => Layout(1)));
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(Game(source, new Dictionary<string, string?> { [path] = null }, 16 * BlockBytes)), path => Info(path, 32 * Mib), _ => Layout(1)));
 
         Assert.Equal(
             [.. Enumerable.Range(0, 8).Select(i => new object?[] { 0L, 2 * i * BlockBytes, 2 * BlockBytes, 7L - i })],
@@ -138,7 +137,7 @@ public sealed class ResidentPlanBuilderTests
         var exclusions = paths.ToDictionary(path => path, _ => (string?)null, StringComparer.OrdinalIgnoreCase);
         ResidentPlanGameInput game = Game(source, exclusions, 4 * BlockBytes);
 
-        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, 32 * Mib), _ => [0, 0], _ => Layout(1)));
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, 32 * Mib), _ => Layout(1)));
 
         List<JObject> files = [.. Assert.IsType<List<object?>>(set["files"]).Select(row => Assert.IsType<JObject>(row))];
         Assert.Equal(matchOnly, files[^1]["path"]);
@@ -171,7 +170,7 @@ public sealed class ResidentPlanBuilderTests
         };
         ResidentPlanGameInput game = Game(source, new Dictionary<string, string?> { [path] = null }, 2 * BlockBytes);
 
-        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, 32 * Mib), _ => [0, 0], _ => Layout(1)));
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, 32 * Mib), _ => Layout(1)));
 
         Assert.Equal(BlockBytes, set["bytes"]);
         List<object?> matchRanges = Assert.IsType<List<object?>>(set["match_ranges"]);
@@ -190,14 +189,14 @@ public sealed class ResidentPlanBuilderTests
         var exclusions = new Dictionary<string, string?> { [matchOnly] = null, [prior] = null };
         ResidentPlanGameInput game = Game(source, exclusions, 4 * BlockBytes) with { PriorRows = [new TraceEvent(prior, 0, BlockBytes)], PriorBuiltAtFileTime = 55 };
 
-        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, 32 * Mib), _ => [0, 0], _ => Layout(1)));
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, 32 * Mib), _ => Layout(1)));
 
         Assert.Equal("prior_ranges", set["source"]);
         Assert.Equal(BlockBytes, set["bytes"]);
         Assert.False(set.ContainsKey("match_ranges"));
         Assert.Equal([prior], Assert.IsType<List<object?>>(set["files"]).Select(row => Assert.IsType<JObject>(row)["path"]));
 
-        JObject withoutPrior = Assert.IsType<JObject>(Assert.IsType<List<object?>>(ResidentPlanBuilder.Build(Input(Game(source, exclusions, 4 * BlockBytes)), path => Info(path, 32 * Mib), _ => [0, 0], _ => Layout(1))["games"])[0]);
+        JObject withoutPrior = Assert.IsType<JObject>(Assert.IsType<List<object?>>(ResidentPlanBuilder.Build(Input(Game(source, exclusions, 4 * BlockBytes)), path => Info(path, 32 * Mib), _ => Layout(1))["games"])[0]);
         Assert.Null(withoutPrior["set"]); // 경기 블록만으로는 첫 로딩 범위가 비어 있는 집합을 만들지 않음
     }
 
@@ -213,8 +212,8 @@ public sealed class ResidentPlanBuilderTests
         LoadPhaseSetFile withMatch = plain with { MatchPlays = 2, MatchBlocks = [new LoadPhaseMatchBlock(unknown, 0, 2, 200), new LoadPhaseMatchBlock(unknown, 1, 2, 200)] };
         ResidentPlanFileInfo? InfoOf(string path) => path == unknown ? null : Info(path, 32 * Mib);
 
-        JObject expected = ExportedSet(ResidentPlanBuilder.Build(Input(Game(plain, exclusions, 4 * BlockBytes)), InfoOf, _ => [0, 0], _ => Layout(1)));
-        JObject actual = ExportedSet(ResidentPlanBuilder.Build(Input(Game(withMatch, exclusions, 4 * BlockBytes)), InfoOf, _ => [0, 0], _ => Layout(1)));
+        JObject expected = ExportedSet(ResidentPlanBuilder.Build(Input(Game(plain, exclusions, 4 * BlockBytes)), InfoOf, _ => Layout(1)));
+        JObject actual = ExportedSet(ResidentPlanBuilder.Build(Input(Game(withMatch, exclusions, 4 * BlockBytes)), InfoOf, _ => Layout(1)));
 
         Assert.False(actual.ContainsKey("match_ranges"));
         Assert.Equal(PyJson.Dumps(expected, sortKeys: true), PyJson.Dumps(actual, sortKeys: true));
@@ -234,7 +233,7 @@ public sealed class ResidentPlanBuilderTests
             [new LoadPhaseMatchBlock(link, 2, 3, 300), new LoadPhaseMatchBlock(path, 2, 3, 300), new LoadPhaseMatchBlock(other, 0, 4, 400)]);
         ResidentPlanFileInfo InfoOf(string p) => p == other ? new(2, 32 * Mib, 123, 134090208000000000, 0) : new(1, 32 * Mib, 123, 134090208000000000, 0);
 
-        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(Game(source, exclusions, 8 * BlockBytes)), InfoOf, _ => [0, 0], _ => Layout(1)));
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(Game(source, exclusions, 8 * BlockBytes)), InfoOf, _ => Layout(1)));
 
         List<JObject> files = [.. Assert.IsType<List<object?>>(set["files"]).Select(row => Assert.IsType<JObject>(row))];
         Assert.Equal([(path, true), (other, false)], files.Select(file => ((string)file["path"]!, (bool)file["hold"]!)));
@@ -262,7 +261,7 @@ public sealed class ResidentPlanBuilderTests
             MatchBlocks = [new LoadPhaseMatchBlock(replaced, 1, 2, 200), new LoadPhaseMatchBlock(same, 1, 2, 200)],
         };
 
-        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(Game(source, exclusions, 8 * BlockBytes)), path => Info(path, 32 * Mib), _ => [0, 0], _ => Layout(1)));
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(Game(source, exclusions, 8 * BlockBytes)), path => Info(path, 32 * Mib), _ => Layout(1)));
 
         List<JObject> files = [.. Assert.IsType<List<object?>>(set["files"]).Select(row => Assert.IsType<JObject>(row))];
         Assert.Equal([legacy, same], files.Select(file => (string)file["path"]!).Order(StringComparer.Ordinal));
@@ -289,8 +288,10 @@ public sealed class ResidentPlanBuilderTests
         var source = new LoadPhaseSetFile(BuiltAt, saved, [new LoadPhaseKeySet("1:game.exe", [(a, 0, 1d, 1d)], [], 3)], 5, 2,
             [new LoadPhaseMatchBlock(a, 1, 3, 300), new LoadPhaseMatchBlock(b, 0, 4, 400)]);
         var exclusions = new Dictionary<string, string?> { [a] = null, [b] = null };
-        return ResidentPlanBuilder.Build(Input(Game(source, exclusions, 8 * BlockBytes)),
-            path => new ResidentPlanFileInfo(path == a ? 1UL : 2UL, 32 * Mib, 123, 134090208000000000, 0), _ => [0, 0], _ => Layout(1));
+        JObject document = ResidentPlanBuilder.Build(Input(Game(source, exclusions, 8 * BlockBytes)),
+            path => new ResidentPlanFileInfo(path == a ? 1UL : 2UL, 32 * Mib, 123, 134090208000000000, 0), _ => Layout(1));
+        _ = ExportedSet(document).Remove("range_stats"); // 선택 키는 형식 고정 파일에 넣지 않고 아래 시험에서 따로 확인
+        return document;
     }
 
     private static string FixturePath()
@@ -315,7 +316,7 @@ public sealed class ResidentPlanBuilderTests
         LoadPhaseSetFile source = SetOf([.. Enumerable.Range(0, blocks).Select(b => (path, (long)b, (b % 8) / 8d))], size: 2L << 30);
         ResidentPlanGameInput game = Game(source, new Dictionary<string, string?> { [path] = null }, blocks * BlockBytes);
 
-        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, 2L << 30), _ => [0, 0], _ => Layout(1)));
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, 2L << 30), _ => Layout(1)));
 
         Assert.Equal(blocks * BlockBytes, set["bytes"]);
         Assert.InRange(Assert.IsType<List<object?>>(set["ranges"]).Count, 1, 16384);
@@ -335,7 +336,7 @@ public sealed class ResidentPlanBuilderTests
         };
         ResidentPlanGameInput game = Game(source, new Dictionary<string, string?> { [path] = null }, candidates * BlockBytes);
 
-        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, fileLength), _ => [0, 0], _ => Layout(1)));
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, fileLength), _ => Layout(1)));
 
         List<object?> ranges = Assert.IsType<List<object?>>(set["ranges"]);
         Assert.Equal(16_384, ranges.Count);
@@ -359,7 +360,7 @@ public sealed class ResidentPlanBuilderTests
             [earlier] = Layout(2),
         };
 
-        JObject document = ResidentPlanBuilder.Build(input, path => Info(path, 32 * Mib), _ => [0, 0], path => layouts[path]);
+        JObject document = ResidentPlanBuilder.Build(input, path => Info(path, 32 * Mib), path => layouts[path]);
         JObject exportedGame = Assert.IsType<JObject>(Assert.IsType<List<object?>>(document["games"])[0]);
         JObject set = Assert.IsType<JObject>(exportedGame["set"]);
         JObject file = Assert.IsType<JObject>(Assert.IsType<List<object?>>(set["files"])[0]);
@@ -367,7 +368,7 @@ public sealed class ResidentPlanBuilderTests
         Assert.Equal(BlockBytes, set["bytes"]);
 
         ResidentPlanGameInput blocked = Game(source, exclusions, BlockBytes) with { RegisteredAntiCheat = "vanguard" };
-        JObject blockedDocument = ResidentPlanBuilder.Build(Input(blocked), _ => throw new InvalidOperationException(), _ => throw new InvalidOperationException(), _ => throw new InvalidOperationException());
+        JObject blockedDocument = ResidentPlanBuilder.Build(Input(blocked), _ => throw new InvalidOperationException(), _ => throw new InvalidOperationException());
         JObject blockedGame = Assert.IsType<JObject>(Assert.IsType<List<object?>>(blockedDocument["games"])[0]);
         Assert.Null(blockedGame["set"]);
         JObject allow = Assert.IsType<JObject>(blockedGame["allow"]);
@@ -378,7 +379,7 @@ public sealed class ResidentPlanBuilderTests
     public void StampChangesOnlyTheStampAndPreservesTheGenerationAndSet()
     {
         JObject original = ResidentPlanBuilder.Build(Input(Game(SetOf([(@"D:\game\x.pak", 0, 1.0)]), new Dictionary<string, string?> { [@"D:\game\x.pak"] = null }, BlockBytes)),
-            path => Info(path, 32 * Mib), _ => [0, 0], _ => Layout(1));
+            path => Info(path, 32 * Mib), _ => Layout(1));
 
         JObject stamped = ResidentPlanBuilder.Stamp(original, 999);
 
@@ -404,7 +405,7 @@ public sealed class ResidentPlanBuilderTests
 
         JObject document = ResidentPlanBuilder.Build(Input(game, minFileBytes: 0), path => path == later
             ? new ResidentPlanFileInfo(42, 96 * 1024, 900, 9000, 0)
-            : new ResidentPlanFileInfo(43, 64 * 1024, 800, 8000, 0), _ => [0, 0], path => Layout(path == later ? 10 : 1));
+            : new ResidentPlanFileInfo(43, 64 * 1024, 800, 8000, 0), path => Layout(path == later ? 10 : 1));
 
         JObject exportedGame = Assert.IsType<JObject>(Assert.IsType<List<object?>>(document["games"])[0]);
         JObject set = Assert.IsType<JObject>(exportedGame["set"]);
@@ -432,7 +433,7 @@ public sealed class ResidentPlanBuilderTests
     }
 
     [Fact]
-    public void PriorRangesKeepSmallFilesAndPathsWithoutAHoldVerdictButDropImagesSparseCompressedVolatileAndOutsidePaths()
+    public void PriorRangesKeepSmallFilesImagesAndPathsWithoutAHoldVerdictButDropSparseCompressedVolatileAndOutsidePaths()
     {
         string[] paths =
         [
@@ -452,13 +453,13 @@ public sealed class ResidentPlanBuilderTests
             var p when p == paths[3] => FileHoldRules.SparseAttribute,
             var p when p == paths[4] => FileHoldRules.CompressedAttribute,
             _ => 0,
-        }), path => path == paths[1] ? [(byte)'M', (byte)'Z'] : [0, 0], _ => Layout(1),
+        }), _ => Layout(1),
             (_, path) => path != paths[6]);
 
         JObject exportedGame = Assert.IsType<JObject>(Assert.IsType<List<object?>>(document["games"])[0]);
         JObject set = Assert.IsType<JObject>(exportedGame["set"]);
         Assert.Equal("prior_ranges", set["source"]);
-        Assert.Equal([paths[7], paths[0]], Assert.IsType<List<object?>>(set["files"]).Select(row => Assert.IsType<JObject>(row)["path"]).Order());
+        Assert.Equal([paths[7], paths[1], paths[0]], Assert.IsType<List<object?>>(set["files"]).Select(row => Assert.IsType<JObject>(row)["path"]).Order());
     }
 
     [Theory]
@@ -478,7 +479,7 @@ public sealed class ResidentPlanBuilderTests
             PriorBuiltAtFileTime = 1234,
         };
 
-        JObject document = ResidentPlanBuilder.Build(Input(game), path => Info(path, 32 * Mib), _ => [0, 0], _ => Layout(1));
+        JObject document = ResidentPlanBuilder.Build(Input(game), path => Info(path, 32 * Mib), _ => Layout(1));
 
         JObject exportedGame = Assert.IsType<JObject>(Assert.IsType<List<object?>>(document["games"])[0]);
         JObject allow = Assert.IsType<JObject>(exportedGame["allow"]);
@@ -501,7 +502,7 @@ public sealed class ResidentPlanBuilderTests
             PriorBuiltAtFileTime = 1234,
         };
 
-        JObject document = ResidentPlanBuilder.Build(Input(game), path => Info(path, 32 * Mib), _ => [0, 0], _ => Layout(1));
+        JObject document = ResidentPlanBuilder.Build(Input(game), path => Info(path, 32 * Mib), _ => Layout(1));
 
         JObject exportedGame = Assert.IsType<JObject>(Assert.IsType<List<object?>>(document["games"])[0]);
         JObject allow = Assert.IsType<JObject>(exportedGame["allow"]);
@@ -516,7 +517,7 @@ public sealed class ResidentPlanBuilderTests
     {
         ResidentPlanGameInput game = Game(null, new Dictionary<string, string?>(), BlockBytes) with { PriorProblem = "prior range lists missing" };
 
-        JObject document = ResidentPlanBuilder.Build(Input(game), _ => throw new InvalidOperationException(), _ => throw new InvalidOperationException(), _ => throw new InvalidOperationException());
+        JObject document = ResidentPlanBuilder.Build(Input(game), _ => throw new InvalidOperationException(), _ => throw new InvalidOperationException());
 
         JObject exportedGame = Assert.IsType<JObject>(Assert.IsType<List<object?>>(document["games"])[0]);
         Assert.Null(exportedGame["set"]);
@@ -540,7 +541,7 @@ public sealed class ResidentPlanBuilderTests
 
         foreach ((ResidentPlanGameInput game, string source) in new[] { (learned, "load_phases"), (prior, "prior_ranges") })
         {
-            JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, 32 * Mib), _ => [0, 0], path => layouts[path]));
+            JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, 32 * Mib), path => layouts[path]));
 
             Assert.Equal(source, set["source"]);
             AssertTheResidentServiceAccepts(set);
@@ -571,7 +572,7 @@ public sealed class ResidentPlanBuilderTests
             PriorBuiltAtFileTime = 1234,
         };
 
-        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => new ResidentPlanFileInfo(ReferenceOf(path), path == b ? 10_000 : Mib, 123, 456, 0), _ => [0, 0], _ => Layout(1)));
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => new ResidentPlanFileInfo(ReferenceOf(path), path == b ? 10_000 : Mib, 123, 456, 0), _ => Layout(1)));
 
         AssertTheResidentServiceAccepts(set);
         Assert.Equal(
@@ -598,7 +599,7 @@ public sealed class ResidentPlanBuilderTests
             ResidentPlanGameInput game = Game(null, exclusions, fullRows * BlockBytes) with { PriorRows = rows, PriorBuiltAtFileTime = 1234 };
             var clock = System.Diagnostics.Stopwatch.StartNew();
 
-            JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), _ => new ResidentPlanFileInfo(42, 16L << 30, 123, 456, 0), _ => [0, 0], _ => Layout(1)));
+            JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), _ => new ResidentPlanFileInfo(42, 16L << 30, 123, 456, 0), _ => Layout(1)));
 
             Assert.True(clock.Elapsed < TimeSpan.FromSeconds(1), $"{label}: {clock.Elapsed.TotalMilliseconds:F0} ms");
             Assert.Equal(expectedBytes[label], set["bytes"]);
@@ -618,7 +619,7 @@ public sealed class ResidentPlanBuilderTests
             PriorBuiltAtFileTime = 1234,
         };
 
-        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game, minFileBytes: 0), _ => Info(fileLength), _ => [0, 0], _ => Layout(1)));
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game, minFileBytes: 0), _ => Info(fileLength), _ => Layout(1)));
 
         List<object?> ranges = Assert.IsType<List<object?>>(set["ranges"]);
         Assert.Equal(16_384, ranges.Count);
@@ -638,7 +639,7 @@ public sealed class ResidentPlanBuilderTests
             PriorBuiltAtFileTime = 1234,
         };
 
-        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game, minFileBytes: 0), path => new ResidentPlanFileInfo(42, path == partial ? 4097 : 8192, 123, 456, 0), _ => [0, 0], _ => Layout(1)));
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game, minFileBytes: 0), path => new ResidentPlanFileInfo(42, path == partial ? 4097 : 8192, 123, 456, 0), _ => Layout(1)));
 
         Assert.Equal(4098L, set["cap_bytes"]);
         Assert.Equal(4097L, set["bytes"]);
@@ -649,7 +650,7 @@ public sealed class ResidentPlanBuilderTests
     }
 
     [Fact]
-    public void PriorRowsPastTheCapAreNeverLookedAtAndHeadsAreReadOnlyForFilesThatReachedTheCap()
+    public void PriorRowsPastTheCapAreNeverLookedAt()
     {
         string[] paths = [.. Enumerable.Range(0, 10).Select(i => $@"D:\game\f{i}.pak")];
         var exclusions = paths.ToDictionary(path => path, _ => (string?)null);
@@ -659,21 +660,15 @@ public sealed class ResidentPlanBuilderTests
             PriorBuiltAtFileTime = 1234,
         };
         var infoCalls = new List<string>();
-        var headCalls = new List<string>();
 
         JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path =>
         {
             infoCalls.Add(path);
             return Info(32 * Mib);
-        }, path =>
-        {
-            headCalls.Add(path);
-            return [0, 0];
         }, _ => Layout(1)));
 
         Assert.Equal(2 * BlockBytes, set["bytes"]);
         Assert.Equal(paths[..2], infoCalls);
-        Assert.Equal(paths[..2], headCalls);
     }
 
     [Fact]
@@ -687,7 +682,7 @@ public sealed class ResidentPlanBuilderTests
             PriorBuiltAtFileTime = 1234,
         };
 
-        _ = Assert.Throws<OperationCanceledException>(() => ResidentPlanBuilder.Build(Input(game), _ => Info(16L << 30), _ => [0, 0], _ => Layout(1), cancelled: () => true));
+        _ = Assert.Throws<OperationCanceledException>(() => ResidentPlanBuilder.Build(Input(game), _ => Info(16L << 30), _ => Layout(1), cancelled: () => true));
     }
 
     private const string Written = @"D:\game\xpak_cache\cache1.xpakdata";
@@ -700,16 +695,12 @@ public sealed class ResidentPlanBuilderTests
     };
 
     private static JObject IdleDocument(LoadPhaseSetFile source, IReadOnlyDictionary<string, string?>? idleExclusions, long capBytes = 64 * BlockBytes, Func<string, ResidentPlanFileInfo?>? info = null,
-        Func<bool>? cancelled = null, Action<string>? onHead = null)
+        Func<bool>? cancelled = null)
     {
         const string held = @"D:\game\a.pak";
         var exclusions = new Dictionary<string, string?> { [held] = null };
         ResidentPlanGameInput game = Game(source, exclusions, capBytes) with { IdleLiftExclusions = idleExclusions };
-        return ResidentPlanBuilder.Build(Input(game), info ?? (path => Info(path, 32 * Mib)), path =>
-        {
-            onHead?.Invoke(path);
-            return [0, 0];
-        }, _ => Layout(1), cancelled: cancelled);
+        return ResidentPlanBuilder.Build(Input(game), info ?? (path => Info(path, 32 * Mib)), _ => Layout(1), cancelled: cancelled);
     }
 
     private static LoadPhaseSetFile SourceWithIdle(params (long Block, int Plays, long LatencyUs)[] blocks) =>
@@ -792,13 +783,11 @@ public sealed class ResidentPlanBuilderTests
     }
 
     [Fact]
-    public void IdleOnlyNeverReadsTheDataOfAFileAndHasNoChangeTimeFieldWhenItCouldNotBeRead()
+    public void IdleOnlyHasNoChangeTimeFieldWhenItCouldNotBeRead()
     {
-        var headReads = new List<string>();
-        JObject set = ExportedSet(IdleDocument(SourceWithIdle((0, 3, 1)), AllowIdle(Written), onHead: headReads.Add));
+        JObject set = ExportedSet(IdleDocument(SourceWithIdle((0, 3, 1)), AllowIdle(Written)));
         JObject file = Assert.IsType<JObject>(Assert.Single(Assert.IsType<List<object?>>(Assert.IsType<JObject>(set["idle_only"])["files"])));
 
-        Assert.DoesNotContain(Written, headReads); // 유휴 전용 후보는 실행 이미지 판정용 2바이트도 읽지 않음
         Assert.False(file.ContainsKey("change_time_filetime")); // ChangeTime 을 읽지 못한 파일 정보에는 필드를 적지 않음 (상주 서비스는 ID·길이·수정 시각만 대조)
     }
 
@@ -822,6 +811,56 @@ public sealed class ResidentPlanBuilderTests
         JObject running = ExportedSet(IdleDocument(source, AllowIdle(Written), cancelled: () => true));
         Assert.False(running.ContainsKey("idle_only"));
         Assert.Equal(PyJson.Dumps(ExportedSet(IdleDocument(source, null))["ranges"]), PyJson.Dumps(running["ranges"]));
+    }
+
+    [Fact]
+    public void AFileTheGameWroteKeepsItsRangesAsLiftOnlyWhenItsModifiedTimeChangedButOtherChangedFilesAreDropped()
+    {
+        const string written = @"D:\game\cache.dat";
+        const string changed = @"D:\game\data.pak";
+        LoadPhaseSetFile source = SetOf([(written, 0, 1.0), (changed, 0, 0.9)]);
+        var exclusions = new Dictionary<string, string?> { [written] = null, [changed] = null };
+        ResidentPlanFileInfo Rewritten(string path) => new(ReferenceOf(path), 32 * Mib, 999, 134090208000000000, 0); // 저장한 수정 시각 123 과 다름
+
+        ResidentPlanGameInput game = Game(source, exclusions, 4 * BlockBytes) with { GameWrittenPaths = new HashSet<string>([written], StringComparer.OrdinalIgnoreCase) };
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), Rewritten, _ => Layout(1)));
+
+        Assert.Equal([(written, BlockBytes, false)], Spans(set)); // 수정 시각이 바뀐 일반 파일 (data.pak) 은 빠지고, 게임이 쓴 파일은 예열 전용으로 남음
+    }
+
+    [Fact]
+    public void ExecutableLookingFilesAreNotLeftOutBecauseTheListNeverReadsFileContent()
+    {
+        const string library = @"D:\game\module.dll";
+        LoadPhaseSetFile source = SetOf([(library, 0, 1.0)]);
+
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(Game(source, new Dictionary<string, string?> { [library] = null }, 4 * BlockBytes)), path => Info(path, 32 * Mib), _ => Layout(1)));
+
+        Assert.Equal([library], Spans(set).Select(span => span.Path));
+    }
+
+    [Fact]
+    public void RangeStatsAreColumnsAlignedWithTheRangesAndCarryProbabilityFirstReadTimeAndDiskKey()
+    {
+        const string path = @"D:\game.pak";
+        // 블록 0·1 은 이어지는 같은 등급 (점수 0.9·0.8 → 같은 등급 7) 이라 범위 하나, 블록 5 는 떨어진 범위 하나: 처음 읽히는 시각은 채움 순서 번호 (0, 1, 2)
+        LoadPhaseSetFile source = SetOf([(path, 0L, 0.9), (path, 1L, 0.8), (path, 5L, 0.2)]);
+
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(Game(source, new Dictionary<string, string?> { [path] = null }, 8 * BlockBytes)), p => Info(p, 32 * Mib), _ => Layout(100)));
+
+        int ranges = Assert.IsType<List<object?>>(set["ranges"]).Count;
+        JObject stats = Assert.IsType<JObject>(set["range_stats"]);
+        foreach (string key in new[] { "p", "tau_median_s", "disk_key" })
+        {
+            Assert.Equal(ranges, Assert.IsType<List<object?>>(stats[key]).Count);
+        }
+
+        List<object?> ps = Assert.IsType<List<object?>>(stats["p"]);
+        List<object?> keys = Assert.IsType<List<object?>>(stats["disk_key"]);
+        Assert.Contains(0.8, ps); // 블록 0·1 범위는 가장 낮은 확률
+        Assert.Contains(0.2, ps);
+        Assert.Contains(100L, keys); // 파일 시작 클러스터의 LCN
+        Assert.Contains(100L + (5 * BlockBytes / 4096), keys);
     }
 
     private static JObject ExportedSet(JObject document) =>

@@ -15,8 +15,8 @@ public sealed record LoadPhaseKeySet(string Key, IReadOnlyList<(string Path, lon
     public string Exe => Key[(Key.IndexOf(':', StringComparison.Ordinal) + 1)..];
 }
 
-/// 계획 파일의 후보 블록 하나: Score 는 범위 목록 파일에 저장된 점수입니다.
-public readonly record struct LoadPhaseCandidate(string Path, long Block, double Score);
+/// 계획 파일의 후보 블록 하나: Score 는 범위 목록 파일에 저장된 점수, TauS 는 구간 시작 뒤 처음 읽힌 시각의 중앙값 (초) 입니다.
+public readonly record struct LoadPhaseCandidate(string Path, long Block, double Score, double TauS = 0);
 
 /// 게임 하나의 구간별 범위 목록 파일의 내용. Files 는 범위 목록을 만들 때의 파일 크기·수정 시각이고 ChangeTimes 는 ChangeTime 입니다 (지금 파일과 다르면 그 파일의 블록은 읽을 때 제외됨).
 /// FileReferences 는 범위 목록을 만들 때 채택한 파일 세대의 ID 입니다 (ID 나 ChangeTime 을 적지 않은 옛 파일은 저장한 표지만 대조합니다).
@@ -141,10 +141,10 @@ public sealed record LoadPhaseSetFile(
         var candidates = new List<LoadPhaseCandidate>();
         foreach (LoadPhaseKeySet key in Keys.OrderBy(k => k.Order))
         {
-            foreach ((string path, long block, double score, _) in key.ResidentBlocks ?? key.Blocks)
+            foreach ((string path, long block, double score, double tauS) in key.ResidentBlocks ?? key.Blocks)
             {
                 var identity = (path.ToUpperInvariant(), block);
-                var candidate = new LoadPhaseCandidate(path, block, score);
+                var candidate = new LoadPhaseCandidate(path, block, score, tauS);
                 if (!seen.TryGetValue(identity, out int index))
                 {
                     seen[identity] = candidates.Count;
@@ -690,7 +690,9 @@ public static class LoadPhaseSetBuilder
         CheckCancelled();
         Dictionary<int, LoadPhasePlayRecord> playByRun = plays.ToDictionary(p => p.Run);
         CheckCancelled();
-        IReadOnlyDictionary<long, float> NeedOf(LoadPhaseRecord phase, Func<string, LoadRefillFileStat?> usable, bool timeRule, Dictionary<(int Run, int File), bool> sameGeneration)
+        // 게임 프로세스가 어느 플레이에서든 쓴 파일: 계획 파일 전용 블록은 그 파일의 크기·수정 시각이 바뀌어도 파일 ID 가 같으면 남깁니다.
+        HashSet<string> writtenPaths = new(plays.Where(p => p.WrittenPaths is not null).SelectMany(p => p.WrittenPaths!), StringComparer.OrdinalIgnoreCase);
+        IReadOnlyDictionary<long, float> NeedOf(LoadPhaseRecord phase, Func<string, LoadRefillFileStat?> usable, bool timeRule, Dictionary<(int Run, int File), bool> sameGeneration, bool keepGameWritten = false)
         {
             if (!playByRun.TryGetValue(phase.Run, out LoadPhasePlayRecord? play) || (play.TraceFiles.Count == 0 && !timeRule))
             {
@@ -706,7 +708,7 @@ public static class LoadPhaseSetBuilder
                 {
                     string path = table.Paths[file];
                     sameGeneration[(phase.Run, file)] = same = usable(path) is { } current
-                        && LoadPhaseSet.SameGeneration(play, path, current, CurrentReference, CurrentChangeTime, timeRule);
+                        && LoadPhaseSet.SameGeneration(play, path, current, CurrentReference, CurrentChangeTime, timeRule, keepGameWritten && writtenPaths.Contains(path));
                 }
 
                 if (same)
@@ -770,7 +772,7 @@ public static class LoadPhaseSetBuilder
                 foreach (LoadPhaseRecord[] phases in phaseGroups)
                 {
                     CheckCancelled();
-                    residentHistoriesByKey.Add([.. phases.Select(p => NeedOf(p, ResidentUsable, true, residentGeneration))]);
+                    residentHistoriesByKey.Add([.. phases.Select(p => NeedOf(p, ResidentUsable, true, residentGeneration, keepGameWritten: true))]);
                 }
 
                 long residentCount = 0;

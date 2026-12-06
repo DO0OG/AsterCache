@@ -197,6 +197,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                 : (null, null, null);
             var exclusions = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
             var liftOnly = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var gameWritten = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             string[] rangePaths = setFile is null ? [] : [.. setFile.Candidates().Select(candidate => candidate.Path)
                 .Concat(setFile.MatchBlocks?.Select(block => block.Path) ?? [])
                 .Distinct(StringComparer.OrdinalIgnoreCase)];
@@ -214,16 +215,23 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
 
                     try
                     {
-                        // 가변 파일은 어느 경우에도 뺍니다. 매핑 유지 판정을 만들 수 없는 (원시 추적이 없는) 게임의 파일과 매핑을 유지하면 손해인 (캐시 없는 읽기가 느려지는) 파일은 빼지 않고 예열 전용으로 둡니다.
-                        string? reason = rules?.Reason(path);
-                        if (VolatileFiles.Reason(path, marked) is { } volatileWhy)
+                        // 내장 브라우저 캐시와 업데이트로 바뀐 가변 파일은 뺍니다 (파일 이름·확장자로는 가르지 않음). 게임 프로세스가 쓴 파일은 수정 시각이 바뀌어도 빼지 않고 예열 전용으로 둡니다.
+                        // 매핑 유지 판정을 만들 수 없는 (원시 추적이 없는) 게임의 파일과 매핑을 유지하면 손해인 (캐시 없는 읽기가 느려지는) 파일도 같습니다.
+                        bool written = VolatileFiles.IsWrittenByGame(path, marked);
+                        string? reason = written ? null : rules?.Reason(path);
+                        if (VolatileFiles.PlanReason(path, marked) is { } volatileWhy)
                         {
                             reason = volatileWhy;
                         }
-                        else if (rules is null || reason == Prewarmer.HoldNoCacheRead)
+                        else if (written || rules is null || reason == Prewarmer.HoldNoCacheRead)
                         {
                             liftOnly.Add(path);
                             reason = null;
+                        }
+
+                        if (written)
+                        {
+                            gameWritten.Add(path);
                         }
 
                         exclusions[path] = reason;
@@ -237,12 +245,12 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
 
             if (priorRows is not null)
             {
-                // 옛 예열 범위로 만든 범위 목록은 게임이 시작된 뒤 매핑하지 않으므로 매핑 유지 판정(원시 추적 필요, 순위 뒤 수정, 캐시 없는 읽기)은 쓰지 않고 가변 파일 표시와 이름 규칙만 봅니다.
+                // 옛 예열 범위로 만든 범위 목록은 게임이 시작된 뒤 매핑하지 않으므로 매핑 유지 판정(원시 추적 필요, 순위 뒤 수정, 캐시 없는 읽기)은 쓰지 않고 가변 파일 표시만 봅니다.
                 IReadOnlyDictionary<string, string> marked = AutoTracer.ReadVolatile(AutoTracer.VolatilePath(game));
                 foreach (string path in priorRows.Select(row => row.Path).Distinct(StringComparer.OrdinalIgnoreCase))
                 {
                     cachedPaths.Add(path);
-                    exclusions[path] = VolatileFiles.Reason(path, marked);
+                    exclusions[path] = VolatileFiles.PlanReason(path, marked);
                 }
             }
 
@@ -293,7 +301,8 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                 priorBuiltAt,
                 priorProblem,
                 liftOnly,
-                idleLiftExclusions));
+                idleLiftExclusions,
+                gameWritten));
         }
 
         source.Retain(cachedPaths);
@@ -302,7 +311,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
             stamp, games, ViewHold.MinFileBytes, settings.Memory.EffectiveHoldFloorMib);
         try
         {
-            return ResidentPlanBuilder.Build(input, queries.Info, queries.Head, queries.Layout, IsFileAllowed, gameStarted);
+            return ResidentPlanBuilder.Build(input, queries.Info, queries.Layout, IsFileAllowed, gameStarted);
         }
         catch (OperationCanceledException)
         {
@@ -772,13 +781,13 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
 /// 전체 생성 도중 등록 게임이 떠서 그 생성을 버립니다.
 internal sealed class PlanAbortedException : Exception;
 
-/// 한 계획 안에서 같은 파일의 정보·머리·배치를 한 번만 조회합니다. 정보(길이·파일 ID·수정 시각·속성)는 가볍고, 머리와 배치는 그 값이 필요할 때만 따로 읽습니다.
+/// 한 계획 안에서 같은 파일의 정보·배치를 한 번만 조회합니다. 정보(길이·파일 ID·수정 시각·속성)는 가볍고, 배치는 그 값이 필요할 때만 따로 읽습니다. 파일 내용은 읽지 않습니다.
 public sealed class ResidentFileQueries
 {
     /// 게임 파일 조회를 시작하기 전마다 부릅니다: 참이면 조회하지 않고 PlanAbortedException.
     internal Func<bool>? Abort { get; set; }
 
-    // 정보를 읽을 때 같은 핸들에서 확인한 신원(볼륨·파일 ID·실제 경로)을 함께 들고 있다가, 머리를 여는 핸들의 신원과 대조합니다.
+    // 정보를 읽을 때 같은 핸들에서 확인한 신원(볼륨·파일 ID·실제 경로)을 함께 들고 있습니다.
     private sealed class Snapshot(ResidentPlanFileInfo info, FileIdentity identity, string finalPath)
     {
         public ResidentPlanFileInfo Info { get; } = info;
@@ -786,8 +795,6 @@ public sealed class ResidentFileQueries
         public FileIdentity Identity { get; } = identity;
 
         public string FinalPath { get; } = finalPath;
-
-        public byte[]? Head { get; set; }
 
         public FileLayoutInfo? Layout { get; set; }
     }
@@ -800,12 +807,6 @@ public sealed class ResidentFileQueries
     {
         CheckAbort();
         return Light(path)?.Info;
-    }
-
-    public byte[]? Head(string path)
-    {
-        CheckAbort(); // 파일 내용을 읽기 직전
-        return Light(path) is { } snapshot ? snapshot.Head ?? ReadHead(path, snapshot) : null;
     }
 
     public FileLayoutInfo? Layout(string path)
@@ -822,7 +823,7 @@ public sealed class ResidentFileQueries
         }
     }
 
-    // 길이·수정 시각·파일 ID·속성만 읽습니다. 같은 파일이면 앞서 읽은 머리·배치를 그대로 씁니다.
+    // 길이·수정 시각·파일 ID·속성만 읽습니다. 같은 파일이면 앞서 읽은 배치를 그대로 씁니다.
     private Snapshot? Light(string path)
     {
         try
@@ -875,33 +876,6 @@ public sealed class ResidentFileQueries
         }
     }
 
-    private static byte[]? ReadHead(string path, Snapshot snapshot)
-    {
-        try
-        {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 2, FileOptions.RandomAccess);
-            // 경로를 검사한 뒤 열기 전에 정션 대상이 바뀌었을 수 있으므로, 연 핸들이 정보를 읽은 파일(볼륨·파일 ID·실제 경로)과 같을 때만 읽습니다.
-            if (UsnJournal.Identity(stream.SafeFileHandle) != snapshot.Identity
-                || !string.Equals(RealPaths.Resolve(stream.SafeFileHandle), snapshot.FinalPath, StringComparison.OrdinalIgnoreCase))
-            {
-                return null;
-            }
-
-            byte[] bytes = new byte[2];
-            if (stream.Read(bytes, 0, bytes.Length) != bytes.Length)
-            {
-                return null;
-            }
-
-            snapshot.Head = bytes;
-            return bytes;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or Win32Exception or ArgumentException or NotSupportedException)
-        {
-            return null;
-        }
-    }
-
     private static FileLayoutInfo? ReadLayout(string path, Snapshot snapshot)
     {
         try
@@ -932,12 +906,9 @@ public sealed class ResidentFileQueries
     public sealed class Batch(ResidentFileQueries owner)
     {
         private readonly Dictionary<string, ResidentPlanFileInfo?> _infos = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, byte[]?> _heads = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, FileLayoutInfo?> _layouts = new(StringComparer.OrdinalIgnoreCase);
 
         public ResidentPlanFileInfo? Info(string path) => Memo(_infos, path, owner.Info);
-
-        public byte[]? Head(string path) => Memo(_heads, path, owner.Head);
 
         public FileLayoutInfo? Layout(string path) => Memo(_layouts, path, owner.Layout);
 

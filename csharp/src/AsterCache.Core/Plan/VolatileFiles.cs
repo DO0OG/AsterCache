@@ -236,4 +236,15 @@ public static class VolatileFiles
 
     /// 이름 규칙 또는 추적 기록의 가변 표시 (경로 → 사유) 에 걸리면 사유, 아니면 null: 계획 입력에서 빼는 판정과 업데이트 판정이 같은 기준을 쓰게 하는 하나의 함수.
     public static string? Reason(string path, IReadOnlyDictionary<string, string> marked) => NameReason(path) ?? (marked.TryGetValue(path, out string? why) ? why : null);
+
+    /// 게임 프로세스 자신이 쓴 파일인가: 추적 기록의 표시 사유가 직접 쓰기이거나 임시 파일에 써서 바꿔 넣은 것 (내장 브라우저 캐시는 제외).
+    public static bool IsWrittenByGame(string path, IReadOnlyDictionary<string, string> marked) =>
+        NameReason(path) != BrowserCacheRule && marked.TryGetValue(path, out string? why) && why is DirectWriteReason or TempReplacedReason;
+
+    /// 계획 파일에서 범위를 빼는 사유: 내장 브라우저 캐시와, 게임이 쓴 파일이 아닌 이유로 표시된 파일 (업데이트·세대 교체). 파일 이름이나 확장자로는 가르지 않고,
+    /// 게임이 쓴 파일은 수정 시각이 바뀌어도 범위를 남기므로 (IsWrittenByGame) 빼지 않습니다.
+    public static string? PlanReason(string path, IReadOnlyDictionary<string, string> marked) =>
+        NameReason(path) == BrowserCacheRule ? BrowserCacheRule
+        : IsWrittenByGame(path, marked) ? null
+        : marked.TryGetValue(path, out string? why) ? why : null;
 }

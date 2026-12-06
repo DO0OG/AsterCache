@@ -561,6 +561,39 @@ public sealed class TrayViewModelTests : IDisposable
         Assert.Equal(before, ConfigBytes());
     }
 
+    [Fact]
+    public void PrepareGame_보내고_오류번호별_안내를_고른다()
+    {
+        Assert.True(_vm.PrepareGame().Ok);
+        Assert.Equal(1, _service.Prepares);
+
+        foreach ((int code, string text) in new[] { (5, "권한이 없음"), (1062, "실행 중이 아님"), (1053, "응답하지 않음"), (9, "(9)") })
+        {
+            _service.PrepareError = code;
+            ActionResult r = _vm.PrepareGame();
+            Assert.False(r.Ok);
+            Assert.Contains(text, r.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void 설치_프로그램은_상주_서비스에_사용자_정의_제어_권한만_더한다()
+    {
+        string? dir = AppContext.BaseDirectory;
+        while (dir is not null && !File.Exists(Path.Combine(dir, "packaging", "windows", "aster.iss")))
+        {
+            dir = Path.GetDirectoryName(dir);
+        }
+
+        Assert.NotNull(dir);
+        string iss = File.ReadAllText(Path.Combine(dir, "packaging", "windows", "aster.iss"));
+        Assert.Contains("sdshow {#ResidentName}", iss, StringComparison.Ordinal);
+        Assert.Contains("(A;;CR;;;IU)", iss, StringComparison.Ordinal);
+        Assert.DoesNotContain("(A;;RP", iss, StringComparison.Ordinal);
+        Assert.DoesNotContain("(A;;WP", iss, StringComparison.Ordinal);
+        Assert.Equal(128, ScmServiceControl.PrepareGameCommand);
+    }
+
     internal sealed class FakeService : IServiceControl
     {
         public ServiceState State { get; set; } = ServiceState.Stopped;
@@ -572,6 +605,19 @@ public sealed class TrayViewModelTests : IDisposable
         public string? Version { get; set; }
 
         public bool Cancel { get; set; }
+
+        public int Prepares { get; private set; }
+
+        public int PrepareError { get; set; }
+
+        public void RequestPrepareGame()
+        {
+            Prepares++;
+            if (PrepareError != 0)
+            {
+                throw new System.ComponentModel.Win32Exception(PrepareError);
+            }
+        }
 
         public ServiceState Query() => State;
 

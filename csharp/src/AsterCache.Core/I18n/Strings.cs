@@ -45,6 +45,7 @@ public static partial class L
         ["Menu_Register"] = ("게임 등록...", "Register game..."),
         ["Menu_Open"] = ("열기", "Open"),
         ["Menu_Games"] = ("게임", "Games"),
+        ["Menu_PrepareGame"] = ("게임 준비", "Prepare game"),
         ["Menu_OpenLogs"] = ("로그 열기", "Open logs"),
         ["Menu_CheckUpdate"] = ("업데이트 확인", "Check for updates"),
         ["Menu_InstallUpdate"] = ("업데이트 설치 ({0})", "Install update ({0})"),
@@ -329,6 +330,10 @@ public static partial class L
         ["Err_NoPermission"] = ("설정을 저장할 권한이 없음: 관리자 권한으로 트레이를 다시 실행하십시오", "No permission to save settings: restart the tray as administrator"),
         ["Err_ConfigChange"] = ("설정을 바꾸지 못함: {0}", "Could not change the settings: {0}"),
         ["Err_UacCancelled"] = ("관리자 승인이 취소됨", "Administrator approval was cancelled"),
+        ["Msg_PrepareRequested"] = ("가장 최근에 플레이한 게임의 예열을 요청함", "Prewarm of the most recently played game requested"),
+        ["Err_PrepareDenied"] = ("이 계정에는 상주 서비스에 요청을 보낼 권한이 없음. 설치 프로그램을 다시 실행하거나 관리자 권한으로 트레이를 실행해야 함", "This account may not send requests to the resident service. Run the installer again or start the tray as administrator"),
+        ["Err_PrepareNotRunning"] = ("상주 서비스가 설치되어 있지 않거나 실행 중이 아님", "The resident service is not installed or not running"),
+        ["Err_PrepareNoResponse"] = ("상주 서비스가 응답하지 않음", "The resident service did not respond"),
         ["Err_ServiceControl"] = ("서비스 제어 실패 ({0})", "Service control failed ({0})"),
 
         // ---- 게임 작업 (관리 창) ----

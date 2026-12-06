@@ -288,6 +288,27 @@ begin
   SaveStringToFile(Path, Text, False);
 end;
 
+// 대화형 사용자에게 상주 서비스의 사용자 정의 제어 권한(CR)만 더해, 관리자 권한이 없는 트레이가 "게임 준비"(제어 코드 128)를 보낼 수 있게 합니다.
+// 지금의 보안 설명자를 읽어 DACL 항목 뒤(SACL 앞)에 항목을 덧붙이므로 기존 권한은 지워지지 않습니다. 시작·정지·설정 변경 권한은 더하지 않습니다.
+procedure GrantResidentUserControl();
+var
+  Tmp, Sd: String;
+  Text: AnsiString;
+  ResultCode, P: Integer;
+begin
+  Tmp := ExpandConstant('{tmp}\resident_sd.txt');
+  if not Exec(ExpandConstant('{cmd}'), '/C ""' + ExpandConstant('{sys}\sc.exe') + '" sdshow {#ResidentName} > "' + Tmp + '""', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) or not LoadStringFromFile(Tmp, Text) then
+  begin
+    MsgBox(FmtMessage(CustomMessage('CmdFailed'), [IntToStr(ResultCode), 'sc.exe', 'sdshow {#ResidentName}']), mbCriticalError, MB_OK);
+    Exit;
+  end;
+  Sd := Trim(String(Text));
+  if (Pos('D:', Sd) <> 1) or (Pos('(A;;CR;;;IU)', Sd) > 0) then Exit;
+  P := Pos('S:', Sd);
+  if P > 0 then Insert('(A;;CR;;;IU)', Sd, P) else Sd := Sd + '(A;;CR;;;IU)';
+  RunTool(ExpandConstant('{sys}\sc.exe'), 'sdset {#ResidentName} ' + Sd, True);
+end;
+
 procedure RegisterService();
 var
   App, Common, Args: String;
@@ -307,6 +328,7 @@ begin
     Abort;
   end;
   RunTool(ExpandConstant('{sys}\sc.exe'), 'description {#ResidentName} "AsterCache file-cache preloading, read-only mapping retention, and rereading (reads the plan file written by the AsterCache service)"', False);
+  GrantResidentUserControl();
 end;
 
 procedure SetDataAcl();

@@ -3846,9 +3846,9 @@ public sealed class AutoTracerTests : IDisposable
         Assert.True(File.Exists(Raw)); // 원시 기록 저장은 새 게임과 무관하게 진행하고, 저장 뒤 단계만 미룸
         Assert.Equal(1, _rig.World.BuildIoSummaryCalls);
         Assert.Equal(0, writes);
-        Assert.False(lease.Released);
-        Assert.False(HasLogLine("load refill list built from"));
-        Assert.True(HasLogLine("post-save lists and schedules paused"));
+        Assert.False(lease.Released, string.Join(" | ", _rig.Log.Lines));
+        Assert.False(HasLogLine("load refill list built from"), string.Join(" | ", _rig.Log.Lines));
+        Assert.True(HasLogLine("post-save lists and schedules paused"), string.Join(" | ", _rig.Log.Lines));
 
         _rig.World.RunningExes.Clear();
         _tracer.Step();
@@ -3857,7 +3857,7 @@ public sealed class AutoTracerTests : IDisposable
         Assert.Equal(1, _rig.World.BuildIoSummaryCalls);
         Assert.Equal(1, writes);
         Assert.True(lease.Released);
-        Assert.True(HasLogLine("load refill list built from"), string.Join(" | ", _rig.Log.Lines)); // 가끔 실패하는 시험: 실패하면 그때까지 남은 로그 전체를 메시지로 남김 (이슈 #493)
+        Assert.True(HasLogLine("load refill list built from"), string.Join(" | ", _rig.Log.Lines)); // 간헐적으로 실패하는 테스트: 실패하면 그때까지 남은 로그 전체를 메시지로 남김 (이슈 #493)
         Assert.Single(_rig.Log.Lines, line => line.Contains("load refill list built from", StringComparison.Ordinal));
     }
 
@@ -4922,7 +4922,7 @@ public sealed class AutoTracerTests : IDisposable
         {
             _tracer.Step(); // 미룬 읽기를 한 스레드에서 이어서 함
             return (WrittenFileHistory.Read(historyPath).Files.Single().Journal?.Count ?? 0) == 1;
-        }, TimeSpan.FromSeconds(20)), string.Join(" | ", _rig.Log.Lines)); // 가끔 실패하는 시험: 실패하면 그때까지 남은 로그 전체를 메시지로 남김 (이슈 #493)
+        }, TimeSpan.FromSeconds(20)), string.Join(" | ", _rig.Log.Lines)); // 간헐적으로 실패하는 테스트: 실패하면 그때까지 남은 로그 전체를 메시지로 남김 (이슈 #493)
         Assert.True(SpinWait.SpinUntil(() =>
         {
             using DataLock? gateLock = DataLock.TryAcquire(_game.Plan);

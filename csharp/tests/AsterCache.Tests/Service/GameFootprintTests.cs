@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using AsterCache.Core.Prefetch;
@@ -361,7 +362,7 @@ public sealed class GameFootprintTests
         Assert.Null(recorder.Footprint(game.Name)); // 시작 뒤 10 분을 다 보지 못한 짧은 플레이로는 몫을 정하지 않음
     }
 
-    private static async Task WaitUntil(Func<bool> condition)
+    private static async Task WaitUntil(Func<bool> condition, [CallerArgumentExpression(nameof(condition))] string? what = null)
     {
         long start = Stopwatch.GetTimestamp();
         while (!condition() && Stopwatch.GetElapsedTime(start).TotalSeconds < 30) // 한도는 조건이 영영 오지 않을 때만 쓰임
@@ -369,7 +370,7 @@ public sealed class GameFootprintTests
             await Task.Delay(5);
         }
 
-        Assert.True(condition(), "condition was not met before the timeout");
+        Assert.True(condition(), $"condition was not met before the timeout: {what}");
     }
 
     private sealed class TickCounter : IPlayDiskCounter

@@ -6,7 +6,7 @@ namespace AsterCache.Tests.Service;
 
 /// 부팅 조용 구간의 Worker 판단: 게임 exe 계기는 바로, 런처 계기·배치 검사·재배치는 구간 동안 보류하고 구간이 끝나면 한 번 실행. 가동 5 분 이후 시작은 그대로.
 /// 재적용 틱은 ReapplyTick 을 직접 불러 시험 (재적용 루프는 첫 검사까지 1 분을 기다리므로).
-[Collection("LoadPhaseStatics")] // Worker 생성자가 구간 집합 연결 정적 값을 덮어쓰므로 집합 계획 시험과 차례로 돌림
+[Collection("LoadPhaseStatics")] // Worker 생성자가 구간별 범위 목록 연결의 정적 값을 덮어쓰므로 범위 목록 계획 테스트와 차례로 실행함
 public sealed class BootQuietWorkerTests : IDisposable
 {
     private static readonly DateTimeOffset T0 = new(2026, 11, 5, 10, 0, 0, TimeSpan.Zero);

@@ -5,7 +5,7 @@ using Xunit;
 namespace AsterCache.Tests.Service;
 
 /// config.json 다시 읽기: 바뀜 판정, 잘못된 파일, 감시기·디스패처 교체.
-[Collection("LoadPhaseStatics")] // Worker 생성자가 구간 집합 연결 정적 값을 덮어쓰므로 집합 계획 시험과 차례로 돌림
+[Collection("LoadPhaseStatics")] // Worker 생성자가 구간별 범위 목록 연결의 정적 값을 덮어쓰므로 범위 목록 계획 테스트와 차례로 실행함
 public sealed class ReloadTests
 {
     private static readonly TimeSpan Fast = TimeSpan.FromMilliseconds(20);

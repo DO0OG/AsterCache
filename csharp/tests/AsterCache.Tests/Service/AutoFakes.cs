@@ -55,6 +55,10 @@ internal sealed class FakeTrace : IAutoTrace
 
     public PerReadDiskReadSnapshot? PerReadDiskReads { get; set; }
 
+    public FileEventSnapshot? FileEvents { get; set; }
+
+    public IReadOnlyDictionary<long, long> LostSeconds { get; set; } = new Dictionary<long, long>();
+
     public Exception? StopFailure { get; set; }
 
     /// 동결이 이 예외로 실패함 (처리 스레드가 먼저 끝난 세션을 흉내).

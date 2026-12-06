@@ -23,7 +23,9 @@ public readonly record struct DiskIoSecond(
     long ObservedMs = 1000);
 
 /// 관찰이 끝난 뒤의 초별 모음. Mapped 가 거짓이면 게임의 물리 디스크를 몰라 집계하지 않았고 (Rows 는 비어 있음), Capped 가 참이면 행 상한 뒤의 초는 담지 못했습니다.
-public sealed record DiskIoSeriesSnapshot(DateTimeOffset OriginUtc, bool Mapped, bool Capped, long EventsLost, IReadOnlyList<DiskIoSecond> Rows, string? StopReason = null);
+/// LostBySecond 는 세션이 이벤트를 잃은 초 (T) 와 그 초의 증가분입니다 (1 초 주기로 읽은 값이라 한 초의 어긋남이 있을 수 있고, 없으면 null).
+public sealed record DiskIoSeriesSnapshot(DateTimeOffset OriginUtc, bool Mapped, bool Capped, long EventsLost, IReadOnlyList<DiskIoSecond> Rows, string? StopReason = null,
+    IReadOnlyDictionary<long, long>? LostBySecond = null);
 
 /// 게임이 설치된 물리 디스크의 쓰기·읽기·플러시 완료를 초별로 모읍니다 (프로세스 종류별 쓰기 바이트, 쓰기 지연, 게임 읽기 지연).
 /// 이벤트 콜백 안에서 부르므로 정수 집계만 합니다 (이름 문자열은 프로세스 시작 때 한 번, 이벤트마다 할당 없음). 처리 스레드 하나에서만 부르고 (잠금 없음), Snapshot 은 처리 스레드가 끝난 뒤에 부릅니다.

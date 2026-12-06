@@ -327,18 +327,22 @@ internal static class PlaySeriesFormat
     /// sysdisk_* 는 페이지 파일이 있는 드라이브의 디스크 대기열과 평균 읽기·쓰기 시간 (ms) 입니다 (게임 디스크와 같은 디스크면 disk_* 와 같은 값).
     /// 맨 끝의 6개 열 (proc_write_*) 은 그 초의 프로세스별 쓰기 전송 바이트입니다: 게임 프로세스의 합, 서비스, `System` 프로세스, 그 밖의 프로세스 중 가장 많이 쓴 이름과 바이트, 그 밖의 프로세스 전체의 합.
     /// write_anyvol_top_* 처럼 프로세스 전체의 쓰기이며 (디스크·볼륨·네트워크·파이프를 가리지 않음) 드라이브별이 아닙니다. 이 초에 시작된 프로세스는 셈하지 않고, 이미지 이름의 쉼표·따옴표는 CSV 규칙대로 따옴표로 감쌉니다.
+    /// 그 뒤 끝의 6개 열은 네트워크와 이벤트 유실입니다. net_recv_bytes·net_send_bytes·net_recv_packets_n·net_send_packets_n 은 그 초에 게임 프로세스들이 TCP·UDP (IPv4·IPv6) 로 받고 보낸 바이트와 이벤트 수
+    /// (`Microsoft-Windows-Kernel-Network` 이벤트의 크기 합, 이벤트 하나가 패킷 하나라고는 보장하지 않음) 이고, 네트워크 세션을 열지 못한 플레이는 빈 칸입니다.
+    /// frame_events_lost_n·net_events_lost_n 은 프레임 세션과 네트워크 세션이 그 초에 새로 잃은 이벤트 수 (0.5 초 주기 표본이라 실제 유실이 한 초 어긋날 수 있음), 세션을 열지 못한 플레이는 빈 칸입니다.
     public const string Header = "t_s,frames,max_frame_ms,over50_n,over100_n,pauses_n,pause_max_ms,cpu_sys_pct,cpu_game_pct,cpu_service_pct,cpu_other1_name,cpu_other1_pct,cpu_other2_name,cpu_other2_pct,"
         + "avail_mib,standby57_reused_mib,page_reads_n,gpu_mib,gpu_game_mib,disk_read_n,disk_read_bytes,disk_read_mean_ms,disk_write_n,disk_write_bytes,disk_write_mean_ms,disk_queue,"
         + "write_anyvol_top_name,write_anyvol_top_bytes,service_ops,game_read_bytes,game_ws_mib,load_phase,other_ws_mib,ws_grow_top_name,ws_grow_top_mib,yield_applied_n,service_read_bytes,service_stream_requested_bytes,service_stream_accepted_bytes,"
         + "pagefile_write_pages_n,modified_mib,cpu_core_max_pct,cpu_dpc_pct,cpu_interrupt_pct,gpu_shared_mib,gpu_3d_pct,sysdisk_queue,sysdisk_read_mean_ms,sysdisk_write_mean_ms,"
-        + "proc_write_game_bytes,proc_write_service_bytes,proc_write_system_bytes,proc_write_other_top_name,proc_write_other_top_bytes,proc_write_other_bytes";
+        + "proc_write_game_bytes,proc_write_service_bytes,proc_write_system_bytes,proc_write_other_top_name,proc_write_other_top_bytes,proc_write_other_bytes,"
+        + "net_recv_bytes,net_send_bytes,net_recv_packets_n,net_send_packets_n,frame_events_lost_n,net_events_lost_n";
 
     /// 우선순위별 대기 목록 파일의 헤더: 여유 + 0 으로 채운 목록 MiB, 우선순위 0~7 별 대기 MiB, 우선순위 0~7 별 재사용 누계 MiB.
     public const string ListsHeader = "t_s,free_zero_mib,standby_mib_p0,standby_mib_p1,standby_mib_p2,standby_mib_p3,standby_mib_p4,standby_mib_p5,standby_mib_p6,standby_mib_p7,"
         + "reused_mib_p0,reused_mib_p1,reused_mib_p2,reused_mib_p3,reused_mib_p4,reused_mib_p5,reused_mib_p6,reused_mib_p7";
 
     /// withFrames 가 거짓이면 (프레임 기록이 안티치트 게이트에 막힌 플레이) 프레임 여섯 칸을 비웁니다: 0 프레임과 구분됩니다.
-    public static string Line(long second, FrameSecond frame, PlaySeriesPoint? p, bool withFrames = true)
+    public static string Line(long second, FrameSecond frame, PlaySeriesPoint? p, bool withFrames = true, PlaySeriesExtras? extras = null)
     {
         var sb = new StringBuilder(256);
         sb.Append(second.ToString(CultureInfo.InvariantCulture));
@@ -387,6 +391,19 @@ internal static class PlaySeriesFormat
         PlaySeriesWriters? x = p.Writers;
         sb.Append(',').Append(Num(x?.Game, "F0")).Append(',').Append(Num(x?.Service, "F0")).Append(',').Append(Num(x?.System, "F0")).Append(',').Append(Csv(x?.OtherTopName))
             .Append(',').Append(x?.OtherTopName is null ? string.Empty : Num(x.Value.OtherTopBytes, "F0")).Append(',').Append(Num(x?.OtherTotal, "F0"));
+        if (extras is { } e)
+        {
+            NetworkSecond? n = e.Net;
+            bool measured = e.NetworkMeasured;
+            sb.Append(',').Append(measured ? (n?.RecvBytes ?? 0).ToString(CultureInfo.InvariantCulture) : string.Empty).Append(',').Append(measured ? (n?.SentBytes ?? 0).ToString(CultureInfo.InvariantCulture) : string.Empty)
+                .Append(',').Append(measured ? (n?.RecvPackets ?? 0).ToString(CultureInfo.InvariantCulture) : string.Empty).Append(',').Append(measured ? (n?.SentPackets ?? 0).ToString(CultureInfo.InvariantCulture) : string.Empty)
+                .Append(',').Append(withFrames ? e.FrameEventsLost.ToString(CultureInfo.InvariantCulture) : string.Empty).Append(',').Append(measured ? e.NetworkEventsLost.ToString(CultureInfo.InvariantCulture) : string.Empty);
+        }
+        else
+        {
+            sb.Append(",,,,,,");
+        }
+
         return sb.ToString();
     }
 
@@ -445,6 +462,9 @@ internal static class PlaySeriesFormat
 internal sealed class PlaySeriesFile(string directory, string gameName, DateTimeOffset startedAt, ILog log, Func<DateTimeOffset> now, TimeSpan? flushEvery = null)
 {
     public const int KeepPerGame = 8;
+
+    /// 한 게임의 진단 파일 (읽기별 기록·파일 이벤트 기록 등) 이 쓰는 디스크 합계 상한 (넘으면 오래된 회부터 지움).
+    public const long MaxDiagnosticBytes = 2L * 1024 * 1024 * 1024;
     public static readonly TimeSpan FlushEvery = TimeSpan.FromSeconds(60);
 
     private readonly object _gate = new();
@@ -523,7 +543,7 @@ internal sealed class PlaySeriesFile(string directory, string gameName, DateTime
         }
 
         string keyPattern = string.Join("|", keys.Select(Regex.Escape));
-        var pattern = new Regex($@"^(?:{keyPattern})_(\d{{8}}-\d{{6}})\.(?:reads\.bin|diskio\.csv|longframes\.csv)$", RegexOptions.CultureInvariant);
+        var pattern = new Regex($@"^(?:{keyPattern})_(\d{{8}}-\d{{6}})\.(?:reads\.bin|diskio\.csv|longframes\.csv|fileio\.bin|frames\.bin)$", RegexOptions.CultureInvariant);
         var files = new List<(string Path, string Stamp)>();
         foreach (string key in keys)
         {
@@ -537,7 +557,18 @@ internal sealed class PlaySeriesFile(string directory, string gameName, DateTime
             }
         }
 
-        HashSet<string> keep = [.. files.Select(file => file.Stamp).Distinct().OrderByDescending(stamp => stamp, StringComparer.Ordinal).Take(KeepPerGame)];
+        // 최근 KeepPerGame 회 가운데 파일 크기의 합이 MaxDiagnosticBytes 를 넘기 전까지만 남깁니다 (가장 최근 회는 크기와 무관하게 남김).
+        HashSet<string> keep = [];
+        long keptBytes = 0;
+        foreach (string stamp in files.Select(file => file.Stamp).Distinct().OrderByDescending(stamp => stamp, StringComparer.Ordinal).Take(KeepPerGame))
+        {
+            keptBytes += files.Where(file => file.Stamp == stamp).Sum(file => File.Exists(file.Path) ? new FileInfo(file.Path).Length : 0);
+            if (keep.Count == 0 || keptBytes <= MaxDiagnosticBytes)
+            {
+                _ = keep.Add(stamp);
+            }
+        }
+
         foreach ((string path, string stamp) in files.Where(file => !keep.Contains(file.Stamp)))
         {
             try
@@ -716,10 +747,13 @@ internal sealed class PlaySeriesRecorder(IPlaySeriesProbe probe, PlaySeriesFile 
         }
     }
 
-    public void AddSecond(long second, FrameSecond frame, PlaySeriesPoint? point, bool withFrames = true)
+    public void AddSecond(long second, FrameSecond frame, PlaySeriesPoint? point, bool withFrames = true, PlaySeriesExtras? extras = null)
     {
-        file.AddRow(PlaySeriesFormat.Line(second, frame, point, withFrames));
+        file.AddRow(PlaySeriesFormat.Line(second, frame, point, withFrames, extras));
     }
+
+    /// 플레이를 시작할 때 처음 읽은 우선순위별 대기 목록 (읽지 못했으면 null): 시작 때의 대기 목록 크기를 플레이 기록에 남기는 데 씀.
+    public MemoryPriorityLists? StartLists { get; private set; }
 
     /// 시작 뒤 elapsedSeconds 초에 부르면 ListsEverySeconds 마다 한 줄 (처음 부를 때 한 줄) 남깁니다.
     public void SampleLists(double elapsedSeconds)
@@ -733,6 +767,7 @@ internal sealed class PlaySeriesRecorder(IPlaySeriesProbe probe, PlaySeriesFile 
         _nextLists = (second / ListsEverySeconds * ListsEverySeconds) + ListsEverySeconds;
         if (probe.ReadLists() is { } lists)
         {
+            StartLists ??= lists;
             file.AddListsRow(PlaySeriesFormat.ListsLine(second, lists));
         }
     }
@@ -750,6 +785,9 @@ internal sealed class PlaySeriesRecorder(IPlaySeriesProbe probe, PlaySeriesFile 
         probe.Dispose();
     }
 }
+
+/// 초 단위 기록의 끝 열에 더하는 값: 네트워크 (측정 세션이 열린 플레이만 NetworkMeasured, 그 초에 이벤트가 없으면 Net 은 null 이고 0 으로 적음) 와 세션별 그 초의 이벤트 유실 수.
+internal readonly record struct PlaySeriesExtras(bool NetworkMeasured, NetworkSecond? Net, long FrameEventsLost, long NetworkEventsLost);
 
 /// 읽지 못한 값을 플레이당 한 번만 로그에 알립니다 (그 칸은 비고, 같은 실패를 초마다 적지 않음). 처음 알린 항목만 적고 뒤의 실패는 적지 않습니다.
 internal sealed class PlaySeriesWarning(ILog? log)

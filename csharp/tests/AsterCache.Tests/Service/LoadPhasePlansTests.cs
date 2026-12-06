@@ -661,6 +661,23 @@ public sealed class LoadPhasePlansTests : IDisposable
     }
 
     [Fact]
+    public void ARelocateOnlyGameTurnsOffIdleWarmStartTouchAndHoldEvenWithALearnedSetAndKeepsTracing()
+    {
+        LearnFromTwoPlaysOfBigFiles();
+        JObject before = Assert.IsType<JObject>(ExportedGame(_game)["allow"]);
+        Assert.Equal(true, before["idle_warm"]); // 같은 학습 결과에서 기본 설정은 예열을 허용함
+
+        JObject game = ExportedGame(_game with { Mode = GameMode.RelocateOnly });
+
+        Assert.Null(game["set"]);
+        JObject allow = Assert.IsType<JObject>(game["allow"]);
+        Assert.Equal(false, allow["idle_warm"]);
+        Assert.Equal(false, allow["start_touch"]);
+        Assert.Equal(false, allow["hold"]);
+        Assert.Equal(true, allow["trace"]);
+    }
+
+    [Fact]
     public void ATraceForbiddenGameKeepsNoSetAndEveryPermissionFalseEvenWithTheSetFileLeftOver()
     {
         LearnFromTwoPlaysOfBigFiles();

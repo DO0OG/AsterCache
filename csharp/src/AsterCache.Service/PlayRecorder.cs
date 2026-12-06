@@ -94,6 +94,10 @@ internal sealed class PlaySampleRecord
     public long? FrameEventsOutOfOrder { get; set; } // 더 늦은 시각 이벤트보다 뒤에 도착한 이벤트 수 (간격은 이벤트 시각 순서로 셈)
     public double? FrameStoppedAtSeconds { get; set; } // 프레임 측정이 도중에 멈춘 시각 (시작 뒤 초): frameStatus 가 blocked 이면 이 시각 뒤가 blocked
     public List<PlayFrameSecond>? FrameSeconds { get; set; } // 끊김이 있던 초 목록 (상한 PlayRecorder.MaxFrameSeconds)
+    public bool? InterventionFree { get; set; } // 참이면 이 플레이에서 서비스가 예열·게임 시작 시 접근·매핑 유지·시작 스트림·자동 재배치를 하지 않음 (게임 항목 mode 가 relocate_only 이고 자동 재배치가 꺼진 경우), 기능이 없던 옛 기록은 null
+    public long? StartStandbyMib { get; set; } // 플레이 시작 때 우선순위 0~7 대기 목록 크기의 합 (MiB), 못 읽었으면 null
+    public long? StartFreeZeroMib { get; set; } // 플레이 시작 때 여유 + 0 으로 채운 목록 크기 (MiB), 못 읽었으면 null
+    public long? NetworkEventsLost { get; set; } // 네트워크 세션이 버퍼 부족으로 잃은 이벤트 수 (네트워크 세션을 열지 못한 플레이는 null)
 }
 
 /// 게임 시작 때부터 물리 디스크의 누적 통계를 읽어 구간별 표본과 종료 요약을 남깁니다.
@@ -127,6 +131,8 @@ public sealed class PlayRecorder : IDisposable
     public const int NoEventsSeconds = 30;
     private const double FrameLogMinMs = 50;
     private readonly Func<int, long, IFrameSource>? _openFrames;
+    private readonly Func<int, long, INetworkSource>? _openNetwork; // 프레임 세션과 같은 관문을 통과한 게임에서만 같이 엶 (실패해도 프레임 기록은 계속)
+    private readonly Func<GameSettings, bool>? _interventionFree;
     private readonly Func<bool> _frameEnabled;
     private readonly Func<GameSettings, string?> _frameBlocker;
     private readonly Func<IPlaySystemProbe?>? _openSystem;
@@ -146,8 +152,11 @@ public sealed class PlayRecorder : IDisposable
         IReadOnlyList<int>? stageCheckpoints = null, int periodSeconds = PlayPeriods.DefaultSeconds,
         Func<int, long, IFrameSource>? openFrames = null, Func<bool>? frameEnabled = null, Func<GameSettings, string?>? frameBlocker = null, Func<IPlaySystemProbe?>? openSystem = null,
         Func<GameSettings, bool>? isTraceBlocked = null, Func<bool>? blockedGameRunning = null,
-        Func<bool, IPlaySeriesProbe?>? openSeries = null, string? seriesDirectory = null, Func<bool>? seriesEnabled = null, DiskRequestRegistry? diskRequests = null)
+        Func<bool, IPlaySeriesProbe?>? openSeries = null, string? seriesDirectory = null, Func<bool>? seriesEnabled = null, DiskRequestRegistry? diskRequests = null,
+        Func<int, long, INetworkSource>? openNetwork = null, Func<GameSettings, bool>? interventionFree = null)
     {
+        _openNetwork = openNetwork;
+        _interventionFree = interventionFree;
         _diskRequests = diskRequests;
         _openSeries = openSeries; // 플레이의 초 단위 기록: 프레임 세션이 열린 플레이와, 게이트가 프레임을 막았지만 추적이 허용된 플레이 (그래픽 카운터 없이) 에 남김
         _seriesDirectory = seriesDirectory;
@@ -219,7 +228,8 @@ public sealed class PlayRecorder : IDisposable
                 DateTimeOffset startedAt = _now();
                 string sessionId = Guid.NewGuid().ToString("N");
                 session = new Session(game, startedAt, startedTick, ram, warm, _checkpoints, _sampleInterval.TotalSeconds, observedAfterGameStart: false,
-                    stageCheckpoints: _stageCheckpoints, periodSeconds: _periodSeconds, longFrames: OpenLongFrameLog(game.Name, startedAt, startedTick, sessionId), sessionId: sessionId);
+                    stageCheckpoints: _stageCheckpoints, periodSeconds: _periodSeconds, longFrames: OpenLongFrameLog(game.Name, startedAt, startedTick, sessionId), sessionId: sessionId,
+                    openIntervalLog: () => OpenFrameIntervalLog(game.Name, startedAt, startedTick, sessionId), interventionFree: _interventionFree?.Invoke(game));
                 _active.Add(game.Name, session);
                 session.AddProcess(start.Pid, Math.Max(0, start.Timestamp));
                 session.NoteExeStart();
@@ -292,7 +302,8 @@ public sealed class PlayRecorder : IDisposable
             string sessionId = Guid.NewGuid().ToString("N");
             var session = new Session(game, startedAt, tick, SafeAvailableRam(), null, _checkpoints, _sampleInterval.TotalSeconds,
                 observedAfterGameStart: true, initialStartStream: skippedStream, stageCheckpoints: _stageCheckpoints, periodSeconds: _periodSeconds,
-                longFrames: OpenLongFrameLog(game.Name, startedAt, tick, sessionId), sessionId: sessionId);
+                longFrames: OpenLongFrameLog(game.Name, startedAt, tick, sessionId), sessionId: sessionId,
+                openIntervalLog: () => OpenFrameIntervalLog(game.Name, startedAt, tick, sessionId), interventionFree: _interventionFree?.Invoke(game));
             _active.Add(game.Name, session);
             foreach (int pid in pids ?? [])
             {
@@ -636,6 +647,25 @@ public sealed class PlayRecorder : IDisposable
         }
     }
 
+    // 프레임 간격 기록 파일 (플레이 기록 CSV 와 같은 파일 이름, `.frames.bin`): 초 단위 기록 설정이 꺼졌거나 폴더가 없으면 null
+    private FrameIntervalFileWriter? OpenFrameIntervalLog(string gameName, DateTimeOffset startedAt, long startedTick, string sessionId)
+    {
+        if (_seriesDirectory is null || !_seriesEnabled())
+        {
+            return null;
+        }
+
+        try
+        {
+            return new FrameIntervalFileWriter(Path.Combine(_seriesDirectory, PlaySeriesFile.StemFor(gameName, startedAt) + FrameIntervalFile.Suffix), sessionId, startedAt, startedTick);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            _log.Warn($"{gameName}: frame interval log unavailable ({e.GetType().Name})");
+            return null;
+        }
+    }
+
     /// 플레이의 초 단위 기록을 엽니다: 설정이 꺼졌거나 쓸 폴더·조회가 없으면 null. 어떤 실패도 디스크 기록을 막지 않습니다.
     private PlaySeriesRecorder? OpenSeries(Session session)
     {
@@ -780,6 +810,7 @@ public sealed class PlayRecorder : IDisposable
                 return;
             }
 
+            AttachNetwork(session, slot);
             if (_blockedGameRunning?.Invoke() == true)
             {
                 CloseFramesNow(session, blocked: true, atExit: false); // 검사와 붙이기 사이에 막는 게임이 시작했으면 바로 닫음
@@ -790,6 +821,30 @@ public sealed class PlayRecorder : IDisposable
             ReleaseFrameSlot(slot);
             session.SetFrameStatus("unavailable");
             _log.Warn($"{session.Game.Name}: frame times unavailable ({e.GetType().Name})");
+        }
+    }
+
+    // 네트워크 수신량 세션을 프레임 세션과 같은 칸 번호로 엽니다. 열지 못해도 프레임 기록은 그대로 두고 네트워크 열만 비웁니다.
+    private void AttachNetwork(Session session, int slot)
+    {
+        if (_openNetwork is null)
+        {
+            return;
+        }
+
+        INetworkSource? source = null;
+        try
+        {
+            source = _openNetwork(slot, session.StartedTick);
+            if (!session.AttachNetwork(source))
+            {
+                source.Dispose();
+            }
+        }
+        catch (Exception e) when (e is not (StackOverflowException or OutOfMemoryException))
+        {
+            source?.Dispose();
+            _log.Warn($"{session.Game.Name}: network receive log unavailable ({e.GetType().Name})");
         }
     }
 
@@ -807,9 +862,11 @@ public sealed class PlayRecorder : IDisposable
         int slot = -1;
         try
         {
+            session.StopSources(); // 세션을 먼저 멈춰 전달 중이던 이벤트까지 집계에 넣은 뒤 마지막 초를 확정함
             session.FlushFrames(); // 남은 초도 확정 (더 기다리지 않음)
             (source, slot) = session.DetachFrames(_timestamp());
             source?.Dispose();
+            session.DetachNetwork()?.Dispose(); // 네트워크 세션은 프레임 세션과 같이 닫음 (그 초 값은 앞의 FlushFrames 가 이미 확정)
         }
         catch (Exception e) when (e is not (StackOverflowException or OutOfMemoryException))
         {
@@ -917,7 +974,8 @@ public sealed class PlayRecorder : IDisposable
         }
 
         parts.Add(FormatWarm(record.StartWarm));
-        parts.Add($"start RAM {record.AvailableRamMib} MiB" + (record.MinAvailableRamMib is { } min ? $", min RAM {min} MiB" : string.Empty));
+        parts.Add($"start RAM {record.AvailableRamMib} MiB" + (record.MinAvailableRamMib is { } min ? $", min RAM {min} MiB" : string.Empty)
+            + (record.StartStandbyMib is { } standby ? $", start standby list {standby} MiB" : string.Empty) + (record.InterventionFree == true ? ", no service intervention" : string.Empty));
         parts.Add(FormatStream(record.StartStream));
         foreach (PlayWindowSummary window in record.Windows)
         {
@@ -1017,7 +1075,8 @@ public sealed class PlayRecorder : IDisposable
 
     private sealed class Session(GameSettings game, DateTimeOffset startedAt, long startedTick, long availableRamMib, PlayWarmSnapshot? warm,
         int[] checkpoints, double sampleIntervalSeconds, bool observedAfterGameStart, PlayStreamResult? initialStartStream = null, int[]? stageCheckpoints = null,
-        int periodSeconds = PlayPeriods.DefaultSeconds, LongFrameLog? longFrames = null, string? sessionId = null)
+        int periodSeconds = PlayPeriods.DefaultSeconds, LongFrameLog? longFrames = null, string? sessionId = null,
+        Func<FrameIntervalFileWriter?>? openIntervalLog = null, bool? interventionFree = null)
     {
         private readonly object _gate = new();
         private readonly string _sessionId = sessionId ?? Guid.NewGuid().ToString("N");
@@ -1047,6 +1106,13 @@ public sealed class PlayRecorder : IDisposable
         private readonly Dictionary<long, PendingSecond> _pending = []; // 프레임이 확정되기를 기다리는 초의 디스크·시스템 값
         private readonly List<PlayFrameSecond> _frameSeconds = [];
         private IFrameSource? _frames;
+        private INetworkSource? _network;
+        private readonly LostSecondTracker _frameLostSeconds = new();
+        private readonly LostSecondTracker _networkLostSeconds = new();
+        private long _networkLost; // 이미 닫은 네트워크 세션들이 잃은 이벤트 수
+        private bool _networkOpened;
+        private FrameIntervalFileWriter? _intervalLog;
+        private bool _intervalLogOpened;
         private int _frameSlot = -1;
         private long _framesAttachedTick;
         private string? _frameStatus; // 프레임 세션이 없을 때의 이유 (닫은 뒤에는 마지막 상태)
@@ -1210,6 +1276,7 @@ public sealed class PlayRecorder : IDisposable
                 {
                     _pids.Add(pid);
                     _frames?.AddProcess(pid, startTick);
+                    _network?.AddProcess(pid);
                 }
                 else if (_endedPids.Remove(pid) || startTick > 0)
                 {
@@ -1219,6 +1286,7 @@ public sealed class PlayRecorder : IDisposable
                     }
 
                     _frames?.AddProcess(pid, startTick); // 끝났다고 본 번호가 다시 보임: 새 프로세스로 세기 시작
+                    _network?.AddProcess(pid);
                 }
             }
         }
@@ -1233,6 +1301,7 @@ public sealed class PlayRecorder : IDisposable
                     if (!live.Contains(pid) && _endedPids.Add(pid))
                     {
                         _frames?.EndProcess(pid, tick);
+                        _network?.EndProcess(pid);
                     }
                 }
             }
@@ -1322,6 +1391,56 @@ public sealed class PlayRecorder : IDisposable
             }
         }
 
+        /// 네트워크 세션을 붙입니다 (프레임 세션을 붙인 직후). 이미 끝났거나 닫는 중이면 false (호출자가 바로 닫음).
+        public bool AttachNetwork(INetworkSource source)
+        {
+            lock (_gate)
+            {
+                if (_requestedEndReason is not null || _endedAt is not null || Stop.IsCancellationRequested)
+                {
+                    return false;
+                }
+
+                (_network, _networkOpened) = (source, true);
+                foreach (int pid in _pids.Where(p => !_endedPids.Contains(p)))
+                {
+                    source.AddProcess(pid);
+                }
+
+                return true;
+            }
+        }
+
+        /// 네트워크 세션을 떼어 돌려줍니다 (닫는 것은 호출자). 잃은 이벤트 수는 기록에 남깁니다.
+        public INetworkSource? DetachNetwork()
+        {
+            lock (_gate)
+            {
+                INetworkSource? source = _network;
+                if (source is not null)
+                {
+                    _networkLost += source.EventsLost;
+                    _network = null;
+                }
+
+                return source;
+            }
+        }
+
+        /// 프레임·네트워크 ETW 세션을 멈춥니다 (집계는 남음): 마지막 초를 확정하기 전에 불러, 정지 중에 도착한 이벤트가 파일에 반영되게 합니다.
+        public void StopSources()
+        {
+            IFrameSource? frames;
+            INetworkSource? network;
+            lock (_gate)
+            {
+                (frames, network) = (_frames, _network);
+            }
+
+            frames?.Stop();
+            network?.Stop();
+        }
+
         /// 남은 확정 대기 초를 모두 확정합니다 (세션이 끝날 때).
         public void FlushFrames()
         {
@@ -1338,7 +1457,7 @@ public sealed class PlayRecorder : IDisposable
                 IReadOnlyList<FrameSecond> rest = frames.TakeSettled(long.MaxValue);
                 _accumulator.AddFrames(rest);
                 _periodAccumulator.AddFrames(rest);
-                ApplyFrameSeconds(rest, long.MaxValue);
+                ApplyFrameSeconds(rest, long.MaxValue, _network?.TakeSettled(long.MaxValue));
             }
         }
 
@@ -1411,6 +1530,7 @@ public sealed class PlayRecorder : IDisposable
 
             try
             {
+                _intervalLog?.Dispose(); // 프레임 간격 기록의 머리에 간격 수를 채움
                 _longFrames?.Close(measureStatus, intervals);
             }
             catch (Exception e) when (e is not (StackOverflowException or OutOfMemoryException))
@@ -1423,9 +1543,13 @@ public sealed class PlayRecorder : IDisposable
         private static double Severity(PlayFrameSecond e) => Math.Max(e.MaxMs, e.PauseMaxMs);
 
         /// 확정된 초마다 끊김이 있던 초 목록에 담을지 정합니다: 프레임의 가장 긴 간격이 50 ms 이상이거나 같은 초가 디스크 쪽 느린 초일 때.
-        private void ApplyFrameSeconds(IReadOnlyList<FrameSecond> frames, long through)
+        private void ApplyFrameSeconds(IReadOnlyList<FrameSecond> frames, long through, IReadOnlyList<NetworkSecond>? network = null)
         {
             Dictionary<long, FrameSecond> byT = frames.ToDictionary(f => f.Second);
+            Dictionary<long, NetworkSecond> networkByT = network?.ToDictionary(n => n.Second) ?? [];
+            IReadOnlyDictionary<long, long> frameLost = _frameLostSeconds.BySecond;
+            IReadOnlyDictionary<long, long> networkLost = _networkLostSeconds.BySecond;
+            bool networkMeasured = _network is not null || (_networkOpened && network is not null);
             SortedSet<long> seconds = [.. _pending.Keys.Where(t => t <= through), .. byT.Keys];
             foreach (long t in seconds)
             {
@@ -1433,7 +1557,9 @@ public sealed class PlayRecorder : IDisposable
                 bool hasDisk = _pending.Remove(t, out PendingSecond disk);
                 try
                 {
-                    _series?.AddSecond(t, frame, disk.Series); // 모든 초를 초 단위 기록에 (끊긴 초 목록과 따로)
+                    _series?.AddSecond(t, frame, disk.Series, extras: new PlaySeriesExtras(networkMeasured, networkByT.TryGetValue(t, out NetworkSecond net) ? net : null,
+                        frameLost.GetValueOrDefault(t), networkLost.GetValueOrDefault(t))); // 모든 초를 초 단위 기록에 (끊긴 초 목록과 따로)
+                    WriteFrameIntervals(frame);
                     _longFrames?.Add(frame, disk.Load); // 긴 프레임 기록은 초 단위 기록 설정과 독립적으로 수집
                 }
                 catch (Exception e) when (e is not (StackOverflowException or OutOfMemoryException))
@@ -1460,6 +1586,45 @@ public sealed class PlayRecorder : IDisposable
                     int crowded = _frameSeconds.GroupBy(PeriodOf).MaxBy(g => g.Count())!.Key; // 전체 상한은 칸이 가장 많은 구간에서 덜어냄
                     _frameSeconds.Remove(_frameSeconds.Where(e => PeriodOf(e) == crowded).MinBy(Severity)!);
                 }
+            }
+        }
+
+        // 세션별 이벤트 유실 수 (세션 시작부터의 누계) 를 읽어 유실이 생긴 초를 남깁니다: 초 단위 기록의 끝 열에 쓰임
+        private void NoteSessionLosses(long second)
+        {
+            if (_frames is { } frames)
+            {
+                _frameLostSeconds.Note(second, frames.EventsLost + _frameLost);
+            }
+
+            if (_network is { } network)
+            {
+                _networkLostSeconds.Note(second, network.EventsLost + _networkLost);
+            }
+        }
+
+        // 확정된 초의 프레임 간격을 프레임 하나하나 파일에 더합니다 (파일은 첫 간격을 쓸 때 만들고, 열지 못하면 더 시도하지 않음)
+        private void WriteFrameIntervals(FrameSecond frame)
+        {
+            if (frame.Intervals is not { Count: > 0 } intervals)
+            {
+                return;
+            }
+
+            if (!_intervalLogOpened)
+            {
+                _intervalLogOpened = true;
+                _intervalLog = openIntervalLog?.Invoke();
+            }
+
+            if (_intervalLog is null)
+            {
+                return;
+            }
+
+            foreach (FrameInterval interval in intervals)
+            {
+                _intervalLog.Add(interval.EndTick, interval.DeltaTicks);
             }
         }
 
@@ -1541,6 +1706,8 @@ public sealed class PlayRecorder : IDisposable
                 double elapsed = Stopwatch.GetElapsedTime(StartedTick, tick).TotalSeconds;
                 long through = (long)Math.Floor(elapsed) - FrameSettleSeconds;
                 IReadOnlyList<FrameSecond>? frames = _frames?.TakeSettled(through);
+                IReadOnlyList<NetworkSecond>? network = _network?.TakeSettled(through);
+                NoteSessionLosses((long)Math.Floor(elapsed));
                 IReadOnlyList<PlayWindowSummary> added = _accumulator.Add(previous, current, previousElapsed, elapsed, frames);
                 foreach (PlayWindowSummary window in added)
                 {
@@ -1575,7 +1742,7 @@ public sealed class PlayRecorder : IDisposable
                     }
 
                     _pending[row] = new PendingSecond(reads, meanReadMs, slow, system, point, load);
-                    ApplyFrameSeconds(frames, through);
+                    ApplyFrameSeconds(frames, through, network);
                 }
                 else
                 {
@@ -1742,6 +1909,10 @@ public sealed class PlayRecorder : IDisposable
                 FrameEventsLate = FrameStatusLocked(tick) is null ? null : (_frames?.EventsLate ?? 0) + _frameLate,
                 FrameEventsOutOfOrder = FrameStatusLocked(tick) is null ? null : (_frames?.EventsOutOfOrder ?? 0) + _frameOutOfOrder,
                 FrameStoppedAtSeconds = _frameStoppedAt,
+                InterventionFree = interventionFree,
+                StartStandbyMib = _series?.StartLists is { } startLists ? startLists.StandbyBytes.Sum() >> 20 : null,
+                StartFreeZeroMib = _series?.StartLists is { } startFree ? startFree.FreeBytes >> 20 : null,
+                NetworkEventsLost = _networkOpened ? (_network?.EventsLost ?? 0) + _networkLost : null,
                 FrameSeconds = FrameStatusLocked(tick) is null ? null : [.. _frameSeconds.Where(f => !final || _goneAt is null || f.T < (int)Math.Floor(Stopwatch.GetElapsedTime(StartedTick, _goneTick).TotalSeconds))],
             };
         }

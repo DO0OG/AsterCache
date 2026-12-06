@@ -12,6 +12,10 @@ public static class GamePolicy
     /// 이 게임의 재배치 방식 (whole_file / ranges): 게임별 layout 이 있으면 그것, 없으면 전역 auto.relocate_layout. 계획 만들기·이행·재적용 일시 중지 판정이 이 함수로 방식을 읽고, 그 뒤의 이동·검사·재적용·잔여 재계획은 계획에 적힌 표지 (layout_rule) 를 따름.
     public static string RelocateLayout(GameSettings g, AutoSettings a) => g.Layout ?? a.RelocateLayout;
 
+    /// 서비스가 이 게임에 아무 개입도 하지 않는가: 예열 계열 (예열·게임 시작 시 접근·매핑 유지·시작 스트림) 과 자동 재배치가 모두 꺼져 있음. 추적과 기록은 계속됩니다.
+    /// 게임 항목의 mode 가 relocate_only 이고 auto.relocate 가 꺼져 있으면 참입니다 (일시 중지한 게임도 개입이 없으므로 참).
+    public static bool IsInterventionFree(GameSettings g, AutoSettings a) => !AllowsPrewarm(g) && !(AllowsRelocate(g) && a.Relocate);
+
     /// 추적 (읽기 기록 수집) 을 해도 되는가: 끄거나 일시 중지한 게임만 불허.
     public static bool AllowsTracking(GameSettings g) => !g.Paused && g.Mode != GameMode.Off;
 

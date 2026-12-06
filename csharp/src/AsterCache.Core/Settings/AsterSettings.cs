@@ -138,6 +138,10 @@ public sealed record AutoSettings(
     /// 거짓이면 자동 추적에 디스크 읽기 완료 집계와 그 관찰 수명을 더하지 않습니다 (기본 true).
     public bool IoSummaryEnabled { get; init; } = true;
 
+    /// 거짓이면 디스크 기록 전용 플레이에서 파일 열기·읽기 요청과 완료·닫기를 플레이 전체에 대해 남기지 않습니다 (기본 true).
+    /// 켜면 이 모드의 ETW 세션이 파일 입출력 키워드를 더 받아 세션 버퍼가 16 MB 에서 64 MB 로 늘어납니다.
+    public bool RecordFileEvents { get; init; } = true;
+
     /// 자동 재배치·주기 재적용을 시작해도 되는 로컬 시각 (시, 0..23, 중복 없음, 최대 24개). 비어 있으면 시간 제한 없음.
     public IReadOnlyList<int> RelocateHours { get; init; } = [];
 

@@ -943,7 +943,7 @@ public sealed class AutoTracer
             return run.StickyDiscardReason;
         }
 
-        string? refusal = DiskReadLogRefusal(run.Game, collecting: run.Session is not null, tick: tick);
+        string? refusal = DiskReadLogRefusal(run.Game, collecting: CollectionActive(run), tick: tick);
         if (refusal is not null)
         {
             run.StickyDiscardReason ??= refusal;
@@ -990,11 +990,10 @@ public sealed class AutoTracer
     private bool GameRunningOnDisk(GameSettings game) =>
         _env.GameRunningOnDisk?.Invoke(PlanFile.SplitDrive(game.OriginRoot).ToUpperInvariant()) == true;
 
-    // 감시기의 시작 알림은 늦게 올 수 있어, 수집이 멈춘 뒤 이 시간 안에 온 알림은 겹친 것으로 봅니다 (프로세스를 열어 시작 시각을 읽지 않고 알림이 온 시각만 비교).
-    private static readonly TimeSpan StartNoticeOverlapWindow = TimeSpan.FromSeconds(10);
-
-    private bool StartNoticeOverlapsStoppedCollection(Run run) =>
-        run.SessionStoppedTick is { } stopped && System.Diagnostics.Stopwatch.GetElapsedTime(stopped, _env.Ticks()) <= StartNoticeOverlapWindow;
+    // 수집이 아직 끝나지 않았는가: 세션이 열려 있고 게임 종료 시각이 정해지지 않았음.
+    // 수집이 끝난 뒤 (게임 종료 시각 이후) 에 실행된 금지 게임은 이미 끝난 기록을 버릴 사유가 아닙니다. 종료 시각 뒤의 이벤트는 수집 결과에서 이미 잘렸고 (StopObservationAt),
+    // 그 사이에 열려 있던 세션도 그 게임의 이벤트를 저장하지 않습니다.
+    private static bool CollectionActive(Run run) => run.Session is not null && run.PlayEndTick is null;
 
     /// 감시기가 알린 프로세스 시작 (게임 실행 파일이든 아니든 모두). 열려 있는 세션이 있으면 다음 점검에서 금지 게임의 시작인지 봅니다.
     public void NoteProcessStart(string exe)
@@ -1008,9 +1007,9 @@ public sealed class AutoTracer
 
             foreach (Run run in _diagnosticRuns)
             {
-                if (run.Session is null && !StartNoticeOverlapsStoppedCollection(run))
+                if (!CollectionActive(run))
                 {
-                    continue; // 수집이 멈춘 뒤 시작한 게임은 보류 기록을 버릴 사유가 아님
+                    continue; // 수집이 끝난 뒤 시작한 게임은 보류 기록을 버릴 사유가 아님
                 }
 
                 GameSettings? blocked = _settings().Games.FirstOrDefault(game => game.ExeNames.Contains(exe, StringComparer.OrdinalIgnoreCase)
@@ -1104,6 +1103,7 @@ public sealed class AutoTracer
             PerReadDiskReadLogStore.StagePath(directory, run.PlaySession),
             PlayDiskIoFile.StagePath(directory, run.PlaySession),
             LongFrameLog.StagePath(directory, run.PlaySession),
+            FileEventLogStore.StagePath(directory, run.PlaySession),
         })
         {
             try
@@ -1345,6 +1345,12 @@ public sealed class AutoTracer
                     if (!string.Equals(running.Game.Name, g.Name, StringComparison.OrdinalIgnoreCase))
                     {
                         _log.Info($"{g.Name}: raw trace skipped for this play (disk diagnostic is active for {running.Game.Name})");
+                        return false;
+                    }
+
+                    if (GamePolicy.IsInterventionFree(g, auto))
+                    {
+                        _log.Info($"{g.Name}: raw trace skipped for this play (the game has no service intervention, the disk read log continues to the end of the play)");
                         return false;
                     }
 
@@ -1590,7 +1596,7 @@ public sealed class AutoTracer
             return;
         }
 
-        if (BlockingConcurrentGame(includeStartNotices: true, tick) is { } blockedGame)
+        if (BlockingConcurrentGame(includeStartNotices: true, tick) is { } blockedGame && !(run.DiskReadLogOnly && run.PlayEndTick is not null)) // 게임 종료 시각이 정해진 진단 기록은 수집이 끝났으므로 버리지 않고 아래에서 저장 단계로 넘김
         {
             if (run.DiskReadLogOnly)
             {
@@ -2565,6 +2571,82 @@ public sealed class AutoTracer
             return holdAgain;
         }
 
+        // 변환·저장 단계. withLayout 이 거짓이면 파일 배치 조회 없이 디스크 오프셋만으로 저장합니다 (조회가 제한 시간에 걸려도 수집 원본을 버리지 않기 위한 대체 경로).
+        void StageAndPublish(CancellationToken cancellationToken, bool withLayout)
+        {
+            PerReadDiskReadSnapshot snapshot = reads!;
+            string dir = directory!;
+            if (MustStop(string.Empty))
+            {
+                return;
+            }
+
+            if (withLayout)
+            {
+                run.IoRequests = BuildDiagnosticIoRequestSnapshot(run, snapshot, cancellationToken);
+                ResolveIoSummary(run, cancellationToken);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (MustStop(" before staging"))
+            {
+                return;
+            }
+
+            string basePath = Path.Combine(dir, run.PlayFileStem);
+            if (!PerReadLogFolderAllowed(run.Game, basePath))
+            {
+                run.Ring?.MarkDiscarded();
+                result = "discarded (the data folder is on the game's disk)";
+                return;
+            }
+
+            string readsStage = PerReadDiskReadLogStore.StagePath(dir, run.PlaySession);
+            string diskIoStage = PlayDiskIoFile.StagePath(dir, run.PlaySession);
+            string framesStage = LongFrameLog.StagePath(dir, run.PlaySession);
+            FileEventSnapshot? fileEvents = run.FileEvents;
+            string fileEventStage = FileEventLogStore.StagePath(dir, run.PlaySession);
+            staged = fileEvents is null ? [readsStage, diskIoStage, framesStage] : [readsStage, diskIoStage, framesStage, fileEventStage];
+            GameSettings latest = _settings().Games.FirstOrDefault(game => string.Equals(game.Name, run.Game.Name, StringComparison.OrdinalIgnoreCase)) ?? run.Game;
+            long? eventsLost = run.IoRequests is { SelfReadDroppedOps: 0 } ? run.EventsLost : null;
+            Func<string, long, long, long, bool>? isServiceRead = run.IoRequests?.SelfReads is { } selfReads ? selfReads.IsSelf : null;
+            if (!_env.StagePerReadDiskLog(readsStage, snapshot, run.PlaySession, run.PlayOrigin,
+                latest.AllowedRoots, withLayout ? run.IoReadLayout : null, eventsLost, isServiceRead, cancellationToken))
+            {
+                result = "not saved (per-read snapshot could not be staged)";
+                return;
+            }
+
+            DiskIoSeriesSnapshot diskIo = run.IoRequests?.DiskIo
+                ?? new DiskIoSeriesSnapshot(run.PlayOrigin.StartedAtUtc, false, false, run.EventsLost, [], run.Ring?.StopReason);
+            _ = PlayDiskIoFile.Stage(dir, run.PlaySession, diskIo, cancellationToken);
+            _ = LongFrameLog.StagePending(dir, run.PlaySession, run.Ring, cancellationToken, run.Ring?.StopReason ?? run.Why);
+            if (fileEvents is not null)
+            {
+                FileEventLogStore.Write(fileEventStage, new FileEventLogData(run.PlaySession, run.PlayOrigin, snapshot.ObservedAtUtc, snapshot.EndedAtUtc, fileEvents.Records, fileEvents.Names,
+                    fileEvents.DroppedRecords, fileEvents.LimitReachedTick, run.EventsLost, fileEvents.ObservationEndTick, fileEvents.CompletionUnknownReads), cancellationToken);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (MustStop(" before publishing"))
+            {
+                return;
+            }
+
+            string[] finals = fileEvents is null
+                ? [basePath + ".reads.bin", basePath + PlayDiskIoFile.Suffix, basePath + LongFrameLog.Suffix]
+                : [basePath + ".reads.bin", basePath + PlayDiskIoFile.Suffix, basePath + LongFrameLog.Suffix, basePath + FileEventLogStore.Suffix];
+            PublishStagedFiles(staged, finals, run, cancellationToken);
+            if (fileEvents is not null)
+            {
+                _log.Info($"{run.Game.Name}: file events saved: {fileEvents.Records.Count} records, {fileEvents.Names.Count} names, {fileEvents.ReadsWithoutCompletion} reads without a completion event, {fileEvents.CompletionUnknownReads} reads with unknown completion, "
+                    + $"{fileEvents.DroppedRecords} records dropped{(fileEvents.LimitReachedTick is null ? string.Empty : " (disk limit reached)")}");
+            }
+
+            run.DiagnosticMatchRefreshPending = true;
+            FinishDerived(run, RetryLockWait, " (diagnostic log published)", cancellationToken);
+        }
+
         try
         {
             reads = Interlocked.Exchange(ref run.PerReadDiskReads, null);
@@ -2588,57 +2670,7 @@ public sealed class AutoTracer
             }
 
             processing.CancelAfter(IoScanBudget);
-            CancellationToken cancellationToken = processing.Token;
-            if (MustStop(string.Empty))
-            {
-                return;
-            }
-
-            run.IoRequests = BuildDiagnosticIoRequestSnapshot(run, reads, cancellationToken);
-            ResolveIoSummary(run, cancellationToken);
-            cancellationToken.ThrowIfCancellationRequested();
-            if (MustStop(" before staging"))
-            {
-                return;
-            }
-
-            string basePath = Path.Combine(directory, run.PlayFileStem);
-            if (!PerReadLogFolderAllowed(run.Game, basePath))
-            {
-                run.Ring?.MarkDiscarded();
-                result = "discarded (the data folder is on the game's disk)";
-                return;
-            }
-
-            string readsStage = PerReadDiskReadLogStore.StagePath(directory, run.PlaySession);
-            string diskIoStage = PlayDiskIoFile.StagePath(directory, run.PlaySession);
-            string framesStage = LongFrameLog.StagePath(directory, run.PlaySession);
-            staged = [readsStage, diskIoStage, framesStage];
-            GameSettings latest = _settings().Games.FirstOrDefault(game => string.Equals(game.Name, run.Game.Name, StringComparison.OrdinalIgnoreCase)) ?? run.Game;
-            long? eventsLost = run.IoRequests is { SelfReadDroppedOps: 0 } ? run.EventsLost : null;
-            Func<string, long, long, long, bool>? isServiceRead = run.IoRequests?.SelfReads is { } selfReads ? selfReads.IsSelf : null;
-            if (!_env.StagePerReadDiskLog(readsStage, reads, run.PlaySession, run.PlayOrigin,
-                latest.AllowedRoots, run.IoReadLayout, eventsLost, isServiceRead, cancellationToken))
-            {
-                result = "not saved (per-read snapshot could not be staged)";
-                return;
-            }
-
-            DiskIoSeriesSnapshot diskIo = run.IoRequests?.DiskIo
-                ?? new DiskIoSeriesSnapshot(run.PlayOrigin.StartedAtUtc, false, false, run.EventsLost, [], run.Ring?.StopReason);
-            _ = PlayDiskIoFile.Stage(directory, run.PlaySession, diskIo, cancellationToken);
-            _ = LongFrameLog.StagePending(directory, run.PlaySession, run.Ring, cancellationToken, run.Ring?.StopReason ?? run.Why);
-
-            cancellationToken.ThrowIfCancellationRequested();
-            if (MustStop(" before publishing"))
-            {
-                return;
-            }
-
-            string[] finals = [basePath + ".reads.bin", basePath + PlayDiskIoFile.Suffix, basePath + LongFrameLog.Suffix];
-            PublishStagedFiles(staged, finals, run, cancellationToken);
-            run.DiagnosticMatchRefreshPending = true;
-            FinishDerived(run, RetryLockWait, " (diagnostic log published)", cancellationToken);
+            StageAndPublish(processing.Token, withLayout: true);
         }
         catch (OperationCanceledException)
         {
@@ -2652,10 +2684,36 @@ public sealed class AutoTracer
             {
                 holdAgain = true; // 30 초 상한이 아니라 등록 게임이 실행돼서 멈춤
             }
+            else if (reads is not null && !_shutdownSource.IsCancellationRequested)
+            {
+                // 파일 배치 조회·변환이 제한 시간 (IoScanBudget) 에 걸림: 수집 원본은 버리지 않고 디스크 오프셋만으로 다시 저장함
+                _log.Warn($"{run.Game.Name}: file layout lookup exceeded {IoScanBudget.TotalSeconds:0} s, saving the disk read log with disk offsets only");
+                try
+                {
+                    StageAndPublish(_shutdownSource.Token, withLayout: false);
+                    result = "saved (file layout lookup exceeded the budget, disk offsets only)";
+                }
+                catch (OperationCanceledException)
+                {
+                    bool running = AnyRegisteredGameRunning() || SameDriveGameRunning(run);
+                    holdAgain = running && CurrentDiagnosticBlocker(run) is null;
+                    if (!holdAgain)
+                    {
+                        run.Ring?.MarkDiscarded();
+                        result = "discarded (processing cancelled)";
+                    }
+                }
+                catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+                {
+                    _log.Warn($"{run.Game.Name}: disk read log not saved ({e.GetType().Name})");
+                    run.Ring?.MarkDiscarded();
+                    result = $"not saved ({e.GetType().Name})";
+                }
+            }
             else
             {
                 run.Ring?.MarkDiscarded();
-                result = "discarded (processing cancelled or 30 second budget expired)";
+                result = "discarded (processing cancelled or service shutdown)";
             }
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
@@ -2696,6 +2754,7 @@ public sealed class AutoTracer
             if (!holdAgain)
             {
                 LongFrameLog.DiscardPending(run.PlaySession); // 보관하는 기록의 긴 프레임 표는 다시 게시할 때 쓰므로 남김
+                Interlocked.Exchange(ref run.FileEvents, null)?.Dispose();
             }
 
             if (processing is not null)
@@ -2778,7 +2837,7 @@ public sealed class AutoTracer
     {
         if (staged.Count != finals.Count)
         {
-            throw new InvalidOperationException("A diagnostic play must stage all three artifacts.");
+            throw new InvalidOperationException("A diagnostic play must publish every staged artifact.");
         }
 
         lock (_lock)
@@ -3219,6 +3278,7 @@ public sealed class AutoTracer
     {
         PerReadDiskReadSnapshot? reads = Interlocked.Exchange(ref run.PerReadDiskReads, null);
         reads?.Release();
+        Interlocked.Exchange(ref run.FileEvents, null)?.Dispose();
     }
 
     private void QueuePerReadLog(Run run)
@@ -3384,14 +3444,16 @@ public sealed class AutoTracer
             string runPath = TraceWriter.RunPath(raw, run.Number);
             if (AnyRegisteredGameRunning())
             {
-                if (PublishBlocker(run) is null && TryDeferPerReadLog(run, reads)) // 수집은 이미 끝났으니 게임이 끝난 뒤 게시
+                string? blocker = PublishBlocker(run);
+                if (blocker is null && TryDeferPerReadLog(run, reads)) // 수집은 이미 끝났으니 게임이 끝난 뒤 게시
                 {
                     reads = null;
                     _log.Info($"{g.Name}: per-read disk log deferred (a registered game is running), written after it exits");
                     return;
                 }
 
-                _log.Info($"{g.Name}: per-read disk log dropped (a registered game is running)");
+                // 버리는 사유를 구분해 남김: 이 게임의 안티치트 판정이 막는 경우와 서비스 종료 중인 경우뿐입니다 (보관 자리가 차면 앞의 기록을 버리고 이 기록을 보관함)
+                _log.Info($"{g.Name}: per-read disk log dropped ({(blocker is not null ? $"anti-cheat: {blocker}" : "service shutdown")}; a registered game is running)");
                 return;
             }
 
@@ -4951,6 +5013,17 @@ public sealed class AutoTracer
             run.IoRequests = ioRequests with { DiskIo = diskIo with { StopReason = stopReason } };
         }
 
+        if (run.IoRequests is { DiskIo: { } lostDiskIo } lostRequests && session.LostSeconds.Count > 0)
+        {
+            run.IoRequests = lostRequests with { DiskIo = lostDiskIo with { LostBySecond = session.LostSeconds } }; // 유실이 생긴 초를 초별 디스크 파일의 열로 남김
+        }
+
+        run.FileEvents = run.IoObservationDiscarded ? null : session.FileEvents;
+        if (run.IoObservationDiscarded)
+        {
+            session.FileEvents?.Dispose();
+        }
+
         run.PerReadDiskReads = run.IoObservationDiscarded ? null : session.PerReadDiskReads;
         run.PerReadReadCount = run.PerReadDiskReads?.Reads.Count ?? 0;
         run.PerReadDroppedReads = run.PerReadDiskReads?.DroppedReads ?? 0;
@@ -5089,6 +5162,9 @@ public sealed class AutoTracer
 
         /// 읽기별 기록의 버퍼를 보유한 스냅샷: 쓰기 스레드나 버리는 쪽이 Interlocked 로 한 번만 가져가 예산을 돌려줌 (그래서 필드).
         public PerReadDiskReadSnapshot? PerReadDiskReads;
+
+        /// 이 플레이의 파일 수준 이벤트 (진단 플레이만, 저장하거나 버리면 null).
+        public FileEventSnapshot? FileEvents;
 
         public IoReadLayout? IoReadLayout { get; set; }
 

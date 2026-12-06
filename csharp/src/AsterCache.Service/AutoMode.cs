@@ -168,8 +168,9 @@ public sealed class AutoMode
                 return;
             }
 
+            bool keepDiskLog = GamePolicy.IsInterventionFree(g, a); // 개입 없음 게임은 원시 추적으로 넘기지 않고 마지막 실행 파일이 끝날 때까지 디스크 기록 전용을 유지함 (원시 추적에는 파일 이벤트 기록이 없음)
             bool tracking = GamePolicy.AllowsTracking(g); // 끄거나 일시 중지한 게임은 추적·학습·게임 중 로딩 경계 읽기를 모두 하지 않음 (last_played 기록은 계속)
-            if (a.Trace && tracking && _tracer.WantsRun(g))
+            if (a.Trace && tracking && !keepDiskLog && _tracer.WantsRun(g))
             {
                 if (!_tracer.Start(g, out Task? previousFinish) && previousFinish is not null)
                 {
@@ -178,7 +179,7 @@ public sealed class AutoMode
             }
             else if (a.Trace && tracking)
             {
-                if (_tracer.NotNeededLine(g) is var notNeeded && _notNeededLogged.GetValueOrDefault(g.Name) != notNeeded)
+                if (!keepDiskLog && _tracer.NotNeededLine(g) is var notNeeded && _notNeededLogged.GetValueOrDefault(g.Name) != notNeeded)
                 {
                     _notNeededLogged[g.Name] = notNeeded; // 같은 게임에 같은 이유가 반복되면 한 번만 남김
                     _log.Info($"{g.Name}: {notNeeded}");

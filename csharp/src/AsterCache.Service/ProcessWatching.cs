@@ -270,10 +270,14 @@ public static unsafe partial class ProcessSnapshot
     }
 
     /// 프로세스별 시스템 I/O 표본에서 이름이 맞는 읽기 누계를 고릅니다. 실패하면 null이며 PID 를 열지 않습니다.
-    public static IReadOnlyList<(int Pid, long ReadBytes)>? ReadCountersWithoutOpeningProcesses(IEnumerable<string> exeNames)
+    public static IReadOnlyList<(int Pid, long ReadBytes)>? ReadCountersWithoutOpeningProcesses(IEnumerable<string> exeNames) =>
+        UsageWithoutOpeningProcesses() is { } processes ? SelectReadCountersWithoutOpeningProcesses(processes, exeNames) : null;
+
+    /// 프로세스별 시스템 I/O 표본 한 번 (이름·읽기 누계 포함). 실패하면 null이며 PID 를 열지 않습니다.
+    public static IReadOnlyList<ProcessUsage>? UsageWithoutOpeningProcesses()
     {
         var processes = new List<ProcessUsage>();
-        return ProcessFaults.Snapshot(processes) ? SelectReadCountersWithoutOpeningProcesses(processes, exeNames) : null;
+        return ProcessFaults.Snapshot(processes) ? processes : null;
     }
 
     internal static IReadOnlyList<(int Pid, long ReadBytes)>? SelectReadCountersWithoutOpeningProcesses(
@@ -388,4 +392,18 @@ public static unsafe partial class ProcessSnapshot
     [LibraryImport("kernel32.dll", EntryPoint = "QueryFullProcessImageNameW", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool QueryFullProcessImageNameW(nint process, uint flags, char* exeName, ref uint size);
+}
+
+/// 한 틱의 판정들이 나눠 쓰는 프로세스 표본 한 번 (ProcessSnapshot.UsageWithoutOpeningProcesses, 프로세스를 열지 않음): 이름 집합과 이름이 맞는 읽기 누계를 같은 표본에서 고릅니다.
+internal sealed class ProcessSample(IReadOnlyList<ProcessUsage> processes)
+{
+    private IReadOnlySet<string>? _names;
+
+    /// 표본에 든 프로세스 이미지 이름 (대소문자 무시). 표본은 끝까지 읽은 것이라 목록에 없으면 실행 중이 아닙니다.
+    public IReadOnlySet<string> Names => _names ??= new HashSet<string>(processes.Select(p => p.Name), StringComparer.OrdinalIgnoreCase);
+
+    public bool AnyRunning(IEnumerable<string> exeNames) => exeNames.Any(Names.Contains);
+
+    public IReadOnlyList<(int Pid, long ReadBytes)>? ReadCounters(IEnumerable<string> exeNames) =>
+        ProcessSnapshot.SelectReadCountersWithoutOpeningProcesses(processes, exeNames);
 }

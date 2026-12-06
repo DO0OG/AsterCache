@@ -102,7 +102,9 @@ public static class IoSummaryStore
                     && referenceText.StartsWith("0x", StringComparison.Ordinal)
                     && ulong.TryParse(referenceText.AsSpan(2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ulong parsedReference) ? parsedReference : 0;
                 long size = Long(fileRow, "size", out long sizeValue) && sizeValue >= 0 ? sizeValue : -1;
-                files.Add(new IoSummaryFile(name, changed, reference, size));
+                long mtime = Long(fileRow, "mtime_ticks", out long mtimeValue) && mtimeValue >= 0 ? mtimeValue : -1;
+                long changeTime = Long(fileRow, "change_time_ticks", out long changeTimeValue) && changeTimeValue >= 0 ? changeTimeValue : -1;
+                files.Add(new IoSummaryFile(name, changed, reference, size, mtime, changeTime));
             }
 
             var rows = new List<IoSummaryRow>(dataRows.Count);
@@ -285,6 +287,16 @@ public static class IoSummaryStore
             if (file.Size >= 0)
             {
                 row.Add("size", file.Size);
+            }
+
+            if (file.MTimeTicks >= 0)
+            {
+                row.Add("mtime_ticks", file.MTimeTicks);
+            }
+
+            if (file.ChangeTimeTicks >= 0)
+            {
+                row.Add("change_time_ticks", file.ChangeTimeTicks);
             }
 
             return (object?)row;

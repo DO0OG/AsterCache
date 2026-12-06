@@ -5,6 +5,7 @@ using AsterCache.Core.Settings;
 using AsterCache.Core.Trace;
 using AsterCache.Service;
 using AsterCache.Tests.Windows;
+using AsterCache.Windows;
 using Xunit;
 
 namespace AsterCache.Tests.Service;
@@ -22,6 +23,7 @@ public sealed class LoadPhasePlansTests : IDisposable
 
     public LoadPhasePlansTests()
     {
+        LoadPhasePlans.SetRowCacheRunningProbe(_ => false);
         _root = _dir.Combine("Game");
         _plans = _dir.Combine("plans");
         Directory.CreateDirectory(_root);
@@ -38,12 +40,13 @@ public sealed class LoadPhasePlansTests : IDisposable
     {
         PrefetchStreamer.PhaseRows = null;
         PrefetchStreamer.PhaseMark = null;
+        LoadPhasePlans.SetRowCacheRunningProbe(_ => false);
         LoadPhasePlans.Forget(_game);
         _dir.Dispose();
     }
 
     // 플레이: a.bin 의 앞 1 MiB 를 1 초에, b.bin 의 앞 1 MiB 를 5 초에, extra 로 준 파일을 9 초에 읽음. 실행 파일은 starts (관찰 시작 뒤 마이크로초, 기본은 관찰 시작) 에 뜸. 세션 식별자를 돌려줌.
-    private string WritePlay(int run, string[]? extra = null, long[]? starts = null, string[]? written = null, int? matchReadSec = null)
+    private string WritePlay(int run, string[]? extra = null, long[]? starts = null, string[]? written = null, int? matchReadSec = null, bool marked = false)
     {
         string logical = Path.Combine(_plans, $"Foo.trace.run{run}.json");
         List<(string File, int Sec)> reads = [("a.bin", 1), ("b.bin", 5), .. (extra ?? []).Select(e => (e, 9))];
@@ -58,10 +61,29 @@ public sealed class LoadPhasePlansTests : IDisposable
         var totals = new IoClassTotals(0, 0, 0);
         var quality = new IoSummaryQuality(totals, 0, totals, default, default, default, default, 0, 0, 0);
         IoSummaryStore.WriteForRun(logical, new IoSummary(observed, observed.AddHours(1), [new IoSummaryWindow(0, 600_000_000)], quality,
-            [.. names.Select(n => new IoSummaryFile(Path.Combine(_root, n)))], [], session, null, 0, observed,
+            [.. names.Select(n => marked ? Marked(Path.Combine(_root, n)) : new IoSummaryFile(Path.Combine(_root, n)))], [], session, null, 0, observed,
             [.. names.Select(n => new IoSummaryReadMode(Path.Combine(_root, n), 1, 1, 0, 0, 0, 0))], starts ?? [0],
             written is null ? null : [.. written.Select(n => new IoSummaryWriteFile(Path.Combine(_root, n), 1, 4096, 0, 0, 0, 0, [], false))]));
         return session;
+    }
+
+    // 추적 당시의 파일 세대 (ID·크기·수정 시각·ChangeTime) 를 남긴 집계의 파일 표 행: 지금 파일의 값.
+    private static IoSummaryFile Marked(string path)
+    {
+        var info = new FileInfo(path);
+        long changeTime = FileTimes.ChangeTimeOf(path)?.UtcDateTime.Ticks ?? -1;
+        return new IoSummaryFile(path, false, UsnJournal.FileReference(path) ?? 0, info.Length, info.LastWriteTimeUtc.Ticks, changeTime);
+    }
+
+    // 지우고 같은 크기로 다시 만들어 수정 시각까지 되돌림: 크기·수정 시각만 보면 같은 파일이지만 파일 ID 는 달라짐.
+    private void ReplaceKeepingSizeAndTime(string name)
+    {
+        string path = Path.Combine(_root, name);
+        DateTime written = File.GetLastWriteTimeUtc(path);
+        long length = new FileInfo(path).Length;
+        File.Delete(path);
+        File.WriteAllBytes(path, new byte[length]);
+        File.SetLastWriteTimeUtc(path, written);
     }
 
     private void WriteSeries(int run)
@@ -96,6 +118,148 @@ public sealed class LoadPhasePlansTests : IDisposable
     }
 
     [Fact]
+    public void RunningRowsReuseFileAttributesUntilTheGameStops()
+    {
+        _ = WritePlay(1);
+        _ = WritePlay(2);
+        _ = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch);
+        Func<string, LoadRefillFileStat?> stat = LoadRefillPlans.StatOf(_game);
+        int statCalls = 0;
+        int referenceCalls = 0;
+        Func<string, LoadRefillFileStat?> countedStat = path =>
+        {
+            statCalls++;
+            return stat(path);
+        };
+        Func<string, ulong?> countedReference = path =>
+        {
+            referenceCalls++;
+            return UsnJournal.FileReference(path);
+        };
+        LoadPhasePlans.SetRowCacheRunningProbe(_ => true);
+        try
+        {
+            Assert.NotNull(LoadPhasePlans.Rows(_game, countedStat, countedReference));
+            int firstStats = statCalls;
+            int firstReferences = referenceCalls;
+            Assert.NotNull(LoadPhasePlans.Rows(_game, countedStat, countedReference));
+            Assert.Equal(firstStats, statCalls);
+            Assert.Equal(firstReferences, referenceCalls);
+
+            LoadPhasePlans.SetRowCacheRunningProbe(_ => false);
+            Assert.NotNull(LoadPhasePlans.Rows(_game, countedStat, countedReference));
+            Assert.Equal(firstStats * 2, statCalls);
+            Assert.Equal(firstReferences * 2, referenceCalls);
+        }
+        finally
+        {
+            LoadPhasePlans.SetRowCacheRunningProbe(_ => false);
+            LoadPhasePlans.Forget(_game);
+        }
+    }
+
+    [Fact]
+    public void APlayBoundaryClearsTheCachedFileGenerationChecks()
+    {
+        _ = WritePlay(1);
+        _ = WritePlay(2);
+        _ = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch);
+        Func<string, LoadRefillFileStat?> stat = LoadRefillPlans.StatOf(_game);
+        int statCalls = 0;
+        int referenceCalls = 0;
+        LoadPhasePlans.SetRowCacheRunningProbe(_ => true);
+        try
+        {
+            Assert.NotNull(LoadPhasePlans.Rows(_game, path =>
+            {
+                statCalls++;
+                return stat(path);
+            }, path =>
+            {
+                referenceCalls++;
+                return UsnJournal.FileReference(path);
+            }));
+            int firstStats = statCalls;
+            int firstReferences = referenceCalls;
+
+            LoadPhasePlans.ForgetRows(_game);
+
+            Assert.NotNull(LoadPhasePlans.Rows(_game, path =>
+            {
+                statCalls++;
+                return stat(path);
+            }, path =>
+            {
+                referenceCalls++;
+                return UsnJournal.FileReference(path);
+            }));
+            Assert.Equal(firstStats * 2, statCalls);
+            Assert.Equal(firstReferences * 2, referenceCalls);
+        }
+        finally
+        {
+            LoadPhasePlans.SetRowCacheRunningProbe(_ => false);
+            LoadPhasePlans.Forget(_game);
+        }
+    }
+
+    [Fact]
+    public void RowsAndOpsShareFileGenerationChecksUntilThePlayBoundaryClearsThem()
+    {
+        _ = WritePlay(1);
+        _ = WritePlay(2);
+        _ = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch);
+        LoadPhaseSetFile file = LoadPhasePlans.Load(_game)!;
+        string a = Path.Combine(_root, "a.bin");
+        if (file.SavedFileReference(a) is null)
+        {
+            return;
+        }
+
+        LoadPhaseKeySet key = Assert.Single(file.Keys);
+        Func<string, LoadRefillFileStat?> stat = LoadRefillPlans.StatOf(_game);
+        LoadPhasePlans.SetRowCacheRunningProbe(_ => true);
+        try
+        {
+            Assert.NotNull(LoadPhasePlans.Rows(_game, stat, UsnJournal.FileReference));
+            ReplaceKeepingSizeAndTime("a.bin");
+
+            List<ReadOp> cached = Assert.IsType<List<ReadOp>>(LoadPhasePlans.Ops(_game, file, key, null, CancellationToken.None));
+
+            Assert.Contains(cached, op => string.Equals(op.Path, a, StringComparison.OrdinalIgnoreCase));
+
+            LoadPhasePlans.ForgetRows(_game);
+            List<ReadOp> afterBoundary = Assert.IsType<List<ReadOp>>(LoadPhasePlans.Ops(_game, file, key, null, CancellationToken.None));
+
+            Assert.DoesNotContain(afterBoundary, op => string.Equals(op.Path, a, StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(afterBoundary, op => string.Equals(op.Path, Path.Combine(_root, "b.bin"), StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            LoadPhasePlans.SetRowCacheRunningProbe(_ => false);
+            LoadPhasePlans.Forget(_game);
+        }
+    }
+
+    [Fact]
+    public void RebuildDoesNotReplaceTheSavedSetWhenCancelledJustBeforeSaving()
+    {
+        _ = WritePlay(1);
+        _ = WritePlay(2);
+        _ = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch);
+        string path = LoadPhasePlans.PathOf(_game);
+        byte[] previous = File.ReadAllBytes(path);
+        _ = WritePlay(3, ["c.bin"]);
+        int checks = 0;
+
+        Assert.Throws<OperationCanceledException>(() => LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch, out _,
+            cancelled: () => ++checks >= 6));
+
+        Assert.Equal(previous, File.ReadAllBytes(path));
+        Assert.False(File.Exists(path + ".tmp"));
+    }
+
+    [Fact]
     public void TheResultLogFiltersLikeTheEvaluationCommandSoMissingAndPastEndBlocksLeaveTheDenominator()
     {
         _ = WritePlay(1);
@@ -116,6 +280,19 @@ public sealed class LoadPhasePlansTests : IDisposable
 
         Assert.Throws<OperationCanceledException>(() => LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch, null, () => true));
 
+        Assert.False(File.Exists(LoadPhasePlans.PathOf(_game)));
+    }
+
+    [Fact]
+    public void RebuildCancelsWhileReadingPhaseInputsAndWritesNothing()
+    {
+        _ = WritePlay(1);
+        _ = WritePlay(2);
+        int checks = 0;
+
+        Assert.Throws<OperationCanceledException>(() => LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch, null, () => ++checks >= 4));
+
+        Assert.True(checks >= 4);
         Assert.False(File.Exists(LoadPhasePlans.PathOf(_game)));
     }
 
@@ -228,6 +405,145 @@ public sealed class LoadPhasePlansTests : IDisposable
         Assert.Equal(16, LoadPhasePlans.Load(_game)!.MatchBlocks!.Count);
     }
 
+    // 디스크 읽기 기록 한 플레이: 경기 창 (60 초 ~ 360 초) 안에 match.bin 의 앞 1 MiB 를 캐시를 거쳐 읽음. 파일 세대는 지금 파일의 것.
+    private void WriteDiskLogPlay(string series, int hour)
+    {
+        DateTimeOffset start = Origin.AddHours(hour);
+        string stem = $"Foo_{start.ToLocalTime():yyyyMMdd-HHmmss}";
+        File.WriteAllLines(Path.Combine(series, stem + ".csv"), ["t_s,load_phase", .. Enumerable.Range(0, 401).Select(t => $"{t},{(t < 60 ? "loading" : "not_loading")}")]);
+        string matchPath = Path.Combine(_root, "match.bin");
+        const long tick0 = 5_000_000_000;
+        var layout = new IoReadLayout([Marked(matchPath)], [new IoReadLayoutRange(1, 1_000_000, 0, 4 << 20, 0)]);
+        var snapshot = new PerReadDiskReadSnapshot(start, start.AddSeconds(400),
+            [new PerReadDiskRead(tick0 + (100 * System.Diagnostics.Stopwatch.Frequency), 1_000_000, 1, 1 << 20, 100, 0x02, ReadProcessAttribution.GameTree)], 0);
+
+        Assert.True(PerReadDiskReadLogStore.StageForPlay(Path.Combine(series, stem + ".reads.bin"), snapshot, Guid.NewGuid().ToString("N"), new PlayOrigin(start, tick0),
+            [_root], layout, 0, null, CancellationToken.None));
+    }
+
+    private static string KeysText(LoadPhaseSetFile file) => string.Join(";", file.Keys.Select(k =>
+        $"{k.Key}|{k.Phases}|{string.Join(",", k.Blocks)}|{(k.ResidentBlocks is null ? "-" : string.Join(",", k.ResidentBlocks))}"));
+
+    [Fact]
+    public void RebuildUsesDiskReadLogsOnlyForMatchRangesAndLeavesTheFirstLoadSetAndVolatileMarksAsWithoutThem()
+    {
+        File.SetLastWriteTimeUtc(Path.Combine(_root, "match.bin"), Origin.AddDays(-1).UtcDateTime);
+        _ = WritePlay(1);
+        _ = WritePlay(2);
+        string series = _dir.Combine("play_series");
+        Directory.CreateDirectory(series);
+        _ = LoadPhasePlans.Rebuild(_game, series, DateTimeOffset.UnixEpoch);
+        string keysBefore = KeysText(LoadPhasePlans.Load(_game)!);
+        Assert.Empty(LoadPhasePlans.Load(_game)!.MatchBlocks!);
+        WriteDiskLogPlay(series, 10);
+        WriteDiskLogPlay(series, 11);
+
+        List<string> lines = LoadPhasePlans.Rebuild(_game, series, DateTimeOffset.UnixEpoch);
+
+        Assert.Contains("disk read logs for match ranges: 2 used, 0 left out", lines);
+        Assert.StartsWith("match ranges: 1.0 MiB/16 blocks from 2 plays", Assert.Single(lines, line => line.StartsWith("match ranges: ", StringComparison.Ordinal)), StringComparison.Ordinal);
+        LoadPhaseSetFile file = LoadPhasePlans.Load(_game)!;
+        Assert.Equal(16, file.MatchBlocks!.Count);
+        Assert.Equal(keysBefore, KeysText(file)); // 첫 로딩 목록·지시 파일 전용 블록은 디스크 기록이 있어도 없어도 같음
+        Assert.Equal(2, file.Plays);
+        Assert.False(File.Exists(AutoTracer.VolatilePath(_game)));
+    }
+
+    [Fact]
+    public void MatchOnlyRebuildKeepsFirstLoadDataAndDropsStaleMatchPathsFromAnotherGeneration()
+    {
+        string matchPath = Path.Combine(_root, "match.bin");
+        File.SetLastWriteTimeUtc(matchPath, Origin.AddDays(-1).UtcDateTime);
+        WriteSeries(1);
+        WriteSeries(2);
+        _ = WritePlay(1, matchReadSec: 300, marked: true);
+        _ = WritePlay(2, matchReadSec: 300, marked: true);
+        _ = LoadPhasePlans.Rebuild(_game, _dir.Combine("play_series"), DateTimeOffset.UnixEpoch);
+        LoadPhaseSetFile built = LoadPhasePlans.Load(_game)!;
+        if (built.SavedFileReference(matchPath) is null)
+        {
+            return;
+        }
+
+        LoadPhaseSetFile firstLoad = built with { MatchBlocks = null, MatchPlays = 0 };
+        LoadPhaseSetStore.Write(LoadPhasePlans.PathOf(_game), firstLoad);
+        LoadPhasePlans.Forget(_game);
+        ReplaceKeepingSizeAndTime("match.bin");
+
+        _ = LoadPhasePlans.Rebuild(_game, _dir.Combine("play_series"), DateTimeOffset.UnixEpoch, out bool saved, matchOnly: true);
+
+        LoadPhaseSetFile rebuilt = LoadPhaseSetStore.Read(LoadPhasePlans.PathOf(_game))!;
+        Assert.True(saved);
+        Assert.Equal(KeysText(firstLoad), KeysText(rebuilt));
+        Assert.Equal(firstLoad.FirstLoadPaths().Order(StringComparer.OrdinalIgnoreCase), rebuilt.Files.Keys.Order(StringComparer.OrdinalIgnoreCase));
+        Assert.True(rebuilt.FileReferences is null || !rebuilt.FileReferences.ContainsKey(matchPath));
+        Assert.True(rebuilt.ChangeTimes is null || !rebuilt.ChangeTimes.ContainsKey(matchPath));
+        Assert.Empty(rebuilt.MatchBlocks!);
+    }
+
+    [Fact]
+    public void MatchOnlyRebuildRefreshesTheGenerationOfAPathOutsideTheFirstLoadSet()
+    {
+        string matchPath = Path.Combine(_root, "match.bin");
+        File.SetLastWriteTimeUtc(matchPath, Origin.AddDays(-1).UtcDateTime);
+        WriteSeries(1);
+        WriteSeries(2);
+        _ = WritePlay(1, matchReadSec: 300, marked: true);
+        _ = WritePlay(2, matchReadSec: 300, marked: true);
+        _ = LoadPhasePlans.Rebuild(_game, _dir.Combine("play_series"), DateTimeOffset.UnixEpoch);
+        LoadPhaseSetFile built = LoadPhasePlans.Load(_game)!;
+        if (built.SavedFileReference(matchPath) is not { } savedReference || FileTimes.ChangeTimeOf(matchPath) is not { } currentChangeTime)
+        {
+            return;
+        }
+
+        Assert.DoesNotContain(matchPath, built.FirstLoadPaths());
+        var staleReferences = built.FileReferences!.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
+        staleReferences[matchPath] = savedReference == ulong.MaxValue ? 1 : savedReference + 1;
+        var staleChangeTimes = built.ChangeTimes!.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
+        staleChangeTimes[matchPath] = currentChangeTime.UtcDateTime.Ticks - 1;
+        LoadPhaseSetFile firstLoad = built with { MatchBlocks = null, MatchPlays = 0, FileReferences = staleReferences, ChangeTimes = staleChangeTimes };
+        LoadPhaseSetStore.Write(LoadPhasePlans.PathOf(_game), firstLoad);
+        LoadPhasePlans.Forget(_game);
+
+        _ = LoadPhasePlans.Rebuild(_game, _dir.Combine("play_series"), DateTimeOffset.UnixEpoch, out bool saved, matchOnly: true);
+
+        LoadPhaseSetFile rebuilt = LoadPhaseSetStore.Read(LoadPhasePlans.PathOf(_game))!;
+        Assert.True(saved);
+        Assert.Equal(2, rebuilt.MatchPlays);
+        Assert.NotEmpty(rebuilt.MatchBlocks!);
+        Assert.Equal(UsnJournal.FileReference(matchPath), rebuilt.SavedFileReference(matchPath));
+        Assert.Equal(currentChangeTime.UtcDateTime.Ticks, rebuilt.SavedChangeTime(matchPath));
+    }
+
+    [Fact]
+    public void AFileReplacedWithTheSameSizeAndTimeLeavesTheListAfterTheSetWasSavedAndThePlaysThatReadTheOldOneBeforeLearning()
+    {
+        _ = WritePlay(1, marked: true);
+        _ = WritePlay(2, marked: true);
+        if (UsnJournal.FileReference(Path.Combine(_root, "a.bin")) is null)
+        {
+            return; // 파일 ID 를 읽을 수 없는 볼륨
+        }
+
+        _ = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch);
+        string a = Path.Combine(_root, "a.bin");
+        string b = Path.Combine(_root, "b.bin");
+        Assert.Equal([a, b], LoadPhasePlans.Load(_game)!.Keys.SelectMany(k => k.Blocks).Select(block => block.Path).Distinct().Order(StringComparer.OrdinalIgnoreCase));
+        Assert.Equal(["a.bin", "b.bin"], LoadPhasePlans.Rows(_game)!.Select(row => Path.GetFileName(row.Path)));
+        LoadPhasePlans.Connect(() => true, _ => false);
+        string before = LoadPhasePlans.ActiveMark(_game)!;
+
+        ReplaceKeepingSizeAndTime("a.bin"); // 집합을 저장한 뒤의 교체: 크기·수정 시각은 같고 ID 만 다름
+
+        Assert.Equal(["b.bin"], LoadPhasePlans.Rows(_game)!.Select(row => Path.GetFileName(row.Path)));
+        Assert.NotEqual(before, LoadPhasePlans.ActiveMark(_game));
+
+        _ = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch); // 학습 전의 교체: 두 플레이가 읽은 a.bin 은 지금 파일과 ID 가 다름
+
+        Assert.Equal([b], LoadPhasePlans.Load(_game)!.Keys.SelectMany(k => k.Blocks).Select(block => block.Path).Distinct());
+    }
+
     // 기본 설정 (load_phase_prewarm_enabled 꺼짐) 으로 지시 파일을 만들어 게임 한 칸을 돌려줌
     private JObject ExportedGame(GameSettings game)
     {
@@ -328,7 +644,7 @@ public sealed class LoadPhasePlansTests : IDisposable
         File.WriteAllBytes(Path.Combine(_root, "b.bin"), new byte[5 << 20]); // 한 파일만 (크기가 달라짐)
         List<string> lines = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch);
 
-        Assert.Equal(VolatileFiles.ChangedAloneReason, AutoTracer.ReadVolatile(AutoTracer.VolatilePath(_game))[Path.Combine(_root, "b.bin")]);
+        Assert.Equal(VolatileFiles.ChangedAloneReason, AutoTracer.ReadVolatile(AutoTracer.VolatilePath(_game))[Path.Combine(_root, "b.bin")]); // 파일 ID 가 같은 제자리 덮어쓰기는 확인된 교체가 아님
         Assert.Contains(lines, line => line.StartsWith("1 volatile file(s) marked from the plays", StringComparison.Ordinal));
         Assert.Equal([Path.Combine(_root, "a.bin")], LoadPhasePlans.Load(_game)!.Keys.SelectMany(k => k.Blocks).Select(b => b.Path).Distinct());
     }
@@ -350,6 +666,25 @@ public sealed class LoadPhasePlansTests : IDisposable
         _ = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch);
 
         Assert.False(File.Exists(AutoTracer.VolatilePath(_game)));
+    }
+
+    [Fact]
+    public void DiskLogOnlyPathsDoNotBecomeRawReadPathsForVolatileClassification()
+    {
+        File.SetLastWriteTimeUtc(Path.Combine(_root, "match.bin"), Origin.AddDays(-1).UtcDateTime);
+        _ = WritePlay(1, written: ["match.bin.tmp"]);
+        _ = WritePlay(2);
+        string series = _dir.Combine("play_series");
+        Directory.CreateDirectory(series);
+        WriteDiskLogPlay(series, 10);
+        WriteDiskLogPlay(series, 11);
+
+        List<string> lines = LoadPhasePlans.Rebuild(_game, series, DateTimeOffset.UnixEpoch);
+
+        Assert.False(File.Exists(AutoTracer.VolatilePath(_game)));
+        Assert.DoesNotContain(lines, line => line.StartsWith("1 volatile file(s) marked from the plays", StringComparison.Ordinal));
+        Assert.NotEmpty(LoadPhasePlans.Load(_game)!.MatchBlocks!);
+        Assert.DoesNotContain(Path.Combine(_root, "match.bin"), LoadPhasePlans.Load(_game)!.Keys.SelectMany(key => key.Blocks).Select(block => block.Path), StringComparer.OrdinalIgnoreCase);
     }
 
     private JObject ExportedDocument(AsterSettings settings) => ResidentPlanExporter.BuildDocument(settings, _dir.Combine("config.json"), _dir.Combine("play_samples.json"), 1, Origin);

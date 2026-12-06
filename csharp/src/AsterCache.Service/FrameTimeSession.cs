@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using AsterCache.Tracer;
 using Microsoft.Diagnostics.Tracing;
 using Microsoft.Diagnostics.Tracing.Session;
 
@@ -337,11 +338,7 @@ internal sealed class FrameTimeSession : IFrameSource
         {
             try
             {
-                if (TraceEventSession.GetActiveSession(NameOf(slot)) is { } stale)
-                {
-                    stale.Stop();
-                    stale.Dispose();
-                }
+                _ = LiveSession.StopStale(NameOf(slot));
             }
             catch (Exception e) when (e is not (StackOverflowException or OutOfMemoryException))
             {

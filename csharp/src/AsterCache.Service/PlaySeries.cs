@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 using AsterCache.Core.Logging;
+using AsterCache.Core.Trace;
 using AsterCache.Windows;
 using Microsoft.Win32;
 
@@ -504,49 +505,35 @@ internal sealed class PlaySeriesFile(string directory, string gameName, DateTime
         }
     }
 
-    /// 게임 이름에서 충돌 없이 파일 이름에 쓸 키. 공백은 밑줄, 밑줄은 두 개로 적습니다.
-    public static string Key(string name)
-    {
-        var key = new StringBuilder(name.Length);
-        foreach (char c in name)
-        {
-            if (char.IsLetterOrDigit(c) || c is '-' or '.')
-            {
-                _ = key.Append(c);
-            }
-            else if (c == ' ')
-            {
-                _ = key.Append('_');
-            }
-            else if (c == '_')
-            {
-                _ = key.Append("__");
-            }
-            else
-            {
-                _ = key.Append('_').Append(((int)c).ToString("X4", CultureInfo.InvariantCulture)).Append('_');
-            }
-        }
-
-        return key.ToString();
-    }
+    /// 게임 이름에서 충돌 없이 파일 이름에 쓸 키 (규칙은 Core 의 PlaySeriesKeys).
+    public static string Key(string name) => PlaySeriesKeys.Key(name);
 
     public static string Stamp(DateTimeOffset at) => at.ToLocalTime().ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
 
     public static string StemFor(string gameName, DateTimeOffset startedAt) => $"{Key(gameName)}_{Stamp(startedAt)}";
 
     /// 플레이 진단 세 파일을 같은 게임의 실제 플레이 키와 시각으로 묶어 최근 8회만 남깁니다.
-    internal static void PruneDiagnosticFiles(string directory, string gameName)
+    /// knownNames: 설정의 게임 이름 전체 (옛 키 파일이 다른 게임의 것인지 가리는 데 씀). 넘길 수 없으면 null 이고 새 키 파일만 정리합니다.
+    internal static void PruneDiagnosticFiles(string directory, string gameName, IEnumerable<string>? knownNames = null)
     {
-        string key = Key(gameName);
-        var pattern = new Regex($@"^{Regex.Escape(key)}_(\d{{8}}-\d{{6}})\.(?:reads\.bin|diskio\.csv|longframes\.csv)$", RegexOptions.CultureInvariant);
-        var files = new List<(string Path, string Stamp)>();
-        foreach (string path in Directory.EnumerateFiles(directory, key + "_*"))
+        List<string> keys = PlaySeriesKeys.KeysFor(gameName, knownNames);
+        if (keys.Count == 0)
         {
-            Match match = pattern.Match(Path.GetFileName(path));
-            if (match.Success)
+            return;
+        }
+
+        string keyPattern = string.Join("|", keys.Select(Regex.Escape));
+        var pattern = new Regex($@"^(?:{keyPattern})_(\d{{8}}-\d{{6}})\.(?:reads\.bin|diskio\.csv|longframes\.csv)$", RegexOptions.CultureInvariant);
+        var files = new List<(string Path, string Stamp)>();
+        foreach (string key in keys)
+        {
+            foreach (string path in Directory.EnumerateFiles(directory, key + "_*"))
             {
-                files.Add((path, match.Groups[1].Value));
+                Match match = pattern.Match(Path.GetFileName(path));
+                if (match.Success)
+                {
+                    files.Add((path, match.Groups[1].Value));
+                }
             }
         }
 
@@ -640,16 +627,30 @@ internal sealed class PlaySeriesFile(string directory, string gameName, DateTime
     }
 
     // 같은 게임 키의 파일 가운데 시작 시각이 가장 늦은 KeepPerGame 개의 기록만 남깁니다 (초 단위 기록과 목록 파일을 같은 한 개로 셈). 지우지 못해도 다음 플레이에서 다시 시도합니다.
-    private void Prune()
+    private void Prune() => PruneSeriesFiles(directory, gameName, null); // 설정의 이름 목록을 받지 않는 경로: 새 키 파일만 정리
+
+    /// 플레이 기록 csv 와 목록 csv 를 최근 KeepPerGame 회만 남깁니다.
+    /// knownNames: 설정의 게임 이름 전체 (옛 키 파일이 다른 게임의 것인지 가리는 데 씀). null 이면 새 키 파일만 정리합니다.
+    internal static void PruneSeriesFiles(string directory, string gameName, IEnumerable<string>? knownNames)
     {
-        var pattern = new Regex($@"^{Regex.Escape(_key)}_(\d{{8}}-\d{{6}})(\.lists)?\.csv$", RegexOptions.CultureInvariant);
-        List<(string Path, string Stamp)> files = [];
-        foreach (string path in Directory.EnumerateFiles(directory, _key + "_*.csv"))
+        List<string> keys = PlaySeriesKeys.KeysFor(gameName, knownNames);
+        if (keys.Count == 0)
         {
-            Match m = pattern.Match(Path.GetFileName(path));
-            if (m.Success)
+            return;
+        }
+
+        string keyPattern = string.Join("|", keys.Select(Regex.Escape));
+        var pattern = new Regex($@"^(?:{keyPattern})_(\d{{8}}-\d{{6}})(\.lists)?\.csv$", RegexOptions.CultureInvariant);
+        List<(string Path, string Stamp)> files = [];
+        foreach (string key in keys)
+        {
+            foreach (string path in Directory.EnumerateFiles(directory, key + "_*.csv"))
             {
-                files.Add((path, m.Groups[1].Value));
+                Match m = pattern.Match(Path.GetFileName(path));
+                if (m.Success)
+                {
+                    files.Add((path, m.Groups[1].Value));
+                }
             }
         }
 

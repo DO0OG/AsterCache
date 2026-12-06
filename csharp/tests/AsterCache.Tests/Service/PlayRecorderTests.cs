@@ -224,6 +224,27 @@ public sealed class PlayRecorderTests
     }
 
     [Fact]
+    public async Task TheTickStageTimesAreLoggedOnceWhenThePlayEndsAndNotWhileItRuns()
+    {
+        using var dir = new TempDir();
+        var log = new ListLog();
+        using var counter = new FakeCounter();
+        var recorder = new PlayRecorder(dir.Combine("play_samples.json"), log, _ => counter, () => 8192, TimeSpan.FromMilliseconds(10));
+        GameSettings game = Games.Make("stages", "stages.exe");
+        Assert.True(recorder.ObserveStart(game, new ProcessStart(61, game.ExeNames[0], Stopwatch.GetTimestamp()), null));
+        await WaitUntil(() => counter.Reads > 3);
+
+        Assert.DoesNotContain(log.Lines, line => line.Contains("tick stage wall time", StringComparison.Ordinal)); // 게임 중에는 메모리에만 모음
+        recorder.EndSession(game.Name);
+
+        string stageLine = Assert.Single(log.Lines, line => line.Contains("stages: play record tick stage wall time over", StringComparison.Ordinal));
+        Assert.Contains("lookup ", stageLine, StringComparison.Ordinal);
+        Assert.Contains("decide ", stageLine, StringComparison.Ordinal);
+        Assert.Contains("sample ", stageLine, StringComparison.Ordinal);
+        Assert.Contains("record ", stageLine, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task SessionStopsCountingAtTheFirstTimeTheProcessWasGone()
     {
         using var dir = new TempDir();

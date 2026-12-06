@@ -231,6 +231,32 @@ public sealed class LongFrameLogTests : IDisposable
         Assert.Equal("game exit", rows[1].Split(',')[19]);
     }
 
+    [Fact]
+    public void AStagedDiagnosticTableStaysUntilDiscardedSoARepublishAfterAPauseHasTheSameContents()
+    {
+        DiskRequestRing ring = _registry.Open("Game X", diskReadLogOnly: true);
+        ring.Begin(Base);
+        Req(ring, false, 10.0, 10.05, 4096);
+        ring.Touch(T(30));
+        LongFrameLog log = Log();
+
+        _now = T(10.25 + 1);
+        log.Add(Frame(10.0, 10.25), LoadState.NotLoading);
+        _now = T(10.25 + LongFrameLog.DeferSeconds + 1);
+        log.Close("measured");
+        Assert.True(LongFrameLog.StagePending(_dir, "Game X", ring, CancellationToken.None, "game exit"));
+        string first = File.ReadAllText(LongFrameLog.StagePath(_dir, "Game X"));
+        File.Delete(LongFrameLog.StagePath(_dir, "Game X")); // 게시 직전에 보류되면 임시 파일만 지워짐
+
+        Assert.True(LongFrameLog.StagePending(_dir, "Game X", ring, CancellationToken.None, "game exit"));
+
+        Assert.Equal(first, File.ReadAllText(LongFrameLog.StagePath(_dir, "Game X")));
+        Assert.Equal(3, StagedRows().Length); // 머리 줄, 긴 프레임 줄, 요약 줄
+        LongFrameLog.DiscardPending("Game X");
+        Assert.False(LongFrameLog.StagePending(_dir, "Game X", ring, CancellationToken.None, "game exit")); // 버린 뒤에는 표가 없어 불가용 표지만 남김
+        Assert.Contains("not_measured", File.ReadAllText(LongFrameLog.StagePath(_dir, "Game X")), StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("partial")]
     [InlineData("not_measured")]

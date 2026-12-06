@@ -122,6 +122,101 @@ public sealed class LoadPhaseSetFileTests : IDisposable
     }
 
     [Fact]
+    public void FileReferencesRoundTripAndRowsDropAFileWhoseCurrentIdDiffersOrCannotBeConfirmed()
+    {
+        LoadPhaseSetFile file = File2(new LoadPhaseKeySet("1:cod.exe", [B("D:\\g\\a.bin", 0, 1), B("D:\\g\\b.bin", 0, 2)], [], 2)) with
+        {
+            FileReferences = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase) { ["D:\\g\\a.bin"] = 0xABCD }, // b 는 ID 없이 만든 옛 기록
+        };
+        string path = _dir.Combine("refs.json");
+
+        LoadPhaseSetStore.Write(path, file);
+        LoadPhaseSetFile read = LoadPhaseSetStore.Read(path)!;
+
+        Assert.Equal(0xABCDUL, read.SavedFileReference("D:\\g\\a.bin"));
+        Assert.Null(read.SavedFileReference("D:\\g\\b.bin"));
+        Assert.Equal(2, File.ReadAllText(path).Split("file_ref").Length); // ID 가 있는 파일만 적음
+        Assert.Equal(["a.bin", "b.bin"], read.Rows(_ => Stat(), null, _ => 0xABCD).Select(r => Path.GetFileName(r.Path)));
+        Assert.Equal(["b.bin"], read.Rows(_ => Stat(), null, _ => 0x1234).Select(r => Path.GetFileName(r.Path))); // 같은 크기·시각이어도 ID 가 다름 (교체)
+        Assert.Equal(["b.bin"], read.Rows(_ => Stat(), null, _ => null).Select(r => Path.GetFileName(r.Path))); // 지금 ID 를 읽지 못함
+        Assert.Equal(["b.bin"], read.Rows(_ => Stat()).Select(r => Path.GetFileName(r.Path))); // 조회 함수를 주지 않으면 확인할 수 없음
+
+        string plain = _dir.Combine("plain-refs.json");
+        LoadPhaseSetStore.Write(plain, File2(new LoadPhaseKeySet("1:cod.exe", [B("D:\\g\\a.bin", 0, 1)], [], 2)));
+        Assert.DoesNotContain("file_ref", File.ReadAllText(plain), StringComparison.Ordinal); // ID 를 적지 않으면 기존 파일과 같은 모양
+        Assert.Null(LoadPhaseSetStore.Read(plain)!.FileReferences);
+    }
+
+    [Fact]
+    public void ChangeTimesRoundTripAndMatchRangesRequireTheSameSavedChangeTimeForOverlappingPaths()
+    {
+        const string path = "D:\\g\\a.bin";
+        const long changeTime = 987_654;
+        LoadPhaseMatchBlock block = new(path, 7, 2, 123);
+        LoadPhaseSetFile source = File2(new LoadPhaseKeySet("1:cod.exe", [B(path, 0, 1)], [], 2)) with
+        {
+            MatchBlocks = [],
+            FileReferences = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase) { [path] = 17 },
+            ChangeTimes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase) { [path] = changeTime },
+        };
+        LoadPhaseSetFile update = File2() with
+        {
+            MatchPlays = 2,
+            MatchBlocks = [block],
+            FileReferences = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase) { [path] = 17 },
+            ChangeTimes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase) { [path] = changeTime },
+        };
+        string savedPath = _dir.Combine("change-time-set.json");
+
+        LoadPhaseSetStore.Write(savedPath, source);
+        LoadPhaseSetFile read = LoadPhaseSetStore.Read(savedPath)!;
+        LoadPhaseSetFile sameGeneration = read.WithMatchRangesFrom(update);
+        LoadPhaseSetFile changedGeneration = (read with
+        {
+            ChangeTimes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase) { [path] = changeTime + 1 },
+        }).WithMatchRangesFrom(update);
+
+        Assert.Equal(changeTime, read.SavedChangeTime(path));
+        Assert.Contains("change_time_ticks", File.ReadAllText(savedPath), StringComparison.Ordinal);
+        Assert.Equal([block], sameGeneration.MatchBlocks);
+        Assert.Empty(changedGeneration.MatchBlocks!);
+        Assert.Null(LoadPhaseSetStore.Read(_dir.Combine("missing-change-time.json"))?.SavedChangeTime(path));
+    }
+
+    [Fact]
+    public void MatchRangesMergeAnOverlappingPathOnlyWhenBothSavedGenerationsMatch()
+    {
+        const string path = "D:\\g\\a.bin";
+        const ulong reference = 17;
+        LoadPhaseMatchBlock block = new(path, 7, 2, 123);
+        LoadPhaseSetFile old = File2(new LoadPhaseKeySet("1:cod.exe", [B(path, 0, 1)], [], 2)) with
+        {
+            MatchBlocks = [],
+            FileReferences = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase) { [path] = reference },
+            ChangeTimes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase) { [path] = 5 },
+        };
+        LoadPhaseSetFile update = File2() with
+        {
+            MatchPlays = 2,
+            MatchBlocks = [block],
+            FileReferences = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase) { [path] = reference },
+            ChangeTimes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase) { [path] = 5 },
+        };
+
+        LoadPhaseSetFile sameGeneration = old.WithMatchRangesFrom(update);
+        LoadPhaseSetFile changedGeneration = (old with
+        {
+            FileReferences = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase) { [path] = reference + 1 },
+        }).WithMatchRangesFrom(update);
+        LoadPhaseSetFile unknownGeneration = (old with { FileReferences = null }).WithMatchRangesFrom(update);
+
+        Assert.Equal([block], sameGeneration.MatchBlocks);
+        Assert.Equal(reference, sameGeneration.SavedFileReference(path));
+        Assert.Empty(changedGeneration.MatchBlocks!);
+        Assert.Empty(unknownGeneration.MatchBlocks!);
+    }
+
+    [Fact]
     public void ForKeyPrefersTheExactExecutableThenTheUnknownOneOfTheSameOrder()
     {
         LoadPhaseSetFile file = File2(new LoadPhaseKeySet("1:cod.exe", [], [], 2), new LoadPhaseKeySet("2:?", [], [], 2));
@@ -282,6 +377,80 @@ public sealed class LoadPhaseSetFileTests : IDisposable
         Assert.Equal(3, LoadPhaseSetBuilder.Build(plays, table, Stat, _ => false, 8, LoadPhaseSetRule.Default, DateTimeOffset.UnixEpoch, LoadPhaseSetRule.FillByFrequency, 3).Keys[0].ResidentBlocks!.Count); // 자기 상한
         Assert.Null(LoadPhaseSetBuilder.Build(plays, table, Stat, _ => false, 8, LoadPhaseSetRule.Default, DateTimeOffset.UnixEpoch).Keys[0].ResidentBlocks); // 새 규칙을 주지 않으면 지금 그대로
     }
+
+    private static LoadPhasePlayRecord Marked(LoadPhasePlayRecord play, ulong aReference, long mtime = 1) =>
+        play with
+        {
+            TraceFiles = new Dictionary<string, IoSummaryFile>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["D:\\g\\a.bin"] = new IoSummaryFile("D:\\g\\a.bin", false, aReference, 100 * Block, mtime),
+                ["D:\\g\\b.bin"] = new IoSummaryFile("D:\\g\\b.bin", false, 5, 100 * Block, mtime),
+            },
+        };
+
+    [Fact]
+    public void ABlockOfAFileReplacedBeforeLearningLeavesThatPlaysCountForFirstLoadAndResidentAndTheAdoptedIdIsSaved()
+    {
+        var table = new LoadPhasePaths();
+        LoadPhasePlayRecord[] Plays(ulong firstPlayA) =>
+        [
+            Marked(Play(1, table, 5, [], ("a.bin", 0, 1), ("a.bin", 1, 2), ("b.bin", 0, 1)), firstPlayA),
+            Marked(Play(2, table, 7, [], ("a.bin", 0, 1), ("a.bin", 1, 2), ("b.bin", 0, 1)), 8),
+        ];
+        LoadRefillFileStat? Stat(string p) => new LoadRefillFileStat(100 * Block, 1);
+        ulong? Now(string p) => p.EndsWith("a.bin", StringComparison.Ordinal) ? 8UL : 5UL;
+        LoadPhaseSetFile Build(LoadPhasePlayRecord[] plays, Func<string, ulong?>? reference) =>
+            LoadPhaseSetBuilder.Build(plays, table, Stat, _ => false, 8, LoadPhaseSetRule.Default, DateTimeOffset.UnixEpoch, LoadPhaseSetRule.FillByFrequency, 8, null, reference);
+
+        // 플레이 1 은 a.bin 의 ID 7 을 읽었는데 지금은 ID 8 (같은 크기·시각의 교체 파일): 그 플레이의 a.bin 블록은 세지 않아 한 번만 나온 블록이 되고 읽기 목록 (두 번 이상) 에서 빠짐
+        LoadPhaseKeySet replaced = Assert.Single(Build(Plays(7), Now).Keys);
+        Assert.Equal(["D:\\g\\b.bin"], replaced.Blocks.Select(b => b.Path).Distinct());
+        Assert.Equal(1 / 1.8, replaced.ResidentBlocks!.Single(b => b.Path.EndsWith("a.bin", StringComparison.Ordinal) && b.Block == 0).Score, 6); // 가중 1 ÷ (0.8 + 1)
+
+        LoadPhaseSetFile same = Build(Plays(8), Now);
+        Assert.Equal(["D:\\g\\a.bin", "D:\\g\\b.bin"], Assert.Single(same.Keys).Blocks.Select(b => b.Path).Distinct().Order(StringComparer.Ordinal));
+        Assert.Equal(8UL, same.SavedFileReference("D:\\g\\a.bin")); // 채택한 세대의 ID 를 집합에 남김
+        Assert.Equal(5UL, same.SavedFileReference("D:\\g\\b.bin"));
+
+        // 지금 ID 를 읽지 못하거나 조회 함수가 없으면 ID 를 남긴 플레이는 확인할 수 없어 모두 뺌: 집합에 ID 도 남지 않음
+        Assert.Empty(Assert.Single(Build(Plays(8), _ => null).Keys).Blocks);
+        LoadPhaseSetFile unconfirmed = Build(Plays(8), null);
+        Assert.Empty(Assert.Single(unconfirmed.Keys).Blocks);
+        Assert.Null(unconfirmed.FileReferences);
+
+        // 저장한 수정 시각이 지금과 다른 (제자리 수정) 플레이도 뺌
+        LoadPhasePlayRecord[] modified = [Marked(Play(1, table, 5, [], ("a.bin", 0, 1)), 8, mtime: 2), Marked(Play(2, table, 7, [], ("a.bin", 0, 1)), 8)];
+        Assert.Empty(Assert.Single(Build(modified, Now).Keys).Blocks);
+    }
+
+    [Fact]
+    public void DiskLogPlaysFeedOnlyTheMatchBlocksAndLeaveTheFirstLoadKeysAndThePlayCountExactlyAsWithoutThem()
+    {
+        var table = new LoadPhasePaths();
+        LoadPhasePlayRecord[] plays = [Play(1, table, 5, [], ("a.bin", 0, 1), ("a.bin", 1, 2)), Play(2, table, 7, [], ("a.bin", 0, 1), ("a.bin", 1, 2))];
+        long key = LoadPhaseSet.KeyOf(table.Id("D:\\g\\a.bin"), 3);
+        LoadPhasePlayRecord Disk(int number) => new(0, $"disk-{number}", DateTimeOffset.UnixEpoch.AddHours(10 + number), [], new HashSet<string>())
+        {
+            MatchNeed = new Dictionary<long, float> { [key] = 1 },
+            MatchWindowCovered = true,
+            MatchPlayId = $"csv-{number}",
+            FromDiskLog = true,
+        };
+        LoadRefillFileStat? Stat(string p) => new LoadRefillFileStat(100 * Block, 1);
+
+        LoadPhaseSetFile without = LoadPhaseSetBuilder.Build(plays, table, Stat, _ => false, 8, LoadPhaseSetRule.Default, DateTimeOffset.UnixEpoch, LoadPhaseSetRule.FillByFrequency, 8);
+        LoadPhaseSetFile with = LoadPhaseSetBuilder.Build(plays, table, Stat, _ => false, 8, LoadPhaseSetRule.Default, DateTimeOffset.UnixEpoch, LoadPhaseSetRule.FillByFrequency, 8,
+            null, null, [Disk(1), Disk(2)]);
+
+        Assert.Equal(Describe(without), Describe(with)); // 첫 로딩 목록·지시 파일 전용 블록·틈·플레이 수가 같음
+        Assert.Empty(without.MatchBlocks!);
+        Assert.Equal([new LoadPhaseMatchBlock("D:\\g\\a.bin", 3, 2, DateTimeOffset.UnixEpoch.AddHours(12).UtcTicks)], with.MatchBlocks);
+        Assert.Equal((0, 2), (without.MatchPlays, with.MatchPlays));
+        Assert.Equal((2, 2), (without.Plays, with.Plays));
+    }
+
+    private static string Describe(LoadPhaseSetFile file) => string.Join(";", file.Keys.Select(k =>
+        $"{k.Key}|{k.Phases}|{string.Join(",", k.Blocks)}|{string.Join(",", k.Gaps)}|{(k.ResidentBlocks is null ? "-" : string.Join(",", k.ResidentBlocks))}")) + $"|plays {file.Plays}";
 
     [Fact]
     public void AnAppearanceInAPlayThatEndedBeforeTheFileWasLastWrittenDoesNotCount()

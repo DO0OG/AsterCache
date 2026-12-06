@@ -12,7 +12,12 @@ namespace AsterCache.Service;
 internal readonly record struct LongFrame(long StartTick, long EndTick);
 
 /// LongFrames: 그 초에 끝난 100 ms 이상의 간격 (1 초 이상의 멈춤 포함, 없으면 null). 끊김 수 (Over100Ms, 100 ms 초과 1 초 미만) 와 기준이 다름.
-internal readonly record struct FrameSecond(long Second, int Frames, double MaxMs, int Over50Ms, int Over100Ms, int Pauses = 0, double PauseMaxMs = 0, IReadOnlyList<LongFrame>? LongFrames = null);
+/// Intervals: 그 초에 확정된 프레임 간격 전부 (끝 시각과 간격, 프레임 간격 기록을 켠 집계에서만 채움, 아니면 null).
+internal readonly record struct FrameSecond(long Second, int Frames, double MaxMs, int Over50Ms, int Over100Ms, int Pauses = 0, double PauseMaxMs = 0, IReadOnlyList<LongFrame>? LongFrames = null,
+    IReadOnlyList<FrameInterval>? Intervals = null);
+
+/// 프레임 간격 하나: 이 프레임 (Present 시작) 의 QPC 틱과 앞 프레임과의 간격 (QPC 틱).
+internal readonly record struct FrameInterval(long EndTick, long DeltaTicks);
 
 /// 게임 프로세스의 프레임 간격 표본 공급원. 프레임 시각을 얻는 방법 (ETW) 과 집계를 분리해 테스트가 가짜로 바꿀 수 있게 합니다.
 internal interface IFrameSource : IDisposable
@@ -49,7 +54,7 @@ internal interface IFrameSource : IDisposable
 
 /// Present 시작 이벤트의 (프로세스, 시각) 을 확정 때까지 모아 두었다가, 확정할 때 프로세스별로 이벤트 시각 순서로 정렬해 이웃한 이벤트 사이의 간격을 셉니다 (도착 순서가 아님).
 /// 이벤트 처리 스레드와 표본 루프 스레드가 함께 쓰며, 처리 경로 (`Add`) 는 고정 크기 배열에 쓰기만 하고 메모리를 할당하지 않습니다. 정렬과 집계는 표본 루프 스레드의 `Take` 에서 합니다.
-internal sealed class FrameBuckets(long originTick, long frequency, long startSecond = 0)
+internal sealed class FrameBuckets(long originTick, long frequency, long startSecond = 0, bool recordIntervals = false)
 {
     public const int MaxProcesses = 16;   // shortcut: 한 게임이 16 개를 넘는 실행 파일을 실행하면 나머지는 세지 않음, 필요해지면 늘림
     public const int MaxPending = 65536;  // 확정 전에 보관하는 이벤트 수 (300 fps 한 프로세스로 약 3.6 분어치): 넘치면 늦은 이벤트처럼 버림
@@ -87,6 +92,7 @@ internal sealed class FrameBuckets(long originTick, long frequency, long startSe
         public int Pauses;
         public long PauseMaxTicks;
         public List<LongFrame>? Long;
+        public List<FrameInterval>? Intervals;
     }
 
     public long Accepted { get { lock (_gate) { return _accepted; } } }
@@ -240,6 +246,11 @@ internal sealed class FrameBuckets(long originTick, long frequency, long startSe
                 {
                     long delta = qpc - previous;
                     _confirmedIntervals++;
+                    if (recordIntervals)
+                    {
+                        (t.Intervals ??= []).Add(new FrameInterval(qpc, delta)); // 프레임 간격 기록 (프레임 하나하나, 멈춤 포함)
+                    }
+
                     if (delta >= _over100Ticks)
                     {
                         (t.Long ??= []).Add(new LongFrame(previous, qpc)); // 새 긴 프레임 기록의 기준: 100 ms 이상, 상한 없음 (1 초 이상의 멈춤 포함). 아래의 끊김·멈춤 집계 기준은 그대로
@@ -262,7 +273,7 @@ internal sealed class FrameBuckets(long originTick, long frequency, long startSe
                 _lastSettled[proc] = qpc;
             }
 
-            return [.. seconds.Select(s => new FrameSecond(s.Key, s.Value.Frames, s.Value.MaxTicks * 1000.0 / frequency, s.Value.Over50, s.Value.Over100, s.Value.Pauses, s.Value.PauseMaxTicks * 1000.0 / frequency, s.Value.Long))];
+            return [.. seconds.Select(s => new FrameSecond(s.Key, s.Value.Frames, s.Value.MaxTicks * 1000.0 / frequency, s.Value.Over50, s.Value.Over100, s.Value.Pauses, s.Value.PauseMaxTicks * 1000.0 / frequency, s.Value.Long, s.Value.Intervals))];
         }
     }
 }
@@ -302,7 +313,7 @@ internal sealed class FrameTimeSession : IFrameSource
     private FrameTimeSession(string name, long originTick, bool diagnostic)
     {
         _name = name;
-        _buckets = new FrameBuckets(originTick, Stopwatch.Frequency, Math.Max(0, (Stopwatch.GetTimestamp() - originTick) / Stopwatch.Frequency - 1));
+        _buckets = new FrameBuckets(originTick, Stopwatch.Frequency, Math.Max(0, (Stopwatch.GetTimestamp() - originTick) / Stopwatch.Frequency - 1), recordIntervals: !diagnostic);
         _diagnostics = diagnostic ? new ConcurrentDictionary<int, long>() : null;
         _session = new TraceEventSession(name) { BufferSizeMB = BufferSizeMb };
         try

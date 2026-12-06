@@ -140,7 +140,7 @@ public sealed class PerReadDiskReadLogStoreTests
             new(Ticks(2), 100, 3, 8, 8, 0, ReadProcessAttribution.Unknown), // 두 구간에 걸쳐 두 행이 됨
         ];
         var snapshot = new PerReadDiskReadSnapshot(PlayStart, PlayStart.AddSeconds(1), reads, 0);
-        var layout = new IoReadLayout([new IoSummaryFile(@"D:\Games.bin")],
+        var layout = new IoReadLayout([new IoSummaryFile(@"D:\Games\a.bin")],
             [new IoReadLayoutRange(3, 100, 0, 4, 0), new IoReadLayoutRange(3, 104, 4, 4, 0)]);
 
         PerReadDiskReadLogStore.WriteForRun(runPath, snapshot, Guid.NewGuid().ToString("N"), Origin, [], layout, null,
@@ -149,6 +149,33 @@ public sealed class PerReadDiskReadLogStoreTests
 
         Assert.Equal(1u, Assert.Single(log.Records).RequestNumber); // 둘째 요청의 한 행만 남지 않음
         Assert.Equal(2UL, log.TruncatedRecords);
+    }
+
+    [Fact]
+    public void AStageThatReachedTheDiskLimitKeepsWhenItStoppedAndHowManyReadsWereDropped()
+    {
+        using var dir = new TestDirectory();
+        string path = Path.Combine(dir.Path, "limit.reads.bin");
+        var snapshot = new PerReadDiskReadSnapshot(PlayStart, PlayStart.AddSeconds(9),
+            [new PerReadDiskRead(Ticks(1_000_000), 100, 3, 4, 10, 0x02, ReadProcessAttribution.GameTree)], 1234, null, Ticks(8_500_000));
+        var layout = new IoReadLayout([new IoSummaryFile(@"D:\Games\a.bin")], [new IoReadLayoutRange(3, 100, 0, 16, 0)]);
+
+        Assert.True(PerReadDiskReadLogStore.StageForPlay(path, snapshot, Guid.NewGuid().ToString("N"), Origin, [@"D:\Games"], layout, 0, null, CancellationToken.None));
+        PerReadDiskReadLog log = PerReadDiskReadLogStore.Read(path);
+
+        Assert.Equal(1234UL, log.MissingReads);
+        Assert.Equal(8_500_000L, Assert.IsType<PerReadLearningMeta>(log.Learning).LimitReachedUs);
+        Assert.Equal(-1L, Assert.IsType<PerReadLearningMeta>(PerReadDiskReadLogStore.Read(StageLearningFile(dir.Path, "none.reads.bin")).Learning).LimitReachedUs); // 상한에 닿지 않은 기록은 -1
+    }
+
+    [Fact]
+    public void ReadingMoreRowsThanTheCallerCanHoldInMemoryIsRejected()
+    {
+        using var dir = new TestDirectory();
+        string path = StageLearningFile(dir.Path, "two.reads.bin");
+
+        Assert.Equal(2, PerReadDiskReadLogStore.Read(path, 2).Records.Count);
+        _ = Assert.Throws<InvalidDataException>(() => PerReadDiskReadLogStore.Read(path, 1));
     }
 
     [Fact]
@@ -233,13 +260,13 @@ public sealed class PerReadDiskReadLogStoreTests
         string path = StageLearningFile(dir.Path, "version-two.reads.bin");
         byte[] current = File.ReadAllBytes(path);
         const int fileCount = 2;
-        int trailerStart = current.Length - 20 - (fileCount * 32);
+        int trailerStart = current.Length - 28 - (fileCount * 32); // 현재 버전의 학습 메타데이터 머리는 20 바이트 + 상한 도달 시각 8 바이트
         using var legacy = new MemoryStream();
         legacy.Write(current, 0, trailerStart);
         legacy.Write(current, trailerStart, 20);
         for (int index = 0; index < fileCount; index++)
         {
-            legacy.Write(current, trailerStart + 20 + (index * 32), 24);
+            legacy.Write(current, trailerStart + 28 + (index * 32), 24);
         }
 
         byte[] versionTwo = legacy.ToArray();
@@ -260,8 +287,8 @@ public sealed class PerReadDiskReadLogStoreTests
         PerReadDiskRead[] reads = [.. Enumerable.Range(1, 3).Select(i => new PerReadDiskRead(Ticks(i), 100, 3, 4, 10, 0x02, ReadProcessAttribution.GameTree))];
         var snapshot = new PerReadDiskReadSnapshot(PlayStart, PlayStart.AddSeconds(1), reads, 0);
         var layout = new IoReadLayout([new IoSummaryFile(@"D:\Games\a.bin", false, 7, 1000, 99)], [new IoReadLayoutRange(3, 100, 0, 16, 0)]);
-        // 머리 96 + 파일 표 18 + 행 하나 40 + 학습용 메타데이터 52 (고정 20 + 파일 32)
-        int limit = 96 + 18 + 40 + 52;
+        // 머리 96 + 파일 표 18 + 행 하나 40 + 학습용 메타데이터 60 (고정 28 + 파일 32)
+        int limit = 96 + 18 + 40 + 60;
 
         PerReadDiskReadLogStore.WriteForRun(runPath, snapshot, Guid.NewGuid().ToString("N"), Origin, [@"D:\Games"], layout, null, limit, 0);
         PerReadDiskReadLog log = PerReadDiskReadLogStore.Read(PerReadDiskReadLogStore.RunPath(runPath));
@@ -283,7 +310,7 @@ public sealed class PerReadDiskReadLogStoreTests
         Assert.Throws<InvalidDataException>(() => PerReadDiskReadLogStore.Read(path));
 
         byte[] altered = [.. bytes];
-        altered[^(20 + (2 * 24))] ^= 0xFF; // 표지의 첫 바이트
+        altered[^(28 + (2 * 24))] ^= 0xFF; // 학습 메타데이터의 파일 수 첫 바이트
         File.WriteAllBytes(path, altered);
         Assert.Throws<InvalidDataException>(() => PerReadDiskReadLogStore.Read(path));
     }

@@ -36,6 +36,9 @@ public sealed class LiveSession : IDisposable
     /// 원시 추적 기록 없이 디스크 완료만 모을 때 요청하는 버퍼 크기.
     public const int DiskReadLogBufferMB = 16;
 
+    /// 디스크 완료와 함께 파일 수준 이벤트 (열기·읽기·닫기) 를 플레이 전체에 대해 모을 때 요청하는 버퍼 크기 (원시 추적 모드와 같음: 시스템 전체의 파일 이벤트가 같이 오므로).
+    public const int FileEventLogBufferMB = 64;
+
     /// 디스크 진단 모드는 게임 중 플러시 비용을 낮추기 위해 1초마다 내립니다.
     public static readonly TimeSpan DiskReadLogFlushInterval = TimeSpan.FromSeconds(1);
 
@@ -93,26 +96,32 @@ public sealed class LiveSession : IDisposable
     /// 개별 디스크 읽기 완료 (Stop 뒤에 읽음, 집계를 켜지 않았으면 null).
     public PerReadDiskReadSnapshot? PerReadDiskReads { get; private set; }
 
+    /// 파일 수준 이벤트 (열기·읽기 요청과 완료·닫기, Stop 뒤에 읽음, 켜지 않았으면 null).
+    public FileEventSnapshot? FileEvents { get; private set; }
+
+    /// 이 세션이 이벤트를 잃은 초와 그 초의 증가분 (1 초 주기 타이머가 읽은 값: 주기를 켠 세션만 채워짐).
+    public IReadOnlyDictionary<long, long> LostSeconds => _collector.LostSeconds.BySecond;
+
     /// 비관리자면 NotAdminException (세션을 만들기 전에 검사).
     public static LiveSession Start(IReadOnlyCollection<string> exeNames, string sessionName = DefaultSessionName, bool restartExisting = false,
         Func<bool>? isAdmin = null, DevicePaths? devices = null, int bufferMB = DefaultBufferMB, LiveListener? listener = null,
         TimeSpan? flushInterval = null, ILog? log = null, IReadOnlyCollection<string>? ioSummaryRoots = null, DiskRequestRing? requestRing = null,
-        bool diskReadLogOnly = false)
+        bool diskReadLogOnly = false, string? perReadSpillPath = null, string? fileEventSpillPath = null)
     {
         Elevation.RequireAdmin(isAdmin);
         try
         {
-            return Open(exeNames, sessionName, restartExisting, devices, bufferMB, listener, flushInterval, log, ioSummaryRoots, requestRing, diskReadLogOnly);
+            return Open(exeNames, sessionName, restartExisting, devices, bufferMB, listener, flushInterval, log, ioSummaryRoots, requestRing, diskReadLogOnly, perReadSpillPath, fileEventSpillPath);
         }
         catch (Exception) when (bufferMB > FallbackBufferMB)
         {
-            return Open(exeNames, sessionName, restartExisting, devices, FallbackBufferMB, listener, flushInterval, log, ioSummaryRoots, requestRing, diskReadLogOnly);
+            return Open(exeNames, sessionName, restartExisting, devices, FallbackBufferMB, listener, flushInterval, log, ioSummaryRoots, requestRing, diskReadLogOnly, perReadSpillPath, fileEventSpillPath);
         }
     }
 
     private static LiveSession Open(
         IReadOnlyCollection<string> exeNames, string sessionName, bool restartExisting, DevicePaths? devices, int bufferMB, LiveListener? listener,
-        TimeSpan? flushInterval, ILog? log, IReadOnlyCollection<string>? ioSummaryRoots, DiskRequestRing? requestRing, bool diskReadLogOnly)
+        TimeSpan? flushInterval, ILog? log, IReadOnlyCollection<string>? ioSummaryRoots, DiskRequestRing? requestRing, bool diskReadLogOnly, string? perReadSpillPath, string? fileEventSpillPath)
     {
         IReadOnlySet<uint>? gameDisks = ioSummaryRoots is { Count: > 0 } ? GameDiskNumbers(ioSummaryRoots) : null; // 세션을 열기 전에 한 번만 조회
         if (diskReadLogOnly && gameDisks is null)
@@ -127,6 +136,10 @@ public sealed class LiveSession : IDisposable
             KernelTraceEventParser.Keywords keywords = diskReadLogOnly
                 ? KernelTraceEventParser.Keywords.Process | KernelTraceEventParser.Keywords.DiskIO
                 : KernelTraceEventParser.Keywords.Process | KernelTraceEventParser.Keywords.FileIO | KernelTraceEventParser.Keywords.FileIOInit;
+            if (diskReadLogOnly && fileEventSpillPath is not null)
+            {
+                keywords |= KernelTraceEventParser.Keywords.FileIO | KernelTraceEventParser.Keywords.FileIOInit; // 파일 열기·읽기 요청 (Init) 과 완료·이름 (FileIO)
+            }
             if (!diskReadLogOnly && ioSummaryRoots is { Count: > 0 })
             {
                 keywords |= KernelTraceEventParser.Keywords.DiskIO; // 디스크 읽기 완료만: 위치·크기·지연이 오고, 파일은 끝난 뒤 배치로 정함
@@ -138,16 +151,32 @@ public sealed class LiveSession : IDisposable
                     readModeRoots: diskReadLogOnly ? null : ioSummaryRoots, observeSelfReads: !diskReadLogOnly)
                 : null;
             var collector = new KernelCollector(session.Source.Kernel, exeNames, devices ?? DevicePaths.FromSystem(), listener, ioSummary, requestRing,
-                PerReadBufferBudget.Shared, recordRaw: !diskReadLogOnly, trackFiles: !diskReadLogOnly);
+                PerReadBufferBudget.Shared, recordRaw: !diskReadLogOnly, trackFiles: !diskReadLogOnly, perReadSpillPath: perReadSpillPath, fileEventSpillPath: fileEventSpillPath);
             Task pump = Task.Run(() => session.Source.Process());
-            // 실시간 알림을 받는 쪽은 버퍼가 차기를 기다리지 않도록 짧은 간격으로 내려 보냄 (SessionFlush)
-            Timer? flusher = flushInterval is { } every ? new Timer(_ => SessionFlush.Flush(sessionName), null, every, every) : null;
+            // 실시간 알림을 받는 쪽은 버퍼가 차기를 기다리지 않도록 짧은 간격으로 내려 보냄 (SessionFlush). 같은 주기에 세션이 잃은 이벤트 수도 읽어 유실이 생긴 초를 남김.
+            Timer? flusher = flushInterval is { } every ? new Timer(_ =>
+            {
+                SessionFlush.Flush(sessionName);
+                NoteLost(session, collector);
+            }, null, every, every) : null;
             return new LiveSession(session, collector, pump, flusher, log, requestRing);
         }
         catch
         {
             session.Dispose();
             throw;
+        }
+    }
+
+    private static void NoteLost(TraceEventSession session, KernelCollector collector)
+    {
+        try
+        {
+            collector.NoteEventsLost(session.EventsLost);
+        }
+        catch (Exception e) when (e is not (StackOverflowException or OutOfMemoryException))
+        {
+            // 세션이 이미 멈춰 유실 수를 못 읽으면 직전 값 유지
         }
     }
 
@@ -217,6 +246,8 @@ public sealed class LiveSession : IDisposable
             DateTimeOffset endedAtUtc = DateTimeOffset.UtcNow;
             IoRequests = _collector.FinishIoRequests(endedAtUtc, EventsLost, _stoppedAtUtc);
             PerReadDiskReads = _collector.FinishPerReadDiskReads(_stoppedAtUtc ?? endedAtUtc);
+            FileEvents = _collector.FinishFileEvents();
+            _collector.NoteEventsLost(EventsLost); // 정지 직전 값으로 마지막 증가분을 남김
             return records;
         }
         catch (TraceIncompleteException)

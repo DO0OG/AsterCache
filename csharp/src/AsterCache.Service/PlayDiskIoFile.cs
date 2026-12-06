@@ -8,13 +8,13 @@ namespace AsterCache.Service;
 /// 게임 디스크의 초별 쓰기·읽기 완료 요약 파일 (`play_series` 폴더의 `<게임 키>_<시작 시각>.diskio.csv`).
 /// 플레이 기록과 맞추는 열은 t_s (관찰 시작 뒤 초) 와 at_unix_ms (그 초의 시작, UTC 유닉스 밀리초). 관찰을 시작한 시각은 플레이 시작과 몇 초 어긋날 수 있어 at_unix_ms 로 맞춥니다.
 /// observed_ms 는 그 초 가운데 세션이 켜져 있던 길이 (밀리초): 세션을 멈춘 초는 1000 보다 짧고, 멈춘 뒤의 초는 행이 없습니다.
-/// obs 열이 0 과 구분합니다: ok = 관찰한 초, lost = 세션이 이벤트를 잃었음 (어느 초인지는 모름), no_disk = 게임의 물리 디스크를 몰라 집계하지 않음, cap = 이 행 번호부터는 행 상한이라 담지 않음.
+/// obs 열이 0 과 구분합니다: ok = 관찰한 초, lost = 세션이 이벤트를 잃었음 (어느 초인지는 events_lost_n 열), no_disk = 게임의 물리 디스크를 몰라 집계하지 않음, cap = 이 행 번호부터는 행 상한이라 담지 않음.
 internal static class PlayDiskIoFile
 {
     public const string Suffix = ".diskio.csv";
 
     public const string Header = "t_s,at_unix_ms,obs,observed_ms,game_write_bytes,service_write_bytes,system_write_bytes,other_write_bytes,unknown_write_bytes,other_top_name,other_top_bytes,"
-        + "write_n,write_mean_ms,write_max_ms,game_read_n,game_read_mean_ms,game_read_max_ms,flush_n,stop_reason";
+        + "write_n,write_mean_ms,write_max_ms,game_read_n,game_read_mean_ms,game_read_max_ms,flush_n,stop_reason,events_lost_n";
 
     /// 파일 이름 (게임 키와 시작 시각은 초 단위 기록 파일과 같은 규칙).
     public static string FileName(string gameName, DateTimeOffset startedAt) => $"{PlaySeriesFile.StemFor(gameName, startedAt)}{Suffix}";
@@ -81,7 +81,8 @@ internal static class PlayDiskIoFile
                 .Append(',').Append(Name(r.OtherTopName)).Append(',').Append(r.OtherTopName is null ? string.Empty : Int(r.OtherTopBytes))
                 .Append(',').Append(Int(r.WriteCount)).Append(',').Append(Mean(r.WriteLatencySumUs, r.WriteCount)).Append(',').Append(r.WriteCount == 0 ? string.Empty : Ms(r.WriteLatencyMaxUs))
                 .Append(',').Append(Int(r.GameReadCount)).Append(',').Append(Mean(r.GameReadLatencySumUs, r.GameReadCount)).Append(',').Append(r.GameReadCount == 0 ? string.Empty : Ms(r.GameReadLatencyMaxUs))
-                .Append(',').Append(Int(r.FlushCount)).Append(',').Append(Name(series.StopReason)).Append('\n');
+                .Append(',').Append(Int(r.FlushCount)).Append(',').Append(Name(series.StopReason))
+                .Append(',').Append(series.LostBySecond is { } lostBySecond && lostBySecond.TryGetValue(r.T, out long lostNow) ? Int(lostNow) : "0").Append('\n'); // 그 초에 세션이 잃은 이벤트 수 (1 초 주기 표본)
         }
 
         if (series.Capped)
@@ -131,7 +132,7 @@ internal static class PlayDiskIoFile
 
     // 값 칸을 모두 비운 표지 행 (집계하지 않았거나 담지 않은 구간의 시작)
     private static void AppendMarker(StringBuilder sb, long t, long originMs, string obs, string? stopReason) =>
-        sb.Append(Int(t)).Append(',').Append(Int(originMs + (t * 1000))).Append(',').Append(obs).Append(',', 16).Append(Name(stopReason)).Append('\n');
+        sb.Append(Int(t)).Append(',').Append(Int(originMs + (t * 1000))).Append(',').Append(obs).Append(',', 16).Append(Name(stopReason)).Append(',').Append('\n');
 
     // 같은 게임 키의 suffix (.diskio.csv, 긴 프레임 파일은 .longframes.csv) 파일 가운데 시작 시각이 가장 늦은 KeepPerGame 개만 남깁니다. 지우지 못해도 다음 플레이에서 다시 시도합니다.
     internal static void Prune(string directory, string gameName, string suffix)

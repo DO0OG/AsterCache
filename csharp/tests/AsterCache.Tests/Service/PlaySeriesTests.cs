@@ -113,7 +113,7 @@ public sealed class PlaySeriesTests
         Assert.Equal(new PlaySeriesWriters(330, 30, 5000, 4596, "obs.exe", 4096), point.Writers); // 게임 둘의 합, 서비스, System, 그 밖은 chrome 500 + obs 4096 (이 초에 뜬 new.exe 는 셈하지 않음)
         string line = PlaySeriesFormat.Line(9, default, point);
         Assert.Equal(("330", "30", "5000", "obs.exe", "4096", "4596"), (Cell(line, "proc_write_game_bytes"), Cell(line, "proc_write_service_bytes"), Cell(line, "proc_write_system_bytes"), Cell(line, "proc_write_other_top_name"), Cell(line, "proc_write_other_top_bytes"), Cell(line, "proc_write_other_bytes")));
-        Assert.Equal("proc_write_other_bytes", PlaySeriesFormat.Header.Split(',')[^1]); // 새 열은 맨 끝
+        Assert.Equal("proc_write_other_bytes", PlaySeriesFormat.Header.Split(',')[^7]); // 그 뒤에 네트워크·유실 열 여섯 개가 더해짐
     }
 
     [Fact]
@@ -177,8 +177,8 @@ public sealed class PlaySeriesTests
         var point = new PlaySeriesPoint(null, null, null, null, null, null, null, null, null, null, null, null, 0, string.Empty, Writers: new PlaySeriesWriters(1, 2, 3, 44, "a,\"b\".exe", 44));
         string line = PlaySeriesFormat.Line(1, default, point);
 
-        Assert.EndsWith(",1,2,3,\"a,\"\"b\"\".exe\",44,44", line);
-        Assert.EndsWith(",1,2,3,plain.exe,44,44", PlaySeriesFormat.Line(1, default, point with { Writers = new PlaySeriesWriters(1, 2, 3, 44, "plain.exe", 44) }));
+        Assert.EndsWith(",1,2,3,\"a,\"\"b\"\".exe\",44,44,,,,,,", line); // 끝의 네트워크·유실 여섯 칸은 비어 있음
+        Assert.EndsWith(",1,2,3,plain.exe,44,44,,,,,,", PlaySeriesFormat.Line(1, default, point with { Writers = new PlaySeriesWriters(1, 2, 3, 44, "plain.exe", 44) }));
     }
 
     [Fact]
@@ -292,7 +292,7 @@ public sealed class PlaySeriesTests
         Assert.Equal((null, null), (start.GameReadBytes, start.GameWorkingSetMib)); // 앞의 값이 없는 첫 초
         Assert.Equal((30L * Mib, 2700L), (point.GameReadBytes, point.GameWorkingSetMib)); // 게임 프로세스만: 읽기 증가분 (새로 보인 프로세스는 셈하지 않음), 작업 집합 (2500 + 150 + 50)
         string[] names = PlaySeriesFormat.Header.Split(',');
-        Assert.Equal(["service_ops", "game_read_bytes", "game_ws_mib", "load_phase"], names[^27..^23]); // 그 뒤에 게임 밖 프로세스 열이 더해짐 (아래 시험)
+        Assert.Equal(["service_ops", "game_read_bytes", "game_ws_mib", "load_phase"], names[^33..^29]); // 그 뒤에 게임 밖 프로세스 열이 더해짐 (아래 테스트)
         string line = PlaySeriesFormat.Line(5, default, point);
         Assert.Equal(((30L * Mib).ToString(CultureInfo.InvariantCulture), "2700", "not_loading"), (Cell(line, "game_read_bytes"), Cell(line, "game_ws_mib"), Cell(line, "load_phase")));
         string unknown = PlaySeriesFormat.Line(5, default, point with { Load = LoadState.Unknown, GameReadBytes = null });
@@ -308,7 +308,8 @@ public sealed class PlaySeriesTests
             + "write_anyvol_top_name,write_anyvol_top_bytes,service_ops,game_read_bytes,game_ws_mib,load_phase";
         Assert.Equal(oldHeader + ",other_ws_mib,ws_grow_top_name,ws_grow_top_mib,yield_applied_n,service_read_bytes,service_stream_requested_bytes,service_stream_accepted_bytes,"
             + "pagefile_write_pages_n,modified_mib,cpu_core_max_pct,cpu_dpc_pct,cpu_interrupt_pct,gpu_shared_mib,gpu_3d_pct,sysdisk_queue,sysdisk_read_mean_ms,sysdisk_write_mean_ms,"
-            + "proc_write_game_bytes,proc_write_service_bytes,proc_write_system_bytes,proc_write_other_top_name,proc_write_other_top_bytes,proc_write_other_bytes", PlaySeriesFormat.Header); // 예전 열의 위치와 이름은 그대로
+            + "proc_write_game_bytes,proc_write_service_bytes,proc_write_system_bytes,proc_write_other_top_name,proc_write_other_top_bytes,proc_write_other_bytes,"
+            + "net_recv_bytes,net_send_bytes,net_recv_packets_n,net_send_packets_n,frame_events_lost_n,net_events_lost_n", PlaySeriesFormat.Header); // 예전 열의 위치와 이름은 그대로
 
         var builder = new PlaySeriesBuilder();
         List<ProcessUsage> first = [new(100, "game.exe", 0, 0, 0, 2000 * Mib), new(200, "AsterCache.Service.exe", 0, 0, 0, 300 * Mib), new(300, "chrome.exe", 0, 0, 0, 500 * Mib), new(301, "chrome.exe", 0, 0, 0, 100 * Mib), new(400, "obs.exe", 0, 0, 0, 200 * Mib)];
@@ -335,7 +336,7 @@ public sealed class PlaySeriesTests
     public void TheSystemWideColumnsComeLastAreDifferencesBetweenTwoReadingsAndALostValueLeavesOnlyItsCellsEmpty()
     {
         string[] names = PlaySeriesFormat.Header.Split(',');
-        Assert.Equal(["pagefile_write_pages_n", "modified_mib", "cpu_core_max_pct", "cpu_dpc_pct", "cpu_interrupt_pct", "gpu_shared_mib", "gpu_3d_pct", "sysdisk_queue", "sysdisk_read_mean_ms", "sysdisk_write_mean_ms"], names[^16..^6]);
+        Assert.Equal(["pagefile_write_pages_n", "modified_mib", "cpu_core_max_pct", "cpu_dpc_pct", "cpu_interrupt_pct", "gpu_shared_mib", "gpu_3d_pct", "sysdisk_queue", "sysdisk_read_mean_ms", "sysdisk_write_mean_ms"], names[^22..^12]);
 
         var builder = new PlaySeriesBuilder();
         ProcessorTime[] cores0 = [new(0, 1000, 0, 0), new(0, 1000, 0, 0)];
@@ -359,7 +360,7 @@ public sealed class PlaySeriesTests
         {
             string text = PlaySeriesFormat.Line(2, default, empty);
             Assert.Equal(names.Length, text.Split(',').Length);
-            Assert.All(text.Split(',')[^16..^6], cell => Assert.Equal(string.Empty, cell));
+            Assert.All(text.Split(',')[^22..^12], cell => Assert.Equal(string.Empty, cell));
         }
     }
 
@@ -433,6 +434,32 @@ public sealed class PlaySeriesTests
         same.AddRow("2,b");
         same.Close();
         Assert.Equal([PlaySeriesFormat.Header, "1,a", "2,b"], Lines(Path.Combine(folder, same.FileName)));
+    }
+
+    [Fact]
+    public void DiagnosticRetentionAlsoKeepsTheTotalSizeUnderTheLimitAndAlwaysKeepsTheNewestPlayEvenWhenItIsHuge()
+    {
+        using var dir = new TempDir();
+        string folder = dir.Combine("play_series");
+        _ = Directory.CreateDirectory(folder);
+        long gib = 1L << 30;
+        (int Day, long Bytes)[] plays = [(0, gib), (1, gib), (2, 3 * gib), (3, gib / 2)]; // 가장 최근 (3) 에 이어 3 GiB 를 더하면 한도 2 GiB 를 넘음
+        foreach ((int day, long bytes) in plays)
+        {
+            string stem = PlaySeriesFile.StemFor("Big Game", Start.AddDays(day));
+            using var stream = new FileStream(Path.Combine(folder, stem + FileEventLogStore.Suffix), FileMode.Create);
+            stream.SetLength(bytes); // 값을 쓰지 않는 긴 파일 (디스크를 거의 쓰지 않음)
+            File.WriteAllText(Path.Combine(folder, stem + ".reads.bin"), "r");
+        }
+
+        PlaySeriesFile.PruneDiagnosticFiles(folder, "Big Game");
+
+        foreach ((int day, _) in plays)
+        {
+            string stem = PlaySeriesFile.StemFor("Big Game", Start.AddDays(day));
+            Assert.Equal(day == 3, File.Exists(Path.Combine(folder, stem + FileEventLogStore.Suffix))); // 가장 최근 회만 남고, 3 GiB 회부터는 합계 한도 (2 GiB) 를 넘어 지움
+            Assert.Equal(day == 3, File.Exists(Path.Combine(folder, stem + ".reads.bin"))); // 같은 회의 파일은 함께
+        }
     }
 
     [Fact]
@@ -861,6 +888,59 @@ public sealed class PlaySeriesTests
         Assert.Equal(62.5, sample.GetProperty("frameSeconds").EnumerateArray().First().GetProperty("maxMs").GetDouble()); // 끊긴 초 목록은 그대로
         Assert.Equal("complete", sample.GetProperty("status").GetString());
         Assert.False(sample.TryGetProperty("seriesFile", out _)); // 기존 기록의 내용은 늘리지 않음
+    }
+
+    [Fact]
+    public async Task TheNetworkColumnsTheFrameIntervalFileAndTheStartStateOfAPlayReachTheRecordFiles()
+    {
+        using var dir = new TempDir();
+        var log = new ListLog();
+        using var counter = new DiskCounter();
+        long start = Stopwatch.GetTimestamp();
+        var frames = new FakeFrames();
+        frames.Seconds.Add(new FrameSecond(0, 3, 20, 0, 0, Intervals: [new FrameInterval(start + (Stopwatch.Frequency / 10), Stopwatch.Frequency / 60), new FrameInterval(start + (Stopwatch.Frequency / 5), Stopwatch.Frequency / 30)]));
+        var network = new FakeNetwork();
+        network.Seconds.Add(new NetworkSecond(0, 5000, 700, 6, 4));
+        var recorder = new PlayRecorder(dir.Combine("play_samples.json"), log, _ => counter, () => 8192, TimeSpan.FromMilliseconds(10), openFrames: (_, _) => frames, frameBlocker: _ => null,
+            openSeries: _ => new FakeSeries(), seriesDirectory: dir.Combine("play_series"), openNetwork: (_, _) => network, interventionFree: _ => true);
+        GameSettings game = Games.Make("Network Game", "Network Game.exe");
+        Assert.True(recorder.ObserveStart(game, new ProcessStart(61, game.ExeNames[0], start), null));
+        await counter.WaitForReadsGreaterThanAsync(4);
+        recorder.EndSession(game.Name);
+
+        string main = Assert.Single(SeriesFiles(dir, ".csv"), f => !f.EndsWith(".lists.csv", StringComparison.Ordinal));
+        string second0 = Assert.Single(Lines(main), l => l.StartsWith("0,", StringComparison.Ordinal));
+        Assert.Equal(("5000", "700", "6", "4"), (Cell(second0, "net_recv_bytes"), Cell(second0, "net_send_bytes"), Cell(second0, "net_recv_packets_n"), Cell(second0, "net_send_packets_n")));
+        Assert.Equal(("0", "0"), (Cell(second0, "frame_events_lost_n"), Cell(second0, "net_events_lost_n")));
+        Assert.Equal(PlaySeriesFormat.Header.Split(',').Length, second0.Split(',').Length);
+        Assert.True(network.Disposed);
+        Assert.Contains(61, network.Processes); // 게임 프로세스 번호를 네트워크 세션에도 알림
+
+        FrameIntervalLog intervals = FrameIntervalFile.Read(Assert.Single(SeriesFiles(dir, FrameIntervalFile.Suffix)));
+        Assert.Equal([100_000L, 200_000], intervals.Rows.Select(r => r.EndUs));
+        Assert.Equal([16_666u, 33_333], intervals.Rows.Select(r => r.DeltaUs));
+
+        using JsonDocument json = JsonDocument.Parse(File.ReadAllText(dir.Combine("play_samples.json")));
+        JsonElement sample = json.RootElement.GetProperty("games").GetProperty(game.Name).EnumerateArray().Last();
+        Assert.True(sample.GetProperty("interventionFree").GetBoolean());
+        Assert.Equal((828L, 30L, 0L), (sample.GetProperty("startStandbyMib").GetInt64(), sample.GetProperty("startFreeZeroMib").GetInt64(), sample.GetProperty("networkEventsLost").GetInt64()));
+    }
+
+    [Fact]
+    public async Task APlayWhoseNetworkSessionCannotOpenKeepsTheFrameRecordAndLeavesTheNetworkColumnsEmpty()
+    {
+        using var dir = new TempDir();
+        using var counter = new DiskCounter();
+        var frames = new FakeFrames();
+        frames.Seconds.Add(new FrameSecond(0, 100, 62.5, 1, 1));
+        var recorder = new PlayRecorder(dir.Combine("play_samples.json"), new ListLog(), _ => counter, () => 8192, TimeSpan.FromMilliseconds(10), openFrames: (_, _) => frames, frameBlocker: _ => null,
+            openSeries: _ => new FakeSeries(), seriesDirectory: dir.Combine("play_series"), openNetwork: (_, _) => throw new InvalidOperationException("no network session"));
+
+        _ = await Play(recorder, counter, "No Network Game", 62);
+
+        string main = Assert.Single(SeriesFiles(dir, ".csv"), f => !f.EndsWith(".lists.csv", StringComparison.Ordinal));
+        string second0 = Assert.Single(Lines(main), l => l.StartsWith("0,", StringComparison.Ordinal));
+        Assert.Equal(("100", string.Empty, string.Empty), (Cell(second0, "frames"), Cell(second0, "net_recv_bytes"), Cell(second0, "net_events_lost_n")));
     }
 
     [Fact]
@@ -1400,6 +1480,41 @@ public sealed class PlaySeriesTests
         public void Dispose()
         {
         }
+    }
+
+    private sealed class FakeNetwork : INetworkSource
+    {
+        private readonly object _gate = new();
+
+        public List<NetworkSecond> Seconds { get; } = [];
+        public List<int> Processes { get; } = [];
+        public bool Disposed { get; private set; }
+        public long AcceptedEvents => 1;
+        public long EventsLost => 0;
+
+        public void AddProcess(int pid)
+        {
+            lock (_gate)
+            {
+                Processes.Add(pid);
+            }
+        }
+
+        public void EndProcess(int pid)
+        {
+        }
+
+        public IReadOnlyList<NetworkSecond> TakeSettled(long throughSecond)
+        {
+            lock (_gate)
+            {
+                List<NetworkSecond> taken = [.. Seconds.Where(s => s.Second <= throughSecond)];
+                _ = Seconds.RemoveAll(s => s.Second <= throughSecond);
+                return taken;
+            }
+        }
+
+        public void Dispose() => Disposed = true;
     }
 
     private sealed class DiskCounter : IPlayDiskCounter

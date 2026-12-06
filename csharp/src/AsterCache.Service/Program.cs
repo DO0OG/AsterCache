@@ -72,10 +72,11 @@ BackgroundYield? backgroundYield = canApply ? new BackgroundYield(() => settings
 // 기록 전용 서비스는 예열기를 만들지 않음 (자동 모드와 작업 루프에도 넘기지 않음)
 // 프레임 간격 측정 (play.frame_times): 자동 추적을 막는 안티치트 판정과 게임별 추적 정책을 그대로 재사용해, 막히면 ETW 세션을 열지 않음
 var diskRequests = new DiskRequestRegistry(); // 추적 세션이 받는 게임 디스크 요청을 긴 프레임 기록 (플레이 기록) 이 찾아 씀
-AutoEnv? autoEnv = canApply ? AutoEnv.Create(journalDir, log, diskRequests) : null;
+AutoEnv? autoEnv = canApply ? AutoEnv.Create(journalDir, log, diskRequests, () => settings.Auto.RecordFileEvents) : null;
 if (canApply)
 {
     FrameTimeSession.StopStale(); // 서비스가 비정상 종료한 뒤 남은 세션을 치움
+    NetworkReceiveSession.StopStale();
 }
 
 var playRecorder = new PlayRecorder(canApply ? Path.Combine(dataDir, "play_samples.json") : null, log,
@@ -84,6 +85,7 @@ var playRecorder = new PlayRecorder(canApply ? Path.Combine(dataDir, "play_sampl
     openSystem: PlayRecorder.WindowsPlaySystemProbe.Open,
     // 배경 프로그램 우선순위 낮추기가 새로 적용하는 일이 없어 초 단위 기록의 "그 초에 새로 적용한 수" 는 늘 0 (기록 열은 그대로 둠)
     openSeries: canApply ? graphics => WindowsPlaySeriesProbe.Open(() => 0, log, graphics) : null, seriesDirectory: canApply ? Path.Combine(dataDir, "play_series") : null, seriesEnabled: () => settings.Play.Series, diskRequests: diskRequests,
+    openNetwork: canApply ? NetworkReceiveSession.Open : null, interventionFree: g => GamePolicy.IsInterventionFree(g, settings.Auto),
     isTraceBlocked: g => autoEnv?.TraceBlocker(g) is not null,
     blockedGameRunning: () => settings.Games.Any(g => autoEnv?.TraceBlocker(g) is not null && DispatchEnv.IsGameRunning(g))); // 막는 게임과 같이 실행 중이면 세션을 열지 않음 (게임이 이미 실행 중인 서비스 시작 때도)
 if (autoEnv is not null)

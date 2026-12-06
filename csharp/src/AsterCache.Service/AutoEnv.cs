@@ -25,6 +25,12 @@ public interface IAutoTrace : IDisposable
     /// 종료 뒤 파일 배치 로그에 쓸 개별 디스크 읽기 완료입니다.
     PerReadDiskReadSnapshot? PerReadDiskReads => null;
 
+    /// 종료 뒤 저장할 파일 수준 이벤트 (열기·읽기 요청과 완료·닫기). 켜지 않은 세션은 null.
+    FileEventSnapshot? FileEvents => null;
+
+    /// 이 세션이 이벤트를 잃은 초와 그 초의 증가분.
+    IReadOnlyDictionary<long, long> LostSeconds => new Dictionary<long, long>();
+
     /// 원시 기록을 이 시점의 내용으로 확정합니다 (세션은 디스크 읽기 관찰을 계속).
     void FreezeRawRecords();
 
@@ -550,8 +556,9 @@ public sealed class AutoEnv
     public DriveCapabilities Capabilities(string originRoot) => DriveCapabilities.Of(originRoot, SystemDrive, IsHdd);
 
     /// log 가 있으면 재배치의 이동·검증 읽기에 낮은 I/O 우선순위 힌트를 붙입니다 (자동 모드는 사용자 PC 를 덜 방해해야 함).
-    public static AutoEnv Create(string journalDir, ILog? log = null, DiskRequestRegistry? diskRequests = null)
+    public static AutoEnv Create(string journalDir, ILog? log = null, DiskRequestRegistry? diskRequests = null, Func<bool>? recordFileEvents = null)
     {
+        recordFileEvents ??= () => false;
         var cpu = new CpuLoad();
         var antiCheatLogged = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
         bool ShouldLogAntiCheat(string game, string result) => antiCheatLogged.TryAdd($"{game}\0{result}", 0);
@@ -645,11 +652,16 @@ public sealed class AutoEnv
             AnyRunning = exes => ProcessSnapshot.IsRunning(exes),
             SampleProcesses = ProcessSnapshot.UsageWithoutOpeningProcesses,
             ProcessNamesChecked = () => ProcessSnapshot.NamesChecked(),
-            StartTrace = (exes, listener, roots, ring, diskReadLogOnly) => new LiveAutoTrace(LiveSession.Start(
-                exes, TraceSessionName, restartExisting: true, listener: listener,
-                flushInterval: diskReadLogOnly ? LiveSession.DiskReadLogFlushInterval : listener is null ? null : EtwProcessWatcher.FlushInterval,
-                log: log, ioSummaryRoots: roots, requestRing: ring,
-                bufferMB: diskReadLogOnly ? LiveSession.DiskReadLogBufferMB : LiveSession.DefaultBufferMB, diskReadLogOnly: diskReadLogOnly), log, diskReadLogOnly),
+            StartTrace = (exes, listener, roots, ring, diskReadLogOnly) =>
+            {
+                string? fileEventPath = diskReadLogOnly && recordFileEvents() ? SpillPath(journalDir, roots, "fileio") : null;
+                return new LiveAutoTrace(LiveSession.Start(
+                    exes, TraceSessionName, restartExisting: true, listener: listener,
+                    flushInterval: diskReadLogOnly ? LiveSession.DiskReadLogFlushInterval : listener is null ? null : EtwProcessWatcher.FlushInterval,
+                    log: log, ioSummaryRoots: roots, requestRing: ring,
+                    bufferMB: fileEventPath is not null ? LiveSession.FileEventLogBufferMB : diskReadLogOnly ? LiveSession.DiskReadLogBufferMB : LiveSession.DefaultBufferMB,
+                    diskReadLogOnly: diskReadLogOnly, perReadSpillPath: SpillPath(journalDir, roots, "reads"), fileEventSpillPath: fileEventPath), log, diskReadLogOnly);
+            },
             StopStaleTraceSession = LiveSession.StopStale,
             DiskRequests = diskRequests,
             Canonicalize = events => TraceBuilder.CanonicalizeCase(events),
@@ -852,8 +864,46 @@ public sealed class AutoEnv
         }
     }
 
+    /// 읽기 기록을 디스크에 흘려 쓸 임시 파일 경로. 게임이 있는 디스크와 같은 디스크에는 쓰지 않으므로 (null) 그 경우 버퍼가 찰 때까지만 기록합니다.
+    /// 앞 서비스가 비정상 종료해 남긴 6 시간 넘은 임시 파일은 여기서 지웁니다.
+    internal static string? SpillPath(string journalDir, IReadOnlyCollection<string>? roots, string kind)
+    {
+        if (roots is not { Count: > 0 })
+        {
+            return null;
+        }
+
+        string directory = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(journalDir)) ?? string.Empty, "play_series");
+        try
+        {
+            if (roots.Any(root => VolumeDisks.SameDisk(root, directory)))
+            {
+                return null;
+            }
+
+            _ = Directory.CreateDirectory(directory);
+            foreach (string stale in Directory.EnumerateFiles(directory, ".spool-*.tmp"))
+            {
+                if (DateTime.UtcNow - File.GetLastWriteTimeUtc(stale) > TimeSpan.FromHours(6))
+                {
+                    File.Delete(stale);
+                }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+
+        return Path.Combine(directory, $".spool-{Guid.NewGuid():N}.{kind}.tmp");
+    }
+
     private sealed class LiveAutoTrace(LiveSession session, ILog? log, bool diskReadLogOnly) : IAutoTrace
     {
+        public FileEventSnapshot? FileEvents => session.FileEvents;
+
+        public IReadOnlyDictionary<long, long> LostSeconds => session.LostSeconds;
+
         public long EventsLost => session.EventsLost;
 
         public IoRequestSnapshot? IoRequests => session.IoRequests;

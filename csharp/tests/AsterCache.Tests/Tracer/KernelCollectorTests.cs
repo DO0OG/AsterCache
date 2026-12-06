@@ -1,4 +1,5 @@
 using AsterCache.Core.Trace;
+using AsterCache.Tests.Windows;
 using AsterCache.Tracer;
 using Xunit;
 
@@ -181,6 +182,76 @@ public sealed class KernelCollectorTests
 
         Assert.Single(reads.Reads);
         Assert.Equal(1, reads.DroppedReads);
+    }
+
+    [Fact]
+    public void APlayLongerThanTheMemoryBufferKeepsEveryReadInOrderThroughTheSpillFile()
+    {
+        using var dir = new TempDir();
+        var summary = new IoSummaryCollector(new DateTimeOffset(T0));
+        var c = new KernelCollector(["game.exe"], new DevicePaths([]), ioSummary: summary, maxPerReadReads: 64, perReadSpillPath: Path.Combine(dir.Path, "reads.spool"));
+        c.StartProcess(T0, 10, 1, "game.exe");
+        for (int i = 0; i < 10_000; i++)
+        {
+            c.AddDiskRead(3, i * 4096L, 4096, 1.0, T0.AddMilliseconds(i), paging: false, pid: 10, qpc: 1000 + i);
+            if (i % 32 == 31)
+            {
+                c.DrainPerReadWrites(); // 쓰기 속도와 무관하게 한 쪽이 찰 때마다 비움
+            }
+        }
+
+        PerReadDiskReadSnapshot reads = Assert.IsType<PerReadDiskReadSnapshot>(c.FinishPerReadDiskReads(new DateTimeOffset(T0.AddSeconds(20))));
+
+        Assert.Equal(10_000, reads.Reads.Count);
+        Assert.Equal(0, reads.DroppedReads);
+        Assert.Null(reads.LimitReachedTick);
+        Assert.Equal(Enumerable.Range(0, 10_000).Select(i => i * 4096L), reads.Reads.Select(r => r.DiskOffset));
+        reads.Release();
+        Assert.Empty(Directory.GetFiles(dir.Path)); // 임시 파일은 스냅샷을 놓을 때 지워짐
+    }
+
+    [Fact]
+    public void TheSpillFileStopsAtItsLimitAndTheSnapshotKeepsWhenAndHowManyReadsWereLeftOut()
+    {
+        using var dir = new TempDir();
+        var summary = new IoSummaryCollector(new DateTimeOffset(T0));
+        var c = new KernelCollector(["game.exe"], new DevicePaths([]), ioSummary: summary, maxPerReadReads: 64, perReadSpillPath: Path.Combine(dir.Path, "reads.spool"),
+            perReadSpillMaxBytes: 500 * PerReadDiskReadLogStore.RecordSize);
+        c.StartProcess(T0, 10, 1, "game.exe");
+        for (int i = 0; i < 800; i++)
+        {
+            c.AddDiskRead(3, i * 4096L, 4096, 1.0, T0.AddMilliseconds(i), paging: false, pid: 10, qpc: 1000 + i);
+            if (i % 32 == 31)
+            {
+                c.DrainPerReadWrites();
+            }
+        }
+
+        PerReadDiskReadSnapshot reads = Assert.IsType<PerReadDiskReadSnapshot>(c.FinishPerReadDiskReads(new DateTimeOffset(T0.AddSeconds(20))));
+
+        Assert.Equal(500, reads.Reads.Count);
+        Assert.Equal(300, reads.DroppedReads);
+        Assert.Equal(1000L + 500, reads.LimitReachedTick); // 상한을 넘긴 첫 읽기의 완료 시각
+        reads.Release();
+    }
+
+    [Fact]
+    public void ReadsCompletedAfterTheObservationEndAreCutFromTheEndOfTheSpooledList()
+    {
+        using var dir = new TempDir();
+        var summary = new IoSummaryCollector(new DateTimeOffset(T0));
+        var c = new KernelCollector(["game.exe"], new DevicePaths([]), ioSummary: summary, maxPerReadReads: 64, perReadSpillPath: Path.Combine(dir.Path, "reads.spool"));
+        c.StartProcess(T0, 10, 1, "game.exe");
+        for (int i = 0; i < 40; i++)
+        {
+            c.AddDiskRead(3, i * 4096L, 4096, 1.0, T0.AddMilliseconds(i), paging: false, pid: 10, qpc: 1000 + i);
+        }
+
+        c.StopObservationAt(new DateTimeOffset(T0.AddSeconds(1)), endedAtTick: 1029, "game exit");
+        PerReadDiskReadSnapshot reads = Assert.IsType<PerReadDiskReadSnapshot>(c.FinishPerReadDiskReads(new DateTimeOffset(T0.AddSeconds(20))));
+
+        Assert.Equal(30, reads.Reads.Count); // qpc 1000..1029 까지만
+        reads.Release();
     }
 
     [Fact]

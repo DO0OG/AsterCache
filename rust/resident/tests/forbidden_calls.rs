@@ -30,6 +30,9 @@ const BANNED: &[&str] = &[
     "MapViewOfFile",
     "PrefetchVirtualMemory",
     "LoadLibraryExW",
+    // 문서화되지 않은 스레드 정보 호출 (입출력 우선순위는 핸들 힌트만 씀).
+    "NtSetInformationThread",
+    "NtQueryInformationThread",
 ];
 
 fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {

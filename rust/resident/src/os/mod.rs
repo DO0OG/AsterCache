@@ -7,9 +7,9 @@
 pub mod clock;
 pub mod disk;
 pub mod guarded_read;
-pub mod io_priority;
 pub mod memory;
 pub mod ntdll;
+pub mod pdh;
 pub mod processes;
 pub mod reread;
 pub mod service;

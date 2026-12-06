@@ -60,9 +60,6 @@ pub const REREAD_ALPHA: f64 = 0.25;
 pub const REREAD_SAMPLE_EVERY_MS: u64 = 500;
 pub const REREAD_PROCESS_SAMPLE_MAX_AGE_MS: u64 = 3_000;
 pub const REREAD_MIN_ROUND_GAP_MS: u64 = 2000;
-/// W293 최종값이 없으므로 설계의 0~7 전체 우선순위 합을 사용합니다.
-pub const REREAD_PRIORITY_FIRST: usize = 0;
-pub const REREAD_PRIORITY_LAST: usize = 7;
 /// 지킬 양이 현재 대기 목록의 1/3 을 넘지 않게 합니다.
 pub const REREAD_BETA_NUMERATOR: u64 = 1;
 pub const REREAD_BETA_DENOMINATOR: u64 = 3;

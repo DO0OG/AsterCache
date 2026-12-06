@@ -3169,6 +3169,7 @@ public sealed class AutoTracer
 
             if (AnyRegisteredGameRunning())
             {
+                LogLoadPhasesNotRebuilt(game, logSuffix);
                 return;
             }
 
@@ -3796,6 +3797,9 @@ public sealed class AutoTracer
         }
     }
 
+    private void LogLoadPhasesNotRebuilt(GameSettings g, string logSuffix) =>
+        _log.Info($"{g.Name}: load phase sets not rebuilt (a game is running or service is stopping){logSuffix}");
+
     private bool RebuildPublishedMatchRanges(Run run, TimeSpan? lockWait, string logSuffix, CancellationToken cancellationToken)
     {
         if (run.LoadPhasesRebuilt)
@@ -3804,7 +3808,18 @@ public sealed class AutoTracer
         }
 
         bool Cancelled() => cancellationToken.IsCancellationRequested || _shutdownSource.IsCancellationRequested || AnyRegisteredGameRunning();
-        if (Cancelled())
+        bool CancelledLogged()
+        {
+            if (!Cancelled())
+            {
+                return false;
+            }
+
+            LogLoadPhasesNotRebuilt(run.Game, logSuffix);
+            return true;
+        }
+
+        if (CancelledLogged())
         {
             return false;
         }
@@ -3812,19 +3827,24 @@ public sealed class AutoTracer
         bool complete = false;
         RunBelowNormal(() =>
         {
-            if (Cancelled())
+            if (CancelledLogged())
             {
                 return;
             }
 
             using AsterCache.Core.Apply.DataLock? gate = AsterCache.Core.Apply.DataLock.TryAcquire(run.Game.Plan, lockWait);
-            if (gate is null || Cancelled())
+            if (gate is null)
+            {
+                return;
+            }
+
+            if (CancelledLogged())
             {
                 return;
             }
 
             bool phaseStale = PhaseSetIsStale(run.Game);
-            if (Cancelled())
+            if (CancelledLogged())
             {
                 return;
             }
@@ -4227,7 +4247,7 @@ public sealed class AutoTracer
         {
             if (Cancelled())
             {
-                _log.Info($"{g.Name}: load phase sets not rebuilt (a game is running or service is stopping){logSuffix}");
+                LogLoadPhasesNotRebuilt(g, logSuffix);
                 return LoadPhaseOutcome.Cancelled;
             }
 

@@ -4726,6 +4726,7 @@ public sealed class AutoTracerTests : IDisposable
 
         EndAfterExitGrace();
 
+        Assert.True(HasLogLine("load phase sets not rebuilt (a game"));
         Assert.Equal(0, rebuilt);
         _rig.World.OnAnyRunning = null;
         _ = _rig.World.RunningExes.Remove("other.exe"); // 그 게임은 이미 끝남

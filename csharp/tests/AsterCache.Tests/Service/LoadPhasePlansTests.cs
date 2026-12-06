@@ -644,7 +644,7 @@ public sealed class LoadPhasePlansTests : IDisposable
         File.WriteAllBytes(Path.Combine(_root, "b.bin"), new byte[5 << 20]); // 한 파일만 (크기가 달라짐)
         List<string> lines = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch);
 
-        Assert.Equal(VolatileFiles.ConfirmedReplacementReason, AutoTracer.ReadVolatile(AutoTracer.VolatilePath(_game))[Path.Combine(_root, "b.bin")]); // 제자리 덮어쓰기도 ChangeTime 이 달라져 세대 교체로 분류
+        Assert.Equal(VolatileFiles.ChangedAloneReason, AutoTracer.ReadVolatile(AutoTracer.VolatilePath(_game))[Path.Combine(_root, "b.bin")]); // 파일 ID 가 같은 제자리 덮어쓰기는 확인된 교체가 아님
         Assert.Contains(lines, line => line.StartsWith("1 volatile file(s) marked from the plays", StringComparison.Ordinal));
         Assert.Equal([Path.Combine(_root, "a.bin")], LoadPhasePlans.Load(_game)!.Keys.SelectMany(k => k.Blocks).Select(b => b.Path).Distinct());
     }

@@ -1,4 +1,3 @@
-using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Enumeration;
 using AsterCache.Core.Model;
@@ -86,30 +85,16 @@ public static class IoLayoutScan
                 }
 
                 ct.ThrowIfCancellationRequested();
-                using var metadataHandle = UsnJournal.OpenAttributesOnly(path);
-                ct.ThrowIfCancellationRequested();
-                long changeTimeTicks = -1;
-                bool changedByChangeTime = true;
-                if (metadataHandle is not null)
-                {
-                    try
-                    {
-                        DateTime changeTimeUtc = DateTime.FromFileTimeUtc(FileTimes.ChangeTime(metadataHandle));
-                        changeTimeTicks = changeTimeUtc.Ticks;
-                        changedByChangeTime = changeTimeUtc > snapshot.ObservedAtUtc.UtcDateTime;
-                        ct.ThrowIfCancellationRequested();
-                    }
-                    catch (Exception e) when (e is Win32Exception or ArgumentOutOfRangeException)
-                    {
-                        changedByChangeTime = true; // ChangeTime 을 읽지 못하면 해당 플레이의 세대로 보지 않음
-                    }
-                }
+                (ulong? FileReference, long? ChangeTimeTicks)? generation = FileTimes.GenerationOf(path, ct.ThrowIfCancellationRequested);
+                long changeTimeTicks = generation?.ChangeTimeTicks ?? -1;
+                // ChangeTime 을 읽지 못하면 해당 플레이의 세대로 보지 않음
+                bool changedByChangeTime = generation?.ChangeTimeTicks is not { } ticks || new DateTime(ticks, DateTimeKind.Utc) > snapshot.ObservedAtUtc.UtcDateTime;
 
                 bool changedDuringSession = writtenUtc > snapshot.ObservedAtUtc.UtcDateTime || changedByChangeTime;
                 changed += changedDuringSession ? 1 : 0;
                 bool convertible = (attributes & (FileAttributes.Compressed | FileAttributes.Encrypted)) == 0;
                 mapper.AddFile(path, changedDuringSession, convertible, volume.Disk, extents.Select(e => volume.ToBytes(e)), length,
-                    () => metadataHandle is null ? null : UsnJournal.Identity(metadataHandle)?.FileReference, writtenUtc.Ticks, changeTimeTicks);
+                    () => generation?.FileReference, writtenUtc.Ticks, changeTimeTicks);
             }
         }
 

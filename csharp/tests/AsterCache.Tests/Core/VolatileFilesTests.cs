@@ -107,14 +107,14 @@ public sealed class VolatileFilesTests
     }
 
     [Fact]
-    public void AChangeTimeChangeConfirmsAReplacementBetweenPlays()
+    public void AChangeTimeChangeAloneIsNotAConfirmedReplacement()
     {
         const string path = @"D:\game\asset.bin";
         var change = new VolatileFiles.FileChange(path, 134_000_000_000_000_000, false, ChangeTimeChanged: true);
 
         Dictionary<string, string> marks = VolatileFiles.ClassifyChanges([], [path], _ => false, [change]);
 
-        Assert.Equal(VolatileFiles.ConfirmedReplacementReason, marks[path]);
+        Assert.Equal(VolatileFiles.ChangedAloneReason, marks[path]);
     }
 
     [Fact]

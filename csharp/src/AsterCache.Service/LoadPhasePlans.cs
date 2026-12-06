@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.ComponentModel;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -291,28 +290,7 @@ internal static class LoadPhasePlans
                         if (savedReference is not null || savedChangeTime is not null)
                         {
                             checkCancelled();
-                            using Microsoft.Win32.SafeHandles.SafeFileHandle? metadataHandle = UsnJournal.OpenAttributesOnly(path);
-                            checkCancelled();
-                            if (metadataHandle is not null)
-                            {
-                                if (savedReference is not null)
-                                {
-                                    currentReference = UsnJournal.Identity(metadataHandle)?.FileReference;
-                                }
-
-                                if (savedChangeTime is not null)
-                                {
-                                    try
-                                    {
-                                        currentChangeTime = DateTime.FromFileTimeUtc(FileTimes.ChangeTime(metadataHandle)).Ticks;
-                                    }
-                                    catch (Win32Exception)
-                                    {
-                                        currentChangeTime = null;
-                                    }
-                                }
-                            }
-
+                            (currentReference, currentChangeTime) = FileTimes.GenerationOf(path, checkCancelled) ?? (null, null);
                             checkCancelled();
                         }
 
@@ -436,24 +414,7 @@ internal static class LoadPhasePlans
                 return generation;
             }
 
-            ulong? reference = null;
-            long? changeTime = null;
-            using Microsoft.Win32.SafeHandles.SafeFileHandle? metadataHandle = UsnJournal.OpenAttributesOnly(path);
-            CheckCancelled();
-            if (metadataHandle is not null)
-            {
-                reference = UsnJournal.Identity(metadataHandle)?.FileReference;
-                CheckCancelled();
-                try
-                {
-                    changeTime = DateTime.FromFileTimeUtc(FileTimes.ChangeTime(metadataHandle)).Ticks;
-                }
-                catch (Exception e) when (e is Win32Exception or ArgumentOutOfRangeException)
-                {
-                    changeTime = null;
-                }
-            }
-
+            (ulong? reference, long? changeTime) = FileTimes.GenerationOf(path, CheckCancelled) ?? (null, null);
             CheckCancelled();
             generations[path] = generation = (reference, changeTime);
             return generation;
@@ -502,7 +463,6 @@ internal static class LoadPhasePlans
         long matchBytes = 0;
         foreach (LoadPhaseMatchBlock block in matchBlocks)
         {
-            CheckCancelled();
             matchBytes += Math.Min(LoadBoundaries.Block, file.Files[block.Path].Size - (block.Block * LoadBoundaries.Block));
         }
         string matchNote = matchBlocks.Count > 0 ? string.Empty

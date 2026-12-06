@@ -96,7 +96,7 @@ public static class VolatileFiles
         }
 
         var confirmed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (FileChange change in changes.Where(change => change.FileReferenceChanged || change.ChangeTimeChanged))
+        foreach (FileChange change in changes.Where(change => change.FileReferenceChanged))
         {
             string path = NormalizePath(change.Path);
             if (knownPaths.ContainsKey(path))

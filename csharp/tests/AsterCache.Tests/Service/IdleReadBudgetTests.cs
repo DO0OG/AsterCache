@@ -214,28 +214,6 @@ public sealed class IdleReadBudgetTests : IDisposable
     }
 
     [Fact]
-    public void TheSupplementTickPausesAtTheLimitAndContinuesOnceTheWindowHasPassed()
-    {
-        GameSettings g = Game();
-        Prewarmer p = Make(NoRewarm with { StartupWarmMaxMib = 40 }, g);
-        Assert.True(Assert.Single(p.RunServiceStart()).Ran);
-        Assert.True(p.SupplementPending("g"));
-        p.DiskReads.Add(g.OriginRoot, ReadPurpose.Idle, 25 * Gib, g.Name);
-
-        Ticks(p, 6, NoRewarm);
-
-        Assert.Single(_streamer.Seen); // 한가해도 계기 없는 보충은 쉼
-        Assert.True(p.SupplementPending("g"));
-
-        _now += TimeSpan.FromHours(25);
-        Ticks(p, 6, NoRewarm);
-
-        Assert.Equal(2, _streamer.Seen.Count); // 하루가 지나 다시 이어 읽음
-        Assert.False(p.SupplementPending("g"));
-        Assert.True(Used(p, ReadPurpose.Idle) >= 60 * Mib); // 보충이 읽은 나머지 (100 - 40 MiB) 는 계기 없는 읽기로 셈
-    }
-
-    [Fact]
     public void ASupplementReadByTheServiceStartPathIsNotLimited()
     {
         GameSettings g = Game();

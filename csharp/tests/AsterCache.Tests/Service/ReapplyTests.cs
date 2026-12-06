@@ -756,7 +756,7 @@ public sealed class ReapplyTests
         var reloader = new SettingsReloader(() => null, () => settings, _ => (watcher, null), log, null);
         var coordinator = new DiskReadCoordinator(new VolumeDisks(_ => new HashSet<uint>(), () => 0), log, () => 0);
         var worker = LegacyServiceMode.CreateWorker(settings, log, watcher, null, new FakeStreamer(),
-            new ReapplyChecker(NoIoEnv(), log), prewarm: null, auto: null, reload: reloader, dispatchEnv: new DispatchEnv(),
+            new ReapplyChecker(NoIoEnv(), log), auto: null, reload: reloader, dispatchEnv: new DispatchEnv(),
             coordinator: coordinator, playRecorder: new PlayRecorder(null, log), backgroundYield: null, quickExit: null, residentPlan: null);
 
         Assert.True(worker.IsRecordOnly);

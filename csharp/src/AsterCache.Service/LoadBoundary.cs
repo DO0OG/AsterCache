@@ -1,5 +1,4 @@
 using AsterCache.Core.Logging;
-using AsterCache.Core.Metrics;
 using AsterCache.Core.Prefetch;
 using AsterCache.Core.Settings;
 using AsterCache.Core.Trace;
@@ -15,11 +14,6 @@ public static class LoadBoundaryWatch
     public static readonly TimeSpan Interval = TimeSpan.FromSeconds(3);
     public static readonly TimeSpan Limit = TimeSpan.FromSeconds(120);
     public const int SampleBytes = 4096;
-
-    /// 게임 시작 때 경계 감시 결과를 남기는 기록기 (Program 이 canApply 일 때 넣음). 비어 있으면 아무것도 쓰지 않습니다.
-    public static BenchmarkRecorder? Recorder;
-
-    public static Func<string, bool> OrbitApplied { get; set; } = _ => false;
 
     /// 로딩 경계 감시가 회차마다 얻는 대여: 그 게임의 시작 스트림과 같은 예외만 (다른 등록 게임이 같은 디스크에서 돌면 거절, 도는 중 다른 게임이 시작하면 대여가 취소됨).
     public static Func<GameSettings, DiskReadCoordinator.Lease?> LeaseFrom(DiskReadCoordinator coordinator) =>
@@ -53,7 +47,7 @@ public static class LoadBoundaryWatch
     /// lease: 회차마다 읽기 전에 얻는 중재 대여 (null 을 돌려주면 이 회차는 읽지 않고 측정 없이 끝냄, 인자를 안 주면 대여를 요구하지 않는 옛 동작).
     /// 경계 도달 시간 (ms), 상한 안에 못 닿았거나 잴 수 없으면 null. 시계·대기·경계·표본 읽기는 시험이 바꿉니다 (기본은 실제 값, 대기는 ct 취소 시 바로 깨어남).
     public static int? Run(GameSettings game, AutoStatus status, ILog log, CancellationToken ct = default, Func<DateTimeOffset>? now = null, Action<TimeSpan>? sleep = null,
-        Func<GameSettings, LoadBoundary?>? boundary = null, Func<IReadOnlyList<(string Path, long Offset, int Bytes)>, ProbeResult?>? probe = null, BenchmarkRecorder? recorder = null,
+        Func<GameSettings, LoadBoundary?>? boundary = null, Func<IReadOnlyList<(string Path, long Offset, int Bytes)>, ProbeResult?>? probe = null,
         Func<DiskReadCoordinator.Lease?>? lease = null, Func<IReadOnlyList<(string Path, long Offset, int Bytes)>, CancellationToken, ProbeResult?>? probeWithStop = null)
     {
         now ??= () => DateTimeOffset.UtcNow;
@@ -68,14 +62,6 @@ public static class LoadBoundaryWatch
         var ops = b.Tier0.Select(e => new ReadOp(e.Path, e.Offset, e.Length)).ToList();
         var used = new List<(string Path, long Offset)>();
         DateTimeOffset start = now();
-        BenchmarkRecorder? rec = recorder ?? Recorder;
-        Arm arm = OrbitApplied(game.Name) ? Arm.Candidate : Arm.Baseline;
-        int? Done(int? ms) // 끝날 때마다 한 건 기록 (도달은 ProbeReadyMs, 미도달은 null)
-        {
-            rec?.Record(game.Name, start, ms, arm);
-            return ms;
-        }
-
         while (!ct.IsCancellationRequested)
         {
             TimeSpan elapsed = now() - start;
@@ -83,7 +69,7 @@ public static class LoadBoundaryWatch
             if (samples.Count < SampleCount)
             {
                 log.Info($"{game.Name}: tier0 probe not measurable (no unread sample positions left)");
-                return Done(null);
+                return null;
             }
 
             ProbeResult? result;
@@ -108,13 +94,13 @@ public static class LoadBoundaryWatch
                 int ms = (int)Math.Min(int.MaxValue, (now() - start).TotalMilliseconds);
                 status.RecordLoadBoundary(game.Name, ms, now());
                 log.Info($"{game.Name}: tier0 probe ready in {ms} ms");
-                return Done(ms);
+                return ms;
             }
 
             if (elapsed >= Limit)
             {
                 log.Info($"{game.Name}: tier0 probe not ready within {(int)Limit.TotalSeconds} s");
-                return Done(null);
+                return null;
             }
 
             sleep(Interval);

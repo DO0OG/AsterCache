@@ -30,14 +30,14 @@ public sealed class Worker : BackgroundService
     private readonly KeepAwake? _keepAwake;
     private readonly RiotPhaseWatcher? _riot;
     private readonly PlayRecorder? _playRecorder;
-    private readonly BackgroundYield? _backgroundYield;
-    private readonly BackgroundYield? _yieldRecovery; // 기록 전용에서도 이전 판이 남긴 우선순위 복구는 시작 때 한 번 돎 (새로 낮추지는 않음)
+    private readonly BackgroundYield? _yieldRecovery; // 이전 판이 남긴 우선순위 복구는 시작 때 한 번 돎 (새로 낮추지는 않음)
     private readonly QuickExitGuard? _quickExit;
     private readonly ResidentPlanExporter? _residentPlan;
     private readonly bool _recordOnly;
+    private readonly Action<CancellationToken>? _cleanTraceArchives;
     private readonly DiskReadCoordinator _coordinator;
     private readonly object _watchLock = new();
-    private readonly QueuedStarts _queuedStarts = new(); // 디스패처 대기열의 게임별 시작 수 (단계 스트림이 다른 게임의 시작이 기다리는지 봄)
+    private readonly QueuedStarts _queuedStarts = new(); // 디스패처 대기열의 게임별 시작 수 (스트림이 다른 게임의 시작이 기다리는지 봄)
     private readonly object _gameStateLock = new();
     private volatile AsterSettings _settings;
     private (IProcessWatcher Primary, IProcessWatcher? Fallback) _watchers;
@@ -62,13 +62,14 @@ public sealed class Worker : BackgroundService
     public Worker(AsterSettings settings, ILog log, IProcessWatcher primary, IProcessWatcher? fallback, IGameStreamer streamer, ReapplyChecker checker,
         ReapplyGate? gate = null, Prewarmer? prewarm = null, AutoMode? auto = null, SettingsReloader? reload = null, KeepAwake? keepAwake = null, DispatchEnv? dispatchEnv = null,
         RiotPhaseWatcher? riot = null, BootQuiet? quiet = null, DiskReadCoordinator? coordinator = null, PlayRecorder? playRecorder = null, Func<DateTimeOffset>? now = null, BackgroundYield? backgroundYield = null, QuickExitGuard? quickExit = null,
-        ResidentPlanExporter? residentPlan = null, bool recordOnly = false)
+        ResidentPlanExporter? residentPlan = null, bool recordOnly = false, Action<CancellationToken>? cleanTraceArchives = null)
     {
         _now = now ?? (() => DateTimeOffset.UtcNow);
         _tickProfile = new TickProfile(log, "reapply tick");
         _exits = new GameExitTracker(_now);
         _coordinator = coordinator ?? new DiskReadCoordinator(AsterCache.Windows.VolumeDisks.Shared, log);
         _recordOnly = recordOnly;
+        _cleanTraceArchives = cleanTraceArchives;
         _prewarm = recordOnly ? null : prewarm;
         _prewarm?.SetDiskReadCoordinator(_coordinator);
         _prewarm?.SetAuto(settings.Auto);
@@ -79,7 +80,6 @@ public sealed class Worker : BackgroundService
         _prewarm?.SetGameExitTracker(_exits);
         _reload = reload;
         _playRecorder = playRecorder;
-        _backgroundYield = recordOnly ? null : backgroundYield;
         _yieldRecovery = backgroundYield;
         _quickExit = quickExit;
         _residentPlan = residentPlan;
@@ -103,11 +103,6 @@ public sealed class Worker : BackgroundService
             _prewarm.LoadPhases = playRecorder.LoadPhases; // 게임 안 로딩 판정: 로딩인 동안 게임 중 디스크 읽기를 미룸
         }
 
-        if (_backgroundYield is not null && playRecorder is not null)
-        {
-            _backgroundYield.Footprint = playRecorder.Footprint; // 배경 양보도 같은 값으로 게임이 가져갈 양을 가늠해 모자랄 때만 비움
-        }
-
         _log = log;
         _riot = recordOnly ? null : riot ?? (_prewarm is null ? null : new RiotPhaseWatcher(() => _settings, RiotWatchEnv.Create(_prewarm), log)); // 설정 riot.champ_select_prewarm 이 꺼져 있으면 아무것도 부르지 않고 기다림
         DiskActivity.Log = log;
@@ -120,7 +115,6 @@ public sealed class Worker : BackgroundService
             RestreamCooldownMin = () => _settings.Auto.RestreamCooldownMin,
             StartStreamCapSeconds = () => _settings.Auto.StartStreamCapSeconds,
             StartStreamEnabled = () => _settings.Auto.StartStreamEnabled,
-            StageStreamEnabled = () => _settings.Auto.StageStreamEnabled,
             LoadPhasePrewarmEnabled = () => _settings.Auto.LoadPhasePrewarmEnabled,
             TraceBlocked = g => Detected.Of(g) is not null, // 추적이 금지된 게임 (등록값 또는 폴더 탐지): 집합을 만드는 쪽·쓰는 쪽 모두 같은 게이트
             AutoTraceOnly = g => _auto?.IsAutoTraceScopedKind(g) == true, // 등록값이나 탐지값에 두 종류의 증거가 있으면 더 엄한 증거가 함께 있어도 막음
@@ -132,7 +126,7 @@ public sealed class Worker : BackgroundService
         }, coordinator: _coordinator, streamResult: _playRecorder is null ? null : (start, result) => _playRecorder.RecordStartStream(start, result)); // 설정을 다시 읽어도 최신 값
         Func<bool> phaseEnabled = () => _settings.Auto.LoadPhasePrewarmEnabled;
         Func<GameSettings, bool> traceBlocked = g => Detected.Of(g) is not null;
-        LoadPhasePlans.Connect(phaseEnabled, traceBlocked); // 예열 목록 (런처 신호 예열·재예열 점검·보충 예열) 을 구간별 집합으로 바꿈: 꺼짐·추적 금지 게임이면 집합 파일을 조회하지 않음
+        LoadPhasePlans.Connect(phaseEnabled, traceBlocked); // 예열 목록 (런처 신호 예열·재예열 점검) 을 구간별 집합으로 바꿈: 꺼짐·추적 금지 게임이면 집합 파일을 조회하지 않음
         _dispatcher.PhaseSets = g => LoadPhasePlans.SetsOf(g, phaseEnabled, traceBlocked);
         _dispatcher.LoadPhases = playRecorder?.LoadPhases; // 스트림의 읽기와 종료 로그를 플레이 기록이 이미 모은 디스크 값과 이음
         _checker = checker;
@@ -171,10 +165,36 @@ public sealed class Worker : BackgroundService
     private static string WatchKey(AsterSettings s) =>
         $"{EffectiveWatcher(s)}|{s.PollMs}|" + string.Join('|', WatchNames(s, SystemMemory.TotalBytes()).Select(n => n.ToUpperInvariant()).Distinct().Order(StringComparer.Ordinal));
 
+    // 시작 때 한 번, 주 루프를 막지 않게 따로 돎. 실패해도 서비스는 계속 (취소는 조용히).
+    private void StartTraceArchiveCleanup(CancellationToken stoppingToken)
+    {
+        if (_cleanTraceArchives is not { } clean)
+        {
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                clean(stoppingToken);
+            }
+            catch (OperationCanceledException)
+            {
+                // 종료
+            }
+            catch (Exception e)
+            {
+                _log.Warn($"trace archive cleanup failed ({e.GetType().Name}: {e.Message})");
+            }
+        }, CancellationToken.None);
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _coordinator.SetServiceToken(stoppingToken);
         _yieldRecovery?.Recover(); // 직전 실행이 비정상 종료하며 낮춰 둔 우선순위가 있으면 먼저 되돌림
+        StartTraceArchiveCleanup(stoppingToken);
         if (_settings.Games.Count == 0 && _auto is null && _reload is null)
         {
             _residentPlan?.Rebuild();
@@ -237,39 +257,18 @@ public sealed class Worker : BackgroundService
         Task reload = Task.Run(() => ReloadLoopAsync(stoppingToken), CancellationToken.None);
         Task keep = Task.Run(() => KeepAwakeLoopAsync(stoppingToken), CancellationToken.None);
         Task residentPlan = _residentPlan is null ? Task.CompletedTask : Task.Run(() => ResidentPlanLoopAsync(stoppingToken), CancellationToken.None);
-        if (_backgroundYield is { } restarted)
-        {
-            _ = Task.Run(() => restarted.BeginIfGameRunning("service restarted", PrepareYieldAfterRestart, stoppingToken), CancellationToken.None); // 게임이 이미 떠 있는 채 시작한 서비스: 시작 이벤트는 오지 않으므로 Recover 가 끝난 지금 한 번 시작 (감시기가 먼저 돌기 시작한 뒤라 겹치는 시작 이벤트는 세션이 이미 열려 있어 건너뜀, 감시기 스레드를 막지 않게 따로)
-        }
-
-        Task yieldFast = _backgroundYield is { } yielder ? Task.Run(() => yielder.RunFastAsync(stoppingToken), CancellationToken.None) : Task.CompletedTask; // 게임 중 새로 뜬 프로세스에 배경 양보를 빨리 적용 (세션이 없으면 깨지 않음)
         Task auto = _auto is null ? Task.CompletedTask : Task.Run(() => _auto.RunAsync(stoppingToken), CancellationToken.None);
         Task riotWatch = _riot is null ? Task.CompletedTask : Task.Run(() => _riot.RunAsync(stoppingToken), CancellationToken.None); // 챔피언 선택 선읽기는 재배치 루프·게임 시작 처리와 따로
         try
         {
-            await Task.WhenAll(watch, consume, handle, reapply, reload, auto, keep, riotWatch, yieldFast, residentPlan);
+            await Task.WhenAll(watch, consume, handle, reapply, reload, auto, keep, riotWatch, residentPlan);
         }
         finally
         {
             _playRecorder?.Dispose();
             _auto?.Shutdown();
             _prewarm?.Shutdown();
-            _backgroundYield?.Shutdown(); // 예열이 끝난 뒤: 이후 도착한 Begin 은 무시되고 낮춘 우선순위는 모두 되돌림
             _log.Info("service stopped");
-        }
-    }
-
-    // 서비스 재시작 뒤 양보를 시작하기 직전에 부릅니다 (양보 쪽 락 안, 시작 확인과 같은 프로세스 목록): 떠 있는 등록 게임을 종료 추적에 올리고, 시작하면 안 되면 사유를 돌려줍니다.
-    // 종료 추적은 틱이 하는 Poll 을 한 번 앞당긴 것입니다 (같은 이름 목록, 같은 갱신: 떠 있으면 실행 중으로 올리고 없으면 유예 시작). 첫 30초 틱 전에 게임이 끝나도 종료 처리가 End 를 부르게 합니다. 서비스 시작 직후라 유예 (60초) 가 지날 수 없어 종료 목록은 비어 있습니다.
-    // 빠른 종료 보호는 시작 이벤트와 같은 판정 (QuickExitGuard.WouldBackOff 는 세션을 열지도 횟수를 소비하지도 않음): 떠 있는 등록 게임이 모두 물러나는 실행이면 시작하지 않습니다.
-    private string? PrepareYieldAfterRestart(IReadOnlyList<(int Pid, string Exe)> processes)
-    {
-        HashSet<string> names = new(processes.Select(p => p.Exe), StringComparer.OrdinalIgnoreCase);
-        lock (_gameStateLock)
-        {
-            _ = _exits.Poll(_settings.Games, names);
-            GameSettings[] running = [.. _settings.Games.Where(g => g.ExeNames.Any(names.Contains))];
-            return _quickExit is { } quickExit && running.Length > 0 && running.All(g => quickExit.WouldBackOff(g.Name)) ? "quick exit back-off" : null;
         }
     }
 
@@ -356,7 +355,7 @@ public sealed class Worker : BackgroundService
     {
         _riot?.NoteProcessStart(s.ExeName); // 리그 오브 레전드 게임 exe 가 뜨면 챔피언 선택 선읽기를 바로 멈춤
         GameSettings? game;
-        bool backOff = false; // 짧은 종료 뒤 물러나는 실행: 시작 스트림·배경 양보·자동 추적·그 게임의 트리거 예열을 하지 않음
+        bool backOff = false; // 짧은 종료 뒤 물러나는 실행: 시작 스트림·자동 추적·그 게임의 트리거 예열을 하지 않음
         bool newSession = false; // 그 게임이 실행 중이 아니었을 때의 시작 = 세션의 시작 (런처 → 본체 전환은 새 세션이 아님)
         bool finishPrevious = false;
         bool splitSession = false;
@@ -441,12 +440,7 @@ public sealed class Worker : BackgroundService
                 {
                     GameSettings started = game;
                     bool continuing = !newSession; // 세션의 첫 시작은 다른 프로세스가 보여도 디스크 읽기를 건너뛰지 않음 (같은 틱에 잡힌 두 실행 파일, 조회 실패)
-                    _ = Task.Run(() => RunPrewarm(() => touching.TouchAtGameStart(started, s.ExeName, continuing && OtherGameProcessRunning(started, s), startAt)), CancellationToken.None); // 시작 스트림·감시기 스레드를 막지 않게 따로, 그 게임의 캐시를 메모리 안에서 다시 만짐
-                }
-
-                if (_backgroundYield is { } yielder && !backOff)
-                {
-                    _ = Task.Run(() => yielder.Begin("game started", settle: false), CancellationToken.None); // 비우기는 감시기 스레드를 막지 않게 따로, 기다리지 않음 (배경 양보를 시작하는 유일한 경로: 런처·트리거 프로그램만으로는 시작하지 않음)
+                    _ = Task.Run(() => RunPrewarm(() => touching.TouchAtGameStart(started, s.ExeName, continuing && OtherGameProcessRunning(started, s))), CancellationToken.None); // 시작 스트림·감시기 스레드를 막지 않게 따로, 그 게임의 캐시를 메모리 안에서 다시 만짐
                 }
 
                 if (_auto is not null)
@@ -1044,8 +1038,6 @@ public sealed class Worker : BackgroundService
 
             _tickProfile.Mark("exits: tracker");
             _prewarm?.NoteGamesGone(grace);
-            _backgroundYield?.Tick(procs);
-            _tickProfile.Mark("exits: background yield");
             ObserveRunningGames(procs);
             foreach (GameSettings g in exited)
             {
@@ -1091,7 +1083,6 @@ public sealed class Worker : BackgroundService
 
         if (!others)
         {
-            _backgroundYield?.End(); // 다른 등록 게임이 없으면 낮춘 우선순위를 바로 되돌림
             if (_residentPlan is { Pending: true } plan)
             {
                 _ = Task.Run(plan.RetryPending, CancellationToken.None); // 미룬 지시 파일 새로 만들기는 등록 게임이 모두 끝난 첫 틱에 다시 시도 (틱 스레드를 막지 않게)

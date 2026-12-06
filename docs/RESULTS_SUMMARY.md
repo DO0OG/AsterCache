@@ -475,7 +475,7 @@ Per game, that is 9 runs of Call of Duty and 9 of League of Legends. Bytes read 
 | `disk yielded` | 0 | 1 |
 | Total | 2 | 57 |
 
-A `game already running` skip is a start that came while the game was already running; it can be a program that the game started after its first one, whose start stream could not run. The stage stream added afterwards reads the blocks of such a program right after it starts ([Automatic mode](AUTO_MODE.md#6-while-a-game-runs)). This log predates it, and its effect has not been measured.
+A `game already running` skip is a start that came while the game was already running; it can be a program that the game started after its first one, whose start stream could not run. The stage stream added afterwards, and since deleted, read the blocks of such a program right after it started. This log predates it, and its effect has not been measured.
 
 </details>
 
@@ -494,7 +494,7 @@ These are records of what the service did on one PC (2 TB SMR HDD, 32 GB RAM) on
 
 ### Frame-interval record (1.0.5 development builds, Call of Duty, four plays)
 
-(As of 2026-12-02: the holding and background yield described below and automatic relocation are off by default, because no gain for the game in real play has been confirmed. The replay values before and after relocation in this document read the reads in the order the layout was built from, so they are not evidence of a gain in real play.)
+(As of 2026-12-02: the holding and background yield described below showed no gain for the game in real play and were later deleted from the code, and automatic relocation is off by default. The replay values before and after relocation in this document read the reads in the order the layout was built from, so they are not evidence of a gain in real play.)
 
 From 1.0.5 the record also holds the frame interval of the game's processes per second (`play.frame_times`, `play.series`). In four plays of Call of Duty on this PC, the share of seconds in a match with a frame interval over 100 ms was 8.0% and 9.7% in the two plays before the service began to hold the cache (while a game runs, the service keeps the game's keep-list mapped as views in its own process so those pages are not pushed out of the standby list; `memory.keep_hold`), and 4.0% and 1.4% in the two plays after it. In the play with 1.4%, most of the held data was released right after the match began, so that play's low share cannot be credited to holding. Several other changes went in between these plays besides holding, the plays differed in free memory, in the programs running alongside, and in match length, and there are only four of them, so this is not a controlled comparison and does not establish the effect of holding. No comparison of load time exists.
 
@@ -507,7 +507,7 @@ From 1.0.5 the record also holds the frame interval of the game's processes per 
 - The hit rate at the moment of game start, and any history of the hit rate (only the latest value exists).
 - A split by program version (the log has no version).
 - The effect of the start stream on load times.
-- The effect of the stage stream (the blocks of a program the game starts after its first one) on load times and on the reads in the first 2 minutes after that program starts.
+- The effect of the deleted stage stream (the blocks of a program the game starts after its first one) on load times and on the reads in the first 2 minutes after that program starts.
 - A comparison of loading or stutter using the play record (`play record:` lines, `play_samples.json`) under controlled conditions; only the four plays above exist, with different conditions.
 
 No tally script is kept in the repository. Reading the line formats above with regular expressions gives the same values.

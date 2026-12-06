@@ -18,7 +18,6 @@ public sealed class WorkerGameStartTests : IAsyncDisposable
     private readonly CapturingWatcher _watcher = new();
     private Worker? _worker;
     private QuickExitGuard? _quickExit;
-    private BackgroundYield? _backgroundYield;
     private AutoMode? _auto;
     private Prewarmer? _prewarm;
     private DateTimeOffset? _workerNow;
@@ -61,7 +60,7 @@ public sealed class WorkerGameStartTests : IAsyncDisposable
             _ = Interlocked.Increment(ref _quietReads);
             return (long)TimeSpan.FromDays(1).TotalMilliseconds; // 부팅 조용 구간이 아님 (재적용 루프의 첫 틱이 시작됐는지 세는 용도)
         }, () => false, _log);
-        _worker = new Worker(new AsterSettings(1000, games), _log, _watcher, null, new FakeStreamer(), new ReapplyChecker(ReapplyTests.NoIoEnv(), _log), quiet: quiet, prewarm: _prewarm, coordinator: _coordinator, playRecorder: recorder, now: _workerNow is null ? null : () => _workerNow.Value, backgroundYield: _backgroundYield, quickExit: _quickExit, auto: _auto);
+        _worker = new Worker(new AsterSettings(1000, games), _log, _watcher, null, new FakeStreamer(), new ReapplyChecker(ReapplyTests.NoIoEnv(), _log), quiet: quiet, prewarm: _prewarm, coordinator: _coordinator, playRecorder: recorder, now: _workerNow is null ? null : () => _workerNow.Value, quickExit: _quickExit, auto: _auto);
         await _worker.StartAsync(CancellationToken.None);
         for (int i = 0; i < 200 && _watcher.OnStart is null; i++)
         {
@@ -161,7 +160,7 @@ public sealed class WorkerGameStartTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task BackedOffSessionSkipsTheStartStreamAndMemoryYieldButStillYieldsTheDisk()
+    public async Task BackedOffSessionSkipsTheStartStreamButStillYieldsTheDisk()
     {
         GameSettings game = Games.Make("backed off", "backed-off.exe") with { OriginRoot = @"D:\Games\backed-off" };
         DateTimeOffset now = new(2026, 11, 15, 12, 0, 0, TimeSpan.Zero);
@@ -172,17 +171,12 @@ public sealed class WorkerGameStartTests : IAsyncDisposable
         Assert.True(_quickExit.EndSession(game.Name)); // 짧은 종료 하나
         now = now.AddMinutes(1);
         _workerNow = now;
-        var world = new YieldWorld();
-        _ = world.Add(50, "big.exe", wsMib: 500);
-        _backgroundYield = world.Yielder(() => new AsterSettings(1000, [game]) with { Memory = new MemorySettings(BackgroundYield: true) }, _log);
         _ = await StartWorker(game);
 
         Start(game);
 
         await WaitUntil(() => _log.Lines.Any(line => line.Contains("backed-off.exe started", StringComparison.Ordinal))
             && _log.Lines.Any(line => line.Contains("start stream skipped (quick exit guard: backing off)", StringComparison.Ordinal)));
-        await Task.Delay(200); // 비동기로 도는 배경 양보가 불리지 않았음을 확인할 틈
-        Assert.Empty(world.Sets);
         Assert.Contains(_log.Lines, line => line.Contains("backed off: backing off for this run", StringComparison.Ordinal));
         Assert.True(_coordinator.IsRegistered(game.Name)); // 디스크 양보는 그대로
     }
@@ -364,28 +358,23 @@ public sealed class WorkerGameStartTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task RestartSplitRestoresTheMemoryYieldSplitsThePlayRecordingAndTheBackedOffRunDoesNotYieldAgain()
+    public async Task RestartSplitSplitsThePlayRecordingAndTheBackedOffRunIsCounted()
     {
         using var dir = new TempDir();
         GameSettings game = Games.Make("restart cleanup", "restart-cleanup.exe") with { OriginRoot = @"D:\Games\restart-cleanup" };
         DateTimeOffset time = DateTimeOffset.UtcNow;
         _workerNow = time;
         _quickExit = new QuickExitGuard(new QuickExitEnv { Now = () => time }, _log);
-        var world = new YieldWorld();
-        _ = world.Add(50, "big.exe", wsMib: 500);
-        _backgroundYield = world.Yielder(() => new AsterSettings(1000, [game]) with { Memory = new MemorySettings(BackgroundYield: true) }, _log);
         var recorder = new PlayRecorder(dir.Combine("play_samples.json"), _log, _ => null, sampleInterval: TimeSpan.FromMilliseconds(5));
         _ = await StartWorker(recorder, game);
         Start(game);
-        await WaitUntil(() => world.Sets.Contains((50, 1))); // 첫 실행의 배경 메모리 양보
+        await WaitUntil(() => _log.Lines.Any(line => line.Contains("restart-cleanup.exe started", StringComparison.Ordinal))); // 첫 실행의 시작 처리
 
         time = time.AddSeconds(20);
         _workerNow = time;
         _watcher.OnStart!(new ProcessStart(2, game.ExeNames[0], Stopwatch.GetTimestamp()) { DetectedAt = time });
 
-        await WaitUntil(() => world.Sets.Contains((50, 5))); // 이전 실행의 양보가 복원됨
-        await Task.Delay(200); // 물러나는 새 실행이 다시 양보를 시작하지 않았음을 확인할 틈
-        Assert.Equal(1, world.Sets.Count(set => set.Priority == 1));
+        await WaitUntil(() => _quickExit.IsBackingOff(game.Name));
         Assert.True(_quickExit.IsBackingOff(game.Name));
         await WaitUntil(() => File.Exists(dir.Combine("play_samples.json")));
         using JsonDocument json = JsonDocument.Parse(File.ReadAllText(dir.Combine("play_samples.json")));
@@ -449,12 +438,9 @@ public sealed class WorkerGameStartTests : IAsyncDisposable
         DateTimeOffset time = origin;
         _workerNow = time;
         _quickExit = new QuickExitGuard(new QuickExitEnv { Now = () => time, Background = Inline }, _log);
-        var world = new YieldWorld();
-        _ = world.Add(50, "big.exe", wsMib: 500);
-        _backgroundYield = world.Yielder(() => new AsterSettings(1000, [game]) with { Memory = new MemorySettings(BackgroundYield: true) }, _log);
         Worker worker = await StartWorker(game);
         _watcher.OnStart!(new ProcessStart(1, game.ExeNames[0], Stopwatch.GetTimestamp()) { DetectedAt = time });
-        await WaitUntil(() => world.Sets.Contains((50, 1)));
+        await WaitUntil(() => _log.Lines.Any(line => line.Contains("handled-exit.exe started", StringComparison.Ordinal)));
 
         time = origin.AddSeconds(100);
         _workerNow = time;
@@ -468,11 +454,10 @@ public sealed class WorkerGameStartTests : IAsyncDisposable
         await Task.Delay(300);
 
         Assert.DoesNotContain(_log.Lines, line => line == "Info: handled exit: exited"); // 재실행이 종료 처리를 한 번 더 하지 않음
-        Assert.Equal([(50, 1)], world.Sets); // 양보를 복원했다가 다시 비우지 않음 (두 번째 시작의 양보는 60초 안이라 무시)
     }
 
     [Fact]
-    public async Task ExitConfirmedAfterAPollSeenRunIsHandledOnceAndALaterRestartAfterAnEarlierYieldDoesNotRestoreOrRedoIt()
+    public async Task ExitConfirmedAfterAPollSeenRunIsHandledOnceAndALaterRestartDoesNotRedoIt()
     {
         using var dir = new TempDir();
         string exe = $"aster-seen-{Guid.NewGuid():N}.exe";
@@ -483,15 +468,12 @@ public sealed class WorkerGameStartTests : IAsyncDisposable
         DateTimeOffset time = origin;
         _workerNow = time;
         _quickExit = new QuickExitGuard(new QuickExitEnv { Now = () => time, Background = Inline }, _log);
-        var world = new YieldWorld();
-        _ = world.Add(50, "big.exe", wsMib: 500);
-        _backgroundYield = world.Yielder(() => new AsterSettings(1000, [game]) with { Memory = new MemorySettings(BackgroundYield: true) }, _log);
         Worker worker = await StartWorker(game);
         using var helper = Process.Start(new ProcessStartInfo(copy, "-n 60 127.0.0.1") { UseShellExecute = false, CreateNoWindow = true })!; // 게임이 아닌 시험용 대기 프로세스 (Poll 이 실제로 보게 함)
         try
         {
             _watcher.OnStart!(new ProcessStart(helper.Id, exe, Stopwatch.GetTimestamp()) { DetectedAt = time });
-            await WaitUntil(() => world.Sets.Contains((50, 1)));
+            await WaitUntil(() => _log.Lines.Any(line => line.Contains($"{exe} started", StringComparison.Ordinal)));
             time = origin.AddSeconds(1);
             _workerNow = time;
             worker.NoteGameExits(); // Poll 이 실행을 직접 봄
@@ -510,17 +492,13 @@ public sealed class WorkerGameStartTests : IAsyncDisposable
         worker.NoteGameExits(); // 종료 확정·처리
         await WaitUntil(() => _log.Lines.Contains("Info: seen exit: exited")); // 종료 처리 기록은 배경에서 남을 수 있어 나타날 때까지 기다림
         Assert.Single(_log.Lines, line => line == "Info: seen exit: exited");
-        Assert.Contains((50, 5), world.Sets); // 정상 종료 처리가 양보를 복원함
 
-        _backgroundYield.Begin("game started", settle: false); // 게임 exe 시작 전에 먼저 열린 세션
-        int afterLauncher = world.Sets.Count;
         time = origin.AddHours(2);
         _workerNow = time;
         _watcher.OnStart!(new ProcessStart(helper.Id + 1, exe, Stopwatch.GetTimestamp()) { DetectedAt = time });
         await Task.Delay(300);
 
         Assert.Single(_log.Lines, line => line == "Info: seen exit: exited"); // 재실행이 종료 처리를 한 번 더 하지 않음
-        Assert.Equal(afterLauncher, world.Sets.Count); // 게임 exe 시작에서 양보 복원도 재비우기도 없음
     }
 
     [Fact]

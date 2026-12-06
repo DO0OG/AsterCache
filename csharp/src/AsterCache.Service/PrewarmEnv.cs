@@ -2,7 +2,6 @@ using AsterCache.Core;
 using AsterCache.Core.Apply;
 using AsterCache.Core.Json;
 using AsterCache.Core.Plan;
-using AsterCache.Core.Plan.Orbit;
 using AsterCache.Core.Prefetch;
 using AsterCache.Core.Profiles;
 using AsterCache.Core.Settings;
@@ -100,11 +99,6 @@ public sealed class PrewarmEnv
 
     public Func<GameSettings, Func<bool>, ProbeResult?>? ProbePartialReadMsChecked { get; init; }
 
-    /// 끊긴 보충 예열을 이어 읽기 전에: 부분 예열 목록 (MaxStreamMib 로 잘린 것) 의 스케줄 앞쪽 bytes 에서 고른 표본을 읽어 잰 결과. 없거나 읽을 수 없으면 null (이어 읽지 않고 처음부터).
-    public Func<GameSettings, long, ProbeResult?>? ProbeDone { get; init; }
-
-    public Func<GameSettings, long, Func<bool>, ProbeResult?>? ProbeDoneChecked { get; init; }
-
     /// 원시 트레이스 (자동 트레이스 결과) 나 boot 트레이스 (가져온 프로필) 가 있는가. 기록 없는 게임의 통째·프로필 예열은 이 파일과 TraceExists 가 모두 없을 때만 합니다.
     public Func<GameSettings, bool> RawTraceExists { get; init; } = _ => false;
 
@@ -156,15 +150,6 @@ public sealed class PrewarmEnv
     /// 유지 회차·붙들기 목록이 쓰는 경기 가중 중요도 순서의 행 (없으면 null → RankedRows 순서 그대로). 사다리·시작 만지기는 이 값을 쓰지 않고 RankedRows 순서를 따릅니다. 기본은 없음 (시험용), Create 는 저장된 순위 목록.
     public Func<GameSettings, PlayRankedRows?> PlayRankedRows { get; init; } = _ => null;
 
-    /// 핫 집합 스트림 직전에 원래 op 목록으로 장치 표본을 모읍니다.
-    public Action<GameSettings, IReadOnlyList<ReadOp>, string?, DiskReadCoordinator.Lease?, CancellationToken, CancellationToken>? DeviceCalibration { get; init; }
-
-    /// 장치 표본 훅을 부를지 (모드가 off 면 거짓): 거짓이면 훅 인자를 만드는 메타데이터 읽기도 하지 않습니다. null 이면 훅이 있을 때 항상 부릅니다.
-    public Func<bool>? DeviceCalibrationEnabled { get; init; }
-
-    /// 스트림 노출과 같은 디스크 게임 시작을 예열 스레드에서 동기로 기록합니다.
-    public Action<GameSettings, double, bool>? OrbitExposure { get; init; }
-
     /// 현재 스레드의 읽기 I/O 우선순위를 낮음 (true) 또는 보통 (false) 으로 바꿈, 바꾸지 못하면 false. 핫 집합 스트림이 다른 읽기에 양보할 때 읽는 스레드에서 부릅니다. 시험 기본값은 항상 성공 (실제 호출 없음).
     public Func<bool, bool> SetReadIoLow { get; init; } = _ => true;
 
@@ -186,32 +171,10 @@ public sealed class PrewarmEnv
     /// 유지 목록을 중요한 순서로 걸으며 메모리에 있는 범위를 찾고 빠진 조각은 건너뜀 (범위, 디스크 읽기 상한, 취소, 읽은 양이 쌓일 때 부르는 알림): 시험은 가짜로 바꿉니다.
     public Func<IReadOnlyList<ReadOp>, long, CancellationToken, Action<long, double>, FindResult> FindResident { get; init; } = (ops, cap, ct, onGroup) => ResidentFinder.Find(ops, cap, ct, onGroup);
 
-    /// 설정 memory.keep_hold (게임 실행 중 유지 목록을 매핑 뷰로 붙들어 둠) 가 켜져 있는가. 시험 기본값은 꺼짐 (실제 호출 없음).
-    public Func<bool> KeepHoldEnabled { get; init; } = () => false;
-
-    /// 붙들 뷰 묶음을 엽니다 (게임 하나의 한 플레이에 하나). null 이면 붙들지 못함. 시험은 가짜로 바꿉니다.
-    public Func<IKeepHold>? OpenHold { get; init; }
-
-    /// 설정 memory.keep_sparse (게임 실행 중 예열에 든 스파스 파일 블록을 버퍼드 읽기로 다시 읽어 유지) 가 켜져 있는가. 시험 기본값은 꺼짐 (실제 호출 없음).
-    public Func<bool> KeepSparseEnabled { get; init; } = () => false;
-
-    /// 스파스 블록을 읽는 도구 (버퍼드 읽기만, 매핑 없음) 를 엽니다 (회차마다 하나). null 이면 읽지 못함. 시험은 가짜로 바꿉니다.
-    public Func<IBlockReader>? OpenBlockReader { get; init; }
-
-    /// 서비스 프로세스의 지금 작업 집합 (바이트): 붙든 양을 플레이 기록에 더할 때 붙들기 전 값과의 차이로 상한을 둡니다 (메모리 관리자가 줄여 간 만큼은 이미 가용에 들어 있음). 시험은 가짜로 바꿉니다.
-    public Func<long> WorkingSetBytes { get; init; } = () => Environment.WorkingSet;
-
-    /// 붙들면 안 되는 파일의 판정 (경로 → 사유, 붙들 수 있으면 null): 가변 파일 표시와 순위 목록을 만든 뒤 바뀐 파일, 게임이 쓰는 파일 중 조건 (크기 기록·업데이트 판정) 을 채우지 못한 것.
-    /// 판정할 정보가 없는 게임 (원시 트레이스가 한 번도 없어 가변 파일을 가려 본 적이 없음) 이면 null 이고 그 게임은 붙들지 않습니다.
-    public Func<GameSettings, HoldFileRules?> HoldExclusion { get; init; } = _ => new HoldFileRules(_ => null);
-
     /// 게임의 예열 목록·순위 목록이 바뀌었는지 가리는 입력 파일의 표지 (같으면 목록이 같음, 읽지 못하면 null → 매번 다시 계산). 시험 기본값은 항상 같음.
     public Func<GameSettings, string?> ListStamp { get; init; } = _ => string.Empty;
 
-    public static Func<GameSettings, bool> GameActiveOnDisk(IReadOnlyList<GameSettings> games,
-        Func<string, string, bool> sameDisk, Func<GameSettings, bool> gameRunning) => OrbitRuntime.GameActiveOnDisk(games, sameDisk, gameRunning);
-
-    public static PrewarmEnv Create(OrbitCalibration? orbitCalibration = null, OrbitRuntime? orbitRuntime = null, Func<bool>? standbyLadder = null, Func<bool>? keepHold = null, Func<bool>? keepHoldWritten = null, Func<string, IReadOnlyList<AsterCache.Core.Trace.SessionSpan>>? playSessions = null, Func<bool>? keepSparse = null)
+    public static PrewarmEnv Create(Func<bool>? standbyLadder = null)
     {
         Func<GameSettings, bool> gameRunning = DispatchEnv.IsGameRunning;
         Func<string, string, bool> sameDisk = VolumeDisks.SameDisk;
@@ -228,15 +191,6 @@ public sealed class PrewarmEnv
             SameDisk = sameDisk,
             SetReadIoLow = low => ThreadIoPriority.TrySet(low ? IoPriority.Low : IoPriority.Normal),
             StandbyLadderEnabled = standbyLadder ?? (() => false),
-            KeepHoldEnabled = keepHold ?? (() => false),
-            OpenHold = () => new ViewHold(),
-            KeepSparseEnabled = keepSparse ?? (() => false),
-            OpenBlockReader = () => new BufferedBlockReader(),
-            HoldExclusion = g =>
-            {
-                IReadOnlyList<AsterCache.Core.Trace.SessionSpan> plays = playSessions?.Invoke(g.Name) ?? [];
-                return HoldRules(g, keepHoldWritten?.Invoke() == true, GameUpdated, [.. plays.Select(s => s.Session)], plays.Count > 0 ? plays[^1].EndUtc : null);
-            },
             Lists = MemoryListInfo.Query,
             TouchRanges = StandbyTouch.Run,
             KeepProbeSamples = StandbyTouch.Probe,
@@ -244,24 +198,6 @@ public sealed class PrewarmEnv
             RankedRows = g => LoadRefillPlans.RankedRows(g),
             PlayRankedRows = g => LoadRefillPlans.PlayRankedRows(g),
             IsSparse = p => FileGuards.IsSparse(p),
-            DeviceCalibrationEnabled = orbitRuntime is null ? null : () => orbitRuntime.Mode != "off",
-            DeviceCalibration = orbitCalibration is null ? null : (g, ops, antiCheat, lease, ct, limit) =>
-            {
-                string disk = orbitCalibration.KeyOf(g);
-                DeviceFit? before = orbitCalibration.Envelope(disk);
-                orbitCalibration.Sample(g, ops, antiCheat, lease, ct, limit);
-                if (before is not null && orbitCalibration.Envelope(disk) is null)
-                {
-                    _ = orbitRuntime?.Demote("coverage_invalidated");
-                }
-            },
-            OrbitExposure = orbitRuntime is null ? null : (g, seconds, interrupted) =>
-            {
-                if (orbitRuntime.Mode != "off")
-                {
-                    OrbitModel.NoteExposure(g, seconds, interrupted);
-                }
-            },
             CommonFirstOps = (g, maxBytes, skip) =>
             {
                 if (TracePhases.CommonOf(g) is not { } common)
@@ -336,8 +272,6 @@ public sealed class PrewarmEnv
             },
             ProbePartialReadMs = g => File.Exists(g.Trace) ? PrefetchStreamer.ProbePartialReadMs(g) : null,
             ProbePartialReadMsChecked = (g, canIssue) => File.Exists(g.Trace) ? PrefetchStreamer.ProbePartialReadMs(g, canIssue) : null,
-            ProbeDone = (g, bytes) => File.Exists(g.Trace) ? PrefetchStreamer.ProbeScheduledHead(g, bytes) : null,
-            ProbeDoneChecked = (g, bytes, canIssue) => File.Exists(g.Trace) ? PrefetchStreamer.ProbeScheduledHead(g, bytes, canIssue) : null,
             ProbeReadMs = g => File.Exists(g.Trace) ? PrefetchStreamer.ProbeReadMs(g) : null, // 기록 없이 예열한 게임은 비교할 핫 집합이 없음
             ProbeReadMsChecked = (g, canIssue) => File.Exists(g.Trace) ? PrefetchStreamer.ProbeReadMs(g, canIssue) : null,
             ProbeSamplesChecked = (samples, canIssue) => CacheProbe.Probe(samples, canIssue: canIssue),

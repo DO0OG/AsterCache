@@ -237,7 +237,6 @@ public sealed partial class Prewarmer
     private ProbeResult? ProbeReadMsCore(GameSettings game, string purpose, CancellationToken ct, bool partial, out int slowRead)
     {
         slowRead = 0;
-        game = WithSparseMark(game); // 스파스를 뺀 예열의 표본은 읽지 않은 범위에서 고르지 않음
         using DiskReadCoordinator.Lease? lease = _coordinator?.TryBegin(game.OriginRoot, purpose, ct);
         if (_coordinator is not null && (lease is null || !lease.IsValid))
         {

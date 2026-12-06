@@ -128,7 +128,7 @@ public sealed class PrefetchStreamerTests : IDisposable
         List<ReadOp[]> batches = [];
 
         (StreamStats stats, bool complete) = new PrefetchStreamer().StreamPrewarmCoordinated(_game, CancellationToken.None, (done, _) => events.Add("progress " + (done >> 20)), 200 * Mib, 0,
-            () => true, allowReorder: false, null, batch =>
+            () => true, null, batch =>
             {
                 events.Add("batch");
                 batches.Add([.. batch]);
@@ -151,7 +151,7 @@ public sealed class PrefetchStreamerTests : IDisposable
         int issued = 0;
 
         (StreamStats stats, bool complete) = new PrefetchStreamer().StreamPrewarmCoordinated(_game, stop.Token, null, 8 * Mib, 0,
-            () => true, allowReorder: false, (_, _, _) => issued++);
+            () => true, (_, _, _) => issued++);
 
         Assert.False(complete);
         Assert.True(stats.Aborted);

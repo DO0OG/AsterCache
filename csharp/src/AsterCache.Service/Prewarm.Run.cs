@@ -1,5 +1,4 @@
 using System.ComponentModel;
-using System.Diagnostics;
 using AsterCache.Core;
 using AsterCache.Core.Json;
 using AsterCache.Core.Logging;
@@ -174,28 +173,6 @@ public sealed partial class Prewarmer
                 long? room = footprintMib is null ? roomMib : AvailableCap(game, WindowAvailableMib(availableRamMib), roomMib ?? long.MaxValue, footprintMib);
                 bool lowMemory = skip?.StartsWith("low memory", StringComparison.Ordinal) == true;
                 bool overBudget = skip is null && room is { } limit && hotMib > limit;
-                bool sparseOut = game.SkipSparse; // 이미 스파스를 뺀 사본 (식은 앞부분 다시 읽기) 은 표시를 지우지 않고 같은 범위를 읽음
-                if ((lowMemory || overBudget) && SparseMib(game with { SkipSparse = false }) is > 0 and long sparseMib)
-                {
-                    // 스파스 파일 범위는 사다리가 만지지 못해 가장 오래된 페이지로 남아 먼저 밀려남: 상한이 모자라면 메모리 예열에서 먼저 뺌 (존 배치는 그대로).
-                    // 표시는 이 게임의 사본에 실어 읽기 목록·표본·고정 목록이 같은 범위를 보게 하고, 게임별로 기억해 재예열·사다리 표본도 읽지 않은 범위를 재지 않게 함.
-                    sparseOut = true;
-                    game = game with { SkipSparse = true };
-                    warm = game;
-                    hotMib = Math.Max(0, hotMib - sparseMib);
-                    originalMib = Math.Max(0, originalMib - sparseMib);
-                    originalHotMib = originalMib;
-                    skip = Skip(hotMib << 20);
-                    lowMemory = skip?.StartsWith("low memory", StringComparison.Ordinal) == true;
-                    overBudget = skip is null && room is { } limitAfter && hotMib > limitAfter;
-                    _log.Info($"{game.Name}: {sparseMib} MiB in sparse files left out of the memory prewarm, the ladder cannot touch them");
-                }
-
-                if (skip is null || lowMemory)
-                {
-                    SetSparseOut(game.Name, sparseOut); // 이번 판정이 정함: 필요할 때만 켬
-                }
-
                 if (lowMemory || overBudget)
                 {
                     if (PartialCapMib(game, hotMib, WindowAvailableMib(availableRamMib), PhysCapMib(), roomMib ?? long.MaxValue, footprintMib) is { } capMib)
@@ -268,7 +245,6 @@ public sealed partial class Prewarmer
                 // 스트림이 끝났다는 알림이 나가기 전에 부분 예열 상태를 확정합니다 (자동 상태가 옛 상태를 보고 표시를 만들지 않게). 읽은 양은 설정한 상한이 아니라 실제 스트림 통계.
                 void Settle(StreamStats stats, bool shortFinish)
                 {
-                    string? inputs = PrewarmRun.InputStamp(game);
                     lock (_gate)
                     {
                         _memoryRunning.Remove(game.Name);
@@ -278,15 +254,14 @@ public sealed partial class Prewarmer
                             return; // 아무것도 읽지 못함: 성공이 아니므로 부분 상태도 만들지 않음
                         }
 
-                        _supplementNothingNew.Remove(game.Name);
-                        _resume.Remove(game.Name); // 일반 예열이 부분 상태를 교체함: 보충의 옛 이어 읽기 위치는 낡음
+                        _resume.Remove(game.Name); // 일반 예열이 부분 상태를 교체함: 옛 이어 읽기 위치는 낡음
 
                         if (memoryPartial is { } planned)
                         {
-                            SetMemoryPartialLocked(game, stats, planned.WarmedMib, planned.HotMib, inputs, listEnded: !shortFinish);
+                            SetMemoryPartialLocked(game, stats, planned.WarmedMib, planned.HotMib, listEnded: !shortFinish);
                             if (shortFinish && stats.GapBytes == 0)
                             {
-                                _resume[game.Name] = (planned.WarmedMib, stats.Bytes); // 한도로 마무리: 틈 없는 창 읽기라 보충이 그 창의 이 위치부터 이어 읽고, 사다리도 읽은 범위를 정확히 앎
+                                _resume[game.Name] = (planned.WarmedMib, stats.Bytes); // 한도로 마무리: 틈 없는 창 읽기라 사다리가 읽은 범위를 정확히 앎
                             }
                         }
                         else
@@ -295,8 +270,6 @@ public sealed partial class Prewarmer
                             if (_games.FirstOrDefault(x => string.Equals(x.Name, game.Name, StringComparison.OrdinalIgnoreCase))?.MaxStreamMib == game.MaxStreamMib)
                             {
                                 _partial.Remove(game.Name); // 설정 상한 그대로 읽었으면 남은 구간이 없음 (서비스 시작 상한으로 줄인 사본은 다름)
-                                _supplementReadProgress.Remove(game.Name);
-                                _supplementRetry.Remove(game.Name);
                             }
                         }
                     }
@@ -312,7 +285,7 @@ public sealed partial class Prewarmer
                     while (true)
                     {
                         streamed = StreamHot(warm, ct, zoneBytes, availableRamMib, memoryPartial is not null, Settle,
-                            allowReorder: memoryPartial is null && !HasPartialState(game.Name), roomMib: roomMib ?? long.MaxValue, allowWhileExiting: trigger, why: why, windowMib: memoryPartial?.WarmedMib ?? 0);
+                            roomMib: roomMib ?? long.MaxValue, allowWhileExiting: trigger, why: why, windowMib: memoryPartial?.WarmedMib ?? 0);
                         if (fellBack || memoryPartial is not null || streamed is not { Complete: false, MemoryStop: true }
                             || DiskReadLedger.Current == ReadPurpose.Idle && IdleReadsExhausted(game) // 첫 스트림이 쓴 만큼을 뺀 남은 양으로 두 번째 스트림도 다시 정함
                             || MemoryFallbackCapMib(game, finalReadMib, IdleReadRoom(game, roomMib) ?? long.MaxValue, ct) is not { } fallbackCap)
@@ -498,11 +471,11 @@ public sealed partial class Prewarmer
     // 핫 집합 스트림 한 번. 게임이 시작되면 (NoteGameStart) 다음 묶음 경계에서 멈춥니다. 단 keep_stream_on_game_start 가 켜졌고 그 게임의 스트림이면 ct 가 취소돼도 끝까지 읽습니다.
     // 같은 디스크에서 재배치가 시작했으면 읽지 않고 null.
     // settle: 끝까지 읽었을 때 (또는 아래 메모리 한도로 마무리했을 때, 두 번째 인자 true) StreamEnded 알림보다 먼저 부름 (읽은 통계를 받아 부분 예열 상태를 확정하거나 지움).
-    // 창 읽기 (partial) 와 allowFinish 가 켜진 읽기 (순서를 바꾸지 않는 보충) 는 메모리 한도에 걸려도 취소하지 않고 읽은 데까지로 마무리해 (Complete 와 MemoryStop 이 함께 참, CancelReason 은 가용·예비량) 돌려줍니다.
+    // 창 읽기 (partial) 와 allowFinish 가 켜진 읽기는 메모리 한도에 걸려도 취소하지 않고 읽은 데까지로 마무리해 (Complete 와 MemoryStop 이 함께 참, CancelReason 은 가용·예비량) 돌려줍니다.
     // 틈을 메우는 계획 (partial 아님) 이 마무리하면 통계의 GapBytes > 0 이라 호출 쪽이 읽은 양을 보수적으로 세고 이어 읽을 위치는 남기지 않습니다. limitBytes: 건너뛴 앞부분을 포함해 이만큼까지만 읽음.
     // windowMib: 읽는 창 (MiB) 의 크기, 틈 없는 창 읽기가 한도로 마무리했을 때 읽은 범위의 사다리를 만드는 데 씀 (0 이면 모름: 만들지 않음).
-    // skipBytes: 읽기 목록 앞쪽 이만큼은 이미 읽었으니 건너뜀 (끊긴 보충을 이어 읽음, 틈 메우기 없는 경로에서만). onTotal: 이번에 읽을 목록의 길이 (건너뛴 앞부분 제외).
-    private (StreamStats Stats, bool Complete, string? CancelReason, bool MemoryStop)? StreamHot(GameSettings game, CancellationToken ct, long? zoneBytes, long availableRamMib, bool partial = false, Action<StreamStats, bool>? settle = null, long skipBytes = 0, Action<long>? onTotal = null, bool allowReorder = true, long roomMib = long.MaxValue, bool allowWhileExiting = false, string? why = null, long limitBytes = long.MaxValue, bool allowFinish = false, long windowMib = 0)
+    // skipBytes: 읽기 목록 앞쪽 이만큼은 이미 읽었으니 건너뜀 (끊긴 부분 예열을 이어 읽음, 틈 메우기 없는 경로에서만). onTotal: 이번에 읽을 목록의 길이 (건너뛴 앞부분 제외).
+    private (StreamStats Stats, bool Complete, string? CancelReason, bool MemoryStop)? StreamHot(GameSettings game, CancellationToken ct, long? zoneBytes, long availableRamMib, bool partial = false, Action<StreamStats, bool>? settle = null, long skipBytes = 0, Action<long>? onTotal = null, long roomMib = long.MaxValue, bool allowWhileExiting = false, string? why = null, long limitBytes = long.MaxValue, bool allowFinish = false, long windowMib = 0)
     {
         using DiskReadCoordinator.Lease? lease = _coordinator?.TryBegin(game.OriginRoot, "prewarm stream", ct, preserveForGameRoot: _auto.KeepStreamOnGameStart ? game.OriginRoot : null, preserveGameKey: game.Name, allowWhileExiting: allowWhileExiting);
         if (_coordinator is not null && (lease is null || !lease.IsValid))
@@ -527,20 +500,16 @@ public sealed partial class Prewarmer
         }
 
         InvalidateResidencyProbe(game.Name);
-        using PrewarmRun run = PrewarmRun.Begin(game.Name); // 보충 등 바깥 회가 없는 경로도 이 스트림 한 번 동안은 계획을 재사용
+        using PrewarmRun run = PrewarmRun.Begin(game.Name); // 바깥 회가 없는 경로도 이 스트림 한 번 동안은 계획을 재사용
         DateTimeOffset? last = null;
         bool complete = false;
         bool shortFinish = false; // 메모리 한도로 읽은 데까지만 읽고 마무리함
         MemoryFit? fit = partial || allowFinish ? new MemoryFit(skipBytes, limitBytes) : null; // 창 읽기와 순서를 바꾸지 않는 읽기만: 읽은 데까지를 부분 예열로 남길 수 있음
         StreamStats? finalStats = null;
-        long startedAt = Stopwatch.GetTimestamp();
-        double? streamSeconds = null; // 사다리 시간이 노출 시간에 들어가지 않게 스트림이 끝난 때의 값
         // 읽기는 이 스레드 (묶음 점검 콜백도 같은 스레드) 에서 내므로 I/O 우선순위도 여기서 바꾸고 아래 finally 에서 되돌립니다.
         var readYield = new ReadYield(_env.SetReadIoLow, PrewarmYield.StartsYielding(why, _env.UptimeMs()));
         StreamRequeue? requeue = BeginRequeue(game, readYield.Exclude); // 읽는 묶음마다 곧바로 다시 만듦 (SOLAR 가 꺼져 있으면 null: 스트림은 지금과 같음)
-        double protectedSeconds = 0; // 스트림 앞과 도중의 보호가 쓴 시간
         DateTimeOffset protectCheckedAt = default; // 스트림 도중의 보호가 마지막으로 새로 고칠 때를 본 시각
-        double ExposureSeconds() => Math.Max(0, Stopwatch.GetElapsedTime(startedAt).TotalSeconds - (requeue?.Seconds ?? 0) - protectedSeconds); // 다시 만지기는 디스크 읽기가 아니므로 노출 시간에서 뺌
         try
         {
             using CancellationTokenRegistration leaseReg = lease?.Token.Register(() =>
@@ -565,19 +534,8 @@ public sealed partial class Prewarmer
                 maxBytes = Math.Min(maxBytes, allocationBytes);
             }
             RequeueTally protectedOthers = ProtectOthers(game, stop.Token, allowWhileExiting, readYield, skipBytes, maxBytes); // 디스크를 읽기 전에 (보정 읽기도 읽기): 트리거 예열은 하지 않음, 읽을 양이 작으면 하지 않음
-            protectedSeconds = protectedOthers.ProtectedSeconds;
             _requeued += protectedOthers;
             protectCheckedAt = _now(); // 방금 보호했으므로 도중의 판정은 그 뒤 ProtectCheckEvery 부터
-            // 트리거 예열은 보정 읽기를 하지 않음 (ORBIT 결정은 이미 쌓인 장치 구간만 쓰고 이번 스트림의 표본을 요구하지 않음)
-            if (!allowWhileExiting && _env.DeviceCalibration is not null && (_env.DeviceCalibrationEnabled?.Invoke() ?? true)) // 훅이 없거나 off 면 기준선과 같은 호출만 남김
-            {
-                using var calibrationTimer = PrewarmRun.Time(PrewarmPhase.Calibration);
-                IReadOnlyList<ReadOp> calibrationOps = _streamer is PrefetchStreamer ? PrefetchStreamer.IncumbentPrewarmOps(game, maxBytes, calibration.Token) : Array.Empty<ReadOp>();
-                calibration.Token.ThrowIfCancellationRequested();
-                lease?.NoteReadIssue("device calibration", calibrationOps.Sum(op => op.Length), true);
-                CalibrateDevice(game, calibrationOps, _env.AntiCheatOf(game), lease, calibration.Token);
-            }
-
             calibration.Token.ThrowIfCancellationRequested();
             RequeueSkipped(game, skipBytes, requeue, stop.Token); // 이어 읽기: 꼬리를 읽기 전에 건너뛴 앞부분을 한 번 만짐
             using (PrewarmRun.Time(PrewarmPhase.Common))
@@ -601,16 +559,15 @@ public sealed partial class Prewarmer
                     last = at;
                     Progress?.Invoke(game, done >> 20, (total + (1 << 20) - 1) >> 20);
                 }
-            }, maxBytes, skipBytes, () => !stop.IsCancellationRequested && !(fit?.Finished ?? false) && (lease?.IsValid ?? true), allowReorder,
+            }, maxBytes, skipBytes, () => !stop.IsCancellationRequested && !(fit?.Finished ?? false) && (lease?.IsValid ?? true),
                 (stage, bytes, isData) => lease?.NoteReadIssue(stage, bytes, isData), requeue is null ? null : batch =>
                 {
                     requeue.Touch(batch, stop.Token);
                     RequeueTally midStream = ProtectBetweenBatches(game, stop.Token, allowWhileExiting, readYield, requeue.Bytes, ref protectCheckedAt); // 묶음 읽기 → 묶음 점검 → 묶음 다시 만지기 → 다른 게임 보호
-                    protectedSeconds += midStream.ProtectedSeconds;
                     _requeued += midStream;
                 });
-            // 읽은 것을 버리지 않아도 될 때만 (오류·순서 바꿈 없음) 마무리로 남기고, 아니면 기존 메모리 취소와 같게 둠. 틈을 메운 계획은 읽은 곳이 앞쪽과 같다고 보장할 수 없어도 마무리하되 호출 쪽이 보수적으로 셈 (GapBytes).
-            bool clean = r.Item1.Bytes > 0 && r.Item1.Errors == 0 && !_streamer.WasPrewarmReordered(game);
+            // 읽은 것을 버리지 않아도 될 때만 (오류 없음) 마무리로 남기고, 아니면 기존 메모리 취소와 같게 둠. 틈을 메운 계획은 읽은 곳이 앞쪽과 같다고 보장할 수 없어도 마무리하되 호출 쪽이 보수적으로 셈 (GapBytes).
+            bool clean = r.Item1.Bytes > 0 && r.Item1.Errors == 0;
             bool limited = fit is { Finished: true } && !stop.IsCancellationRequested && (lease?.IsValid ?? true);
             shortFinish = limited && clean;
             if (limited && !clean)
@@ -621,7 +578,6 @@ public sealed partial class Prewarmer
             complete = r.Item2 && !stop.IsCancellationRequested && !limited;
             finalStats = r.Item1;
             LogYield(game.Name, r.Item1.Bytes, lease);
-            streamSeconds = ExposureSeconds();
             if (r.Item1.Bytes > 0 && (complete || (shortFinish && partial && r.Item1.GapBytes == 0 && windowMib > 0)))
             {
                 // 같은 디스크 대여 안에서: 게임 시작·대여 취소가 stop 으로 바로 멈춤. 한도로 마무리한 스트림은 창 읽기·이어 읽기 (partial: 틈 메우기 예산 0, 스트림이 읽은 목록 = 같은 창으로 계획한 목록) 일 때만 읽은 창의 앞부분을 만짐: 예산이 있는 계획으로 읽은 전체 경로는 목록이 달라질 수 있어 건너뜀
@@ -648,18 +604,8 @@ public sealed partial class Prewarmer
                 NoteStreamRead(game, finalStats); // 하루 읽기 집계: 끝까지 읽지 못하고 멈춘 스트림도 읽은 만큼 셈 (본 스트림이 0 바이트여도 끝의 앞부분 다시 읽기가 있으면 셈)
             }
 
-            bool interrupted = !complete && _streamGameStarted;
             _calibrationStop = null;
             (_streaming, _streamStop, _streamCancelDetail) = (null, null, null);
-            // shortcut: 스트림 PDH 는 순차 탐침과 비교할 수 없어 교차 확인을 배선하지 않음, 실측 이탈이 확인되면 끝까지 읽은 스트림의 실제 읽기 바이트/시간으로 다시 연결
-            try
-            {
-                _env.OrbitExposure?.Invoke(game, streamSeconds ?? ExposureSeconds(), interrupted);
-            }
-            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
-            {
-                _log.Warn($"{game.Name}: orbit exposure update skipped: {e.GetType().Name}");
-            }
 
             if ((complete || shortFinish) && finalStats is not null)
             {
@@ -676,30 +622,6 @@ public sealed partial class Prewarmer
         if (!readYield.Finish(_now()))
         {
             _log.Warn($"{game}: could not restore normal I/O priority after prewarm");
-        }
-    }
-
-    // 장치 표본 훅: 실패해도 스트림은 그대로 진행합니다 (취소는 아래 스트림이 판단). 읽기 시간이 CalibrationLimit 을 넘으면 그 표본은 훅이 버리고 (보정 자료에 넣지 않음) 예열을 계속합니다.
-    private void CalibrateDevice(GameSettings game, IReadOnlyList<ReadOp> ops, string? antiCheat, DiskReadCoordinator.Lease? lease, CancellationToken ct)
-    {
-        using var limit = new CancellationTokenSource(CalibrationLimit);
-        try
-        {
-            _env.DeviceCalibration?.Invoke(game, ops, antiCheat, lease, ct, limit.Token);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            // 취소 뒤에는 다음 읽기를 발행하지 않습니다.
-        }
-        catch (Exception e)
-        {
-            _log.Warn($"{game.Name}: device calibration skipped: {e.GetType().Name}");
-        }
-
-        if (limit.IsCancellationRequested && !ct.IsCancellationRequested)
-        {
-            PrewarmRun.NoteCalibrationCapped();
-            _log.Info($"{game.Name}: device calibration stopped at the {CalibrationLimit.TotalSeconds:F0} s limit, sample discarded");
         }
     }
 

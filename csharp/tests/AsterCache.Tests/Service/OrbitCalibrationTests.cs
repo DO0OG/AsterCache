@@ -152,7 +152,7 @@ public sealed class OrbitCalibrationTests : IDisposable
     public void SameDiskGameActivityBlocksCalibrationReads()
     {
         GameSettings other = Games.Make("Other", "other.exe") with { OriginRoot = @"D:\Games\Other" };
-        Func<GameSettings, bool> active = PrewarmEnv.GameActiveOnDisk([_game, other], (_, _) => true, g => g.Name == "Other");
+        Func<GameSettings, bool> active = _ => true; // 같은 디스크의 다른 게임이 실행 중
         var cal = new OrbitCalibration(_dir, _log, (path, offset, length, _) =>
         {
             _reads.Add((path, offset, length));
@@ -243,36 +243,6 @@ public sealed class OrbitCalibrationTests : IDisposable
         cal.Sample(_game, Ops, antiCheat, Lease(), default);
 
         Assert.Equal(expectedReads, _reads.Count);
-    }
-
-    [Fact]
-    public void CallerCancellationStopsCalibrationWhenKeepStreamIsEnabled()
-    {
-        using var caller = new CancellationTokenSource();
-        _latency = (count, _, _) =>
-        {
-            if (count == 1)
-            {
-                caller.Cancel();
-            }
-
-            return TimeSpan.FromMilliseconds(10);
-        };
-        OrbitCalibration cal = Make();
-        var streamer = new FakeStreamer();
-        var prewarmer = new Prewarmer([_game], streamer, new PrewarmEnv
-        {
-            AvailableRamMib = () => 16000,
-            GameRunning = _ => false,
-            ZoneBytes = _ => 1L << 30,
-            TraceExists = _ => true,
-            DeviceCalibration = (g, _, antiCheat, lease, ct, limit) => cal.Sample(g, Ops, antiCheat, lease, ct, limit),
-        }, _log, null, () => _t0, coordinator: _coordinator);
-        prewarmer.SetAuto(AutoSettings.Default with { KeepStreamOnGameStart = true });
-
-        _ = prewarmer.Run(_game, "test", ct: caller.Token);
-
-        Assert.Single(_reads);
     }
 
     [Fact]
@@ -537,34 +507,6 @@ public sealed class OrbitCalibrationTests : IDisposable
         Assert.NotNull(cal.Envelope(Disk));
         var misses = (JObject)((JObject)((JObject)((JObject)JsonRead.ReadFile(ModelPath)!)["disks"]!)[Disk]!)["misses"]!;
         Assert.NotEmpty((List<object?>)misses["seek"]!);
-    }
-
-    [Fact]
-    public void Prewarm_hook_runs_before_the_stream_and_its_exception_does_not_stop_it()
-    {
-        int calls = 0;
-        bool leaseSeen = false;
-        var streamer = new FakeStreamer();
-        var prewarmer = new Prewarmer([_game], streamer, new PrewarmEnv
-        {
-            AvailableRamMib = () => 16000,
-            GameRunning = _ => false,
-            ZoneBytes = _ => 1L << 30,
-            TraceExists = _ => true,
-            DeviceCalibration = (g, ops, antiCheat, lease, ct, _) =>
-            {
-                calls++;
-                leaseSeen = lease is { IsValid: true };
-                throw new InvalidOperationException("boom");
-            },
-        }, _log, null, () => _t0, coordinator: _coordinator);
-
-        PrewarmResult r = prewarmer.Run(_game, "test");
-
-        Assert.Equal(1, calls);
-        Assert.True(leaseSeen);
-        Assert.True(r.Ran);
-        Assert.Contains(_log.Lines, l => l.Contains("device calibration skipped", StringComparison.Ordinal));
     }
 
     [Fact]

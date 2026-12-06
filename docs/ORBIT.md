@@ -4,7 +4,7 @@
 
 > Details that continue from [How it works](../README.md#how-it-works) in the README.
 
-> This page describes the ORBIT calculation and benchmarks of the old C# service. The installed service in this build runs no automatic calibration or reordering. "Value-weighted ready time" is the data ready time weighted per loading scenario, and it differs from the real game loading time.
+> This page describes the ORBIT calculation and benchmarks. The automatic path in which the service calibrated the disk right before a prewarm and changed the read order (the wiring of automatic calibration, reordering, and the result gate) was deleted. The code used by `aster orbit`, `aster orbit-bench`, and `aster plan estimate`, and the scheduling of the model and shadow plan after a trace, remain. "Value-weighted ready time" is the data ready time weighted per loading scenario, and it differs from the real game loading time.
 
 ORBIT is a calculation that decides in which order a game's prewarm reads its data. It changes only the order. The data read and the amount read stay the same.
 
@@ -31,55 +31,6 @@ What is left is the later part, such as the map chunks of games that are often i
 
 </details>
 
-## When it turns on
-
-All of these must hold. Until they do, the current order is used.
-
-| Requirement | Detail |
-|---|---|
-| Mode | `active` (the default). See [Modes and safety](#modes-and-safety). |
-| A recorded game | The game has a trace and a prewarm list. |
-| Disk calibration | 38 prewarm streams on that disk (19 for fitting and 19 for calibration, per metric). |
-| Episode model | At least 3 valid play records and at least 1 interruption event. |
-
-To get the calibration sooner, run `aster orbit calibrate --disk <letter> [--samples N]` with the service stopped and all registered games closed. It stops as soon as the disk's seek-latency and throughput ranges (the calibration intervals) can be computed, usually around 40 samples, about 7 minutes.
-
-<details>
-<summary>Details: how the calibrate command samples</summary>
-
-- It takes up to N samples (default 60) at 10-second intervals.
-- It skips games that do not yet have a prewarm list, and draws samples from the pool of allowed game files on that disk.
-- It stays more than 64 MiB away from the most recent read position, to avoid drive cache hits.
-- These initial samples were collected in one time window, so the evidence that the calibration intervals cover the true values is weak. They are replaced once 38 samples have accumulated from the service's own prewarms.
-- To build the episode model from existing play records, stop the service, close all registered games, and run `aster orbit model --game <name>`.
-
-</details>
-
-## Checking that it is on
-
-- **Log.** Each decision writes one line to `service.log`, for example:
-
-  ```
-  <game>: orbit active, applied False, reason no_episode_model, blocks <n>, segments <n>, <ms> ms
-  <game>: orbit shadow, applied False, reason no_device_calibration, blocks <n>, segments <n>, <ms> ms
-  ```
-
-  `applied True` means the order was changed. When the mode drops to `shadow` automatically, a line `orbit mode changed to shadow: <reason>` is written.
-- **Status file.** `auto_status.json` has a `shadow_orbit` block with the keys `mode`, `applied`, `device_n`, `value_runs`, `lambda`, `d_low`, and `orbit_reason`.
-- **Plan file.** `<plans>\<game>.orbit.json` keeps the episodes, the interruption risk, and the recent decisions, including the rejection reason.
-
-<details>
-<summary>Details: what each reason means</summary>
-
-- `no_device_calibration`: the disk is not calibrated yet.
-- `no_episode_model`: no usable episode model yet.
-- `no_hazard_model`: no interruption rate yet.
-- `episode_regression`: a candidate was rejected because an episode would be later.
-- `timeout`: the 500 ms budget ran out.
-- `calculation_error`: the calculation failed; two in a row drop the mode to `shadow`.
-
-</details>
-
 ## Modes and safety
 
 Change the mode with `aster orbit mode off|shadow|active`.
@@ -88,18 +39,7 @@ Change the mode with `aster orbit mode off|shadow|active`.
 |---|---|
 | `off` | No calculation at all. |
 | `shadow` | Calculates and records, but keeps the current order. |
-| `active` | Default. Applies the new order when the rules above allow it. |
-
-It drops to `shadow` automatically on a significant deterioration, two consecutive calibration drifts (new measurements falling outside the calibration intervals), or two consecutive calculation exceptions, and never goes back up automatically. Calibration reads run only when no game is running and the disk is idle. ORBIT adds no keys to `config.json`.
-
-<details>
-<summary>Details: automatic demotion, safety rules</summary>
-
-- If the settings file is missing the mode is `active`; if it is corrupt, `shadow`.
-- Demotion triggers: a significant, bootstrap-confirmed deterioration in the existing `ProbeReadyMs` proxy; two consecutive calibration drifts (calibration-interval monitor failure); or two consecutive calculation exceptions.
-- Calibration reads run only while the service holds the disk's background-read lease (the permission to read in the background; it is cancelled when a game starts on that disk), and only when no game is running and the disk is idle. They run only for games whose anti-cheat policy allows new prewarm (no anti-cheat, or Vanguard).
-
-</details>
+| `active` | The default value. The installed service does not change the read order, so nothing actually changes. |
 
 ## Files
 
@@ -122,8 +62,6 @@ Deleting these files makes the service prewarm in the current order until the ca
 ## Limits and cautions
 
 - The measured gain is based on one game, one drive, and one session (see below). Generalizing to other games or drives is premature.
-- The `ProbeReadyMs` proxy used by the automatic demotion is not the actual ready time. The demotion uses a fixed-seed bootstrap of 1,000 resamples, and it never adopts a candidate automatically.
-- The decision result in the actual service has not been confirmed yet.
 - It is a reordering only. It does not read less data.
 
 ## Measurement record

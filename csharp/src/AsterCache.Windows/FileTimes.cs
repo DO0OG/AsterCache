@@ -20,7 +20,7 @@ public static class FileTimes
         return info.ChangeTime;
     }
 
-    /// 경로 파일을 속성 핸들 하나로 열어 (파일 참조 번호, ChangeTime 틱) 을 돌려줍니다. 열지 못하면 null, 값을 읽지 못하면 그 값만 null. checkCancelled 는 연 뒤와 읽은 뒤에 부릅니다.
+    /// 경로 파일을 속성 핸들 하나로 열어 (파일 참조 번호, ChangeTime 틱) 을 돌려줍니다. 열지 못하면 null, 값을 읽지 못하면 그 값만 null. checkCancelled 는 핸들을 연 직후와 파일 ID 를 읽은 직후에 부릅니다.
     public static (ulong? FileReference, long? ChangeTimeTicks)? GenerationOf(string path, Action? checkCancelled = null)
     {
         using SafeFileHandle? handle = UsnJournal.OpenAttributesOnly(path);

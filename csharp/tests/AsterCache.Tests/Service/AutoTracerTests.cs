@@ -1805,6 +1805,7 @@ public sealed class AutoTracerTests : IDisposable
     [Fact]
     public void AGameStartDuringThePublishedMatchRangePrecheckLogsOnceAndDefersTheRunUntilItExits()
     {
+        const string GameFile = @"D:\Games\Foo.bin";
         GameSettings other = _game with { Name = "other", ExeNames = ["other.exe"] };
         _rig.Settings = _rig.Settings with { Games = [_game, other], Auto = _rig.Settings.Auto with { LoadPhasePrewarmEnabled = true } };
         EnableIoSummary();
@@ -1812,8 +1813,8 @@ public sealed class AutoTracerTests : IDisposable
         _rig.World.SeriesDirectory = directory;
         _trace.IoRequests = IoRequests() with { DiskIo = new DiskIoSeriesSnapshot(_rig.World.Now, true, false, 0, []) };
         _trace.PerReadDiskReads = PerReadSnapshot();
-        LoadPhaseSetStore.Write(LoadPhasePlans.PathOf(_game), new LoadPhaseSetFile(_rig.World.Now, new Dictionary<string, LoadRefillFileStat>(StringComparer.OrdinalIgnoreCase) { [@"D:\Games\Foo.bin"] = new LoadRefillFileStat(4096, 1234) },
-            [new LoadPhaseKeySet("1:foo.exe", [(@"D:\Games\Foo.bin", 0, 1d, 0.1d)], [], 3, ResidentBlocks: [])], 3, MatchBlocks: []));
+        LoadPhaseSetStore.Write(LoadPhasePlans.PathOf(_game), new LoadPhaseSetFile(_rig.World.Now, new Dictionary<string, LoadRefillFileStat>(StringComparer.OrdinalIgnoreCase) { [GameFile] = new LoadRefillFileStat(4096, 1234) },
+            [new LoadPhaseKeySet("1:foo.exe", [(GameFile, 0, 1d, 0.1d)], [], 3, ResidentBlocks: [])], 3, MatchBlocks: []));
         LoadPhasePlans.Forget(_game);
         _rig.World.OnAnyRunning = _ =>
         {
@@ -1837,6 +1838,35 @@ public sealed class AutoTracerTests : IDisposable
         tracer.Step();
 
         Assert.Empty(DeferredDerivedRuns(tracer)); // 게임이 끝난 뒤 이어서 끝남
+        Assert.Contains(_rig.Log.Lines, line => line.Contains("match ranges:", StringComparison.Ordinal) && line.Contains("(resumed after a game)", StringComparison.Ordinal)); // 구간 집합을 다시 만듦
+    }
+
+    [Fact]
+    public void ADiagnosticPublishOfAGameWithoutLoadPhaseSetsDoesNotWaitForAnotherGame()
+    {
+        GameSettings other = _game with { Name = "other", ExeNames = ["other.exe"] };
+        _rig.Settings = _rig.Settings with { Games = [_game, other], Auto = _rig.Settings.Auto with { LoadPhasePrewarmEnabled = false } };
+        EnableIoSummary();
+        _rig.World.SeriesDirectory = Path.Combine(_rig.Dir, "play_series");
+        _trace.IoRequests = IoRequests() with { DiskIo = new DiskIoSeriesSnapshot(_rig.World.Now, true, false, 0, []) };
+        _trace.PerReadDiskReads = PerReadSnapshot();
+        _rig.World.OnAnyRunning = _ =>
+        {
+            if (new System.Diagnostics.StackTrace().ToString().Contains("RebuildPublishedMatchRanges", StringComparison.Ordinal))
+            {
+                _rig.World.RunningExes.Add("other.exe"); // 게시 경로가 취소 확인을 하면 다른 게임이 뜬 것으로 보임
+            }
+        };
+        var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0 };
+        Assert.True(tracer.StartDiskReadLog(_game, out _));
+        PlayIdentity identity = _rig.World.PlayIdentities[^1];
+
+        tracer.EndDiskReadLogForPlay(_game, identity with { EndedAtTick = identity.Origin.StartedTick + System.Diagnostics.Stopwatch.Frequency }, _rig.World.Now.AddSeconds(1));
+        EndAfterExitGrace(tracer);
+        WaitForPerReadLogs(tracer);
+
+        Assert.DoesNotContain(_rig.Log.Lines, line => line.Contains("load phase sets not rebuilt", StringComparison.Ordinal));
+        Assert.Empty(DeferredDerivedRuns(tracer));
     }
 
     [Fact]

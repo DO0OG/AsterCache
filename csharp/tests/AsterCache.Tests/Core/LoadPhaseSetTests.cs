@@ -339,7 +339,7 @@ public sealed class LoadPhaseSetTests
     [Fact]
     public void AMarkedPlayWithADifferentSavedModifiedTimeOrAnIdThatCannotBeReadNowIsLeftOutButAnIdlessMarkIsNot()
     {
-        const string path = @"D:\game.bin";
+        const string path = @"D:\game\a.bin";
         const long block = LoadBoundaries.Block;
         var table = new LoadPhasePaths();
         long key = LoadPhaseSet.KeyOf(table.Id(path), 0);
@@ -360,7 +360,7 @@ public sealed class LoadPhaseSetTests
     [Fact]
     public void ADiskLogRecordOfAPlayThatAlsoHasARawTraceRecordIsNotUsedOrCountedTwice()
     {
-        const string path = @"D:\game.bin";
+        const string path = @"D:\game\a.bin";
         var table = new LoadPhasePaths();
         long first = LoadPhaseSet.KeyOf(table.Id(path), 0);
         long second = LoadPhaseSet.KeyOf(table.Id(path), 1);

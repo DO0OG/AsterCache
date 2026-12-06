@@ -3814,6 +3814,12 @@ public sealed class AutoTracer
             return true;
         }
 
+        if (!LoadPhasesApplicable(run.Game)) // 구간 집합을 만들지 않는 게임은 취소 확인 없이 끝난 것으로 봄 (RebuildLoadPhases 의 Skipped 와 같음)
+        {
+            run.LoadPhasesRebuilt = true;
+            return true;
+        }
+
         bool Cancelled() => cancellationToken.IsCancellationRequested || _shutdownSource.IsCancellationRequested || AnyRegisteredGameRunning();
         bool CancelledLogged()
         {

@@ -1,6 +1,6 @@
 //! 빠짐 확인(R-3)의 표본 고르기와 판정. 집합 전체에서 고르게 4 KiB 표본 64 개를 고르고 실제 읽기의 캐시 적중 여부로 판정합니다.
 
-use crate::constants::{MISS_RATIO_LIMIT, PROBE_BYTES};
+use crate::constants::PROBE_BYTES;
 use crate::plan::SetData;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,9 +45,10 @@ pub fn missing_ratio(samples: &[Option<bool>]) -> Option<f64> {
     (probed > 0 && probed * 2 >= samples.len()).then(|| missing as f64 / probed as f64)
 }
 
-/// 빠진 몫이 10% 를 넘으면 올리기로 넘깁니다 (R-3).
+/// 실제로 본 표본이 충분하고 빠진 표본이 하나라도 있으면 올리기로 넘깁니다 (R-3).
+/// 올리기는 캐시에 있는 블록을 디스크에서 다시 읽지 않으므로 드는 것은 빠진 블록의 읽기뿐이고, 몫이 작아도 첫 로딩에서 그 블록이 디스크 읽기가 됩니다.
 pub fn needs_rewarm(ratio: Option<f64>) -> bool {
-    ratio.is_some_and(|r| r > MISS_RATIO_LIMIT)
+    ratio.is_some_and(|r| r > 0.0)
 }
 
 #[cfg(test)]
@@ -114,14 +115,26 @@ mod tests {
     }
 
     #[test]
-    fn r3_rewarm_only_above_10_percent_missing() {
-        assert!(!needs_rewarm(Some(0.10)));
-        assert!(needs_rewarm(Some(0.11)));
+    fn r3_rewarm_when_any_seen_sample_is_missing_and_at_least_half_were_seen() {
+        assert!(!needs_rewarm(Some(0.0)));
         assert!(!needs_rewarm(None));
         let mut f: Vec<Option<bool>> = vec![Some(false); 64];
-        f[..6].fill(Some(true));
-        assert!(!needs_rewarm(missing_ratio(&f))); // 6/64 = 9.4%
-        f[6] = Some(true);
-        assert!(needs_rewarm(missing_ratio(&f))); // 7/64 = 10.9%
+        assert!(!needs_rewarm(missing_ratio(&f)));
+        f[5] = Some(true);
+        assert!(needs_rewarm(missing_ratio(&f)), "빠진 표본 하나로 올리기 요청");
+        // 본 표본이 절반(32개) 미만이면 빠진 표본이 있어도 요청하지 않음
+        let mut few: Vec<Option<bool>> = vec![None; 64];
+        few[..31].fill(Some(true));
+        assert!(!needs_rewarm(missing_ratio(&few)));
+        few[31] = Some(true);
+        assert!(needs_rewarm(missing_ratio(&few)));
+    }
+
+    #[test]
+    fn r3_a_probe_that_keeps_finding_misses_costs_only_the_missing_blocks_and_one_round_per_ten_minutes() {
+        // 올리기가 끝까지 갔는데 다음 확인에서도 빠짐이 나오는 경우(건너뛴 파일 등)의 하루 최대 읽기: 회차마다 빠진 표본 64개 전부가 64 KiB 씩.
+        let rounds_per_day = 24 * 60 * 60_000 / crate::constants::PROBE_EVERY_MS;
+        let worst_per_game = rounds_per_day * crate::constants::PROBE_SAMPLES as u64 * crate::constants::PROBE_MISS_COST_BYTES;
+        assert!(worst_per_game < 1024 * crate::constants::MIB, "하루 {worst_per_game} 바이트");
     }
 }

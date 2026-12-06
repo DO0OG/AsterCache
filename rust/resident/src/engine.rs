@@ -28,8 +28,8 @@ use crate::store::Store;
 use crate::timefmt::{day_number, utc_string};
 use crate::touch_walk::{plan_windows, walk, SkipReason, StopCheck, StopReason, WalkOptions, WalkReport};
 use crate::tracker::{Event, Tracker};
-use crate::walk_stops::{idle_may_start, start_blocker, stop_reason, IdleGate, Kind, SampleState, Signals, StartGate};
-use crate::warm_rules::{choose_probe_target, choose_target, disk_state, observe_due, warm_allowance, DiskReadDelayWindow, DiskState, ForeignLoadWindow};
+use crate::walk_stops::{idle_may_start, start_blocker, stop_label, stop_reason, BusyCause, IdleGate, Kind, SampleState, Signals, StartGate};
+use crate::warm_rules::{choose_target, disk_state, observe_due, probe_order, warm_allowance, DiskReadDelayWindow, DiskState, ForeignLoadWindow, ProbeRound};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -59,7 +59,7 @@ impl WaitAction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum WaitReason {
-    DiskBusy,
+    DiskBusy(BusyCause),
     DiskUnknown,
     MemoryLow,
     MemoryUnknown,
@@ -68,7 +68,9 @@ enum WaitReason {
 impl WaitReason {
     fn label(self) -> &'static str {
         match self {
-            Self::DiskBusy => "disk_busy",
+            Self::DiskBusy(BusyCause::OtherIo) => "disk_busy (other_io)",
+            Self::DiskBusy(BusyCause::Observation) => "disk_busy (observation)",
+            Self::DiskBusy(BusyCause::SlowRead) => "disk_busy (slow_read)",
             Self::DiskUnknown => "disk_unknown",
             Self::MemoryLow => "low_available_memory",
             Self::MemoryUnknown => "available_memory_unknown",
@@ -124,9 +126,8 @@ pub struct Engine<'a> {
     pause_files_until_ms: HashMap<String, HashMap<String, u64>>,
     /// 게임별 올리기 요청. 바쁜 게임의 재시도와 새 런처 요청을 따로 보존합니다.
     warm_requests: VecDeque<WarmRequest>,
-    /// 빠짐 확인의 10분 주기: 올리기 재시도 대기와 따로 돕니다.
-    next_probe_ms: u64,
-    probe_next_index: usize,
+    /// 빠짐 확인 회차: 올리기 재시도 대기와 따로 돌고, 회차마다 올릴 집합이 있는 게임을 모두 확인합니다.
+    probe_round: ProbeRound,
     next_watch_retry_ms: u64,
     wait_logs: HashMap<WaitLogKey, WaitLogState>,
     /// 건너뜀 줄을 마지막으로 남긴 때: 게임·행동·까닭마다 첫 줄과 그 뒤 10분마다만 남깁니다.
@@ -396,8 +397,7 @@ impl<'a> Engine<'a> {
             pause_until_ms: HashMap::new(),
             pause_files_until_ms: HashMap::new(),
             warm_requests: VecDeque::from([WarmRequest { game: None, requested_at_ms: 0, retry_at_ms: 0, retries: 0, waiting: false }]),
-            next_probe_ms: PROBE_EVERY_MS,
-            probe_next_index: 0,
+            probe_round: ProbeRound::default(),
             next_watch_retry_ms: PROBE_EVERY_MS,
             wait_logs: HashMap::new(),
             skip_logs: HashMap::new(),
@@ -490,7 +490,7 @@ impl<'a> Engine<'a> {
             }
         }
 
-        self.ledger.roll_day(day_number(now_ft));
+        self.roll_ledger_day(now_ms, now_ft);
         self.collect_reread_outcome(now_ms);
         if let Some(plan) = self.plan.clone() {
             let sample = self.world.poll(&plan, 0);
@@ -512,6 +512,14 @@ impl<'a> Engine<'a> {
         }
 
         false
+    }
+
+    /// 날이 바뀌어 하루 읽기 예산이 돌아오면, 예산이 없어 지워졌던 일반 올리기 요청을 다시 만들고 빠짐 확인 회차를 바로 시작합니다.
+    fn roll_ledger_day(&mut self, now_ms: u64, now_ft: u64) {
+        if self.ledger.roll_day(day_number(now_ft)) {
+            self.enqueue_warm(None, now_ms);
+            self.probe_round.restart_now(now_ms);
+        }
     }
 
     // ---- 지시 파일 (R-1) ----
@@ -569,7 +577,7 @@ impl<'a> Engine<'a> {
             request.retry_at_ms = now_ms;
         }
         self.enqueue_warm(None, now_ms);
-        self.probe_next_index = 0;
+        self.probe_round.restart_now(now_ms);
         self.rebuild_watchers(plan);
     }
 
@@ -1389,15 +1397,18 @@ impl<'a> Engine<'a> {
             }
         }
 
-        // 빠짐 확인은 재시도 중인 올리기와 따로 돕니다. 게임마다 번갈아 골라 한 게임만 계속 확인하지 않습니다.
-        if now_ms >= self.next_probe_ms {
-            let exclude = warm_candidate.map(|(_, target)| target);
-            if let Some(target) = choose_probe_target(plan, self.probe_next_index, exclude, &|g| self.usable(g, now_ms)) {
-                self.probe_next_index = (target + 1) % plan.games.len();
-                self.next_probe_ms = now_ms + PROBE_EVERY_MS;
-                if self.can_start_idle(&plan.games[target], now_ms) {
-                    self.probe_game(plan, target, now_ms);
-                }
+        // 빠짐 확인은 재시도 중인 올리기와 따로 돕니다. 한 회차에 쓸 수 있는 게임을 모두 차례로 확인하고, 한 번의 호출에서는 한 게임만 확인합니다.
+        // 확인을 시작하지 못한 게임(디스크가 바쁨 등)은 그 회차에서 건너뛰고 다음 회차에 봅니다.
+        if self.probe_round.due(now_ms) {
+            let order = probe_order(plan, &|g| self.usable(g, now_ms));
+            self.probe_round.begin(now_ms, order);
+        }
+
+        let exclude = warm_candidate.map(|(_, target)| target);
+        while let Some(target) = self.probe_round.take_next() {
+            if Some(target) != exclude && plan.games.get(target).is_some_and(|g| self.usable(g, now_ms) && self.can_start_idle(g, now_ms)) {
+                self.probe_game(plan, target, now_ms);
+                break;
             }
         }
     }
@@ -1451,6 +1462,7 @@ impl<'a> Engine<'a> {
             foreign: ForeignLoadWindow::default(),
             next_foreign_ms: 0,
             own_read_bytes: 0,
+            busy_cause: None,
         }
     }
 
@@ -1493,7 +1505,7 @@ impl<'a> Engine<'a> {
         // 시작 전에 읽기를 멈춘 구간을 한 번 재서 한가할 때만 읽습니다.
         let disk_state = observe_disk(&monitor, self.stop);
         if disk_state != DiskState::Idle {
-            let reason = if disk_state == DiskState::Busy { WaitReason::DiskBusy } else { WaitReason::DiskUnknown };
+            let reason = if disk_state == DiskState::Busy { WaitReason::DiskBusy(BusyCause::Observation) } else { WaitReason::DiskUnknown };
             self.defer_warm_request(&request_game, &game_name, reason, now_ms, BUSY_RETRY_MS);
             return;
         }
@@ -1517,14 +1529,14 @@ impl<'a> Engine<'a> {
         check.last_observed_ms = observed_at;
         let report = guarded_lift(&mut reader, set, allowance, budget_stop, &mut check);
         check.spend.settle(report.read_bytes);
-        let save_failed = check.spend.save_failed;
-        self.after_idle_walk(&format!("lift source={}", set.source.label()), &game_name, &disks, &report, started.elapsed().as_secs_f64(), save_failed);
+        let (save_failed, busy_cause) = (check.spend.save_failed, check.busy_cause);
+        self.after_idle_walk(&format!("lift source={}", set.source.label()), &game_name, &disks, &report, busy_cause, started.elapsed().as_secs_f64(), save_failed);
         // 재시도 시각은 읽기를 시작한 때가 아니라 멈춘 때부터 셉니다 (긴 순회가 끝난 뒤 이미 만료돼 있지 않게).
         let stopped_at_ms = self.world.now_ms();
         match report.stop {
             StopReason::Completed => self.finish_lifted_requests(plan, target, &request_game, stopped_at_ms),
             StopReason::BudgetExhausted | StopReason::GameBudgetExhausted => self.finish_warm_request(&request_game, &game_name),
-            StopReason::DiskBusy => self.defer_warm_request(&request_game, &game_name, WaitReason::DiskBusy, stopped_at_ms, BUSY_RETRY_MS),
+            StopReason::DiskBusy => self.defer_warm_request(&request_game, &game_name, WaitReason::DiskBusy(busy_cause.unwrap_or(BusyCause::Observation)), stopped_at_ms, BUSY_RETRY_MS),
             StopReason::LowMemory => self.defer_warm_request(&request_game, &game_name, WaitReason::MemoryLow, stopped_at_ms, NO_MEMORY_RETRY_MS),
             StopReason::MemoryUnknown => self.defer_warm_request(&request_game, &game_name, WaitReason::MemoryUnknown, stopped_at_ms, NO_MEMORY_RETRY_MS),
             _ => {} // 게임이 뜨거나 멈춤·변경: 쉬는 게 끝나거나 게임이 끝난 뒤 이어서
@@ -1638,7 +1650,7 @@ impl<'a> Engine<'a> {
 
         let disk_state = observe_disk(&monitor, self.stop);
         if disk_state != DiskState::Idle {
-            let reason = if disk_state == DiskState::Busy { WaitReason::DiskBusy } else { WaitReason::DiskUnknown };
+            let reason = if disk_state == DiskState::Busy { WaitReason::DiskBusy(BusyCause::Observation) } else { WaitReason::DiskUnknown };
             self.note_wait(WaitAction::Probe, &game_name, reason, now_ms, self.world.now_ms(), 1);
             return;
         }
@@ -1659,7 +1671,7 @@ impl<'a> Engine<'a> {
         check.last_observed_ms = observed_at;
         let result = guarded_probe(&mut reader, &samples, room, budget_stop, &mut check);
         check.spend.settle(result.read_bytes);
-        let save_failed = check.spend.save_failed;
+        let (save_failed, busy_cause) = (check.spend.save_failed, check.busy_cause);
         let ratio = missing_ratio(&result.samples);
         self.log(&format!(
             "probe {} source={}: {} samples, missing share {}, cache hits {}, cache misses {}, read {} KiB, {} files skipped, {:.2} s, stopped: {}",
@@ -1672,14 +1684,14 @@ impl<'a> Engine<'a> {
             result.read_bytes >> 10,
             result.skipped.len(),
             started.elapsed().as_secs_f64(),
-            result.stop.label()
+            stop_label(result.stop, busy_cause)
         ));
         if save_failed {
             self.log("state file write failed");
         }
 
         if result.stop == StopReason::DiskBusy {
-            self.note_wait(WaitAction::Probe, &game_name, WaitReason::DiskBusy, observed_at, self.world.now_ms(), 1);
+            self.note_wait(WaitAction::Probe, &game_name, WaitReason::DiskBusy(busy_cause.unwrap_or(BusyCause::Observation)), observed_at, self.world.now_ms(), 1);
         }
 
         // 중간에 멈춘 확인의 일부 표본으로는 올릴지 정하지 않습니다.
@@ -1688,7 +1700,9 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn after_idle_walk(&mut self, operation: &str, game: &str, disks: &[String], report: &GuardedReport, seconds: f64, save_failed: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn after_idle_walk(&mut self, operation: &str, game: &str, disks: &[String], report: &GuardedReport, busy_cause: Option<BusyCause>, seconds: f64, save_failed: bool) {
+        let stopped_because = stop_label(report.stop, busy_cause);
         let line = OpLine {
             op: operation,
             game,
@@ -1696,7 +1710,7 @@ impl<'a> Engine<'a> {
             cache_hits: report.cache_hits,
             cache_misses: report.cache_misses,
             seconds,
-            stopped_because: report.stop.label(),
+            stopped_because: &stopped_because,
             budget_left_bytes: self.ledger.game_room(game, disks, &self.shares).0,
         };
         self.log(&format!("{} (processed {} MiB, {} files skipped, {} retries)", line.format(), report.processed_bytes >> 20, report.skipped.len(), report.retries));
@@ -1864,9 +1878,17 @@ struct WalkCheck<'a> {
     foreign: ForeignLoadWindow,
     next_foreign_ms: u64,
     own_read_bytes: u64,
+    /// 마지막으로 `disk_busy` 를 돌려준 까닭 (로그 줄용).
+    busy_cause: Option<BusyCause>,
 }
 
 impl WalkCheck<'_> {
+    /// `disk_busy` 로 멈춘다고 알리면서 까닭을 남깁니다.
+    fn busy(&mut self, cause: BusyCause) -> StopReason {
+        self.busy_cause = Some(cause);
+        StopReason::DiskBusy
+    }
+
     fn signals_stop(&mut self, next_bundle_bytes: u64, include_memory: bool) -> Option<StopReason> {
         if let Some((delta, elapsed)) = self.world.poll(self.plan, TOUCH_POLL_MS) {
             let now = self.world.now_ms();
@@ -1920,7 +1942,7 @@ impl StopCheck for WalkCheck<'_> {
             if now >= self.next_foreign_ms {
                 self.next_foreign_ms = now + FOREIGN_SAMPLE_EVERY_MS;
                 if monitor.foreign_busy(&mut self.foreign, now, self.own_read_bytes) {
-                    return Some(StopReason::DiskBusy);
+                    return Some(self.busy(BusyCause::OtherIo));
                 }
             }
             return None;
@@ -1937,7 +1959,7 @@ impl StopCheck for WalkCheck<'_> {
             }
 
             if state != DiskState::Idle {
-                return Some(StopReason::DiskBusy);
+                return Some(self.busy(BusyCause::Observation));
             }
         }
 
@@ -1958,7 +1980,7 @@ impl StopCheck for WalkCheck<'_> {
     }
 
     fn stop_for_read_delay(&mut self) -> Option<StopReason> {
-        self.read_delay.disk_busy().then_some(StopReason::DiskBusy)
+        self.read_delay.disk_busy().then(|| self.busy(BusyCause::SlowRead))
     }
 }
 
@@ -3138,14 +3160,14 @@ mod tests {
         let dir = temp_dir("wait_log");
         let stop = StopSignal::new();
         let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
-        engine.note_wait(WaitAction::Lift, "A", WaitReason::DiskBusy, 0, 0, 1);
-        engine.note_wait(WaitAction::Lift, "A", WaitReason::DiskBusy, 0, 5 * 60_000, 2);
+        engine.note_wait(WaitAction::Lift, "A", WaitReason::DiskBusy(BusyCause::OtherIo), 0, 0, 1);
+        engine.note_wait(WaitAction::Lift, "A", WaitReason::DiskBusy(BusyCause::OtherIo), 0, 5 * 60_000, 2);
         engine.note_wait(WaitAction::Lift, "A", WaitReason::DiskUnknown, 0, 5 * 60_000, 3);
         let before = log_text(&engine);
         assert_eq!(before.matches("A: lifting waits (disk_busy").count(), 1);
         assert_eq!(before.matches("A: lifting waits (disk_unknown").count(), 1);
 
-        engine.note_wait(WaitAction::Lift, "A", WaitReason::DiskBusy, 0, 10 * 60_000, 4);
+        engine.note_wait(WaitAction::Lift, "A", WaitReason::DiskBusy(BusyCause::OtherIo), 0, 10 * 60_000, 4);
         engine.finish_wait(WaitAction::Lift, "A", 10 * 60_000 + 1);
         let after = log_text(&engine);
         assert_eq!(after.matches("A: lifting waits (disk_busy").count(), 2);
@@ -3161,8 +3183,8 @@ mod tests {
         engine.warm_requests.clear();
         let (a, b) = (Some("A".to_string()), Some("B".to_string()));
         engine.enqueue_warm(a.clone(), 0);
-        engine.defer_warm_request(&a, "A", WaitReason::DiskBusy, 0, BUSY_RETRY_MS);
-        engine.defer_warm_request(&a, "A", WaitReason::DiskBusy, BUSY_RETRY_MS, BUSY_RETRY_MS);
+        engine.defer_warm_request(&a, "A", WaitReason::DiskBusy(BusyCause::OtherIo), 0, BUSY_RETRY_MS);
+        engine.defer_warm_request(&a, "A", WaitReason::DiskBusy(BusyCause::OtherIo), BUSY_RETRY_MS, BUSY_RETRY_MS);
 
         assert!(engine.enqueue_warm(b.clone(), 2 * BUSY_RETRY_MS), "다른 게임의 새 요청이 앞 요청을 덮지 않음");
         assert_eq!(engine.warm_requests.iter().map(|request| request.game.clone()).collect::<Vec<_>>(), [a.clone(), b.clone()]);
@@ -3172,7 +3194,7 @@ mod tests {
         assert_eq!(engine.warm_requests.iter().map(|request| request.game.clone()).collect::<Vec<_>>(), [b]);
         let log = log_text(&engine);
         assert_eq!(log.matches("A: lifting waits (disk_busy").count(), 1);
-        assert_eq!(log.matches("A: lifting starts after waiting (disk_busy, waited 120 s, retries 2)").count(), 1);
+        assert_eq!(log.matches("A: lifting starts after waiting (disk_busy (other_io), waited 120 s, retries 2)").count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3394,14 +3416,14 @@ mod tests {
         engine.enqueue_warm(cod.clone(), 0);
         assert_eq!(engine.warm_candidate(&plan, 0), Some((0, 0)), "게임 요청이 일반 요청(가장 최근 게임 VALORANT)보다 먼저");
 
-        engine.defer_warm_request(&cod, "Call of Duty", WaitReason::DiskBusy, 0, BUSY_RETRY_MS);
+        engine.defer_warm_request(&cod, "Call of Duty", WaitReason::DiskBusy(BusyCause::OtherIo), 0, BUSY_RETRY_MS);
         assert_eq!(engine.warm_candidate(&plan, 1000), Some((1, 1)), "게임 요청이 기다리는 동안은 기한이 된 일반 요청");
 
         engine.warm_requests.retain(|request| request.game.is_some());
         let (_, waiting) = engine.warm_candidate(&plan, 1000).unwrap();
         assert_eq!(waiting, 0, "기다리는 요청의 게임도 알려 줌");
-        assert_eq!(choose_probe_target(&plan, 0, Some(waiting), &|_| true), Some(1), "기다리는 게임은 빠짐 확인에서 빠짐");
-        assert_eq!((choose_probe_target(&plan, 0, None, &|_| true), choose_probe_target(&plan, 1, None, &|_| true)), (Some(0), Some(1)), "빠짐 확인은 돌아가며 고름");
+        assert_eq!(probe_order(&plan, &|_| true), [1, 0], "빠짐 확인 순서: 가장 최근에 한 VALORANT 가 먼저");
+        assert_ne!(Some(waiting), probe_order(&plan, &|_| true).first().copied(), "기다리는 게임은 호출 쪽에서 회차 안에서 건너뜀");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3464,8 +3486,8 @@ mod tests {
         let a = Some("A".to_string());
         engine.warm_requests.clear();
         engine.enqueue_warm(a.clone(), 0);
-        engine.defer_warm_request(&a, "A", WaitReason::DiskBusy, 0, BUSY_RETRY_MS);
-        engine.note_wait(WaitAction::Probe, "A", WaitReason::DiskBusy, 0, 0, 1);
+        engine.defer_warm_request(&a, "A", WaitReason::DiskBusy(BusyCause::OtherIo), 0, BUSY_RETRY_MS);
+        engine.note_wait(WaitAction::Probe, "A", WaitReason::DiskBusy(BusyCause::OtherIo), 0, 0, 1);
         assert_eq!(engine.wait_logs.len(), 2);
         engine.finish_warm_request(&a, "A");
         assert!(engine.warm_requests.is_empty());
@@ -3491,5 +3513,76 @@ mod tests {
                 (Some(MISS_RATIO_LIMIT), START_TOUCH_READ_CAP_BYTES, StopReason::GameBudgetExhausted)
             );
         }
+    }
+
+    #[test]
+    fn each_disk_busy_cause_leaves_its_own_wait_line() {
+        let dir = temp_dir("busy_causes");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        for (game, cause) in [("A", BusyCause::OtherIo), ("B", BusyCause::Observation), ("C", BusyCause::SlowRead)] {
+            engine.note_wait(WaitAction::Lift, game, WaitReason::DiskBusy(cause), 0, 0, 1);
+        }
+        let log = log_text(&engine);
+        assert_eq!(log.matches("A: lifting waits (disk_busy (other_io), waited 0 s").count(), 1);
+        assert_eq!(log.matches("B: lifting waits (disk_busy (observation), waited 0 s").count(), 1);
+        assert_eq!(log.matches("C: lifting waits (disk_busy (slow_read), waited 0 s").count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn two_slow_reads_stop_a_walk_as_disk_busy_with_the_slow_read_cause() {
+        let dir = temp_dir("slow_read_cause");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = two_game_plan();
+        let disks = vec!["disk 1".to_string()];
+        let mut check = engine.walk_check(Kind::Idle, &plan, "Call of Duty", &disks);
+        assert_eq!((check.stop_for_read_delay(), check.busy_cause), (None, None));
+        check.on_cache_read(false, 65_536, 300.0);
+        check.on_cache_read(false, 65_536, 300.0);
+        assert_eq!(check.stop_for_read_delay(), Some(StopReason::DiskBusy));
+        assert_eq!(check.busy_cause, Some(BusyCause::SlowRead));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_generation_and_a_new_day_start_the_probe_round_at_once_and_a_new_day_brings_the_general_request_back() {
+        let dir = temp_dir("probe_round_restart");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = two_game_plan();
+        assert!(engine.probe_round.due(0), "서비스 시작 때는 바로 시작");
+        engine.probe_round.begin(0, vec![0, 1]);
+        assert!(!engine.probe_round.due(1000));
+
+        engine.on_new_generation(&plan);
+        assert!(engine.probe_round.due(engine.now_ms()), "새 세대에서는 진행 중이던 회차를 버리고 바로 시작");
+
+        // 날이 바뀌면: 예산이 없어 지워진 일반 요청이 다시 생기고 회차가 바로 시작됨 (같은 날이면 아무것도 하지 않음)
+        engine.warm_requests.clear();
+        engine.probe_round.begin(5_000, vec![1]);
+        engine.ledger.day = 7;
+        engine.roll_ledger_day(5_000, 7 * 864_000_000_000);
+        assert!(engine.warm_requests.is_empty() && !engine.probe_round.due(5_000), "같은 날");
+        engine.roll_ledger_day(6_000, 8 * 864_000_000_000);
+        assert_eq!(engine.warm_requests.iter().map(|request| request.game.as_deref()).collect::<Vec<_>>(), [None]);
+        assert!(engine.probe_round.due(6_000));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_game_found_missing_in_a_probe_is_lifted_before_the_next_game_in_the_round_is_checked() {
+        let dir = temp_dir("probe_then_lift");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = two_game_plan();
+        engine.warm_requests.clear();
+        engine.probe_round.begin(0, probe_order(&plan, &|_| true));
+        assert_eq!(engine.probe_round.take_next(), Some(1)); // 가장 최근에 한 VALORANT 를 먼저 확인
+        engine.enqueue_warm(Some("VALORANT".to_string()), 0); // 확인에서 빠짐이 나옴
+                                                              // 유휴 작업은 기한이 된 올리기 요청을 먼저 고르므로, 회차의 다음 게임(Call of Duty)은 그 올리기 뒤에 확인됨
+        assert_eq!(engine.warm_candidate(&plan, 0), Some((0, 1)));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

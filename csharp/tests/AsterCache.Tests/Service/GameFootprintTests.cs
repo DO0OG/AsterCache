@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using AsterCache.Core.Prefetch;
@@ -339,14 +340,19 @@ public sealed class GameFootprintTests
     {
         using var dir = new TempDir();
         long avail = 20000;
-        var recorder = new PlayRecorder(dir.Combine("play_samples.json"), new ListLog(), _ => new TickCounter(), () => Volatile.Read(ref avail), TimeSpan.FromMilliseconds(10));
+        long lastRead = avail; // 표본 쪽이 마지막으로 읽은 값
+        var recorder = new PlayRecorder(dir.Combine("play_samples.json"), new ListLog(), _ => new TickCounter(), () =>
+        {
+            long value = Volatile.Read(ref avail);
+            Volatile.Write(ref lastRead, value);
+            return value;
+        }, TimeSpan.FromMilliseconds(10));
         GameSettings game = Game("fp");
         Assert.True(recorder.ObserveStart(game, new ProcessStart(61, game.ExeNames[0], Stopwatch.GetTimestamp()), null));
-        await Task.Delay(100);
         Volatile.Write(ref avail, 11000);
-        await Task.Delay(150);
+        await WaitUntil(() => Volatile.Read(ref lastRead) == 11000); // 표본이 낮은 값을 실제로 읽은 뒤에만 되돌림 (붐비는 실행에서 고정 대기로는 표본이 안 돌 수 있음)
         Volatile.Write(ref avail, 15000);
-        await Task.Delay(100);
+        await WaitUntil(() => Volatile.Read(ref lastRead) == 15000); // 표본은 한 줄로 돌아 앞 표본의 최소값 기록이 끝나야 이 읽기에 이름
         recorder.EndSession(game.Name);
 
         using JsonDocument json = JsonDocument.Parse(File.ReadAllText(dir.Combine("play_samples.json")));
@@ -354,6 +360,17 @@ public sealed class GameFootprintTests
         Assert.Equal(20000, sample.GetProperty("availableRamMib").GetInt64());
         Assert.Equal(11000, sample.GetProperty("minAvailableRamMib").GetInt64());
         Assert.Null(recorder.Footprint(game.Name)); // 시작 뒤 10 분을 다 보지 못한 짧은 플레이로는 몫을 정하지 않음
+    }
+
+    private static async Task WaitUntil(Func<bool> condition, [CallerArgumentExpression(nameof(condition))] string? what = null)
+    {
+        long start = Stopwatch.GetTimestamp();
+        while (!condition() && Stopwatch.GetElapsedTime(start).TotalSeconds < 30) // 한도는 조건이 영영 오지 않을 때만 쓰임
+        {
+            await Task.Delay(5);
+        }
+
+        Assert.True(condition(), $"condition was not met before the timeout: {what}");
     }
 
     private sealed class TickCounter : IPlayDiskCounter

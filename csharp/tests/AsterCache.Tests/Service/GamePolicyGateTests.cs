@@ -8,6 +8,7 @@ namespace AsterCache.Tests.Service;
 
 /// 게임별 정책 (games[].mode, games[].paused) 과 auto.start_stream_enabled · auto.relocate_hours 가 서비스 진입점에 적용되는가.
 /// 정책은 전역 스위치·안티치트 게이트와 AND 로만 보므로 이 시험은 정책만 바꾸고 나머지는 기본값으로 둡니다.
+[Collection("LoadPhaseStatics")] // Worker 생성자가 구간별 범위 목록 연결의 정적 값을 덮어쓰므로 범위 목록 계획 테스트와 차례로 실행함
 public sealed class GamePolicyGateTests
 {
     private const long Mib = 1L << 20;

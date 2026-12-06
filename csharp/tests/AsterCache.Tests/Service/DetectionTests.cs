@@ -180,6 +180,7 @@ public sealed class EtwWatcherTests
     }
 }
 
+[Collection("LoadPhaseStatics")] // Worker 생성자가 구간별 범위 목록 연결의 정적 값을 덮어쓰므로 범위 목록 계획 테스트와 차례로 실행함
 public sealed class DispatcherTests
 {
     private static readonly GameSettings Mw4 = Games.Make("mw4", "game.exe", "launcher.exe");

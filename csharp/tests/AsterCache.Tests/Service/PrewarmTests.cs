@@ -8,6 +8,7 @@ using Xunit;
 
 namespace AsterCache.Tests.Service;
 
+[Collection("LoadPhaseStatics")] // Worker 생성자가 구간별 범위 목록 연결의 정적 값을 덮어쓰므로 범위 목록 계획 테스트와 차례로 실행함
 public sealed class PrewarmTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "aster_prewarm_" + Guid.NewGuid().ToString("N"));

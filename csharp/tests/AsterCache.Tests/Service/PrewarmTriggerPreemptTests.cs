@@ -188,6 +188,7 @@ public sealed class PrewarmTriggerPreemptTests
         Task<PrewarmResult> holder = Task.Run(() => p.Run(b, "test"));
         Assert.True(_streamer.Started("b").Wait(Bound));
         Task<IReadOnlyList<PrewarmResult>> trigger = Task.Run(() => p.OnProcessStart(Launcher()));
+        Assert.True(SpinWait.SpinUntil(p.TriggerWaitPending, Bound)); // 붐비는 실행에서 트리거 스레드가 늦게 떠도, 기다리기 시작한 뒤부터 Settle 만큼 기다려 락 보유자 이름을 읽게 함
         await Task.Delay(Settle);
 
         Interlocked.Add(ref _nowTicks, TimeSpan.FromSeconds(5).Ticks);

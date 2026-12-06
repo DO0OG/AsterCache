@@ -8,6 +8,7 @@ using Xunit;
 namespace AsterCache.Tests.Service;
 
 /// 상주 고정 (pin), 예열 유지 (re-prewarm), 묶음 예열의 RAM 예산. 바깥 세계는 전부 가짜.
+[Collection("LoadPhaseStatics")] // Worker 생성자가 구간별 범위 목록 연결의 정적 값을 덮어쓰므로 범위 목록 계획 테스트와 차례로 실행함
 public sealed class PinAndRewarmTests
 {
     private const long Gib = 1L << 30;

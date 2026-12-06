@@ -11,6 +11,7 @@ using Xunit;
 namespace AsterCache.Tests.Service;
 
 /// 재적용 판단 표: 배치 연속 여부, 게임 실행, 디스크 바쁨, 지문 변경, 권한의 조합.
+[Collection("LoadPhaseStatics")] // Worker 생성자가 구간별 범위 목록 연결의 정적 값을 덮어쓰므로 범위 목록 계획 테스트와 차례로 실행함
 public sealed class ReapplyTests
 {
     private const bool Hit = true;

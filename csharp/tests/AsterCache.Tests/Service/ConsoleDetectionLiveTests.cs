@@ -9,6 +9,7 @@ namespace AsterCache.Tests.Service;
 /// 비관리자 콘솔 모드와 같은 구성 (폴링 감시자 + Worker) 으로 이 시험이 직접 띄운 자식 프로세스의 감지 지연을 잽니다.
 /// 기본 실행에서는 제외되고 `--filter "Category=Live"` 로 따로 돌립니다. 사용자 앱은 건드리지 않고 짧게 도는 ping 자식만 씁니다.
 [Trait("Category", "Live")]
+[Collection("LoadPhaseStatics")] // Worker 생성자가 구간별 범위 목록 연결의 정적 값을 덮어쓰므로 범위 목록 계획 테스트와 차례로 실행함
 public sealed class ConsoleDetectionLiveTests(ITestOutputHelper output)
 {
     [Fact]

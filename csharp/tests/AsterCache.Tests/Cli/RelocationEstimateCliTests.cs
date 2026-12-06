@@ -13,6 +13,7 @@ using Xunit;
 
 namespace AsterCache.Tests.Cli;
 
+[Collection(CliTests.VolumeSeam)] // 안티치트 판정 정적 값을 고치고 되돌리므로 같은 정적 값을 쓰는 다른 CLI 테스트와 겹쳐 실행되지 않게 함
 public sealed class RelocationEstimateCliTests : IDisposable
 {
     private const string TrainId = "0123456789abcdef0123456789abcdef";

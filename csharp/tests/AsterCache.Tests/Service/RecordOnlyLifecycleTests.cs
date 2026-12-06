@@ -11,6 +11,7 @@ namespace AsterCache.Tests.Service;
 
 /// 옛 서비스가 기록 전용일 때: 시작·게임 시작·게임 중·종료·주기 점검·설정 다시 읽기 전 과정에서 게임 디스크를 읽는 가짜 호출이 0 이고,
 /// 기록·추적 쪽 출력은 일반 경로와 같은지 고정합니다.
+[Collection("LoadPhaseStatics")] // Worker 생성자가 구간별 범위 목록 연결의 정적 값을 덮어쓰므로 범위 목록 계획 테스트와 차례로 실행함
 public sealed class RecordOnlyLifecycleTests
 {
     private sealed record Outcome(

@@ -5,6 +5,7 @@ using Xunit;
 namespace AsterCache.Tests.Service;
 
 /// 서비스가 다시 시작될 때의 우선순위 복구: 직전 실행이 낮춰 두고 죽은 값은 시작 때 한 번 되돌리고, 게임이 떠 있어도 새로 낮추지는 않습니다 (가짜 세계는 YieldWorld).
+[Collection("LoadPhaseStatics")] // Worker 생성자가 구간별 범위 목록 연결의 정적 값을 덮어쓰므로 범위 목록 계획 테스트와 차례로 실행함
 public sealed class BackgroundYieldServiceRestartTests
 {
     private readonly ListLog _log = new();

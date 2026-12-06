@@ -10,6 +10,7 @@ using Xunit;
 namespace AsterCache.Tests.Service;
 
 /// 두 게임 번갈아 시작: 시작 이벤트·재적용 틱이 종료 유예 표시와 양보 등록을 어떻게 다루는지. 프로세스 이름은 실제 스냅샷이라 지금 시험 프로세스 이름을 '실행 중인 게임' 으로 씁니다.
+[Collection("LoadPhaseStatics")] // Worker 생성자가 구간별 범위 목록 연결의 정적 값을 덮어쓰므로 범위 목록 계획 테스트와 차례로 실행함
 public sealed class WorkerGameStartTests : IAsyncDisposable
 {
     private static readonly string Running = Process.GetCurrentProcess().ProcessName + ".exe";

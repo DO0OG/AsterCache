@@ -7,6 +7,7 @@ using Xunit;
 namespace AsterCache.Tests.Service;
 
 /// 챔피언 선택 선읽기: 단계 전환, 챔피언 목록·alias 매핑·잠금 우선, 취소 (ChampSelect 이탈·게임 exe 시작), 예산, lockfile, 실패 폴백·백오프, 설정 꺼짐. 클라이언트 API 는 가짜.
+[Collection("LoadPhaseStatics")] // Worker 생성자가 구간별 범위 목록 연결의 정적 값을 덮어쓰므로 범위 목록 계획 테스트와 차례로 실행함
 public sealed class RiotPhaseWatcherTests : IAsyncDisposable
 {
     private const long Mib = 1L << 20;

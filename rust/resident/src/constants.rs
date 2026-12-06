@@ -127,6 +127,12 @@ pub const MAX_HELD_VIEWS: usize = 8192;
 pub const FAULT_READ_BYTES: u64 = 64 * KIB;
 /// 게임이 없을 때 빠짐 확인 회차를 시작하는 주기 (R-3): 한 회차에 올릴 집합이 있는 게임을 모두 차례로 확인합니다.
 pub const PROBE_EVERY_MS: u64 = 10 * 60_000;
+/// 확인에서 빠짐이 나와 올렸지만 끝까지 가고도 디스크에서 읽은 것이 없었던 게임은 이 시간 동안 확인이 올리기 요청을 내지 않습니다:
+/// 빠진 표본이 올리기가 읽을 수 없는 곳에 있는 경우이고, 전부 캐시에 있어도 4 GiB 집합을 한 번 도는 데 64 KiB 읽기 호출이 65,536번 들며
+/// 건너뛴 파일의 로그도 돌 때마다 남기 때문입니다. 새 세대와 런처 신호는 이 쉼을 풉니다.
+pub const NO_GAIN_LIFT_PAUSE_MS: u64 = 60 * 60_000;
+/// 플레이가 끝난 뒤 빠짐 확인 회차를 시작하기까지의 기다림: 게임 종료 직후 서비스의 종료 뒤 처리와 다시 읽기 정산(PR #482)이 끝날 시간을 줍니다.
+pub const PLAY_END_PROBE_DELAY_MS: u64 = 60_000;
 /// 표본 수와 표본 크기 (R-3).
 pub const PROBE_SAMPLES: usize = 64;
 pub const PROBE_BYTES: u64 = 4 * KIB;

@@ -51,6 +51,16 @@ pub fn needs_rewarm(ratio: Option<f64>) -> bool {
     ratio.is_some_and(|r| r > 0.0)
 }
 
+/// 올리기가 끝까지 갔는데 디스크에서 읽은 것이 없었는가: 빠진 표본이 올리기가 읽을 수 없는 곳에 있어 되풀이해도 나아지지 않는 경우입니다.
+pub fn lift_gained_nothing(completed: bool, disk_read_bytes: u64) -> bool {
+    completed && disk_read_bytes == 0
+}
+
+/// 확인이 올리기 요청을 내도 되는가: 헛돈 올리기 뒤의 쉼(`pause_until_ms`)이 끝났을 때.
+pub fn probe_may_request_lift(pause_until_ms: Option<u64>, now_ms: u64) -> bool {
+    pause_until_ms.map_or(true, |until| now_ms >= until)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,10 +141,15 @@ mod tests {
     }
 
     #[test]
-    fn r3_a_probe_that_keeps_finding_misses_costs_only_the_missing_blocks_and_one_round_per_ten_minutes() {
-        // 올리기가 끝까지 갔는데 다음 확인에서도 빠짐이 나오는 경우(건너뛴 파일 등)의 하루 최대 읽기: 회차마다 빠진 표본 64개 전부가 64 KiB 씩.
-        let rounds_per_day = 24 * 60 * 60_000 / crate::constants::PROBE_EVERY_MS;
-        let worst_per_game = rounds_per_day * crate::constants::PROBE_SAMPLES as u64 * crate::constants::PROBE_MISS_COST_BYTES;
-        assert!(worst_per_game < 1024 * crate::constants::MIB, "하루 {worst_per_game} 바이트");
+    fn a_lift_that_read_nothing_pauses_probe_requests_for_an_hour() {
+        use crate::constants::NO_GAIN_LIFT_PAUSE_MS;
+        assert!(lift_gained_nothing(true, 0));
+        assert!(!lift_gained_nothing(true, 1), "디스크에서 읽은 올리기는 쉼을 만들지 않음");
+        assert!(!lift_gained_nothing(false, 0), "중간에 멈춘 올리기도 쉼을 만들지 않음");
+        let until = 1_000 + NO_GAIN_LIFT_PAUSE_MS;
+        assert!(!probe_may_request_lift(Some(until), 1_000));
+        assert!(!probe_may_request_lift(Some(until), until - 1));
+        assert!(probe_may_request_lift(Some(until), until), "60분 뒤에는 냄");
+        assert!(probe_may_request_lift(None, 0), "쉼이 없으면 냄 (새 세대·런처 신호가 쉼을 지운 경우 포함)");
     }
 }

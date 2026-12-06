@@ -19,7 +19,7 @@ use crate::os::watch::{DirWatcher, Notice};
 use crate::plan::{normalize_path, ConfigStamp, Game, Plan, Range, SetData};
 use crate::plan_io::{config_stamp, PlanFile, PlanRead};
 use crate::plan_watch::{Input, PlanWatch, Verdict};
-use crate::probe_rules::{missing_ratio, needs_rewarm, pick_samples};
+use crate::probe_rules::{lift_gained_nothing, missing_ratio, needs_rewarm, pick_samples, probe_may_request_lift};
 use crate::records::{OpLine, PlayRecord};
 use crate::reread_rules::{decide_round, CandidateCohort, RereadCandidate, RoundDecision, StandbySample};
 use crate::staged_release::{step_release, StepEnd, StepReport};
@@ -70,6 +70,7 @@ impl WaitReason {
         match self {
             Self::DiskBusy(BusyCause::OtherIo) => "disk_busy (other_io)",
             Self::DiskBusy(BusyCause::Observation) => "disk_busy (observation)",
+            Self::DiskBusy(BusyCause::ObservationFailed) => "disk_busy (observation_failed)",
             Self::DiskBusy(BusyCause::SlowRead) => "disk_busy (slow_read)",
             Self::DiskUnknown => "disk_unknown",
             Self::MemoryLow => "low_available_memory",
@@ -128,6 +129,8 @@ pub struct Engine<'a> {
     warm_requests: VecDeque<WarmRequest>,
     /// 빠짐 확인 회차: 올리기 재시도 대기와 따로 돌고, 회차마다 올릴 집합이 있는 게임을 모두 확인합니다.
     probe_round: ProbeRound,
+    /// 올리기가 끝까지 갔는데 디스크에서 읽은 것이 없던 게임이 확인에서 올리기 요청을 다시 낼 수 있게 되는 시각 (`NO_GAIN_LIFT_PAUSE_MS`).
+    lift_no_gain_until_ms: HashMap<String, u64>,
     next_watch_retry_ms: u64,
     wait_logs: HashMap<WaitLogKey, WaitLogState>,
     /// 건너뜀 줄을 마지막으로 남긴 때: 게임·행동·까닭마다 첫 줄과 그 뒤 10분마다만 남깁니다.
@@ -398,6 +401,7 @@ impl<'a> Engine<'a> {
             pause_files_until_ms: HashMap::new(),
             warm_requests: VecDeque::from([WarmRequest { game: None, requested_at_ms: 0, retry_at_ms: 0, retries: 0, waiting: false }]),
             probe_round: ProbeRound::default(),
+            lift_no_gain_until_ms: HashMap::new(),
             next_watch_retry_ms: PROBE_EVERY_MS,
             wait_logs: HashMap::new(),
             skip_logs: HashMap::new(),
@@ -578,6 +582,7 @@ impl<'a> Engine<'a> {
         }
         self.enqueue_warm(None, now_ms);
         self.probe_round.restart_now(now_ms);
+        self.lift_no_gain_until_ms.clear();
         self.rebuild_watchers(plan);
     }
 
@@ -638,6 +643,7 @@ impl<'a> Engine<'a> {
             return;
         }
 
+        self.lift_no_gain_until_ms.remove(game);
         if self.enqueue_warm(Some(game.to_string()), now_ms) && logged.insert(game.to_string()) {
             self.log(&format!("{game}: launcher started, queued a first-load set lift if it is not in memory"));
         }
@@ -947,6 +953,8 @@ impl<'a> Engine<'a> {
 
     fn on_play_ended(&mut self, game: &str, ran_ms: u64, fast_exit: bool) {
         let Some(mut play) = self.play.take().filter(|p| p.game == game) else { return };
+        // 새 세대가 오지 않는 종료 경로가 있으므로, 종료 뒤 처리와 다시 읽기 정산이 끝날 시간을 두고 확인 회차를 예약합니다 (게임이 떠 있거나 디스크가 바쁘면 회차는 돌지 않음).
+        self.probe_round.schedule_by(self.now_ms().saturating_add(PLAY_END_PROBE_DELAY_MS));
         self.stop_reread(&mut play, "game_exit");
         let held = !play.held.is_empty();
         finish_hold(&mut play, ReleaseReason::GameExit);
@@ -1428,6 +1436,14 @@ impl<'a> Engine<'a> {
         find(true, true).or_else(|| find(false, true)).or_else(|| find(true, false)).or_else(|| find(false, false))
     }
 
+    /// 빠짐 확인이 내는 올리기 요청: 같은 게임의 요청이 이미 있으면 그 요청의 재시도 시각(디스크 바쁨·메모리 부족의 기다림)을 당기지 않습니다.
+    fn enqueue_warm_from_probe(&mut self, game: String, now_ms: u64) -> bool {
+        if self.warm_requests.iter().any(|request| request.game.as_deref() == Some(game.as_str())) {
+            return false;
+        }
+        self.enqueue_warm(Some(game), now_ms)
+    }
+
     fn enqueue_warm(&mut self, game: Option<String>, now_ms: u64) -> bool {
         if let Some(request) = self.warm_requests.iter_mut().find(|request| request.game == game) {
             request.retry_at_ms = now_ms;
@@ -1533,6 +1549,11 @@ impl<'a> Engine<'a> {
         self.after_idle_walk(&format!("lift source={}", set.source.label()), &game_name, &disks, &report, busy_cause, started.elapsed().as_secs_f64(), save_failed);
         // 재시도 시각은 읽기를 시작한 때가 아니라 멈춘 때부터 셉니다 (긴 순회가 끝난 뒤 이미 만료돼 있지 않게).
         let stopped_at_ms = self.world.now_ms();
+        if request_game.is_some() && lift_gained_nothing(report.stop == StopReason::Completed, report.read_bytes) {
+            self.lift_no_gain_until_ms.insert(game_name.clone(), stopped_at_ms.saturating_add(NO_GAIN_LIFT_PAUSE_MS));
+        } else {
+            self.lift_no_gain_until_ms.remove(&game_name);
+        }
         match report.stop {
             StopReason::Completed => self.finish_lifted_requests(plan, target, &request_game, stopped_at_ms),
             StopReason::BudgetExhausted | StopReason::GameBudgetExhausted => self.finish_warm_request(&request_game, &game_name),
@@ -1696,7 +1717,17 @@ impl<'a> Engine<'a> {
 
         // 중간에 멈춘 확인의 일부 표본으로는 올릴지 정하지 않습니다.
         if result.stop == StopReason::Completed && needs_rewarm(ratio) {
-            self.enqueue_warm(Some(game_name), self.world.now_ms());
+            let now = self.world.now_ms();
+            if probe_may_request_lift(self.lift_no_gain_until_ms.get(&game_name).copied(), now) {
+                self.enqueue_warm_from_probe(game_name, now);
+            } else {
+                self.log_limited(
+                    &game_name,
+                    WaitAction::Probe,
+                    "lift_gained_nothing",
+                    &format!("{game_name}: probe found missing samples, lift request skipped (the last lift read nothing from the disk)"),
+                );
+            }
         }
     }
 
@@ -1959,7 +1990,7 @@ impl StopCheck for WalkCheck<'_> {
             }
 
             if state != DiskState::Idle {
-                return Some(self.busy(BusyCause::Observation));
+                return Some(self.busy(if state == DiskState::Busy { BusyCause::Observation } else { BusyCause::ObservationFailed }));
             }
         }
 
@@ -3520,13 +3551,14 @@ mod tests {
         let dir = temp_dir("busy_causes");
         let stop = StopSignal::new();
         let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
-        for (game, cause) in [("A", BusyCause::OtherIo), ("B", BusyCause::Observation), ("C", BusyCause::SlowRead)] {
+        for (game, cause) in [("A", BusyCause::OtherIo), ("B", BusyCause::Observation), ("C", BusyCause::SlowRead), ("D", BusyCause::ObservationFailed)] {
             engine.note_wait(WaitAction::Lift, game, WaitReason::DiskBusy(cause), 0, 0, 1);
         }
         let log = log_text(&engine);
         assert_eq!(log.matches("A: lifting waits (disk_busy (other_io), waited 0 s").count(), 1);
         assert_eq!(log.matches("B: lifting waits (disk_busy (observation), waited 0 s").count(), 1);
         assert_eq!(log.matches("C: lifting waits (disk_busy (slow_read), waited 0 s").count(), 1);
+        assert_eq!(log.matches("D: lifting waits (disk_busy (observation_failed), waited 0 s").count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3583,6 +3615,87 @@ mod tests {
         engine.enqueue_warm(Some("VALORANT".to_string()), 0); // 확인에서 빠짐이 나옴
                                                               // 유휴 작업은 기한이 된 올리기 요청을 먼저 고르므로, 회차의 다음 게임(Call of Duty)은 그 올리기 뒤에 확인됨
         assert_eq!(engine.warm_candidate(&plan, 0), Some((0, 1)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_probe_request_does_not_pull_forward_the_retry_time_of_a_request_that_is_already_waiting() {
+        let dir = temp_dir("probe_keeps_retry");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        engine.warm_requests.clear();
+        let (a, b) = (Some("Call of Duty".to_string()), Some("VALORANT".to_string()));
+        engine.enqueue_warm(a.clone(), 0);
+        engine.enqueue_warm(b.clone(), 0);
+        engine.defer_warm_request(&a, "Call of Duty", WaitReason::DiskBusy(BusyCause::OtherIo), 0, BUSY_RETRY_MS);
+        engine.defer_warm_request(&b, "VALORANT", WaitReason::MemoryLow, 0, NO_MEMORY_RETRY_MS);
+        let before: Vec<u64> = engine.warm_requests.iter().map(|request| request.retry_at_ms).collect();
+
+        assert!(!engine.enqueue_warm_from_probe("Call of Duty".to_string(), 10_000));
+        assert!(!engine.enqueue_warm_from_probe("VALORANT".to_string(), 10_000));
+        assert_eq!(engine.warm_requests.iter().map(|request| request.retry_at_ms).collect::<Vec<_>>(), before, "확인이 기다림을 짧게 하지 않음");
+        // 런처 신호와 새 세대는 지금처럼 재시도 시각을 당김
+        assert!(!engine.enqueue_warm(a, 10_000));
+        assert_eq!(engine.warm_requests[0].retry_at_ms, 10_000);
+        // 요청이 없던 게임은 새로 생김
+        engine.warm_requests.clear();
+        assert!(engine.enqueue_warm_from_probe("Call of Duty".to_string(), 10_000));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_end_of_a_play_schedules_the_probe_round_sixty_seconds_later() {
+        let dir = temp_dir("play_end_round");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        engine.probe_round.begin(0, vec![]);
+        assert!(!engine.probe_round.due(1000));
+        engine.play = Some(bare_play("Call of Duty"));
+        let before = engine.now_ms();
+        engine.on_play_ended("Call of Duty", 100_000, false);
+        assert!(!engine.probe_round.due(before + PLAY_END_PROBE_DELAY_MS - 1), "그 전에는 시작하지 않음");
+        assert!(engine.probe_round.due(engine.now_ms() + PLAY_END_PROBE_DELAY_MS), "60초 뒤에는 시작");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn idle_work_checks_a_game_lifts_it_if_a_request_came_and_a_game_that_cannot_start_does_not_hold_the_round() {
+        let dir = temp_dir("idle_work_round");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let mut plan = (*two_game_plan()).clone();
+        plan.games.iter_mut().for_each(|g| g.disk_numbers.clear()); // 디스크를 열 수 없는 게임: 확인·올리기를 시작하지 못함
+        let plan = Arc::new(plan);
+        engine.plan_active = true;
+        engine.world.sample = SampleState::Fresh;
+        engine.world.tracker.observe(0, 0, &plan, &[crate::tracker::ProcSample { pid: 1, create_time: 1, name: "unrelated.exe".into(), read_bytes: 0 }]);
+        engine.warm_requests.clear();
+
+        engine.idle_work(1_000, &plan); // 회차 시작: 가장 최근에 한 VALORANT 확인 (디스크를 열 수 없어 시작 못함)
+        engine.enqueue_warm_from_probe("VALORANT".to_string(), 1_000); // 확인에서 빠짐이 나왔다고 가정
+        engine.idle_work(2_000, &plan); // 올리기 요청이 다음 게임 확인보다 먼저
+        engine.idle_work(3_000, &plan); // 시작하지 못한 게임이 회차를 붙잡지 않고 다음 게임(Call of Duty)을 확인
+        engine.idle_work(4_000, &plan); // 회차가 끝났으므로 10분 뒤까지 아무것도 하지 않음
+        let log = log_text(&engine);
+        let at = |needle: &str| log.find(needle).unwrap_or_else(|| panic!("{needle} 줄이 없음: {log}"));
+        let (probe_v, lift_v, probe_c) = (at("VALORANT: probe waits (disk_unknown"), at("VALORANT: lifting skipped"), at("Call of Duty: probe waits (disk_unknown"));
+        assert!(probe_v < lift_v && lift_v < probe_c, "확인 → 그 게임 올리기 → 다음 게임 확인");
+        assert_eq!(log.matches("probe waits").count(), 2);
+        assert!(engine.probe_round.due(1_000 + PROBE_EVERY_MS) && !engine.probe_round.due(1_000 + PROBE_EVERY_MS - 1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_probe_does_not_ask_again_for_a_lift_that_read_nothing_until_the_pause_ends_or_a_new_generation_comes() {
+        let dir = temp_dir("no_gain_pause");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = two_game_plan();
+        engine.lift_no_gain_until_ms.insert("Call of Duty".to_string(), NO_GAIN_LIFT_PAUSE_MS);
+        assert!(!probe_may_request_lift(engine.lift_no_gain_until_ms.get("Call of Duty").copied(), NO_GAIN_LIFT_PAUSE_MS - 1));
+        assert!(probe_may_request_lift(engine.lift_no_gain_until_ms.get("Call of Duty").copied(), NO_GAIN_LIFT_PAUSE_MS));
+        engine.on_new_generation(&plan);
+        assert!(probe_may_request_lift(engine.lift_no_gain_until_ms.get("Call of Duty").copied(), 0), "새 세대는 쉼을 풂");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

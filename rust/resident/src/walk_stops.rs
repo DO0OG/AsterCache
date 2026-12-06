@@ -16,6 +16,8 @@ pub enum Kind {
 pub enum BusyCause {
     OtherIo,
     Observation,
+    /// 순회 중 디스크 관측이 실패함 (바쁨 판정이 아님).
+    ObservationFailed,
     SlowRead,
 }
 
@@ -24,6 +26,7 @@ impl BusyCause {
         match self {
             Self::OtherIo => "other_io",
             Self::Observation => "observation",
+            Self::ObservationFailed => "observation_failed",
             Self::SlowRead => "slow_read",
         }
     }
@@ -216,6 +219,7 @@ mod tests {
         assert_eq!(stop_label(StopReason::DiskBusy, Some(BusyCause::OtherIo)), "disk_busy (other_io)");
         assert_eq!(stop_label(StopReason::DiskBusy, Some(BusyCause::Observation)), "disk_busy (observation)");
         assert_eq!(stop_label(StopReason::DiskBusy, Some(BusyCause::SlowRead)), "disk_busy (slow_read)");
+        assert_eq!(stop_label(StopReason::DiskBusy, Some(BusyCause::ObservationFailed)), "disk_busy (observation_failed)");
         assert_eq!(stop_label(StopReason::DiskBusy, None), "disk_busy");
         assert_eq!(stop_label(StopReason::Completed, Some(BusyCause::OtherIo)), "completed");
     }

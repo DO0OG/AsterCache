@@ -59,6 +59,11 @@ impl ProbeRound {
         self.pending.pop_front()
     }
 
+    /// 다음 회차 시작을 `at_ms` 보다 늦지 않게 예약합니다 (이미 더 이른 시작이 예약돼 있으면 그대로 둠).
+    pub fn schedule_by(&mut self, at_ms: u64) {
+        self.next_start_ms = self.next_start_ms.min(at_ms);
+    }
+
     /// 서비스 시작·새 지시 파일 세대·날짜 바뀜: 진행 중인 회차를 버리고 다음 호출에서 바로 새 회차를 시작하게 합니다.
     pub fn restart_now(&mut self, now_ms: u64) {
         self.pending.clear();
@@ -286,6 +291,20 @@ mod tests {
         round.begin(1_000 + PROBE_EVERY_MS, vec![0]);
         round.restart_now(5);
         assert!(round.due(5) && round.take_next().is_none(), "새 세대에서는 진행 중이던 회차를 버리고 바로 시작");
+    }
+
+    #[test]
+    fn a_play_end_schedules_the_next_round_but_never_postpones_an_earlier_start() {
+        let mut round = ProbeRound::default();
+        round.begin(0, vec![]);
+        round.schedule_by(100_000 + 60_000);
+        assert!(!round.due(159_999) && round.due(160_000), "플레이 종료 60초 뒤에 시작");
+        round.schedule_by(300_000);
+        assert!(round.due(160_000), "더 이른 예약을 늦추지 않음");
+        round.begin(160_000, vec![0]);
+        round.restart_now(200_000);
+        round.schedule_by(900_000);
+        assert!(round.due(200_000), "새 세대가 먼저 오면 그쪽이 바로 시작");
     }
 
     #[test]

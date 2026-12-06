@@ -3,7 +3,7 @@
 use crate::constants::{GUARDED_READ_BYTES, MIB, PROBE_MISS_COST_BYTES};
 use crate::plan::{Range, SetData};
 use crate::probe_rules::Sample;
-use crate::touch_walk::{SkipReason, StopCheck, StopReason};
+use crate::touch_walk::{OpenGate, SkipReason, StopCheck, StopReason};
 use std::collections::{BTreeMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -140,6 +140,11 @@ fn read_ranges<B: GuardedReadBackend>(
     if let Some(reason) = stop.should_stop(report.processed_bytes, GUARDED_READ_BYTES) {
         return FileOutcome::Stopped(reason);
     }
+    match stop.before_open(file) {
+        OpenGate::Open => {}
+        OpenGate::Skip(reason) => return FileOutcome::Skipped(reason),
+        OpenGate::Stop(reason) => return FileOutcome::Stopped(reason),
+    }
     let mut session = match backend.open(file) {
         Ok(session) => session,
         Err(reason) => return FileOutcome::Skipped(reason),
@@ -154,6 +159,9 @@ fn read_ranges<B: GuardedReadBackend>(
             if report.processed_bytes >= next_check {
                 if let Some(reason) = stop.should_stop(report.processed_bytes, length) {
                     return FileOutcome::Stopped(reason);
+                }
+                if stop.file_interrupted(file) {
+                    return FileOutcome::Skipped(SkipReason::FileChanged);
                 }
                 next_check = report.processed_bytes.saturating_add(MIB);
             }
@@ -197,15 +205,27 @@ pub fn lift<B: GuardedReadBackend>(backend: &mut B, set: &SetData, budget_bytes:
 
 pub fn lift_with_budget_stop<B: GuardedReadBackend>(backend: &mut B, set: &SetData, budget_bytes: u64, budget_stop_reason: StopReason, stop: &mut dyn StopCheck) -> GuardedReport {
     let mut report = GuardedReport { stop: StopReason::Completed, ..GuardedReport::default() };
-    let segments = range_segments(set);
-    let mut retry: Vec<&Segment<Range>> = Vec::new();
+    // 올리기 집합 (`SetData::lift_set`) 은 유휴 전용 파일을 맨 뒤에 붙입니다. 기존 범위의 재시도가 유휴 전용 범위보다 먼저 오도록 두 묶음을 따로 돌립니다.
+    let idle_from = set.files.len().saturating_sub(set.idle.files.len());
+    let (base, idle): (Vec<_>, Vec<_>) = range_segments(set).into_iter().partition(|segment| segment.file < idle_from);
+    for group in [&base, &idle] {
+        if !lift_group(backend, group, budget_bytes, budget_stop_reason, &mut report, stop) {
+            break;
+        }
+    }
 
-    for segment in &segments {
+    report
+}
+
+/// 한 묶음을 읽고 (열지 못한 파일은 묶음 끝에서 한 번 다시 시도) 계속해도 되는지 돌려줍니다: 멈춤이 정해지면 `report.stop` 에 남기고 false.
+fn lift_group<B: GuardedReadBackend>(backend: &mut B, segments: &[Segment<Range>], budget_bytes: u64, budget_stop_reason: StopReason, report: &mut GuardedReport, stop: &mut dyn StopCheck) -> bool {
+    let mut retry: Vec<&Segment<Range>> = Vec::new();
+    for segment in segments {
         if report.skipped.contains_key(&segment.file) {
             retry.push(segment);
             continue;
         }
-        match read_ranges(backend, segment.file, &segment.items, budget_bytes, budget_stop_reason, &mut report, stop) {
+        match read_ranges(backend, segment.file, &segment.items, budget_bytes, budget_stop_reason, report, stop) {
             FileOutcome::Complete => {}
             FileOutcome::Skipped(reason) => {
                 report.skipped.insert(segment.file, reason);
@@ -213,12 +233,12 @@ pub fn lift_with_budget_stop<B: GuardedReadBackend>(backend: &mut B, set: &SetDa
                 // 열기·RWH 실패 직후에도 멈춤을 확인합니다 (실패가 이어져도 멈춤 확인 없이 다음 파일로 넘어가지 않게).
                 if let Some(reason) = stop.should_stop(report.processed_bytes, GUARDED_READ_BYTES) {
                     report.stop = reason;
-                    return report;
+                    return false;
                 }
             }
             FileOutcome::Stopped(reason) => {
                 report.stop = reason;
-                return report;
+                return false;
             }
         }
     }
@@ -233,24 +253,24 @@ pub fn lift_with_budget_stop<B: GuardedReadBackend>(backend: &mut B, set: &SetDa
             report.retries += 1;
             report.skipped.remove(&segment.file);
         }
-        match read_ranges(backend, segment.file, &segment.items, budget_bytes, budget_stop_reason, &mut report, stop) {
+        match read_ranges(backend, segment.file, &segment.items, budget_bytes, budget_stop_reason, report, stop) {
             FileOutcome::Complete => {}
             FileOutcome::Skipped(reason) => {
                 report.skipped.insert(segment.file, reason);
                 failed_again.insert(segment.file);
                 if let Some(reason) = stop.should_stop(report.processed_bytes, GUARDED_READ_BYTES) {
                     report.stop = reason;
-                    break;
+                    return false;
                 }
             }
             FileOutcome::Stopped(reason) => {
                 report.stop = reason;
-                break;
+                return false;
             }
         }
     }
 
-    report
+    true
 }
 
 #[allow(clippy::too_many_arguments)] // 멈춘 까닭 인자 하나를 더하는 변경이라 구조체로 묶지 않음
@@ -450,12 +470,24 @@ mod tests {
     }
 
     fn file() -> SetFile {
-        SetFile { path: "x".into(), file_ref: 1, length: 4 * MIB, mtime_filetime: 0, in_roots: true, hold: true }
+        SetFile { path: "x".into(), file_ref: 1, length: 4 * MIB, mtime_filetime: 0, in_roots: true, hold: true, change_time: None }
     }
 
     fn set(ranges: Vec<Range>, files: Vec<SetFile>) -> SetData {
         let bytes = ranges.iter().map(|range| range.length).sum();
-        SetData { source: SetSource::LoadPhases, built_at_filetime: 0, plays: 1, cap_bytes: bytes, bytes, files, ranges, match_ranges: Vec::new(), match_ranges_problem: None, fingerprint: 0 }
+        SetData {
+            source: SetSource::LoadPhases,
+            built_at_filetime: 0,
+            plays: 1,
+            cap_bytes: bytes,
+            bytes,
+            files,
+            ranges,
+            match_ranges: Vec::new(),
+            match_ranges_problem: None,
+            idle: Default::default(),
+            fingerprint: 0,
+        }
     }
 
     #[test]
@@ -486,6 +518,63 @@ mod tests {
         let mut backend = Fake::default();
         let report = lift(&mut backend, &set, u64::MAX, &mut Never);
         assert_eq!((report.stop, backend.opens.clone()), (StopReason::Completed, vec![0, 1]));
+    }
+
+    #[test]
+    fn the_retry_of_a_skipped_set_file_comes_before_the_idle_only_ranges() {
+        let ranges = vec![Range { file: 0, offset: 0, length: 4096, grade: 0 }, Range { file: 1, offset: 0, length: 4096, grade: 0 }, Range { file: 2, offset: 0, length: 4096, grade: 0 }];
+        let mut set = set(ranges, vec![file(), file(), file()]);
+        set.idle.files = vec![file()]; // 올리기 집합의 맨 뒤 파일 하나가 유휴 전용
+        let mut backend = Fake { fail_first: HashMap::from([(0, SkipReason::OplockNotGranted(300))]), ..Fake::default() };
+        let report = lift(&mut backend, &set, u64::MAX, &mut Never);
+        assert_eq!((report.stop, report.retries), (StopReason::Completed, 1));
+        assert_eq!(backend.opens, [0, 1, 0, 2]);
+    }
+
+    /// 파일을 열기 직전의 관문과 읽는 도중의 파일별 중단만 정해진 대로 답하는 점검기.
+    struct Gate {
+        before_open: HashMap<usize, OpenGate>,
+        interrupted: Option<usize>,
+    }
+    impl StopCheck for Gate {
+        fn should_stop(&mut self, _: u64, _: u64) -> Option<StopReason> {
+            None
+        }
+        fn before_open(&mut self, file: usize) -> OpenGate {
+            self.before_open.get(&file).copied().unwrap_or(OpenGate::Open)
+        }
+        fn file_interrupted(&mut self, file: usize) -> bool {
+            self.interrupted == Some(file)
+        }
+    }
+
+    #[test]
+    fn the_open_gate_skips_one_file_or_stops_the_walk_before_the_file_is_opened() {
+        let ranges = vec![Range { file: 0, offset: 0, length: 4096, grade: 0 }, Range { file: 1, offset: 0, length: 4096, grade: 0 }];
+        let set = set(ranges, vec![file(), file()]);
+        let mut backend = Fake::default();
+        let mut gate = Gate { before_open: HashMap::from([(0, OpenGate::Skip(SkipReason::ProcessSampleUnavailable))]), interrupted: None };
+        let report = lift(&mut backend, &set, u64::MAX, &mut gate);
+        // 건너뛴 파일은 열지 않고, 끝에서 한 번 다시 시도해도 같은 답이라 다시 건너뜀
+        assert_eq!((report.stop, backend.opens.clone()), (StopReason::Completed, vec![1]));
+        assert_eq!(report.skipped.get(&0), Some(&SkipReason::ProcessSampleUnavailable));
+
+        let mut backend = Fake::default();
+        let mut gate = Gate { before_open: HashMap::from([(1, OpenGate::Stop(StopReason::GameStarted))]), interrupted: None };
+        let report = lift(&mut backend, &set, u64::MAX, &mut gate);
+        assert_eq!((report.stop, backend.opens.clone()), (StopReason::GameStarted, vec![0]));
+    }
+
+    #[test]
+    fn a_file_interrupted_by_its_own_change_stops_being_read_and_is_not_reopened_in_the_same_walk() {
+        let set = set(vec![Range { file: 0, offset: 0, length: 3 * MIB, grade: 0 }, Range { file: 1, offset: 0, length: 4096, grade: 0 }], vec![file(), file()]);
+        let mut backend = Fake::default();
+        let mut gate = Gate { before_open: HashMap::new(), interrupted: Some(0) };
+        let report = lift(&mut backend, &set, u64::MAX, &mut gate);
+        assert_eq!(report.stop, StopReason::Completed);
+        assert_eq!(report.skipped.get(&0), Some(&SkipReason::FileChanged));
+        assert!(!backend.read_offsets.iter().any(|(f, _)| *f == 0), "읽기 전 점검에서 멈춤");
+        assert!(backend.read_offsets.iter().any(|(f, _)| *f == 1), "다른 파일은 계속 읽음");
     }
 
     #[test]

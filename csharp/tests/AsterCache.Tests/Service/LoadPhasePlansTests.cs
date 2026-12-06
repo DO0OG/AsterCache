@@ -577,6 +577,61 @@ public sealed class LoadPhasePlansTests : IDisposable
     }
 
     [Fact]
+    public void AFileTheGameWritesInPlaceIsLearnedAsIdleBlocksAndExportedOnlyWhenTheKeyIsOnWithoutChangingTheRestOfTheSet()
+    {
+        string written = Path.Combine(_root, "w.bin");
+        _ = WritePlay(1, ["w.bin"], written: ["w.bin"], marked: false);
+        _ = WritePlay(2, ["w.bin"], written: ["w.bin"], marked: false);
+        foreach (string name in new[] { "a.bin", "b.bin", "w.bin" })
+        {
+            File.WriteAllBytes(Path.Combine(_root, name), new byte[32 << 20]);
+            File.SetLastWriteTimeUtc(Path.Combine(_root, name), Origin.UtcDateTime.AddDays(-1));
+        }
+
+        if (UsnJournal.FileReference(written) is not { } reference)
+        {
+            return; // 파일 ID 를 읽을 수 없는 볼륨
+        }
+
+        // 두 플레이가 같은 파일 (같은 ID) 을 읽었다는 추적 당시의 표지
+        foreach (int run in new[] { 1, 2 })
+        {
+            string logical = Path.Combine(_plans, $"Foo.trace.run{run}.json");
+            IoSummary io = IoSummaryStore.Read(IoSummaryStore.RunPath(logical))!;
+            IoSummaryStore.WriteForRun(logical, io with { Files = [.. io.Files.Select(file => Marked(file.Path))] });
+        }
+
+        File.WriteAllText(AutoTracer.RawTracePath(_game), "[]");
+        _ = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch, out _, idleLift: false);
+        LoadPhaseSetFile unlearned = LoadPhasePlans.Load(_game)!;
+        Assert.Null(unlearned.IdleBlocks); // 설정이 꺼져 있으면 후보를 모으지 않고 파일 ID 도 남기지 않음
+        Assert.Null(unlearned.IdleFileReferences);
+        Assert.DoesNotContain("idle_", File.ReadAllText(LoadPhasePlans.PathOf(_game)), StringComparison.Ordinal); // 학습 파일의 모양이 이 기능이 없을 때와 같음
+        _ = LoadPhasePlans.Rebuild(_game, string.Empty, DateTimeOffset.UnixEpoch, out _, idleLift: true);
+
+        LoadPhaseSetFile learned = LoadPhasePlans.Load(_game)!;
+        Assert.DoesNotContain(written, learned.Files.Keys, StringComparer.OrdinalIgnoreCase); // 읽기 목록과 파일 세대 표지에는 들어가지 않음
+        Assert.DoesNotContain(written, learned.Keys.SelectMany(key => key.Blocks.Concat(key.ResidentBlocks ?? [])).Select(block => block.Path), StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(16, learned.IdleBlocks!.Count); // 1 MiB = 64 KiB 블록 16 개, 두 플레이에 되풀이
+        Assert.All(learned.IdleBlocks, block => Assert.Equal((written, 2), (block.Path, block.Plays)));
+        Assert.Equal(reference, learned.IdleFileReferences![written]);
+
+        JObject off = Assert.IsType<JObject>(ExportedGame(_game)["set"]);
+        JObject onDocument = ExportedDocument(new AsterSettings(50, [_game]) { Memory = new MemorySettings(IdleLiftWrittenFiles: true) });
+        JObject on = Assert.IsType<JObject>(Assert.IsType<JObject>(Assert.IsType<List<object?>>(onDocument["games"])[0])["set"]);
+
+        Assert.False(off.ContainsKey("idle_only"));
+        JObject idle = Assert.IsType<JObject>(on["idle_only"]);
+        JObject file = Assert.IsType<JObject>(Assert.Single(Assert.IsType<List<object?>>(idle["files"])));
+        Assert.Equal((written, $"0x{reference:x16}", 32L << 20, false), (file["path"], file["file_ref"], file["length"], file["hold"]));
+        Assert.Equal([[0L, 0L, 1L << 20]], Assert.IsType<List<object?>>(idle["ranges"]).Select(row => Assert.IsType<List<object?>>(row).Select(cell => Assert.IsType<long>(cell)).ToArray()));
+        foreach (string key in new[] { "files", "ranges", "bytes", "cap_bytes", "plays" })
+        {
+            Assert.Equal(PyJson.Dumps(off[key]), PyJson.Dumps(on[key])); // 키를 켜도 기존 집합은 그대로
+        }
+    }
+
+    [Fact]
     public void WithoutSetsOrAnyRawTraceTheOldPrewarmListGivesAPriorRangeSetThatKeepsSmallFilesAndLeavesOutOnlyVolatileMarks()
     {
         string a = Path.Combine(_root, "a.bin");

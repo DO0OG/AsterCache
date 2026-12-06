@@ -64,6 +64,71 @@ public sealed class LoadPhaseReaderMatchTests : IDisposable
             play.MatchNeed.Keys.Select(key => (Path.GetFileName(table.Paths[(int)(key >> 32)]), key & 0xFFFFFFFFL)).OrderBy(row => row.Item1).ThenBy(row => row.Item2));
     }
 
+    // 매핑해서 읽는 파일: 기록에는 페이징 읽기만 (캐시 읽기 0)
+    private IoSummaryReadMode PagingMode(string name) => new(Path.Combine(_dir.Path, name), 0, 0, 0, 0, 1, 1);
+
+    [Fact]
+    public void OnlyWrittenFilesWithoutUncachedReadsInTheFirstPhaseAreIdleCandidatesEvenWhenMappedAndTheirLatencyIsOfTheFirstPhaseOnly()
+    {
+        string[] names = ["data.bin", "xpak.bin", "uncached-xpak.bin", "mapped.bin", "mixed.bin", "cache1.bin", "late.bin"];
+        WritePlay(names, [new IoSummaryWindow(0, 360_000_000)], [
+            new("data.bin", 0, 1, TMs: 10_000), // 보통 파일: 읽기 목록의 입력
+            new("xpak.bin", Block, 1, TMs: 20_000), // 쓰기가 관측된 파일: 후보
+            new("xpak.bin", 2 * Block, 1, TMs: 21_000),
+            new("uncached-xpak.bin", 0, 1, TMs: 22_000), // 쓰지만 캐시 없이 읽음
+            new("mapped.bin", 0, 1, TMs: 23_000), // 쓰고 페이징 읽기로만 읽힘 (게임이 매핑해서 읽음): 후보
+            new("mixed.bin", 0, 1, TMs: 24_000), // 캐시 없는 읽기가 섞임
+            new("cache1.bin", 0, 1, TMs: 25_000), // 이름만 cache* 이고 쓰기는 관측되지 않음
+            new("late.bin", 0, 1, TMs: 340_000), // 첫 구간 (창 180초) 밖
+        ], [
+            Mode("data.bin", cache: 1), Mode("xpak.bin", cache: 2), Mode("uncached-xpak.bin", noCache: 1), PagingMode("mapped.bin"), Mode("mixed.bin", cache: 1, noCache: 1), Mode("cache1.bin", cache: 1), Mode("late.bin", cache: 1),
+        ], written: ["xpak.bin", "uncached-xpak.bin", "mapped.bin", "mixed.bin", "late.bin"], rows: [
+            new IoSummaryRow(1, 1, 1, Block, 700, 700, 20_000_000, 0), new IoSummaryRow(1, 2, 1, Block, 300, 300, 21_000_000, 0),
+            new IoSummaryRow(1, 2, 1, Block, 9_999, 9_999, 300_000_000, 0), // 같은 블록의 늦은 첫 읽기 줄은 합쳐 있지 않으므로 이 줄 하나만 시험: 구간 밖이라 더하지 않음
+        ]);
+
+        var table = new LoadPhasePaths();
+        LoadPhasePlayRecord play = Assert.Single(LoadPhaseReader.Read(_plans, _series, "Foo", 8, table, [], collectIdle: true));
+        LoadPhaseRecord phase = Assert.Single(play.Phases);
+
+        Assert.Equal(["cache1.bin", "data.bin"], phase.Need.Keys.Select(key => Path.GetFileName(table.Paths[(int)(key >> 32)])).Order()); // 쓰는 파일은 Need 에 없음
+        Assert.DoesNotContain(table.Paths, path => Path.GetFileName(path) is "xpak.bin" or "mapped.bin" or "mixed.bin" or "late.bin"); // 파일 번호표에도 오르지 않음
+        Assert.Equal(["mapped.bin", "xpak.bin"], phase.IdleBlocks.Keys.Select(Path.GetFileName).Order());
+        Assert.Equal(new Dictionary<long, long> { [1] = 700, [2] = 300 }, phase.IdleBlocks[Path.Combine(_dir.Path, "xpak.bin")]); // 블록 번호 → 첫 구간의 디스크 읽기 지연 합
+    }
+
+    [Fact]
+    public void WithTheCollectionOffTheReaderKeepsNoIdleBlocksAndTheNeedIsTheSame()
+    {
+        WritePlay(["data.bin", "xpak.bin"], [new IoSummaryWindow(0, 360_000_000)], [new("data.bin", 0, 1, TMs: 10_000), new("xpak.bin", 0, 1, TMs: 20_000)],
+            [Mode("data.bin", cache: 1), Mode("xpak.bin", cache: 1)], written: ["xpak.bin"]);
+
+        var offTable = new LoadPhasePaths();
+        LoadPhaseRecord off = Assert.Single(Assert.Single(LoadPhaseReader.Read(_plans, _series, "Foo", 8, offTable, [])).Phases);
+        var onTable = new LoadPhasePaths();
+        LoadPhaseRecord on = Assert.Single(Assert.Single(LoadPhaseReader.Read(_plans, _series, "Foo", 8, onTable, [], collectIdle: true)).Phases);
+
+        Assert.Empty(off.IdleBlocks);
+        Assert.Single(on.IdleBlocks);
+        Assert.Equal(off.Need.Select(pair => (Path.GetFileName(offTable.Paths[(int)(pair.Key >> 32)]), pair.Key & 0xFFFFFFFFL, pair.Value)), on.Need.Select(pair => (Path.GetFileName(onTable.Paths[(int)(pair.Key >> 32)]), pair.Key & 0xFFFFFFFFL, pair.Value)));
+        Assert.Equal(offTable.Paths.Select(Path.GetFileName), onTable.Paths.Select(Path.GetFileName));
+    }
+
+    [Fact]
+    public void OnlyTheFirstOfSeveralPhasesCollectsIdleBlocks()
+    {
+        // 두 번 시작한 실행 파일: 첫 구간 (0초) 과 둘째 구간 (200초) 에서 같은 쓰는 파일을 읽음
+        WritePlay(["data.bin", "xpak.bin"], [new IoSummaryWindow(0, 600_000_000)], [
+            new("data.bin", 0, 1, TMs: 10_000), new("xpak.bin", 0, 1, TMs: 20_000), new("data.bin", Block, 1, TMs: 210_000), new("xpak.bin", Block, 1, TMs: 220_000),
+        ], [Mode("data.bin", cache: 2), Mode("xpak.bin", cache: 2)], written: ["xpak.bin"], starts: [0, 200_000_000]);
+
+        LoadPhasePlayRecord play = Assert.Single(LoadPhaseReader.Read(_plans, _series, "Foo", 8, new LoadPhasePaths(), [], collectIdle: true));
+
+        Assert.True(play.Phases.Count >= 1);
+        Assert.Equal([0L], Assert.Single(play.Phases.Single(phase => phase.Order == 1).IdleBlocks.Values).Keys);
+        Assert.All(play.Phases.Where(phase => phase.Order != 1), phase => Assert.Empty(phase.IdleBlocks));
+    }
+
     [Fact]
     public void MatchWindowIsEmptyWhenRawTraceDoesNotCoverAll300Seconds()
     {
@@ -141,7 +206,7 @@ public sealed class LoadPhaseReaderMatchTests : IDisposable
 
     private void WritePlay(string[] names, IReadOnlyList<IoSummaryWindow> windows, IReadOnlyList<TraceEvent> reads,
         IReadOnlyList<IoSummaryReadMode> modes, string[]? changed = null, string[]? written = null,
-        int run = 1, int offsetSeconds = 0, bool writeSeries = true, IReadOnlyDictionary<string, (ulong Reference, long Size)>? marks = null, string game = "Foo")
+        int run = 1, int offsetSeconds = 0, bool writeSeries = true, IReadOnlyDictionary<string, (ulong Reference, long Size)>? marks = null, string game = "Foo", IReadOnlyList<IoSummaryRow>? rows = null, long[]? starts = null)
     {
         DateTimeOffset observed = Observed.AddSeconds(offsetSeconds);
         string logical = Path.Combine(_plans, $"{game}.trace.run{run}.json");
@@ -158,9 +223,9 @@ public sealed class LoadPhaseReaderMatchTests : IDisposable
         IoSummary summary = new(observed, observed.AddSeconds(400), windows, quality,
             [.. names.Select(name => marks is not null && marks.TryGetValue(name, out (ulong Reference, long Size) mark)
                 ? new IoSummaryFile(Path.Combine(_dir.Path, name), false, mark.Reference, mark.Size)
-                : new IoSummaryFile(Path.Combine(_dir.Path, name), changed is not null && changed.Contains(name, StringComparer.OrdinalIgnoreCase)))], [],
+                : new IoSummaryFile(Path.Combine(_dir.Path, name), changed is not null && changed.Contains(name, StringComparer.OrdinalIgnoreCase)))], rows ?? [],
             Guid.NewGuid().ToString("N"), null, 0, observed, modes,
-            [0], written is null ? null : [.. written.Select(name => new IoSummaryWriteFile(Path.Combine(_dir.Path, name), 1, 1, 0, 0, 100_000, 100_000, [], false))]);
+            starts ?? [0], written is null ? null : [.. written.Select(name => new IoSummaryWriteFile(Path.Combine(_dir.Path, name), 1, 1, 0, 0, 100_000, 100_000, [], false))]);
         IoSummaryStore.WriteForRun(logical, summary);
     }
 

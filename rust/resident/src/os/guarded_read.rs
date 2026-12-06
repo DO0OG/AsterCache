@@ -3,7 +3,7 @@
 //! 한 파일에 쓰는 것: 겹친 핸들 하나, 읽기 요청 하나, oplock 요청 하나, 응답 스레드 하나.
 //! 핸들은 끊김 즉시 닫습니다. 완료가 늦는 요청의 버퍼·`OVERLAPPED`·이벤트는 제한 시간 뒤에도 `Arc` 로 보존합니다.
 
-use super::mapping::{file_identity_handle, final_path_allowed, final_path_handle};
+use super::mapping::{file_change_time_handle, file_identity_handle, final_path_allowed, final_path_handle};
 use super::wide;
 use crate::constants::{CACHE_HIT_MAX_MS, GUARDED_READ_BYTES, REREAD_COPY_BUFFER_BYTES, REREAD_SYNC_MISS_MS};
 use crate::guarded_walk::{is_cache_hit, GuardedReadBackend, ReadObservation, ReadResult};
@@ -227,6 +227,14 @@ impl GuardedFile {
             Some((file_ref, length, mtime)) if file_ref == expected.file_ref && length == expected.length && mtime == expected.mtime_filetime => {}
             Some(_) => return Err(opened.open_failed(SkipReason::IdentityChanged)),
             None => return Err(opened.open_failed(SkipReason::Open(-1))),
+        }
+        // 지시 파일이 ChangeTime 을 적었으면 (유휴 전용 파일) 같은 핸들에서 대조합니다: ID·길이·수정 시각이 같은 채 덮어쓴 파일을 걸러 냄.
+        if let Some(expected_change) = expected.change_time {
+            match file_change_time_handle(file) {
+                Some(change) if change == expected_change => {}
+                Some(_) => return Err(opened.open_failed(SkipReason::IdentityChanged)),
+                None => return Err(opened.open_failed(SkipReason::Open(-1))),
+            }
         }
         if let Err(reason) = opened.check_not_broken() {
             return Err(opened.open_failed(reason));
@@ -640,7 +648,7 @@ mod tests {
     fn expected(path: &std::path::Path) -> SetFile {
         let file = std::fs::File::open(path).unwrap();
         let (file_ref, length, mtime_filetime) = file_identity(&file).unwrap();
-        SetFile { path: path.to_string_lossy().into_owned(), file_ref, length, mtime_filetime, in_roots: true, hold: true }
+        SetFile { path: path.to_string_lossy().into_owned(), file_ref, length, mtime_filetime, in_roots: true, hold: true, change_time: None }
     }
 
     fn set(file: SetFile, length: u64) -> SetData {
@@ -654,6 +662,7 @@ mod tests {
             ranges: vec![Range { file: 0, offset: 0, length, grade: 0 }],
             match_ranges: Vec::new(),
             match_ranges_problem: None,
+            idle: Default::default(),
             fingerprint: 0,
         }
     }
@@ -722,6 +731,23 @@ mod tests {
     }
 
     #[test]
+    fn a_change_time_that_differs_from_the_one_in_the_plan_skips_the_file_while_a_matching_or_absent_one_opens_it() {
+        let dir = TempDir::new();
+        if !volume_grants_rwh(&dir) {
+            return;
+        }
+        let path = dir.0.join("changed.bin");
+        write_file(&path, 4096);
+        let roots = vec![normalize_path(&dir.0.to_string_lossy())];
+        let file = std::fs::File::open(&path).unwrap();
+        let current = crate::os::mapping::file_change_time_handle(std::os::windows::io::AsRawHandle::as_raw_handle(&file) as HANDLE).expect("change time");
+        drop(file);
+        assert!(GuardedFile::open(&SetFile { change_time: Some(current), ..expected(&path) }, &roots).is_ok());
+        assert!(matches!(GuardedFile::open(&SetFile { change_time: Some(current + 1), ..expected(&path) }, &roots), Err(SkipReason::IdentityChanged)));
+        assert!(GuardedFile::open(&expected(&path), &roots).is_ok(), "ChangeTime 을 적지 않은 항목은 ID·길이·수정 시각만 봄");
+    }
+
+    #[test]
     fn an_exclusive_open_breaks_the_oplock_and_succeeds_after_the_read_handle_closes() {
         let dir = TempDir::new();
         if !volume_grants_rwh(&dir) {
@@ -738,6 +764,46 @@ mod tests {
         assert!(guarded.shared.broken.load(Ordering::SeqCst));
         drop(exclusive);
         drop(guarded);
+    }
+
+    /// 유휴 전용 파일을 올리는 중에 다른 프로그램이 쓰기 접근·공유 없음으로 그 파일을 여는 경우: 그 열기가 실패하지 않고 끝나는지와 걸린 시간을 잽니다.
+    /// 상한은 느슨하게 둠 (읽기 호출 하나가 도는 동안 응답 쪽이 같은 잠금을 기다리면 열기가 그 호출이 끝날 때까지 늦어질 수 있음: 이슈 #486, 이 시험은 그 한계의 크기를 보여 줌).
+    #[test]
+    fn an_exclusive_write_open_during_a_lift_of_an_idle_only_file_succeeds_and_its_wait_is_measured() {
+        let dir = TempDir::new();
+        if !volume_grants_rwh(&dir) {
+            return;
+        }
+        let path = dir.0.join("idle-only.bin");
+        let length = 64 * 1024 * 1024;
+        write_file(&path, length);
+        let roots = vec![normalize_path(&dir.0.to_string_lossy())];
+        let set = set(expected(&path), length as u64);
+        let (started_tx, started_rx) = channel();
+        let lifting = {
+            let (set, roots) = (set.clone(), roots.clone());
+            thread::spawn(move || {
+                let mut reader = GuardedReader::new(&set, roots);
+                let _ = started_tx.send(());
+                crate::guarded_walk::lift(&mut reader, &set, u64::MAX, &mut Never)
+            })
+        };
+        started_rx.recv_timeout(TEST_TIMEOUT).expect("the lift thread must start");
+        thread::sleep(Duration::from_millis(5));
+        let started = Instant::now();
+        let (tx, rx) = channel();
+        let target = path.clone();
+        thread::spawn(move || {
+            let _ = tx.send(OpenOptions::new().read(true).write(true).share_mode(0).open(target));
+        });
+        let opened = rx.recv_timeout(TEST_TIMEOUT).expect("the exclusive write open must not wait forever");
+        let waited = started.elapsed();
+        eprintln!("exclusive write open during an idle-only lift waited {waited:?}");
+        assert!(opened.is_ok(), "the open must not fail: {:?}", opened.as_ref().err());
+        assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+        drop(opened);
+        let report = lifting.join().unwrap();
+        assert!(matches!(report.stop, StopReason::Completed | StopReason::BudgetExhausted) || report.skipped.len() <= 1, "{:?}", report.stop);
     }
 
     #[test]

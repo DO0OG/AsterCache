@@ -28,7 +28,9 @@ public sealed record LoadPhaseSetFile(
     int MatchPlays = 0,
     IReadOnlyList<LoadPhaseMatchBlock>? MatchBlocks = null,
     IReadOnlyDictionary<string, ulong>? FileReferences = null,
-    IReadOnlyDictionary<string, long>? ChangeTimes = null)
+    IReadOnlyDictionary<string, long>? ChangeTimes = null,
+    IReadOnlyList<LoadPhaseIdleBlock>? IdleBlocks = null,
+    IReadOnlyDictionary<string, ulong>? IdleFileReferences = null)
 {
     /// 집합을 만들 때 그 파일의 ID (없으면 null).
     public ulong? SavedFileReference(string path) => FileReferences is not null && FileReferences.TryGetValue(path, out ulong id) ? id : null;
@@ -300,6 +302,21 @@ public static class LoadPhaseSetStore
             }).ToList());
         }
 
+        if (file.IdleBlocks is { Count: > 0 } idleBlocks && file.IdleFileReferences is { } idleReferences)
+        {
+            // 유휴 전용 후보 (게임이 쓰는 파일의 블록): 있을 때만 적어 없으면 기존 파일과 같은 모양
+            string[] idlePaths = [.. idleBlocks.Select(block => block.Path).Distinct(StringComparer.OrdinalIgnoreCase).Where(idleReferences.ContainsKey)];
+            Dictionary<string, long> idleIndex = idlePaths.Select((p, i) => (p, (long)i)).ToDictionary(x => x.p, x => x.Item2, StringComparer.OrdinalIgnoreCase);
+            root.Add("idle_files", idlePaths.Select(p => (object?)new JObject { { "path", p }, { "file_ref", "0x" + idleReferences[p].ToString("x16", CultureInfo.InvariantCulture) } }).ToList());
+            root.Add("idle_blocks", idleBlocks.Where(block => idleIndex.ContainsKey(block.Path)).Select(block => (object?)new List<object?>
+            {
+                idleIndex[block.Path],
+                block.Block,
+                (long)block.Plays,
+                block.LatencyUs,
+            }).ToList());
+        }
+
         string temp = path + ".tmp";
         string text = PyJson.Dumps(root, ensureAscii: false) + "\n";
         if (cancelled?.Invoke() == true)
@@ -442,13 +459,58 @@ public static class LoadPhaseSetStore
             // 경기 부분 (선택 필드) 이 깨져도 기존 열쇠는 그대로 돌려줍니다: 경기 부분만 버림.
             (List<LoadPhaseMatchBlock>? matchBlocks, int matchPlays) = ReadMatchBlocks(root, paths, files);
 
+            (List<LoadPhaseIdleBlock>? idleBlocks, Dictionary<string, ulong>? idleReferences) = ReadIdleBlocks(root);
             return new LoadPhaseSetFile(builtAt, files, keys, (int)Math.Clamp(plays, 0, int.MaxValue), matchPlays, matchBlocks,
-                references.Count == 0 ? null : references, changeTimes.Count == 0 ? null : changeTimes);
+                references.Count == 0 ? null : references, changeTimes.Count == 0 ? null : changeTimes, idleBlocks, idleReferences);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or PyValueException or OverflowException or FormatException or ArgumentException)
         {
             return null;
         }
+    }
+
+    /// 유휴 전용 후보 (선택 필드): 없거나 깨졌으면 둘 다 null (그 부분만 버리고 집합은 그대로).
+    private static (List<LoadPhaseIdleBlock>? Blocks, Dictionary<string, ulong>? References) ReadIdleBlocks(JObject root)
+    {
+        if (!root.TryGetValue("idle_files", out object? filesValue) || filesValue is not List<object?> fileRows
+            || !root.TryGetValue("idle_blocks", out object? blocksValue) || blocksValue is not List<object?> blockRows)
+        {
+            return (null, null);
+        }
+
+        var paths = new List<string>();
+        var references = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
+        foreach (object? row in fileRows)
+        {
+            if (row is not JObject f || !f.TryGetValue("path", out object? name) || name is not string text || text.Length == 0
+                || !f.TryGetValue("file_ref", out object? referenceValue) || referenceValue is not string referenceText || !referenceText.StartsWith("0x", StringComparison.Ordinal)
+                || !ulong.TryParse(referenceText.AsSpan(2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ulong reference))
+            {
+                return (null, null);
+            }
+
+            paths.Add(text);
+            references[text] = reference;
+        }
+
+        var blocks = new List<LoadPhaseIdleBlock>(blockRows.Count);
+        var seen = new HashSet<(long File, long Block)>();
+        foreach (object? row in blockRows)
+        {
+            if (row is not List<object?> { Count: 4 } cells
+                || cells[0] is not long file || file < 0 || file >= paths.Count
+                || cells[1] is not long block || block < 0 || block > long.MaxValue / LoadBoundaries.Block // 바이트 오프셋으로 곱할 때 넘치지 않게
+                || !seen.Add((file, block)) // 같은 블록이 두 번 나오면 깨진 것
+                || cells[2] is not long plays || plays < LoadPhaseRules.IdleMinPlays
+                || cells[3] is not long latencyUs || latencyUs < 0)
+            {
+                return (null, null);
+            }
+
+            blocks.Add(new LoadPhaseIdleBlock(paths[(int)file], block, (int)Math.Min(plays, int.MaxValue), latencyUs));
+        }
+
+        return (blocks, references);
     }
 
     private static (List<LoadPhaseMatchBlock>? Blocks, int Plays) ReadMatchBlocks(JObject root, List<string> paths, Dictionary<string, LoadRefillFileStat> files)
@@ -567,7 +629,8 @@ public static class LoadPhaseSetBuilder
     /// matchBase 가 있으면 첫 로딩 열쇠가 실제로 참조하는 파일과 겹치는 경기 범위는 크기·수정 시각·ID·ChangeTime 이 모두 같은 경우에만 채택합니다.
     public static LoadPhaseSetFile Build(IReadOnlyList<LoadPhasePlayRecord> plays, LoadPhasePaths table, Func<string, LoadRefillFileStat?> stat, Func<string, bool> excluded, long capBlocks, LoadPhaseSetRule rule, DateTimeOffset now,
         LoadPhaseSetRule? residentRule = null, long residentCapBlocks = 0, Func<string, bool>? residentExcluded = null, Func<string, ulong?>? fileReference = null,
-        IReadOnlyList<LoadPhasePlayRecord>? diskLogPlays = null, LoadPhaseSetFile? matchBase = null, Func<string, long?>? currentChangeTime = null, Func<bool>? cancelled = null)
+        IReadOnlyList<LoadPhasePlayRecord>? diskLogPlays = null, LoadPhaseSetFile? matchBase = null, Func<string, long?>? currentChangeTime = null, Func<bool>? cancelled = null,
+        Func<string, bool>? idleEligible = null)
     {
         void CheckCancelled()
         {
@@ -856,7 +919,23 @@ public static class LoadPhaseSetBuilder
             }
         }
 
+        // 유휴 전용 후보: idleEligible 이 있을 때만 (게임이 쓰는 파일 가운데 올려 볼 수 있는 종류). 읽기 목록·경기 범위·파일 세대 표지에는 들어가지 않음.
+        List<LoadPhaseIdleBlock>? idleBlocks = null;
+        Dictionary<string, ulong>? idleReferences = null;
+        if (idleEligible is not null && reference is not null)
+        {
+            idleBlocks = LoadPhaseSet.SelectIdleBlocks(plays, p => CurrentReference(p), LoadPhaseRules.IdleCapBytes / LoadBoundaries.Block, idleEligible, cancelled);
+            idleReferences = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
+            foreach (string idlePath in idleBlocks.Select(block => block.Path).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (CurrentReference(idlePath) is { } id)
+                {
+                    idleReferences[idlePath] = id;
+                }
+            }
+        }
+
         CheckCancelled();
-        return new LoadPhaseSetFile(now, files, keys, plays.Count, matchPlays, matchBlocks, references, changeTimes);
+        return new LoadPhaseSetFile(now, files, keys, plays.Count, matchPlays, matchBlocks, references, changeTimes, idleBlocks is { Count: > 0 } ? idleBlocks : null, idleBlocks is { Count: > 0 } ? idleReferences : null);
     }
 }

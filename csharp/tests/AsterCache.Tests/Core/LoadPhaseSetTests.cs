@@ -16,6 +16,54 @@ public sealed class LoadPhaseSetTests
     private static List<PlaySecond> Series() =>
         [.. Enumerable.Range(0, 300).Select(t => Sec(t, t <= 24 || t is >= 39 and <= 158 || t is >= 200 and <= 250, t >= 31 ? 20 : 0))];
 
+    private const string IdlePath = "D:\\g\\cache1.xpakdata";
+
+    // 플레이 하나: 추적 당시 IdlePath 의 파일 ID 는 reference, 구간 하나에서 읽힌 블록은 (블록 번호, 읽기 지연 합)
+    private static LoadPhasePlayRecord IdlePlay(int run, ulong reference, params (long Block, long LatencyUs)[] blocks)
+    {
+        var phase = new LoadPhaseRecord(run, 1, "game.exe");
+        phase.IdleBlocks[IdlePath] = blocks.ToDictionary(b => b.Block, b => b.LatencyUs);
+        return new LoadPhasePlayRecord(run, $"s{run}", DateTimeOffset.UnixEpoch.AddHours(run), [phase], new HashSet<string>())
+        {
+            TraceFiles = new Dictionary<string, IoSummaryFile>(StringComparer.OrdinalIgnoreCase) { [IdlePath] = new IoSummaryFile(IdlePath, false, reference, 100, 1) },
+        };
+    }
+
+    [Fact]
+    public void IdleBlocksNeedTwoPlaysOfTheSameFileAndSortByPlayCountThenLatencyThenPlace()
+    {
+        LoadPhasePlayRecord[] plays = [IdlePlay(1, 7, (1, 10), (2, 5), (3, 5)), IdlePlay(2, 7, (1, 10), (2, 50), (4, 99)), IdlePlay(3, 7, (1, 1), (3, 5))];
+
+        List<LoadPhaseIdleBlock> selected = LoadPhaseSet.SelectIdleBlocks(plays, _ => 7UL, 100);
+
+        // 블록 4 는 한 플레이뿐이라 빠짐. 1 은 세 번, 3 은 두 번 (지연 합 10), 2 는 두 번 (지연 합 55)
+        Assert.Equal([(1L, 3, 21L), (2L, 2, 55L), (3L, 2, 10L)], selected.Select(block => (block.Block, block.Plays, block.LatencyUs)));
+        Assert.Equal([(1L, 3, 21L)], LoadPhaseSet.SelectIdleBlocks(plays, _ => 7UL, 1).Select(block => (block.Block, block.Plays, block.LatencyUs))); // 상한
+    }
+
+    [Fact]
+    public void IdleBlocksIgnoreAPlayWhoseTracedFileIsNotTheCurrentOneAndFilesTheCallerDoesNotAllow()
+    {
+        // 플레이 2 가 읽은 파일의 ID 는 지금 파일과 다름 (그 사이 새로 만들어짐): 그 플레이는 세지 않아 한 번만 나온 블록이 됨
+        LoadPhasePlayRecord[] plays = [IdlePlay(1, 7, (1, 1)), IdlePlay(2, 8, (1, 1)), IdlePlay(3, 7, (2, 1))];
+        Assert.Empty(LoadPhaseSet.SelectIdleBlocks(plays, _ => 7UL, 100));
+        Assert.Empty(LoadPhaseSet.SelectIdleBlocks(plays, _ => null, 100)); // 지금 ID 를 알 수 없음
+        Assert.Empty(LoadPhaseSet.SelectIdleBlocks([IdlePlay(1, 0, (1, 1)), IdlePlay(2, 0, (1, 1))], _ => 0UL, 100)); // 추적 당시 ID 를 모름
+
+        LoadPhasePlayRecord[] repeated = [IdlePlay(1, 7, (1, 1)), IdlePlay(2, 7, (1, 1))];
+        Assert.Single(LoadPhaseSet.SelectIdleBlocks(repeated, _ => 7UL, 100));
+        Assert.Empty(LoadPhaseSet.SelectIdleBlocks(repeated, _ => 7UL, 100, eligible: _ => false));
+    }
+
+    [Fact]
+    public void IdleBlocksLookAtTheLastEightPlaysOnly()
+    {
+        // 블록 5 는 가장 오래된 두 플레이에만 있고 플레이는 열 개: 최근 여덟 플레이 (3~10) 에는 나오지 않음
+        LoadPhasePlayRecord[] plays = [.. Enumerable.Range(1, 10).Select(run => IdlePlay(run, 7, run <= 2 ? [(5L, 1L)] : [(6L, 1L)]))];
+
+        Assert.Equal([6L], LoadPhaseSet.SelectIdleBlocks(plays, _ => 7UL, 100).Select(block => block.Block));
+    }
+
     [Fact]
     public void SplitEndsAtTheLastLoadingStartedWithinTheWindowAndFindsTheBulkReadStart()
     {

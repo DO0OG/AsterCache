@@ -770,6 +770,16 @@ public sealed class KeepHoldTests
     }
 
     [Fact]
+    public void TheIdleLiftOfWrittenFilesIsOffByDefaultAndMustBeABoolean()
+    {
+        Assert.False(ParseMemory("{}").IdleLiftWrittenFiles);
+        Assert.True(ParseMemory("""{"idle_lift_written_files":true}""").IdleLiftWrittenFiles);
+        Assert.False(ParseMemory("""{"idle_lift_written_files":false}""").IdleLiftWrittenFiles);
+        Assert.Throws<SettingsException>(() => ParseMemory("""{"idle_lift_written_files":1}"""));
+        Assert.True(ParseMemory("""{"idle_lift_written_files":true}""").KeepHoldWrittenFiles); // 다른 키는 그대로
+    }
+
+    [Fact]
     public void TheHoldFloorDefaultsTo4096IsReadAndFallsBackToTheDefaultOutsideItsRange()
     {
         Assert.Equal(4096, ParseMemory("{}").EffectiveHoldFloorMib);

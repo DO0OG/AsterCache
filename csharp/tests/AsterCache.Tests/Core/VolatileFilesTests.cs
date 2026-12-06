@@ -30,6 +30,30 @@ public sealed class VolatileFilesTests
     }
 
     [Fact]
+    public void TheIdleLiftKeepsOutBrowserCachesSettingsLogsSavesAndFilesReplacedThroughAnotherNameButAllowsInPlaceWrittenCacheFiles()
+    {
+        var marks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [@"D:\game\xpak_cache\direct.xpakdata"] = VolatileFiles.DirectWriteReason,
+            [@"D:\game\xpak_cache\changed.xpakdata"] = VolatileFiles.ChangedAloneReason,
+            [@"D:\game\shader.psolib"] = VolatileFiles.TempReplacedReason,
+            [@"D:\game\swapped.bin"] = VolatileFiles.ConfirmedReplacementReason,
+        };
+
+        Assert.Null(VolatileFiles.IdleLiftExclusion(@"D:\game\xpak_cache\direct.xpakdata", marks));
+        Assert.Null(VolatileFiles.IdleLiftExclusion(@"D:\game\xpak_cache\changed.xpakdata", marks));
+        Assert.Null(VolatileFiles.IdleLiftExclusion(@"D:\game\xpak_cache\cache_001.xpakdata", marks)); // 이름 규칙 (cache*) 만으로 가변인 캐시 파일
+        Assert.Equal(VolatileFiles.TempReplacedReason, VolatileFiles.IdleLiftExclusion(@"D:\game\shader.psolib", marks));
+        Assert.Equal(VolatileFiles.ConfirmedReplacementReason, VolatileFiles.IdleLiftExclusion(@"D:\game\swapped.bin", marks));
+        Assert.Equal(VolatileFiles.BrowserCacheRule, VolatileFiles.IdleLiftExclusion(@"D:\game\webcache\data_1", marks));
+        Assert.Equal(VolatileFiles.BrowserCacheRule, VolatileFiles.IdleLiftExclusion(@"D:\game\Cookies", marks));
+        foreach (string name in new[] { "game.log", "options.ini", "profile.json", "slot1.sav", "settings_local.dat", "SETTINGS.bin", "notes.txt" })
+        {
+            Assert.Equal(VolatileFiles.NameRule, VolatileFiles.IdleLiftExclusion(@"D:\game\" + name, marks)); // 설정·로그·세이브
+        }
+    }
+
+    [Fact]
     public void ABulkChangeWithinTheWindowCountsAsAnUpdateAndTheOthersStayAlone()
     {
         long second = TimeSpan.TicksPerSecond;

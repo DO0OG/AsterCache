@@ -205,6 +205,28 @@ public sealed class TrayViewModel(
 
     public ActionResult StartService() => Elevated(service.RequestStart, L.T("Msg_StartRequested"));
 
+    /// 트레이 "게임 준비": 상주 서비스에 제어 코드를 보냅니다 (UAC 없음). 오류 번호로 안내 문구를 고릅니다.
+    public ActionResult PrepareGame()
+    {
+        try
+        {
+            service.RequestPrepareGame();
+        }
+        catch (Win32Exception e)
+        {
+            return Report(false, e.NativeErrorCode switch
+            {
+                5 => L.T("Err_PrepareDenied"),
+                1060 or 1062 => L.T("Err_PrepareNotRunning"),
+                1053 => L.T("Err_PrepareNoResponse"),
+                1061 => L.T("Err_PrepareBusy"),
+                _ => L.T("Err_ServiceControl", e.NativeErrorCode),
+            });
+        }
+
+        return Report(true, L.T("Msg_PrepareRequested"));
+    }
+
     public ActionResult StopService() => Elevated(service.RequestStop, L.T("Msg_StopRequested"));
 
     public ActionResult InstallService(string serviceExe) => Elevated(() => service.RequestInstall(serviceExe, Path.GetDirectoryName(config.ConfigPath)!), L.T("Msg_InstallRequested"));

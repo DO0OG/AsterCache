@@ -431,6 +431,7 @@ mod tests {
             ranges: vec![Range { file: 0, offset: 0, length, grade: 0 }],
             match_ranges: Vec::new(),
             match_ranges_problem: None,
+            idle: Default::default(),
             fingerprint: 0,
         }
     }

@@ -139,6 +139,7 @@ pub struct Engine<'a> {
     reread_finishing: VecDeque<PlayState>,
     pagefile_samples: VecDeque<(u64, Option<u64>)>,
     bad_match_ranges_logged: HashSet<(String, u64)>,
+    bad_idle_only_logged: HashSet<(String, u64)>,
 }
 
 /// 진행 중인 플레이 하나의 상태.
@@ -264,6 +265,8 @@ struct World {
     notices: Receiver<Notice>,
     /// 집합 파일 변경 알림이 온 게임과 그 범위 (한 걸음 루프가 처리하기 전까지 둠).
     changed: HashMap<String, ChangeScope>,
+    /// 유휴 전용 파일만 바뀐 알림: 게임과 바뀐 파일 경로 (게임 중 다시 읽기·시작 접근을 멈추지 않으므로 `changed` 와 따로 둠).
+    idle_changed: HashMap<String, HashSet<String>>,
     /// 변경 감시를 세우지 못했거나 도중에 끊긴 게임: 변경을 알 수 없으므로 그 게임은 올리기·만지기·쥐기를 하지 않습니다.
     unwatched: HashSet<String>,
     last_poll_ms: u64,
@@ -285,6 +288,7 @@ impl World {
             pending: VecDeque::new(),
             notices,
             changed: HashMap::new(),
+            idle_changed: HashMap::new(),
             unwatched: HashSet::new(),
             last_poll_ms: 0,
             last_stamp_ms: 0,
@@ -334,6 +338,11 @@ impl World {
     /// 감시 스레드의 알림을 모읍니다. 감시 실패도 "바뀔 수 있음" 으로 다룹니다 (게임 전체).
     fn drain_notices(&mut self) {
         while let Ok(notice) = self.notices.try_recv() {
+            if let Notice::IdleChanged { game, files } = notice {
+                self.idle_changed.entry(game).or_default().extend(files);
+                continue;
+            }
+
             if let Notice::WatchFailed(game) = &notice {
                 self.unwatched.insert(game.clone());
             }
@@ -409,6 +418,7 @@ impl<'a> Engine<'a> {
             reread_finishing: VecDeque::new(),
             pagefile_samples: VecDeque::from([(0, initial_pagefile_sample)]),
             bad_match_ranges_logged: HashSet::new(),
+            bad_idle_only_logged: HashSet::new(),
         })
     }
 
@@ -557,6 +567,11 @@ impl<'a> Engine<'a> {
                         self.log(&format!("{}: invalid match_ranges ignored ({why})", game.name));
                     }
                 }
+                if let Some(why) = game.set.as_ref().and_then(|set| set.idle.problem.as_ref()) {
+                    if self.bad_idle_only_logged.insert((game.name.clone(), new.generation)) {
+                        self.log(&format!("{}: {why}", game.name));
+                    }
+                }
             }
             let changed_generation = self.plan.as_ref().map(|p| p.generation) != Some(new.generation);
             self.plan = Some(Arc::clone(&new));
@@ -596,9 +611,10 @@ impl<'a> Engine<'a> {
             let publish_gate = Arc::new(PublishGate::new());
             self.reread_gates.insert(game.name.clone(), Arc::clone(&publish_gate));
             let files: Arc<HashSet<String>> = Arc::new(set.files.iter().filter(|f| f.in_roots).map(|f| normalize_path(&f.path)).collect());
+            let idle_files: Arc<HashSet<String>> = Arc::new(set.idle.files.iter().filter(|f| f.in_roots).map(|f| normalize_path(&f.path)).collect());
             let mut standing = !game.allowed_roots.is_empty();
             for root in &game.allowed_roots {
-                match DirWatcher::spawn(game.name.clone(), root, Arc::clone(&files), self.changes_tx.clone(), Arc::clone(&publish_gate)) {
+                match DirWatcher::spawn(game.name.clone(), root, Arc::clone(&files), Arc::clone(&idle_files), self.changes_tx.clone(), Arc::clone(&publish_gate)) {
                     Some(w) => self.watchers.push(w),
                     None => standing = false,
                 }
@@ -724,6 +740,12 @@ impl<'a> Engine<'a> {
     /// 감시 스레드의 알림을 처리합니다 (한 걸음에 한 번, 사건 처리보다 먼저: 같은 걸음에 시작한 플레이가 이 쉼을 보게).
     fn process_changes(&mut self, plan: &Plan, now_ms: u64) {
         self.world.drain_notices();
+        // 유휴 전용 파일의 변경: 그 파일의 올리기만 30분 쉬고, 뷰·다시 읽기·발행 문은 건드리지 않음
+        for (game, paths) in self.world.idle_changed.drain().collect::<Vec<_>>() {
+            let pauses = self.pause_files_until_ms.entry(game.clone()).or_default();
+            pauses.extend(paths.iter().map(|path| (path.clone(), now_ms + UPDATE_PAUSE_MS)));
+            self.log(&format!("{game}: {} idle-only file(s) changed, lifting of those files paused for 30 min", paths.len()));
+        }
         let changes: Vec<(String, ChangeScope)> = self.world.changed.drain().collect();
         for (game, scope) in changes {
             // 감시가 끊긴 게임은 어느 파일이 바뀌는지 알 수 없으므로 게임 전체로 봄
@@ -1486,7 +1508,7 @@ impl<'a> Engine<'a> {
     fn warm(&mut self, plan: &Arc<Plan>, target: usize, request_game: Option<String>, now_ms: u64) {
         let game = &plan.games[target];
         let Some(base_set) = game.warm_set() else { return };
-        let set = base_set.warm_set();
+        let set = base_set.lift_set();
         if !self.can_start_idle(game, now_ms) {
             return;
         }
@@ -2519,6 +2541,7 @@ mod tests {
             ranges: vec![Range { file: 0, offset: 0, length: 3 * MIB, grade: 4 }, Range { file: 1, offset: 0, length: 2 * MIB, grade: 2 }],
             match_ranges: vec![Range { file: 0, offset: MIB, length: 2 * MIB, grade: 7 }, Range { file: 2, offset: 0, length: MIB, grade: 5 }],
             match_ranges_problem: None,
+            idle: Default::default(),
             fingerprint: 0,
         };
         let mut play = bare_play("g");
@@ -2551,6 +2574,7 @@ mod tests {
             ranges: vec![Range { file: 0, offset: 0, length: 2 * MIB, grade: 7 }],
             match_ranges: vec![Range { file: 0, offset: 0, length: 2 * MIB, grade: 5 }],
             match_ranges_problem: None,
+            idle: Default::default(),
             fingerprint: 0,
         };
 
@@ -2573,6 +2597,7 @@ mod tests {
             ranges: vec![Range { file: 0, offset: 0, length: 4 * MIB, grade: 5 }],
             match_ranges: vec![Range { file: 0, offset: 2 * MIB, length: 4 * MIB, grade: 3 }],
             match_ranges_problem: None,
+            idle: Default::default(),
             fingerprint: 0,
         };
         let mut play = bare_play("g");
@@ -2618,6 +2643,7 @@ mod tests {
             ranges: vec![Range { file: 0, offset: 0, length: MIB, grade: 5 }, Range { file: 1, offset: 0, length: MIB, grade: 5 }, Range { file: 2, offset: 0, length: MIB, grade: 5 }],
             match_ranges: vec![Range { file: 0, offset: 0, length: 2 * MIB, grade: 3 }],
             match_ranges_problem: None,
+            idle: Default::default(),
             fingerprint: 0,
         };
         let mut play = bare_play("g");
@@ -2903,6 +2929,7 @@ mod tests {
             ranges: vec![crate::plan::Range { file: 0, offset: 0, length, grade: 0 }],
             match_ranges: Vec::new(),
             match_ranges_problem: None,
+            idle: Default::default(),
             fingerprint: 0,
         };
         let mut mapper = Mapper::new(&set, vec![normalize_path(&std::fs::canonicalize(dir).unwrap().to_string_lossy())]);
@@ -3253,6 +3280,7 @@ mod tests {
             ranges,
             match_ranges: Vec::new(),
             match_ranges_problem: None,
+            idle: Default::default(),
             fingerprint: 0,
         };
         let mut mapper = Mapper::new(&set, vec![normalize_path(&std::fs::canonicalize(dir).unwrap().to_string_lossy())]);
@@ -3295,6 +3323,56 @@ mod tests {
         assert!(play.held.is_empty());
         assert_eq!((play.record.release_reason.as_deref(), play.record.held_at_end_mib), (Some("files_changed"), 0));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 예제 지시 파일의 첫 게임에 유휴 전용 파일 하나(범위 [0, 0, 4096])를 더한 지시 파일.
+    fn plan_with_idle_only_file() -> Plan {
+        let mut v: serde_json::Value = serde_json::from_slice(EXAMPLE).unwrap();
+        v["games"][0]["set"]["idle_only"] = serde_json::json!({
+            "files": [{"path": r"D:\SteamLibrary\steamapps\common\Call of Duty\sp26\cache.bin", "file_ref": "0x0005000000020001", "length": 1_073_741_824u64, "mtime_filetime": 1u64, "hold": false}],
+            "ranges": [[0, 0, 4096]]
+        });
+        crate::plan::parse(v.to_string().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn idle_only_a_change_to_an_idle_only_file_pauses_only_its_lift_and_never_stops_the_reread_of_the_play() {
+        let dir = temp_dir("idle_only_change");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = plan_with_idle_only_file();
+        let set = plan.games[0].set.as_ref().unwrap();
+        let (idle_path, set_path) = (normalize_path(&set.idle.files[0].path), normalize_path(&set.files[0].path));
+        let mut play = play_holding_views(&dir, "Call of Duty");
+        play.reread.started = true;
+        engine.play = Some(play);
+        engine.changes_tx.send(Notice::IdleChanged { game: "Call of Duty".into(), files: vec![idle_path.clone()] }).unwrap();
+        engine.process_changes(&plan, 1000);
+        let play = engine.play.as_ref().unwrap();
+        assert!(!play.reread.stopped && !play.files_changed && !play.held.is_empty(), "유휴 전용 파일의 변경은 다시 읽기와 쥔 뷰를 건드리지 않음");
+        assert!(engine.world.changed.is_empty() && !engine.paused("Call of Duty", 1000));
+        let lift = set.lift_set();
+        assert_eq!(engine.paused_files("Call of Duty", &lift, 1000), HashSet::from([1]), "올리기 집합에서 그 파일만 쉼");
+        assert!(engine.paused_files("Call of Duty", &lift, 1000 + UPDATE_PAUSE_MS).is_empty(), "30분 뒤에는 풀림");
+        assert!(!engine.live_set("Call of Duty", &lift, 1000).files[1].in_roots && engine.live_set("Call of Duty", &lift, 1000).files[0].in_roots);
+        // 같은 쪽에서 기존 집합 파일이 바뀌면 지금처럼 다시 읽기가 멈춤
+        engine.changes_tx.send(Notice::Changed { game: "Call of Duty".into(), files: vec![set_path] }).unwrap();
+        engine.process_changes(&plan, 2000);
+        assert!(engine.play.as_ref().unwrap().reread.stopped);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn idle_only_ranges_never_become_reread_candidates_or_probe_samples() {
+        let plan = plan_with_idle_only_file();
+        let with_idle = plan.games[0].set.clone().unwrap();
+        assert!(!with_idle.idle.ranges.is_empty());
+        let without_idle = SetData { idle: Default::default(), ..with_idle.clone() };
+        let mut play = bare_play("Call of Duty");
+        play.reread.first_load_holdable = true;
+        assert_eq!(reread_candidates(&play, &with_idle), reread_candidates(&play, &without_idle));
+        assert_eq!(pick_samples(&with_idle.warm_set(), 64), pick_samples(&without_idle.warm_set(), 64));
+        assert!(with_idle.warm_set().files.len() == 1 && with_idle.lift_set().files.len() == 2);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! 바뀌면 접미사가 가장 짧은 집합 파일 하나가 바뀐 것으로 봅니다 (이웃 이름이 집합 파일이면 그 파일 자신만, 9개 이상은 추정에서 뺌).
 //! 같은 알림 목록에서 `renamed_old` 바로 뒤의 `renamed_new` 가 집합 파일이면 확인된 교체입니다. 알림 버퍼가 넘쳐 어느 파일인지 알 수 없을 때는 경로를 비워 보내, 엔진이 게임 전체를 쉬게 합니다.
 //! 감시를 세우지 못하거나 도중에 끊기면 변경을 알 수 없으므로 `Notice::WatchFailed` 로 알려, 호출한 쪽이 그 게임의 올리기·만지기·쥐기를 하지 않게 합니다.
+//! 유휴 전용 파일(게임이 없을 때의 올리기에서만 읽는 파일)만 바뀐 알림은 `Notice::IdleChanged` 로 따로 보내고 다시 읽기 발행 문을 닫지 않습니다 (게임이 플레이마다 쓰는 파일이라서).
 //! 폴더가 만들어지거나 지워지거나 이름이 바뀌어 집합 파일이 든 폴더(집합 파일의 윗 경로)의 이름이 알림에 나오면, 어느 파일이 바뀌었는지 정할 수 없는 변경으로 보아 경로를 비워 보냅니다 (엔진이 게임 전체를 쉬고 뷰를 모두 풂).
 //! 감시 뿌리 폴더 자체의 이름 바꿈은 뿌리에 건 감시에서 보고되지 않아 다루지 않습니다.
 
@@ -29,6 +30,8 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 pub enum Notice {
     /// 집합 파일이 바뀜: 게임 이름과 바뀐 집합 파일의 정규화한 경로 (비어 있으면 어느 파일인지 모름).
     Changed { game: String, files: Vec<String> },
+    /// 유휴 전용 파일만 바뀜: 게임 이름과 바뀐 파일의 정규화한 경로 (비어 있지 않음).
+    IdleChanged { game: String, files: Vec<String> },
     /// 감시 요청을 제출하지 못하거나 대기가 실패해 더는 변경을 알 수 없음.
     WatchFailed(String),
 }
@@ -36,7 +39,7 @@ pub enum Notice {
 impl Notice {
     pub fn game(&self) -> &str {
         match self {
-            Notice::Changed { game: g, .. } | Notice::WatchFailed(g) => g,
+            Notice::Changed { game: g, .. } | Notice::IdleChanged { game: g, .. } | Notice::WatchFailed(g) => g,
         }
     }
 }
@@ -51,11 +54,11 @@ pub struct DirWatcher {
 }
 
 impl DirWatcher {
-    /// `root` 아래를 지켜봅니다. `files` 는 정규화한 집합 파일 경로 (`plan::normalize_path`). 폴더를 열지 못하거나 사건·스레드를 만들지 못하면 None.
+    /// `root` 아래를 지켜봅니다. `files` 는 정규화한 집합 파일 경로 (`plan::normalize_path`), `idle_only` 는 정규화한 유휴 전용 파일 경로. 폴더를 열지 못하거나 사건·스레드를 만들지 못하면 None.
     /// 핸들은 만들자마자 소유 타입에 담아, 어느 단계에서 실패해도 먼저 만든 핸들이 닫힙니다.
     /// 감시 스레드가 첫 `ReadDirectoryChangesW` 를 건 뒤에 돌아오므로, 돌아온 다음의 변경은 놓치지 않습니다.
     /// 첫 요청이 실패하면 (감시 실패 알림을 보낸 뒤) None, `READY_TIMEOUT` 안에 걸리지 않으면 스레드를 떼어 멈춤 사건만 켜고 None.
-    pub fn spawn(game: String, root: &str, files: Arc<HashSet<String>>, tx: Sender<Notice>, publish_gate: Arc<PublishGate>) -> Option<DirWatcher> {
+    pub fn spawn(game: String, root: &str, files: Arc<HashSet<String>>, idle_only: Arc<HashSet<String>>, tx: Sender<Notice>, publish_gate: Arc<PublishGate>) -> Option<DirWatcher> {
         let path = wide(root);
         // SAFETY: path 는 NUL 로 끝나는 UTF-16. 폴더를 목록 읽기 권한과 모든 공유 모드로 엶 (게임·런처의 파일 접근을 막지 않음).
         let dir = unsafe {
@@ -80,7 +83,7 @@ impl DirWatcher {
         let root = normalize_path(root);
         let thread_stop = Arc::clone(&stop_event);
         let (ready_tx, ready_rx) = channel();
-        let thread = std::thread::Builder::new().name("dir-watch".into()).spawn(move || watch(game, root, files, tx, dir, io_event, thread_stop, publish_gate, ready_tx)).ok()?;
+        let thread = std::thread::Builder::new().name("dir-watch".into()).spawn(move || watch(game, root, files, idle_only, tx, dir, io_event, thread_stop, publish_gate, ready_tx)).ok()?;
         let mut watcher = DirWatcher { stop_event, thread: Some(thread) };
         match ready_rx.recv_timeout(READY_TIMEOUT) {
             Ok(()) => Some(watcher),
@@ -116,6 +119,7 @@ fn watch(
     game: String,
     root: String,
     files: Arc<HashSet<String>>,
+    idle_only: Arc<HashSet<String>>,
     tx: Sender<Notice>,
     dir: OwnedHandle,
     io_event: OwnedHandle,
@@ -175,7 +179,7 @@ fn watch(
             return;
         }
 
-        let index = index.get_or_insert_with(|| SetIndex::new(&files));
+        let index = index.get_or_insert_with(|| SetIndex::new(&files.union(&idle_only).cloned().collect()));
         // SAFETY: 완료된 요청의 결과를 읽음.
         let ok = unsafe { GetOverlappedResult(dir, &overlapped, &mut bytes, 0) } != 0;
         // 0 바이트는 알림 버퍼가 넘친 것: 어느 파일이 바뀌었는지 모르므로 경로 없이 알림 (게임 전체가 쉼)
@@ -190,9 +194,14 @@ fn watch(
                 (!files.is_empty()).then_some(files)
             }
         };
-        if let Some(files) = changed {
-            publish_gate.block();
-            if tx.send(Notice::Changed { game: game.clone(), files }).is_err() {
+        if let Some(names) = changed {
+            // 유휴 전용 파일만 바뀐 알림은 발행 문을 닫지 않고 따로 알립니다
+            let idle_change = !names.is_empty() && names.iter().all(|f| idle_only.contains(f));
+            if !idle_change {
+                publish_gate.block();
+            }
+            let notice = if idle_change { Notice::IdleChanged { game: game.clone(), files: names } } else { Notice::Changed { game: game.clone(), files: names } };
+            if tx.send(notice).is_err() {
                 return;
             }
         }
@@ -479,7 +488,7 @@ mod tests {
     fn r9_a_watch_that_cannot_be_set_up_is_reported_as_none_so_the_game_is_not_acted_on() {
         let (tx, _rx) = channel();
         let missing = std::env::temp_dir().join(format!("astercache_resident_nowatch_{}", std::process::id()));
-        assert!(DirWatcher::spawn("g".into(), &missing.to_string_lossy(), Arc::new(HashSet::new()), tx, Arc::new(PublishGate::new())).is_none());
+        assert!(DirWatcher::spawn("g".into(), &missing.to_string_lossy(), Arc::new(HashSet::new()), Arc::new(HashSet::new()), tx, Arc::new(PublishGate::new())).is_none());
     }
 
     #[test]
@@ -494,7 +503,7 @@ mod tests {
         let set_path = normalize_path(&set_file.to_string_lossy());
         let files: Arc<HashSet<String>> = Arc::new([set_path.clone()].into());
         let publish_gate = Arc::new(PublishGate::new());
-        let watcher = DirWatcher::spawn("g".into(), &dir.to_string_lossy(), files, tx, Arc::clone(&publish_gate)).expect("watch");
+        let watcher = DirWatcher::spawn("g".into(), &dir.to_string_lossy(), files, Arc::new(HashSet::new()), tx, Arc::clone(&publish_gate)).expect("watch");
         std::fs::write(&other, b"22").unwrap();
         assert!(rx.recv_timeout(Duration::from_millis(700)).is_err(), "unrelated file must not notify");
         std::fs::write(&set_file, b"333").unwrap();
@@ -512,6 +521,29 @@ mod tests {
     }
 
     #[test]
+    fn r9_a_change_to_an_idle_only_file_is_notified_apart_without_closing_the_publication_gate_but_a_set_file_still_closes_it() {
+        let dir = std::env::temp_dir().join(format!("astercache_resident_idlewatch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (set_file, idle_file) = (dir.join("set.bin"), dir.join("idle.cache"));
+        std::fs::write(&set_file, b"1").unwrap();
+        std::fs::write(&idle_file, b"1").unwrap();
+        let (tx, rx) = channel();
+        let (set_path, idle_path) = (normalize_path(&set_file.to_string_lossy()), normalize_path(&idle_file.to_string_lossy()));
+        let publish_gate = Arc::new(PublishGate::new());
+        let watcher = DirWatcher::spawn("g".into(), &dir.to_string_lossy(), Arc::new([set_path.clone()].into()), Arc::new([idle_path.clone()].into()), tx, Arc::clone(&publish_gate)).expect("watch");
+        std::fs::write(&idle_file, b"222").unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Notice::IdleChanged { game: "g".into(), files: vec![idle_path] });
+        assert!(!publish_gate.is_blocked(), "an idle-only file change must not close the reread publication gate");
+        while rx.recv_timeout(Duration::from_millis(700)).is_ok() {}
+        std::fs::write(&set_file, b"333").unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Notice::Changed { game: "g".into(), files: vec![set_path] });
+        assert!(publish_gate.is_blocked(), "a set file change must still close the gate");
+        drop(watcher);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn r9_renaming_a_folder_above_a_set_file_notifies_the_whole_game_with_no_paths() {
         let dir = std::env::temp_dir().join(format!("astercache_resident_dirrename_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -520,7 +552,7 @@ mod tests {
         std::fs::write(&set_file, b"1").unwrap();
         let (tx, rx) = channel();
         let files: Arc<HashSet<String>> = Arc::new([normalize_path(&set_file.to_string_lossy())].into());
-        let watcher = DirWatcher::spawn("g".into(), &dir.to_string_lossy(), files, tx, Arc::new(PublishGate::new())).expect("watch");
+        let watcher = DirWatcher::spawn("g".into(), &dir.to_string_lossy(), files, Arc::new(HashSet::new()), tx, Arc::new(PublishGate::new())).expect("watch");
         std::fs::rename(dir.join("data"), dir.join("data2")).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Notice::Changed { game: "g".into(), files: vec![] });
         drop(watcher);

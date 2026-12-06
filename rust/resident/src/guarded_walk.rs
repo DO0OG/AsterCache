@@ -455,7 +455,19 @@ mod tests {
 
     fn set(ranges: Vec<Range>, files: Vec<SetFile>) -> SetData {
         let bytes = ranges.iter().map(|range| range.length).sum();
-        SetData { source: SetSource::LoadPhases, built_at_filetime: 0, plays: 1, cap_bytes: bytes, bytes, files, ranges, match_ranges: Vec::new(), match_ranges_problem: None, fingerprint: 0 }
+        SetData {
+            source: SetSource::LoadPhases,
+            built_at_filetime: 0,
+            plays: 1,
+            cap_bytes: bytes,
+            bytes,
+            files,
+            ranges,
+            match_ranges: Vec::new(),
+            match_ranges_problem: None,
+            idle: Default::default(),
+            fingerprint: 0,
+        }
     }
 
     #[test]

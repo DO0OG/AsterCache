@@ -72,6 +72,17 @@ impl SetSource {
     }
 }
 
+/// 게임이 없을 때의 올리기에서만 읽는 파일과 범위 (선택 필드 `idle_only`). 게임이 플레이마다 고쳐 쓰는 파일이 들어 있으므로
+/// 빠짐 확인·게임 시작 때의 접근·매핑 유지·게임 중 다시 읽기에는 쓰지 않습니다.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdleOnly {
+    pub files: Vec<SetFile>,
+    /// 파일 번호는 위 `files` 기준이고 등급은 쓰지 않아 0 입니다.
+    pub ranges: Vec<Range>,
+    /// 항목을 버렸거나 꼬리를 잘랐을 때의 사유 (한 줄 로그용).
+    pub problem: Option<String>,
+}
+
 /// 검증을 통과한 첫 로딩 집합. `ranges` 는 물리 위치 순서 그대로입니다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetData {
@@ -86,6 +97,8 @@ pub struct SetData {
     pub match_ranges: Vec<Range>,
     /// 잘못된 `match_ranges` 한 줄 로그에 쓸 사유.
     pub match_ranges_problem: Option<String>,
+    /// 유휴 전용 선택 항목. 없거나 잘못되면 비어 있고 그 밖의 집합은 그대로입니다.
+    pub idle: IdleOnly,
     /// 내용이 바뀌었는지 가리는 지문 (`generation` 이 바뀐 뒤 집합이 같은지 볼 때 씀).
     pub fingerprint: u64,
 }
@@ -170,6 +183,21 @@ impl SetData {
         copy.match_ranges.clear();
         copy.match_ranges_problem = None;
         copy
+    }
+
+    /// 게임이 없을 때의 올리기용 집합: `warm_set` 뒤에 유휴 전용 파일과 범위를 붙입니다 (읽는 순서는 첫 로딩 → 경기 구간 → 유휴 전용).
+    pub fn lift_set(&self) -> SetData {
+        let mut copy = self.warm_set();
+        let base = copy.files.len();
+        copy.files.extend(self.idle.files.iter().cloned());
+        copy.ranges.extend(self.idle.ranges.iter().map(|r| Range { file: base + r.file, ..*r }));
+        copy.bytes = copy.ranges.iter().map(|r| r.length).sum();
+        copy
+    }
+
+    /// 바뀐 경로가 모두 유휴 전용 파일인가 (기존 집합 파일이 하나라도 있으면 거짓).
+    pub fn is_idle_only_change(&self, normalized_paths: &HashSet<String>) -> bool {
+        !normalized_paths.is_empty() && normalized_paths.iter().all(|p| self.idle.files.iter().any(|f| normalize_path(&f.path) == *p))
     }
 
     /// 첫 로딩 범위가 참조하는 파일과 범위만 지문화해, 경기 전용 데이터가 바뀌어도 쥔 뷰를 유지합니다.
@@ -300,6 +328,16 @@ struct RawSet {
     /// 선택 필드이므로 타입이 틀려도 집합 전체 파싱을 실패시키지 않습니다.
     #[serde(default)]
     match_ranges: Option<serde_json::Value>,
+    /// 선택 필드: 타입이 틀려도 집합 전체 파싱을 실패시키지 않습니다.
+    #[serde(default)]
+    idle_only: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct RawIdleOnly {
+    files: Vec<RawFile>,
+    /// [파일 번호, 오프셋, 길이]
+    ranges: Vec<[u64; 3]>,
 }
 
 #[derive(Deserialize)]
@@ -452,6 +490,16 @@ fn convert_set(raw: RawSet, roots: &[String]) -> Result<SetData, String> {
         },
     };
 
+    let idle = match raw.idle_only {
+        None | Some(serde_json::Value::Null) => IdleOnly::default(),
+        Some(value) => {
+            let base_bytes = union_bytes(&files, &ranges, &match_ranges).unwrap_or(raw.cap_bytes);
+            let base_count = ranges.len() + match_ranges.len();
+            convert_idle_only(value, roots, &files, base_bytes, base_count, raw.cap_bytes)
+                .unwrap_or_else(|why| IdleOnly { problem: Some(format!("invalid idle_only ignored ({why})")), ..IdleOnly::default() })
+        }
+    };
+
     let fingerprint = fingerprint(raw.built_at_filetime, raw.bytes, roots, &files, &ranges, &match_ranges);
     Ok(SetData {
         source: raw.source,
@@ -463,8 +511,57 @@ fn convert_set(raw: RawSet, roots: &[String]) -> Result<SetData, String> {
         ranges,
         match_ranges,
         match_ranges_problem,
+        idle,
         fingerprint,
     })
+}
+
+/// 유휴 전용 항목을 기존 범위와 같은 검사(4 KiB 정렬·파일 길이·허용 루트·겹침)로 읽습니다. 기존 집합의 파일과 같은 파일이 있으면 항목 전체를 버립니다.
+/// 기존 범위와 합친 크기·범위 수가 집합 전체 상한을 넘으면 넘는 꼬리를 버립니다.
+fn convert_idle_only(value: serde_json::Value, roots: &[String], set_files: &[SetFile], base_bytes: u64, base_count: usize, cap_bytes: u64) -> Result<IdleOnly, String> {
+    let raw: RawIdleOnly = serde_json::from_value(value).map_err(|e| format!("invalid idle_only item: {e}"))?;
+    let mut files = Vec::with_capacity(raw.files.len());
+    for f in raw.files {
+        let file_ref = parse_file_ref(&f.file_ref).ok_or_else(|| format!("bad file_ref {}", f.file_ref))?;
+        let in_roots = is_clean_absolute(&f.path) && roots.iter().any(|r| is_under(&f.path, r));
+        let same = |other: &SetFile| other.file_ref == file_ref || normalize_path(&other.path) == normalize_path(&f.path);
+        if set_files.iter().any(same) {
+            return Err(format!("idle_only file {} is also a set file", f.path));
+        }
+        if files.iter().any(same) {
+            return Err(format!("idle_only file {} is listed twice", f.path));
+        }
+        files.push(SetFile { path: f.path, file_ref, length: f.length, mtime_filetime: f.mtime_filetime, in_roots, hold: false });
+    }
+
+    let mut ranges = Vec::with_capacity(raw.ranges.len());
+    for [file, offset, length] in raw.ranges {
+        let Some(entry) = files.get(file as usize) else {
+            return Err(format!("idle_only range file index {file} is out of the file list"));
+        };
+        if offset % RANGE_ALIGN != 0 || length == 0 || offset.checked_add(length).map_or(true, |end| end > entry.length) {
+            return Err(format!("idle_only range [{file}, {offset}, {length}] is outside the file (length {})", entry.length));
+        }
+        ranges.push(Range { file: file as usize, offset, length, grade: 0 });
+    }
+
+    if has_overlap(&ranges) {
+        return Err("idle_only ranges overlap inside a file".into());
+    }
+
+    // 넘는 꼬리는 버립니다 (범위 하나를 쪼개지 않고, 처음 넘는 범위부터 뒤를 모두).
+    let (mut kept_bytes, mut keep) = (base_bytes, 0usize);
+    for r in &ranges {
+        match kept_bytes.checked_add(r.length) {
+            Some(total) if total <= cap_bytes && base_count + keep < SET_MAX_RANGES => kept_bytes = total,
+            _ => break,
+        }
+        keep += 1;
+    }
+
+    let problem = (keep < ranges.len()).then(|| format!("idle_only tail dropped: {} of {} ranges kept to stay under the set cap", keep, ranges.len()));
+    ranges.truncate(keep);
+    Ok(IdleOnly { files, ranges, problem })
 }
 
 fn convert_match_ranges(value: serde_json::Value, files: &[SetFile], ranges: &[Range], cap_bytes: u64) -> Result<Vec<Range>, String> {
@@ -1138,5 +1235,114 @@ mod tests {
         v["games"][0]["set"]["ranges"][1] = json!([0, 8_388_608, 65_536, 3]);
         let b = parse_value(&v).unwrap();
         assert_ne!(a.games[0].set.as_ref().unwrap().fingerprint, b.games[0].set.as_ref().unwrap().fingerprint);
+    }
+
+    const IDLE_DIR: &str = r"D:\SteamLibrary\steamapps\common\Call of Duty\sp26";
+
+    /// 예제 집합에 유휴 전용 항목 하나를 더한 지시 파일 (파일 하나, 길이 1 GiB).
+    fn with_idle(ranges: Value) -> Value {
+        let mut v = example();
+        v["games"][0]["set"]["idle_only"] = json!({
+            "files": [{"path": format!(r"{IDLE_DIR}\cache.bin"), "file_ref": "0x0005000000020001", "length": 1_073_741_824u64, "mtime_filetime": 134080000000000001u64, "hold": false}],
+            "ranges": ranges
+        });
+        v
+    }
+
+    fn idle_of(v: &Value) -> IdleOnly {
+        parse_value(v).unwrap().games.remove(0).set.unwrap().idle
+    }
+
+    #[test]
+    fn idle_only_an_absent_item_leaves_the_set_exactly_as_before() {
+        let before = parse(EXAMPLE.as_bytes()).unwrap().games.remove(0).set.unwrap();
+        assert_eq!(before.idle, IdleOnly::default());
+        assert_eq!(before.lift_set(), before.warm_set(), "항목이 없으면 올리기 집합이 기존 합집합 그대로");
+        // 항목이 있어도 기존 파일·범위·지문·바이트는 그대로 (지문이 같아야 게임 중 다시 읽기가 '집합 바뀜' 으로 멈추지 않음)
+        let after = parse_value(&with_idle(json!([[0, 0, 1_048_576]]))).unwrap().games.remove(0).set.unwrap();
+        assert_eq!((&after.files, &after.ranges, &after.match_ranges, after.bytes, after.fingerprint), (&before.files, &before.ranges, &before.match_ranges, before.bytes, before.fingerprint));
+        assert_eq!(after.idle.ranges.len(), 1);
+    }
+
+    #[test]
+    fn idle_only_accepts_files_and_ranges_and_keeps_them_out_of_the_probe_and_reread_inputs() {
+        let idle = idle_of(&with_idle(json!([[0, 4096, 1_048_576], [0, 8_388_608, 65_536]])));
+        assert!(idle.problem.is_none());
+        assert_eq!(idle.files.len(), 1);
+        assert!(idle.files[0].in_roots && !idle.files[0].hold);
+        assert_eq!(idle.ranges, [Range { file: 0, offset: 4096, length: 1_048_576, grade: 0 }, Range { file: 0, offset: 8_388_608, length: 65_536, grade: 0 }]);
+        let set = parse_value(&with_idle(json!([[0, 4096, 1_048_576]]))).unwrap().games.remove(0).set.unwrap();
+        // 빠짐 확인·다시 읽기 후보가 읽는 `warm_set`·`files`·`ranges`·`match_ranges` 에는 유휴 전용 파일이 없음
+        assert_eq!(set.warm_set().files.len(), 1);
+        assert!(set.warm_set().ranges.iter().all(|r| r.file == 0 && set.warm_set().files[r.file].file_ref == 0x0005_0000_0001_a2b3));
+        assert_eq!((set.files.len(), set.match_ranges.len()), (1, 0));
+    }
+
+    #[test]
+    fn idle_only_lift_set_reads_first_load_then_match_then_idle_ranges() {
+        let mut v = with_idle(json!([[0, 0, 4096]]));
+        v["games"][0]["set"]["match_ranges"] = json!([[0, 8_388_608, 4096, 1]]);
+        let set = parse_value(&v).unwrap().games.remove(0).set.unwrap();
+        let lift = set.lift_set();
+        assert_eq!(lift.files.len(), 2);
+        let order: Vec<(u64, u64)> = lift.ranges.iter().map(|r| (lift.files[r.file].file_ref, r.offset)).collect();
+        assert_eq!(order, [(0x0005_0000_0001_a2b3, 0), (0x0005_0000_0001_a2b3, 4_194_304), (0x0005_0000_0001_a2b3, 8_388_608), (0x0005_0000_0002_0001, 0)]);
+        assert_eq!(lift.bytes, 1_048_576 + 65_536 + 4096 + 4096);
+        assert!(!lift.files[1].hold);
+    }
+
+    #[test]
+    fn idle_only_a_bad_item_is_dropped_whole_with_a_reason_and_the_set_is_kept() {
+        for (name, ranges) in [
+            ("misaligned", json!([[0, 100, 4096]])),
+            ("outside the file", json!([[0, 1_073_741_824u64, 4096]])),
+            ("zero length", json!([[0, 0, 0]])),
+            ("bad file number", json!([[3, 0, 4096]])),
+            ("overlap", json!([[0, 0, 8192], [0, 4096, 4096]])),
+        ] {
+            let set = parse_value(&with_idle(ranges)).unwrap().games.remove(0).set.expect(name);
+            assert!(set.idle.files.is_empty() && set.idle.ranges.is_empty(), "{name}");
+            assert!(set.idle.problem.as_deref().is_some_and(|why| why.starts_with("invalid idle_only ignored")), "{name}");
+            assert_eq!(set.ranges.len(), 2, "{name}");
+        }
+
+        let mut malformed = example();
+        malformed["games"][0]["set"]["idle_only"] = json!("nope");
+        let set = parse_value(&malformed).unwrap().games.remove(0).set.unwrap();
+        assert!(set.idle.problem.is_some() && set.ranges.len() == 2);
+    }
+
+    #[test]
+    fn idle_only_an_item_with_a_file_already_in_the_set_is_dropped_whole() {
+        for (path, file_ref) in
+            [(r"D:\SteamLibrary\steamapps\common\Call of Duty\sp26\DATA.PAK", "0x0005000000020001"), (r"D:\SteamLibrary\steamapps\common\Call of Duty\sp26\other.bin", "0x000500000001a2b3")]
+        {
+            let mut v = with_idle(json!([[0, 0, 4096]]));
+            v["games"][0]["set"]["idle_only"]["files"][0]["path"] = json!(path);
+            v["games"][0]["set"]["idle_only"]["files"][0]["file_ref"] = json!(file_ref);
+            let set = parse_value(&v).unwrap().games.remove(0).set.unwrap();
+            assert!(set.idle.ranges.is_empty() && set.idle.problem.as_deref().is_some_and(|why| why.contains("also a set file")), "{path}");
+        }
+    }
+
+    #[test]
+    fn idle_only_ranges_over_the_set_cap_lose_their_tail() {
+        let mut v = with_idle(json!([[0, 0, 1_048_576], [0, 2_097_152, 1_048_576], [0, 4_194_304, 1_048_576]]));
+        // 기존 합집합 1,114,112 바이트 + 유휴 전용 2 MiB 까지만 들어가는 상한
+        v["games"][0]["set"]["cap_bytes"] = json!(1_114_112 + 2 * 1_048_576);
+        let idle = idle_of(&v);
+        assert_eq!(idle.ranges.iter().map(|r| r.offset).collect::<Vec<_>>(), [0, 2_097_152]);
+        assert!(idle.problem.as_deref().is_some_and(|why| why.contains("tail dropped")));
+        assert_eq!(idle.files.len(), 1);
+    }
+
+    #[test]
+    fn idle_only_change_check_accepts_only_paths_that_are_all_idle_only_files() {
+        let set = parse_value(&with_idle(json!([[0, 0, 4096]]))).unwrap().games.remove(0).set.unwrap();
+        let idle_path = normalize_path(&set.idle.files[0].path);
+        let set_path = normalize_path(&set.files[0].path);
+        assert!(set.is_idle_only_change(&HashSet::from([idle_path.clone()])));
+        assert!(!set.is_idle_only_change(&HashSet::from([idle_path, set_path])));
+        assert!(!set.is_idle_only_change(&HashSet::new()));
     }
 }

@@ -567,7 +567,7 @@ public sealed class TrayViewModelTests : IDisposable
         Assert.True(_vm.PrepareGame().Ok);
         Assert.Equal(1, _service.Prepares);
 
-        foreach ((int code, string text) in new[] { (5, "권한이 없음"), (1062, "실행 중이 아님"), (1053, "응답하지 않음"), (9, "(9)") })
+        foreach ((int code, string text) in new[] { (5, "권한이 없습니다"), (1062, "실행 중이 아님"), (1053, "시간 초과"), (1061, "다시 시도"), (9, "(9)") })
         {
             _service.PrepareError = code;
             ActionResult r = _vm.PrepareGame();
@@ -577,7 +577,7 @@ public sealed class TrayViewModelTests : IDisposable
     }
 
     [Fact]
-    public void 설치_프로그램은_상주_서비스에_사용자_정의_제어_권한만_더한다()
+    public void 설치_프로그램은_상주_서비스의_권한을_바꾸지_않는다()
     {
         string? dir = AppContext.BaseDirectory;
         while (dir is not null && !File.Exists(Path.Combine(dir, "packaging", "windows", "aster.iss")))
@@ -587,10 +587,7 @@ public sealed class TrayViewModelTests : IDisposable
 
         Assert.NotNull(dir);
         string iss = File.ReadAllText(Path.Combine(dir, "packaging", "windows", "aster.iss"));
-        Assert.Contains("sdshow {#ResidentName}", iss, StringComparison.Ordinal);
-        Assert.Contains("(A;;CR;;;IU)", iss, StringComparison.Ordinal);
-        Assert.DoesNotContain("(A;;RP", iss, StringComparison.Ordinal);
-        Assert.DoesNotContain("(A;;WP", iss, StringComparison.Ordinal);
+        Assert.DoesNotContain("sdset", iss, StringComparison.Ordinal);
         Assert.Equal(128, ScmServiceControl.PrepareGameCommand);
     }
 

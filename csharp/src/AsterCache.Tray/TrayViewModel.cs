@@ -219,6 +219,7 @@ public sealed class TrayViewModel(
                 5 => L.T("Err_PrepareDenied"),
                 1060 or 1062 => L.T("Err_PrepareNotRunning"),
                 1053 => L.T("Err_PrepareNoResponse"),
+                1061 => L.T("Err_PrepareBusy"),
                 _ => L.T("Err_ServiceControl", e.NativeErrorCode),
             });
         }

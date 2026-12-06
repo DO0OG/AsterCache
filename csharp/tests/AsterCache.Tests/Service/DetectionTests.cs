@@ -180,6 +180,7 @@ public sealed class EtwWatcherTests
     }
 }
 
+[Collection("LoadPhaseStatics")] // Worker 생성자가 구간 집합 연결 정적 값을 덮어쓰므로 집합 계획 시험과 차례로 돌림
 public sealed class DispatcherTests
 {
     private static readonly GameSettings Mw4 = Games.Make("mw4", "game.exe", "launcher.exe");

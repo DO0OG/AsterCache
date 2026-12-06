@@ -5,6 +5,7 @@ using Xunit;
 namespace AsterCache.Tests.Service;
 
 /// 서비스 시작 때 트레이스 보관본 정리 위임이 한 번 불리고, 위임이 예외를 던져도 감시 루프가 계속 도는지.
+[Collection("LoadPhaseStatics")] // Worker 생성자가 구간 집합 연결 정적 값을 덮어쓰므로 집합 계획 시험과 차례로 돌림
 public sealed class WorkerTraceArchiveCleanupTests
 {
     private sealed class CapturingWatcher : IProcessWatcher

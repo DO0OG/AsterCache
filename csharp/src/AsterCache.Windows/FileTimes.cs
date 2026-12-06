@@ -32,13 +32,19 @@ public static class FileTimes
 
         ulong? reference = UsnJournal.Identity(handle)?.FileReference;
         checkCancelled?.Invoke();
+        return (reference, ChangeTimeTicks(handle));
+    }
+
+    /// 열린 핸들의 ChangeTime 을 DateTime 틱으로 돌려줍니다. 읽지 못하거나 날짜 범위를 벗어나면 null.
+    public static long? ChangeTimeTicks(SafeFileHandle handle)
+    {
         try
         {
-            return (reference, DateTime.FromFileTimeUtc(ChangeTime(handle)).Ticks);
+            return DateTime.FromFileTimeUtc(ChangeTime(handle)).Ticks;
         }
         catch (Exception e) when (e is Win32Exception or ArgumentOutOfRangeException)
         {
-            return (reference, null);
+            return null;
         }
     }
 

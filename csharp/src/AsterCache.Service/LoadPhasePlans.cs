@@ -290,7 +290,21 @@ internal static class LoadPhasePlans
                         if (savedReference is not null || savedChangeTime is not null)
                         {
                             checkCancelled();
-                            (currentReference, currentChangeTime) = FileTimes.GenerationOf(path, checkCancelled) ?? (null, null);
+                            using Microsoft.Win32.SafeHandles.SafeFileHandle? metadataHandle = UsnJournal.OpenAttributesOnly(path);
+                            checkCancelled();
+                            if (metadataHandle is not null)
+                            {
+                                if (savedReference is not null)
+                                {
+                                    currentReference = UsnJournal.Identity(metadataHandle)?.FileReference;
+                                }
+
+                                if (savedChangeTime is not null)
+                                {
+                                    currentChangeTime = FileTimes.ChangeTimeTicks(metadataHandle);
+                                }
+                            }
+
                             checkCancelled();
                         }
 

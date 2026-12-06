@@ -3169,7 +3169,11 @@ public sealed class AutoTracer
 
             if (AnyRegisteredGameRunning())
             {
-                LogLoadPhasesNotRebuilt(game, logSuffix);
+                if (LoadPhasesApplicable(game))
+                {
+                    LogLoadPhasesNotRebuilt(game, logSuffix);
+                }
+
                 return;
             }
 
@@ -3797,6 +3801,9 @@ public sealed class AutoTracer
         }
     }
 
+    // 구간 집합을 만드는 게임인가 (기능이 꺼졌거나 자동 트레이스를 막는 게임은 아님)
+    private bool LoadPhasesApplicable(GameSettings g) => (_recordOnly || _settings().Auto.LoadPhasePrewarmEnabled) && _env.AutoTraceBlocker(g) is null;
+
     private void LogLoadPhasesNotRebuilt(GameSettings g, string logSuffix) =>
         _log.Info($"{g.Name}: load phase sets not rebuilt (a game is running or service is stopping){logSuffix}");
 
@@ -3849,7 +3856,17 @@ public sealed class AutoTracer
                 return;
             }
 
-            bool matchOnly = !phaseStale && LoadPhasePlans.Load(run.Game) is { Keys.Count: > 0 } current && current.HasFirstLoadChangeTimes(Cancelled);
+            bool matchOnly;
+            try
+            {
+                matchOnly = !phaseStale && LoadPhasePlans.Load(run.Game) is { Keys.Count: > 0 } current && current.HasFirstLoadChangeTimes(Cancelled);
+            }
+            catch (OperationCanceledException)
+            {
+                LogLoadPhasesNotRebuilt(run.Game, logSuffix); // 사전 검사 중 게임이 떠서 취소되면 끝내지 않고 다시 미룸
+                return;
+            }
+
             LoadPhaseOutcome outcome = RebuildLoadPhases(run.Game, logSuffix, matchOnly: matchOnly, cancellationToken: cancellationToken);
             if (outcome is not (LoadPhaseOutcome.Cancelled or LoadPhaseOutcome.Failed))
             {
@@ -4236,7 +4253,7 @@ public sealed class AutoTracer
     private LoadPhaseOutcome RebuildLoadPhases(GameSettings g, string logSuffix = "", string? sessionId = null, bool upgrade = false, bool matchOnly = false,
         CancellationToken cancellationToken = default)
     {
-        if (!(_recordOnly || _settings().Auto.LoadPhasePrewarmEnabled) || _env.AutoTraceBlocker(g) is not null) // 자동 트레이스를 막는 게임은 집합을 만들지 않음 (쓰는 쪽도 같은 게이트)
+        if (!LoadPhasesApplicable(g)) // 자동 트레이스를 막는 게임은 집합을 만들지 않음 (쓰는 쪽도 같은 게이트)
         {
             return LoadPhaseOutcome.Skipped;
         }

@@ -85,16 +85,22 @@ public static class IoLayoutScan
                 }
 
                 ct.ThrowIfCancellationRequested();
-                (ulong? FileReference, long? ChangeTimeTicks)? generation = FileTimes.GenerationOf(path, ct.ThrowIfCancellationRequested);
-                long changeTimeTicks = generation?.ChangeTimeTicks ?? -1;
+                using var metadataHandle = UsnJournal.OpenAttributesOnly(path);
+                ct.ThrowIfCancellationRequested();
+                long? ticks = metadataHandle is null ? null : FileTimes.ChangeTimeTicks(metadataHandle);
+                long changeTimeTicks = ticks ?? -1;
                 // ChangeTime 을 읽지 못하면 해당 플레이의 세대로 보지 않음
-                bool changedByChangeTime = generation?.ChangeTimeTicks is not { } ticks || new DateTime(ticks, DateTimeKind.Utc) > snapshot.ObservedAtUtc.UtcDateTime;
+                bool changedByChangeTime = ticks is not { } read || new DateTime(read, DateTimeKind.Utc) > snapshot.ObservedAtUtc.UtcDateTime;
+                if (ticks is not null)
+                {
+                    ct.ThrowIfCancellationRequested();
+                }
 
                 bool changedDuringSession = writtenUtc > snapshot.ObservedAtUtc.UtcDateTime || changedByChangeTime;
                 changed += changedDuringSession ? 1 : 0;
                 bool convertible = (attributes & (FileAttributes.Compressed | FileAttributes.Encrypted)) == 0;
                 mapper.AddFile(path, changedDuringSession, convertible, volume.Disk, extents.Select(e => volume.ToBytes(e)), length,
-                    () => generation?.FileReference, writtenUtc.Ticks, changeTimeTicks);
+                    () => metadataHandle is null ? null : UsnJournal.Identity(metadataHandle)?.FileReference, writtenUtc.Ticks, changeTimeTicks);
             }
         }
 

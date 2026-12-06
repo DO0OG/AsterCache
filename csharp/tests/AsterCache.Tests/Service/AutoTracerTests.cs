@@ -1803,6 +1803,43 @@ public sealed class AutoTracerTests : IDisposable
     }
 
     [Fact]
+    public void AGameStartDuringThePublishedMatchRangePrecheckLogsOnceAndDefersTheRunUntilItExits()
+    {
+        GameSettings other = _game with { Name = "other", ExeNames = ["other.exe"] };
+        _rig.Settings = _rig.Settings with { Games = [_game, other], Auto = _rig.Settings.Auto with { LoadPhasePrewarmEnabled = true } };
+        EnableIoSummary();
+        string directory = Path.Combine(_rig.Dir, "play_series");
+        _rig.World.SeriesDirectory = directory;
+        _trace.IoRequests = IoRequests() with { DiskIo = new DiskIoSeriesSnapshot(_rig.World.Now, true, false, 0, []) };
+        _trace.PerReadDiskReads = PerReadSnapshot();
+        LoadPhaseSetStore.Write(LoadPhasePlans.PathOf(_game), new LoadPhaseSetFile(_rig.World.Now, new Dictionary<string, LoadRefillFileStat>(StringComparer.OrdinalIgnoreCase) { [@"D:\Games\Foo.bin"] = new LoadRefillFileStat(4096, 1234) },
+            [new LoadPhaseKeySet("1:foo.exe", [(@"D:\Games\Foo.bin", 0, 1d, 0.1d)], [], 3, ResidentBlocks: [])], 3, MatchBlocks: []));
+        LoadPhasePlans.Forget(_game);
+        _rig.World.OnAnyRunning = _ =>
+        {
+            if (new System.Diagnostics.StackTrace().ToString().Contains("HasFirstLoadChangeTimes", StringComparison.Ordinal))
+            {
+                _rig.World.RunningExes.Add("other.exe"); // 사전 검사 중 다른 게임이 뜸
+            }
+        };
+        var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0 };
+        Assert.True(tracer.StartDiskReadLog(_game, out _));
+        PlayIdentity identity = _rig.World.PlayIdentities[^1];
+
+        tracer.EndDiskReadLogForPlay(_game, identity with { EndedAtTick = identity.Origin.StartedTick + System.Diagnostics.Stopwatch.Frequency }, _rig.World.Now.AddSeconds(1));
+        EndAfterExitGrace(tracer);
+        WaitForPerReadLogs(tracer);
+
+        Assert.Single(_rig.Log.Lines, line => line.Contains("load phase sets not rebuilt (a game", StringComparison.Ordinal));
+        Assert.Single(DeferredDerivedRuns(tracer));
+        _rig.World.OnAnyRunning = null;
+        _ = _rig.World.RunningExes.Remove("other.exe");
+        tracer.Step();
+
+        Assert.Empty(DeferredDerivedRuns(tracer)); // 게임이 끝난 뒤 이어서 끝남
+    }
+
+    [Fact]
     public void AForbiddenPolicyChangeDuringStagingPreventsTheThreeFilesFromPublishing()
     {
         EnableIoSummary();

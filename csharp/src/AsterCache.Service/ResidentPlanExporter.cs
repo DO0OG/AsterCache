@@ -246,6 +246,20 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                 }
             }
 
+            // 유휴 전용 범위 (게임이 쓰는 파일을 게임이 없을 때만 올림): 설정이 켜진 때만 내보내고, 이름·가변 표시·캐시 없는 읽기 목록으로 넣을 수 없는 파일을 가려 둠.
+            Dictionary<string, string?>? idleLiftExclusions = null;
+            if (settings.Memory.IdleLiftWrittenFiles && setFile?.IdleBlocks is { Count: > 0 } idleBlocks)
+            {
+                IReadOnlyDictionary<string, string> idleMarks = AutoTracer.ReadVolatile(AutoTracer.VolatilePath(game));
+                HashSet<string> idleUnbuffered = UnbufferedFiles.Excluded(game);
+                idleLiftExclusions = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+                foreach (string path in idleBlocks.Select(block => block.Path).Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    cachedPaths.Add(path);
+                    idleLiftExclusions[path] = idleUnbuffered.Contains(path) ? "no cache reads" : VolatileFiles.IdleLiftExclusion(path, idleMarks);
+                }
+            }
+
             IReadOnlySet<uint>? disks;
             try
             {
@@ -278,7 +292,8 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                 priorRows,
                 priorBuiltAt,
                 priorProblem,
-                liftOnly));
+                liftOnly,
+                idleLiftExclusions));
         }
 
         source.Retain(cachedPaths);

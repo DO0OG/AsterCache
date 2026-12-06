@@ -690,6 +690,112 @@ public sealed class ResidentPlanBuilderTests
         _ = Assert.Throws<OperationCanceledException>(() => ResidentPlanBuilder.Build(Input(game), _ => Info(16L << 30), _ => [0, 0], _ => Layout(1), cancelled: () => true));
     }
 
+    private const string Written = @"D:\game\xpak_cache\cache1.xpakdata";
+
+    // 게임이 쓰는 파일의 되풀이 블록 (유휴 전용 후보): 블록마다 (블록 번호, 플레이 수, 읽기 지연 합), 집합을 만들 때의 파일 ID 는 ReferenceOf(path).
+    private static LoadPhaseSetFile WithIdleBlocks(LoadPhaseSetFile source, string path, params (long Block, int Plays, long LatencyUs)[] blocks) => source with
+    {
+        IdleBlocks = [.. blocks.Select(block => new LoadPhaseIdleBlock(path, block.Block, block.Plays, block.LatencyUs))],
+        IdleFileReferences = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase) { [path] = ReferenceOf(path) },
+    };
+
+    private static JObject IdleDocument(LoadPhaseSetFile source, IReadOnlyDictionary<string, string?>? idleExclusions, long capBytes = 64 * BlockBytes, Func<string, ResidentPlanFileInfo?>? info = null,
+        Func<string, byte[]?>? head = null, Func<bool>? cancelled = null)
+    {
+        const string held = @"D:\game\a.pak";
+        var exclusions = new Dictionary<string, string?> { [held] = null };
+        ResidentPlanGameInput game = Game(source, exclusions, capBytes) with { IdleLiftExclusions = idleExclusions };
+        return ResidentPlanBuilder.Build(Input(game), info ?? (path => Info(path, 32 * Mib)), head ?? (_ => [0, 0]), _ => Layout(1), cancelled: cancelled);
+    }
+
+    private static LoadPhaseSetFile SourceWithIdle(params (long Block, int Plays, long LatencyUs)[] blocks) =>
+        WithIdleBlocks(SetOf([(@"D:\game\a.pak", 0L, 1.0), (@"D:\game\a.pak", 1L, 0.9)]), Written, blocks);
+
+    private static Dictionary<string, string?> AllowIdle(params string[] paths) => paths.ToDictionary(path => path, _ => (string?)null, StringComparer.OrdinalIgnoreCase);
+
+    [Fact]
+    public void IdleOnlyIsLeftOutWithoutExclusionsAndNeverChangesTheFilesRangesOrBytesOfTheSet()
+    {
+        LoadPhaseSetFile source = SourceWithIdle((0, 3, 500), (1, 2, 100));
+        JObject without = ExportedSet(IdleDocument(WithIdleBlocks(SetOf([(@"D:\game\a.pak", 0L, 1.0), (@"D:\game\a.pak", 1L, 0.9)]), Written), null));
+        JObject off = ExportedSet(IdleDocument(source, null)); // 설정이 꺼져 있으면 호출자가 사유 목록을 주지 않음
+        JObject on = ExportedSet(IdleDocument(source, AllowIdle(Written)));
+
+        Assert.False(off.ContainsKey("idle_only"));
+        Assert.True(on.ContainsKey("idle_only"));
+        foreach (string key in new[] { "source", "plays", "cap_bytes", "bytes", "files", "ranges" })
+        {
+            Assert.Equal(PyJson.Dumps(without[key]), PyJson.Dumps(off[key])); // 항목이 없는 지시 파일과 같음
+            Assert.Equal(PyJson.Dumps(without[key]), PyJson.Dumps(on[key])); // 켜져 있어도 기존 집합은 그대로
+        }
+
+        Assert.False(without.ContainsKey("match_ranges") || on.ContainsKey("match_ranges"));
+        AssertTheResidentServiceAccepts(on);
+    }
+
+    [Fact]
+    public void IdleOnlyCarriesTheCurrentFileStampAndTheRepeatedBlocksOrderedByFilePlacement()
+    {
+        // 블록 0·1·2 는 이어져 한 범위, 블록 9 는 떨어진 범위. 우선순위 (플레이 수, 지연 합) 는 범위 합침과 상관없이 선택에만 쓰임.
+        LoadPhaseSetFile source = SourceWithIdle((9, 2, 10), (0, 4, 5), (1, 3, 5), (2, 3, 6));
+        JObject set = ExportedSet(IdleDocument(source, AllowIdle(Written), info: path => path == Written ? new ResidentPlanFileInfo(ReferenceOf(path), 10 * Mib, 77, 134090208000000099, 0) : Info(path, 32 * Mib)));
+        JObject idle = Assert.IsType<JObject>(set["idle_only"]);
+        AssertTheResidentServiceAccepts(set);
+
+        JObject file = Assert.IsType<JObject>(Assert.Single(Assert.IsType<List<object?>>(idle["files"])));
+        Assert.Equal(Written, file["path"]);
+        Assert.Equal($"0x{ReferenceOf(Written):x16}", file["file_ref"]);
+        Assert.Equal(10 * Mib, file["length"]);
+        Assert.Equal(134090208000000099L, file["mtime_filetime"]);
+        Assert.Equal(false, file["hold"]);
+        List<List<object?>> ranges = [.. Assert.IsType<List<object?>>(idle["ranges"]).Select(row => Assert.IsType<List<object?>>(row))];
+        Assert.Equal([(0L, 0L, 3 * BlockBytes), (0L, 9 * BlockBytes, BlockBytes)], ranges.Select(range => (Assert.IsType<long>(range[0]), Assert.IsType<long>(range[1]), Assert.IsType<long>(range[2]))).OrderBy(range => range.Item2));
+        Assert.All(ranges, range => Assert.Equal(3, range.Count)); // [파일 번호, 오프셋, 길이] (등급 없음)
+    }
+
+    [Fact]
+    public void IdleOnlyKeepsToTheShareTheSetCapLeavesAndPicksMoreRepeatedBlocksFirst()
+    {
+        // 전체 상한 3 블록 중 기존 집합이 2 블록을 쓰므로 남는 몫은 1 블록: 되풀이가 가장 많은 블록이, 같으면 읽기 지연 합이 큰 블록이 들어감.
+        LoadPhaseSetFile source = SourceWithIdle((4, 2, 999), (5, 3, 1), (6, 3, 50));
+        JObject capped = ExportedSet(IdleDocument(source, AllowIdle(Written), capBytes: 3 * BlockBytes));
+        AssertTheResidentServiceAccepts(capped);
+        JObject idle = Assert.IsType<JObject>(capped["idle_only"]);
+        List<List<object?>> ranges = [.. Assert.IsType<List<object?>>(idle["ranges"]).Select(row => Assert.IsType<List<object?>>(row))];
+        Assert.Equal([(6 * BlockBytes, BlockBytes)], ranges.Select(range => (Assert.IsType<long>(range[1]), Assert.IsType<long>(range[2]))));
+
+        // 남는 몫이 없으면 항목이 없음
+        Assert.False(ExportedSet(IdleDocument(source, AllowIdle(Written), capBytes: 2 * BlockBytes)).ContainsKey("idle_only"));
+    }
+
+    [Fact]
+    public void IdleOnlyDropsFilesThatAreNotAllowedChangedIdentityPartOfTheSetOrUnsafeToLift()
+    {
+        const string a = @"D:\game\a.pak";
+        LoadPhaseSetFile source = SourceWithIdle((0, 2, 1));
+        Assert.False(ExportedSet(IdleDocument(source, new Dictionary<string, string?>())).ContainsKey("idle_only")); // 목록에 없음
+        Assert.False(ExportedSet(IdleDocument(source, new Dictionary<string, string?> { [Written] = "replaced through a temporary file" })).ContainsKey("idle_only")); // 뺄 사유
+        Assert.False(ExportedSet(IdleDocument(source, AllowIdle(Written), info: path => path == Written ? new ResidentPlanFileInfo(ReferenceOf(path) + 1, 10 * Mib, 1, 2, 0) : Info(path, 32 * Mib))).ContainsKey("idle_only")); // 파일이 새로 만들어짐
+        Assert.False(ExportedSet(IdleDocument(source, AllowIdle(Written), info: path => path == Written ? new ResidentPlanFileInfo(ReferenceOf(path), 10 * Mib, 1, 2, 0x800) : Info(path, 32 * Mib))).ContainsKey("idle_only")); // 압축
+        Assert.False(ExportedSet(IdleDocument(source, AllowIdle(Written), info: path => path == Written ? new ResidentPlanFileInfo(ReferenceOf(path), 10 * Mib, 1, 2, 0x200) : Info(path, 32 * Mib))).ContainsKey("idle_only")); // 스파스
+        Assert.False(ExportedSet(IdleDocument(source, AllowIdle(Written), head: path => path == Written ? [(byte)'M', (byte)'Z'] : [0, 0])).ContainsKey("idle_only")); // 실행 이미지
+        Assert.False(ExportedSet(IdleDocument(source, AllowIdle(Written), info: path => path == Written ? null : Info(path, 32 * Mib))).ContainsKey("idle_only")); // 파일을 조회할 수 없음
+
+        // 기존 집합에 든 파일 (같은 경로) 은 항목에 넣지 않음
+        LoadPhaseSetFile overlapping = WithIdleBlocks(SetOf([(a, 0L, 1.0)]), a, (5, 3, 1));
+        Assert.False(ExportedSet(IdleDocument(overlapping, AllowIdle(a))).ContainsKey("idle_only"));
+        Assert.True(ExportedSet(IdleDocument(overlapping, AllowIdle(a))).ContainsKey("files"));
+    }
+
+    [Fact]
+    public void IdleOnlyIsEmptyWhileARegisteredGameRunsAndTheSetItselfIsUnchanged()
+    {
+        LoadPhaseSetFile source = SourceWithIdle((0, 3, 1));
+        JObject running = ExportedSet(IdleDocument(source, AllowIdle(Written), cancelled: () => true));
+        Assert.False(running.ContainsKey("idle_only"));
+        Assert.Equal(PyJson.Dumps(ExportedSet(IdleDocument(source, null))["ranges"]), PyJson.Dumps(running["ranges"]));
+    }
+
     private static JObject ExportedSet(JObject document) =>
         Assert.IsType<JObject>(Assert.IsType<JObject>(Assert.IsType<List<object?>>(document["games"])[0])["set"]);
 
@@ -754,8 +860,42 @@ public sealed class ResidentPlanBuilderTests
             }
         }
 
-        Assert.InRange(rangeCount + matchCount, 1, 16_384);
-        Assert.True(total + matchTotal <= Assert.IsType<long>(set["cap_bytes"]));
+        int idleCount = 0;
+        long idleTotal = 0;
+        if (set.TryGetValue("idle_only", out object? idleValue)) // rust plan.rs convert_idle_only 의 검사: 기존 파일과 겹치지 않고, 정렬·길이·겹침, 전체 상한과 범위 수 상한
+        {
+            JObject idle = Assert.IsType<JObject>(idleValue);
+            List<JObject> idleFiles = [.. Assert.IsType<List<object?>>(idle["files"]).Select(row => Assert.IsType<JObject>(row))];
+            Assert.All(idleFiles, file =>
+            {
+                Assert.DoesNotContain(files, other => string.Equals((string)other["path"]!, (string)file["path"]!, StringComparison.OrdinalIgnoreCase) || other["file_ref"]!.Equals(file["file_ref"]));
+                Assert.Equal(false, file["hold"]);
+            });
+            Assert.Equal(idleFiles.Count, idleFiles.Select(file => file["file_ref"]).Distinct().Count());
+            var idleSpans = new List<(long File, long Start, long End)>();
+            foreach (object? row in Assert.IsType<List<object?>>(idle["ranges"]))
+            {
+                idleCount++;
+                List<object?> range = Assert.IsType<List<object?>>(row);
+                Assert.Equal(3, range.Count); // 등급 없음
+                long file = Assert.IsType<long>(range[0]);
+                long offset = Assert.IsType<long>(range[1]);
+                long length = Assert.IsType<long>(range[2]);
+                Assert.Equal(0, offset % 4096);
+                Assert.True(length > 0 && offset + length <= Assert.IsType<long>(idleFiles[(int)file]["length"]));
+                idleSpans.Add((file, offset, offset + length));
+                idleTotal += length;
+            }
+
+            idleSpans.Sort();
+            for (int i = 1; i < idleSpans.Count; i++)
+            {
+                Assert.True(idleSpans[i - 1].File != idleSpans[i].File || idleSpans[i - 1].End <= idleSpans[i].Start, "idle_only ranges overlap inside a file");
+            }
+        }
+
+        Assert.InRange(rangeCount + matchCount + idleCount, 1, 16_384);
+        Assert.True(total + matchTotal + idleTotal <= Assert.IsType<long>(set["cap_bytes"]));
         foreach (List<(long Start, long End)> list in spans.Values)
         {
             list.Sort();

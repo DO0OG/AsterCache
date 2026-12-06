@@ -30,6 +30,46 @@ public sealed class VolatileFilesTests
     }
 
     [Fact]
+    public void TheIdleLiftKeepsOutBrowserCachesSettingsLogsSavesAndFilesReplacedThroughAnotherNameButAllowsInPlaceWrittenCacheFiles()
+    {
+        var marks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [@"D:\game\xpak_cache\direct.xpakdata"] = VolatileFiles.DirectWriteReason,
+            [@"D:\game\xpak_cache\changed.xpakdata"] = VolatileFiles.ChangedAloneReason,
+            [@"D:\game\shader.psolib"] = VolatileFiles.TempReplacedReason,
+            [@"D:\game\swapped.bin"] = VolatileFiles.ConfirmedReplacementReason,
+        };
+
+        Assert.Null(VolatileFiles.IdleLiftExclusion(@"D:\game\xpak_cache\direct.xpakdata", marks));
+        Assert.Null(VolatileFiles.IdleLiftExclusion(@"D:\game\xpak_cache\changed.xpakdata", marks));
+        Assert.Null(VolatileFiles.IdleLiftExclusion(@"D:\game\xpak_cache\cache_001.xpakdata", marks)); // 이름 규칙 (cache*) 만으로 가변인 캐시 파일
+        Assert.Equal(VolatileFiles.TempReplacedReason, VolatileFiles.IdleLiftExclusion(@"D:\game\shader.psolib", marks));
+        Assert.Equal(VolatileFiles.ConfirmedReplacementReason, VolatileFiles.IdleLiftExclusion(@"D:\game\swapped.bin", marks));
+        Assert.Equal(VolatileFiles.BrowserCacheRule, VolatileFiles.IdleLiftExclusion(@"D:\game\webcache\data_1", marks));
+        Assert.Equal(VolatileFiles.BrowserCacheRule, VolatileFiles.IdleLiftExclusion(@"D:\game\Cookies", marks));
+        foreach (string name in new[] { "game.log", "options.ini", "profile.json", "slot1.sav", "settings_local.dat", "SETTINGS.bin", "notes.txt" })
+        {
+            Assert.Equal(VolatileFiles.NameRule, VolatileFiles.IdleLiftExclusion(@"D:\game\" + name, marks)); // 설정·로그·세이브
+        }
+    }
+
+    [Fact]
+    public void AnIdleLiftCandidateIsACacheNamedOrMarkedFileThatTheIdleLiftDoesNotKeepOut()
+    {
+        var marks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [@"D:\game\xpak_cache\data1.xpakdata"] = VolatileFiles.ChangedAloneReason,
+            [@"D:\game\shader.psolib"] = VolatileFiles.TempReplacedReason,
+        };
+
+        Assert.True(VolatileFiles.IsIdleLiftCandidate(@"D:\game\xpak_cache\data1.xpakdata", marks)); // 표시된 가변 파일
+        Assert.True(VolatileFiles.IsIdleLiftCandidate(@"D:\game\Cache_7.bin", marks)); // 이름이 cache*
+        Assert.False(VolatileFiles.IsIdleLiftCandidate(@"D:\game\data.pak", marks)); // 보통 데이터 파일은 기존 집합의 몫
+        Assert.False(VolatileFiles.IsIdleLiftCandidate(@"D:\game\shader.psolib", marks)); // 바꿔 끼우는 파일
+        Assert.False(VolatileFiles.IsIdleLiftCandidate(@"D:\game\cache.log", marks)); // 로그
+    }
+
+    [Fact]
     public void ABulkChangeWithinTheWindowCountsAsAnUpdateAndTheOthersStayAlone()
     {
         long second = TimeSpan.TicksPerSecond;

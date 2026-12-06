@@ -65,6 +65,45 @@ public sealed class LoadPhaseReaderMatchTests : IDisposable
     }
 
     [Fact]
+    public void BlocksOfFilesTheGameWritesAreKeptAsIdleCandidatesApartFromTheNeedAndTheFileNumberTable()
+    {
+        string[] names = ["data.bin", "xpak.bin", "uncached-xpak.bin", "cache1.bin"];
+        WritePlay(names, [new IoSummaryWindow(0, 360_000_000)], [
+            new("data.bin", 0, 1, TMs: 10_000), // 보통 파일: 읽기 목록의 입력
+            new("xpak.bin", Block, 1, TMs: 20_000), // 게임이 쓰는 파일
+            new("xpak.bin", 2 * Block, 1, TMs: 21_000),
+            new("uncached-xpak.bin", 0, 1, TMs: 22_000), // 게임이 쓰지만 캐시 없이 읽음
+            new("cache1.bin", 0, 1, TMs: 23_000), // 쓰기로 집계되지 않았지만 호출자가 후보로 본 파일
+        ], [
+            Mode("data.bin", cache: 1), Mode("xpak.bin", cache: 2), Mode("uncached-xpak.bin", noCache: 1), Mode("cache1.bin", cache: 1),
+        ], written: ["xpak.bin", "uncached-xpak.bin"], rows: [
+            new IoSummaryRow(1, 1, 1, Block, 700, 700, 0, 0), new IoSummaryRow(1, 2, 1, Block, 300, 300, 0, 0), new IoSummaryRow(3, 0, 1, Block, 50, 50, 0, 0),
+        ]);
+
+        var table = new LoadPhasePaths();
+        LoadPhasePlayRecord play = Assert.Single(LoadPhaseReader.Read(_plans, _series, "Foo", 8, table, [], idleCandidate: path => Path.GetFileName(path) == "cache1.bin"));
+        LoadPhaseRecord phase = Assert.Single(play.Phases);
+
+        Assert.Equal(["cache1.bin", "data.bin"], phase.Need.Keys.Select(key => Path.GetFileName(table.Paths[(int)(key >> 32)])).Order()); // 쓰는 파일은 Need 에 없음, 후보 이름 파일은 그대로 있음
+        Assert.DoesNotContain(table.Paths, path => Path.GetFileName(path).StartsWith("xpak", StringComparison.Ordinal)); // 파일 번호표에도 오르지 않음
+        Assert.Equal(["cache1.bin", "xpak.bin"], phase.IdleBlocks.Keys.Select(Path.GetFileName).Order());
+        Assert.Equal(new Dictionary<long, long> { [1] = 700, [2] = 300 }, phase.IdleBlocks[Path.Combine(_dir.Path, "xpak.bin")]); // 블록 번호 → 디스크 읽기 지연 합
+        Assert.Equal(new Dictionary<long, long> { [0] = 50 }, phase.IdleBlocks[Path.Combine(_dir.Path, "cache1.bin")]);
+    }
+
+    [Fact]
+    public void WithoutACandidateFunctionOnlyTheFilesTheSummaryCountsAsWrittenAreIdleCandidates()
+    {
+        WritePlay(["data.bin", "cache1.bin"], [new IoSummaryWindow(0, 360_000_000)], [new("data.bin", 0, 1, TMs: 10_000), new("cache1.bin", 0, 1, TMs: 20_000)],
+            [Mode("data.bin", cache: 1), Mode("cache1.bin", cache: 1)]);
+
+        LoadPhaseRecord phase = Assert.Single(Assert.Single(LoadPhaseReader.Read(_plans, _series, "Foo", 8, new LoadPhasePaths(), [])).Phases);
+
+        Assert.Empty(phase.IdleBlocks);
+        Assert.Equal(2, phase.Need.Count);
+    }
+
+    [Fact]
     public void MatchWindowIsEmptyWhenRawTraceDoesNotCoverAll300Seconds()
     {
         WritePlay(["cache.bin"], [new IoSummaryWindow(0, 359_999_999)], [new("cache.bin", 0, 1, TMs: 100_000)], [Mode("cache.bin", cache: 1)]);
@@ -141,7 +180,7 @@ public sealed class LoadPhaseReaderMatchTests : IDisposable
 
     private void WritePlay(string[] names, IReadOnlyList<IoSummaryWindow> windows, IReadOnlyList<TraceEvent> reads,
         IReadOnlyList<IoSummaryReadMode> modes, string[]? changed = null, string[]? written = null,
-        int run = 1, int offsetSeconds = 0, bool writeSeries = true, IReadOnlyDictionary<string, (ulong Reference, long Size)>? marks = null, string game = "Foo")
+        int run = 1, int offsetSeconds = 0, bool writeSeries = true, IReadOnlyDictionary<string, (ulong Reference, long Size)>? marks = null, string game = "Foo", IReadOnlyList<IoSummaryRow>? rows = null)
     {
         DateTimeOffset observed = Observed.AddSeconds(offsetSeconds);
         string logical = Path.Combine(_plans, $"{game}.trace.run{run}.json");
@@ -158,7 +197,7 @@ public sealed class LoadPhaseReaderMatchTests : IDisposable
         IoSummary summary = new(observed, observed.AddSeconds(400), windows, quality,
             [.. names.Select(name => marks is not null && marks.TryGetValue(name, out (ulong Reference, long Size) mark)
                 ? new IoSummaryFile(Path.Combine(_dir.Path, name), false, mark.Reference, mark.Size)
-                : new IoSummaryFile(Path.Combine(_dir.Path, name), changed is not null && changed.Contains(name, StringComparer.OrdinalIgnoreCase)))], [],
+                : new IoSummaryFile(Path.Combine(_dir.Path, name), changed is not null && changed.Contains(name, StringComparer.OrdinalIgnoreCase)))], rows ?? [],
             Guid.NewGuid().ToString("N"), null, 0, observed, modes,
             [0], written is null ? null : [.. written.Select(name => new IoSummaryWriteFile(Path.Combine(_dir.Path, name), 1, 1, 0, 0, 100_000, 100_000, [], false))]);
         IoSummaryStore.WriteForRun(logical, summary);

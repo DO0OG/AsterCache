@@ -64,6 +64,66 @@ public sealed class LoadPhaseSetFileTests : IDisposable
         Assert.Null(legacy.MatchBlocks);
     }
 
+    [Fact]
+    public void IdleBlocksRoundTripAndAFileWithoutThemIsWrittenWithoutTheKeysAndABrokenPartIsDroppedWhileTheKeysAreKept()
+    {
+        LoadPhaseSetFile source = File2(new LoadPhaseKeySet("1:cod.exe", [B("D:\\g\\a.bin", 3, 1.5, 0.8)], [3.5], 3)) with
+        {
+            IdleBlocks = [new LoadPhaseIdleBlock("D:\\g\\x.xpakdata", 9, 3, 1500), new LoadPhaseIdleBlock("D:\\g\\x.xpakdata", 2, 2, 40)],
+            IdleFileReferences = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase) { ["D:\\g\\x.xpakdata"] = 0xABCDEF0123UL },
+        };
+        string path = _dir.Combine("idle-set.json");
+        LoadPhaseSetStore.Write(path, source);
+
+        LoadPhaseSetFile read = LoadPhaseSetStore.Read(path)!;
+
+        Assert.Equal(source.IdleBlocks, read.IdleBlocks);
+        Assert.Equal(0xABCDEF0123UL, read.IdleFileReferences!["D:\\g\\x.xpakdata"]);
+        Assert.DoesNotContain("x.xpakdata", string.Concat(read.Files.Keys)); // 파일 표 (읽기 목록의 파일 세대) 에는 들지 않음
+
+        string plain = _dir.Combine("plain-set.json");
+        LoadPhaseSetStore.Write(plain, source with { IdleBlocks = null, IdleFileReferences = null });
+        Assert.DoesNotContain("idle_", File.ReadAllText(plain), StringComparison.Ordinal);
+        Assert.Null(LoadPhaseSetStore.Read(plain)!.IdleBlocks);
+
+        string broken = _dir.Combine("broken-idle.json");
+        string text = File.ReadAllText(path);
+        File.WriteAllText(broken, text.Replace("[[0, 9, 3, 1500]", "[[7, 9, 3, 1500]", StringComparison.Ordinal));
+        Assert.NotEqual(text, File.ReadAllText(broken));
+        LoadPhaseSetFile? partial = LoadPhaseSetStore.Read(broken);
+        Assert.NotNull(partial);
+        Assert.Null(partial!.IdleBlocks); // 깨진 부분만 버림
+        Assert.Single(partial.Keys);
+    }
+
+    [Fact]
+    public void TheBuilderLearnsIdleBlocksOnlyWhenAskedAndLeavesTheKeysFilesAndReferencesExactlyAsWithout()
+    {
+        var table = new LoadPhasePaths();
+        LoadPhasePlayRecord[] plays = [Marked(Play(1, table, 5, [], ("a.bin", 0, 1), ("a.bin", 1, 2)), 8), Marked(Play(2, table, 7, [], ("a.bin", 0, 1), ("a.bin", 1, 2)), 8)];
+        foreach (LoadPhasePlayRecord play in plays)
+        {
+            play.Phases[0].IdleBlocks["D:\\g\\a.bin"] = new Dictionary<long, long> { [4] = 10 };
+            play.Phases[0].IdleBlocks["D:\\g\\b.bin"] = new Dictionary<long, long> { [5] = 10 };
+        }
+
+        LoadRefillFileStat? Stat(string p) => new LoadRefillFileStat(100 * Block, 1);
+        ulong? Now(string p) => p.EndsWith("a.bin", StringComparison.Ordinal) ? 8UL : 5UL;
+        LoadPhaseSetFile Build(Func<string, bool>? eligible) =>
+            LoadPhaseSetBuilder.Build(plays, table, Stat, _ => false, 8, LoadPhaseSetRule.Default, DateTimeOffset.UnixEpoch, LoadPhaseSetRule.FillByFrequency, 8, null, Now, idleEligible: eligible);
+
+        LoadPhaseSetFile without = Build(null);
+        LoadPhaseSetFile with = Build(path => path.EndsWith("a.bin", StringComparison.Ordinal));
+
+        Assert.Null(without.IdleBlocks);
+        Assert.Equal([("D:\\g\\a.bin", 4L, 2)], with.IdleBlocks!.Select(block => (block.Path, block.Block, block.Plays))); // b.bin 은 허용되지 않음
+        Assert.Equal(8UL, with.IdleFileReferences!["D:\\g\\a.bin"]);
+        Assert.Equal(Describe(without), Describe(with));
+        Assert.Equal(without.Files, with.Files);
+        Assert.Equal(without.FileReferences, with.FileReferences);
+        Assert.Equal(without.MatchBlocks, with.MatchBlocks);
+    }
+
     [Theory]
     [InlineData("[[0, 1, 2, 5], [0, 1, 2, 6]]")] // 같은 (파일, 블록) 이 중복
     [InlineData("[[9, 1, 2, 5]]")] // 파일 인덱스가 목록 밖

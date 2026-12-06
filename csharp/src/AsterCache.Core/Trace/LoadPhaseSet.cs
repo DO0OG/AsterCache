@@ -17,6 +17,10 @@ public static class LoadPhaseRules
     /// 경기 구간에서 둘 이상의 플레이에 반복된 블록을 담는 최대 크기.
     public const long MatchCapBytes = 512L << 20;
 
+    /// 유휴 전용 범위 (게임이 제자리에서 고쳐 쓰는 캐시 파일의 블록) 의 최대 크기와, 그 블록이 되풀이돼야 하는 최소 플레이 수 (최근 ReadPlays 번 가운데).
+    public const long IdleCapBytes = 1024L << 20;
+    public const int IdleMinPlays = 2;
+
     /// 집합 상한은 min(2,560 MiB, 물리 메모리의 8%).
     public const long SetCapBytes = 2560L << 20;
     public const double SetRamShare = 0.08;
@@ -91,6 +95,9 @@ public readonly record struct LoadPhaseSetBlock(long Key, double Score, double T
 /// 경기 구간에서 둘 이상의 플레이에 반복된 블록과 가장 최근에 관측한 플레이 시각.
 public readonly record struct LoadPhaseMatchBlock(string Path, long Block, int Appearances, long LastSeenUtcTicks);
 
+/// 유휴 전용으로 올릴 블록: 게임이 쓰는 파일의 블록 가운데 최근 플레이들의 첫 로딩에서 Plays 번의 플레이에 되풀이됐고, LatencyUs 는 그 플레이들의 디스크 읽기 지연 합 (마이크로초).
+public readonly record struct LoadPhaseIdleBlock(string Path, long Block, int Plays, long LatencyUs);
+
 /// 여러 구간의 집합을 합칠 때 블록을 소유한 구간과 그 구간에서의 점수를 함께 보존합니다.
 internal readonly record struct LoadPhaseSetKeyBlock(int KeyIndex, LoadPhaseSetBlock Block);
 
@@ -110,6 +117,76 @@ public static class LoadPhaseKeys
 public static class LoadPhaseSet
 {
     public static long KeyOf(int fileId, long block) => ((long)fileId << 32) | (uint)block;
+
+    /// 유휴 전용 블록: 플레이마다 구간 전체에서 읽힌 후보 파일의 블록 (LoadPhaseRecord.IdleBlocks) 을 한 번씩 세어, 둘 이상의 플레이에서 되풀이된 블록을 고릅니다.
+    /// 그 플레이가 추적한 파일의 ID 가 지금 파일의 ID 와 같을 때만 그 플레이의 읽기로 세므로 (새로 만들어진 파일의 옛 블록은 쓸모 없음) 플레이들 사이에 같은 파일이었던 것만 남습니다.
+    /// 되풀이 횟수가 많은 블록부터, 같으면 읽기 지연 합이 큰 블록부터 capBlocks 개까지 돌려줍니다 (같으면 경로·블록 번호 순).
+    public static List<LoadPhaseIdleBlock> SelectIdleBlocks(IReadOnlyList<LoadPhasePlayRecord> plays, Func<string, ulong?> currentFileReference, long capBlocks, Func<string, bool>? eligible = null, Func<bool>? cancelled = null)
+    {
+        ArgumentNullException.ThrowIfNull(plays);
+        ArgumentNullException.ThrowIfNull(currentFileReference);
+        var counts = new Dictionary<(string Path, long Block), (string Name, int Plays, long LatencyUs)>(new IdleBlockComparer());
+        var sameFile = new Dictionary<(int Run, string Path), bool>();
+        foreach (LoadPhasePlayRecord play in plays.TakeLast(LoadPhaseRules.ReadPlays))
+        {
+            var perPlay = new Dictionary<(string Path, long Block), (string Name, long LatencyUs)>(new IdleBlockComparer());
+            foreach (LoadPhaseRecord phase in play.Phases)
+            {
+                CheckCancelled();
+                foreach ((string path, Dictionary<long, long> blocks) in phase.IdleBlocks)
+                {
+                    if (!sameFile.TryGetValue((play.Run, path.ToUpperInvariant()), out bool same))
+                    {
+                        sameFile[(play.Run, path.ToUpperInvariant())] = same = eligible?.Invoke(path) != false && play.TraceFiles.TryGetValue(path, out IoSummaryFile? traced)
+                            && traced.FileReference != 0 && currentFileReference(path) == traced.FileReference;
+                    }
+
+                    if (!same)
+                    {
+                        continue;
+                    }
+
+                    foreach ((long block, long latencyUs) in blocks)
+                    {
+                        perPlay[(path, block)] = (path, perPlay.TryGetValue((path, block), out var seen) ? Math.Max(seen.LatencyUs, latencyUs) : latencyUs);
+                    }
+                }
+            }
+
+            foreach (((string path, long block), (string name, long latencyUs)) in perPlay)
+            {
+                (string Name, int Plays, long LatencyUs) total = counts.TryGetValue((path, block), out var known) ? known : (name, 0, 0);
+                counts[(path, block)] = (total.Name, total.Plays + 1, total.LatencyUs + latencyUs);
+            }
+        }
+
+        CheckCancelled();
+        return [.. counts
+            .Where(entry => entry.Value.Plays >= LoadPhaseRules.IdleMinPlays)
+            .OrderByDescending(entry => entry.Value.Plays)
+            .ThenByDescending(entry => entry.Value.LatencyUs)
+            .ThenBy(entry => entry.Key.Path, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(entry => entry.Key.Block)
+            .Take((int)Math.Min(Math.Max(0, capBlocks), int.MaxValue))
+            .Select(entry => new LoadPhaseIdleBlock(entry.Value.Name, entry.Key.Block, entry.Value.Plays, entry.Value.LatencyUs))];
+
+        void CheckCancelled()
+        {
+            if (cancelled?.Invoke() == true)
+            {
+                throw new OperationCanceledException();
+            }
+        }
+    }
+
+    private sealed class IdleBlockComparer : IEqualityComparer<(string Path, long Block)>
+    {
+        public bool Equals((string Path, long Block) left, (string Path, long Block) right) =>
+            left.Block == right.Block && string.Equals(left.Path, right.Path, StringComparison.OrdinalIgnoreCase);
+
+        public int GetHashCode((string Path, long Block) value) =>
+            HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(value.Path), value.Block);
+    }
 
     /// 경기 창에서 같은 플레이 (플레이 기록 csv 로 이어진 추적들) 가 한 번 이상 읽은 블록만 세고, 서로 다른 두 플레이 이상에서 나온 블록을 빈도·최근성 순으로 고릅니다.
     /// 현재 파일 표지는 호출자가 제공하며, 플레이 뒤 수정된 파일과 지금 파일 끝을 넘는 블록은 해당 플레이에서 제외합니다.

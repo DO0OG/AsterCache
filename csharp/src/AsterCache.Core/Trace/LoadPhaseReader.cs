@@ -36,6 +36,10 @@ public sealed class LoadPhaseRecord(int run, int order, string exe)
     public double WindowS { get; set; }
     public double? GapS { get; set; }
     public Dictionary<long, float> Need { get; } = [];
+
+    /// 유휴 전용 후보 파일 (게임이 쓰는 파일 가운데 캐시를 거쳐 읽힌 것) 의 구간 안 블록: 경로 → (블록 번호 → 그 블록의 디스크 읽기 지연 합, 마이크로초).
+    /// 게임이 쓰는 파일은 Need 에 들지 않으므로 여기에만 들고, 이름 규칙 등으로 후보가 된 파일은 Need 에도 그대로 듭니다.
+    public Dictionary<string, Dictionary<long, long>> IdleBlocks { get; } = new(StringComparer.OrdinalIgnoreCase);
     public HashSet<long>? DiskWaited { get; set; }
     public string? DiskNote { get; set; }
     public List<PlaySecond>? Seconds { get; set; }
@@ -90,7 +94,9 @@ public static partial class LoadPhaseReader
 
     /// 번호가 가장 새 maxPlays 개의 회차를 읽어 집계의 시각 순 (오래된 순) 으로 돌려줍니다. 읽지 못한 회차와 그 까닭은 skipped 에 더합니다.
     /// knownGameNames: 설정의 게임 이름 전체 (옛 키의 초 단위 기록이 다른 게임의 것인지 가림). 없으면 새 키 기록만 읽습니다.
-    public static List<LoadPhasePlayRecord> Read(string plans, string seriesDir, string game, int maxPlays, LoadPhasePaths table, List<(string Id, string Reason)> skipped, Func<bool>? cancelled = null, IReadOnlyCollection<string>? knownGameNames = null)
+    /// idleCandidate: 게임이 쓰는 파일로 집계에 오르지 않았어도 유휴 전용 후보로 볼 파일인가 (이름 규칙·가변 표시로 판정하는 호출자의 함수). 없으면 집계가 쓰기로 본 파일만 후보입니다.
+    public static List<LoadPhasePlayRecord> Read(string plans, string seriesDir, string game, int maxPlays, LoadPhasePaths table, List<(string Id, string Reason)> skipped, Func<bool>? cancelled = null, IReadOnlyCollection<string>? knownGameNames = null,
+        Func<string, bool>? idleCandidate = null)
     {
         CheckCancelled(cancelled);
         var pattern = new Regex($@"^{Regex.Escape(game)}\.trace\.run(\d+)\.json$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -115,7 +121,7 @@ public static partial class LoadPhaseReader
         {
             CheckCancelled(cancelled);
 
-            LoadPhasePlayRecord? play = ReadPlay(run, Path.Combine(plans, $"{game}.trace.run{run}.json"), series, table, skipped, cancelled, out string? reason);
+            LoadPhasePlayRecord? play = ReadPlay(run, Path.Combine(plans, $"{game}.trace.run{run}.json"), series, table, skipped, cancelled, out string? reason, idleCandidate);
             if (play is null)
             {
                 skipped.Add(($"run{run}", reason!));
@@ -149,7 +155,7 @@ public static partial class LoadPhaseReader
     }
 
     private static LoadPhasePlayRecord? ReadPlay(int run, string logical, List<Series> series, LoadPhasePaths table, List<(string Id, string Reason)> skipped,
-        Func<bool>? cancelled, out string? reason)
+        Func<bool>? cancelled, out string? reason, Func<string, bool>? idleCandidate)
     {
         CheckCancelled(cancelled);
         reason = null;
@@ -234,7 +240,9 @@ public static partial class LoadPhaseReader
             phases.Add((phase, startUs, windowUs, io.RawWindows.Any(w => w.StartedUs <= startUs && w.EndedUs >= startUs + windowUs)));
         }
 
-        HashSet<string> excluded = new(NoCacheFiles(io).Concat((io.WriteFiles ?? []).Select(w => w.Path)), StringComparer.OrdinalIgnoreCase);
+        HashSet<string> noCache = new(NoCacheFiles(io), StringComparer.OrdinalIgnoreCase);
+        HashSet<string> writtenInPlay = new((io.WriteFiles ?? []).Select(w => w.Path), StringComparer.OrdinalIgnoreCase);
+        var idleVerdict = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         int checkedReads = 0;
         foreach (TraceEvent e in trace.Rows)
         {
@@ -243,7 +251,18 @@ public static partial class LoadPhaseReader
                 CheckCancelled(cancelled);
             }
 
-            if (e.TMs is not { } tMs || excluded.Contains(e.Path))
+            if (e.TMs is not { } tMs || noCache.Contains(e.Path))
+            {
+                continue;
+            }
+
+            bool writtenFile = writtenInPlay.Contains(e.Path);
+            if (!idleVerdict.TryGetValue(e.Path, out bool idleFile))
+            {
+                idleVerdict[e.Path] = idleFile = writtenFile || idleCandidate?.Invoke(e.Path) == true;
+            }
+
+            if (writtenFile && !idleFile)
             {
                 continue;
             }
@@ -257,12 +276,27 @@ public static partial class LoadPhaseReader
 
             LoadPhaseRecord phase = phases[index].Phase;
             double t = (abs - phases[index].StartUs) / 1e6;
-            int file = table.Id(e.Path);
+            Dictionary<long, long>? idleBlocks = null;
+            if (idleFile)
+            {
+                if (!phase.IdleBlocks.TryGetValue(e.Path, out idleBlocks))
+                {
+                    phase.IdleBlocks[e.Path] = idleBlocks = [];
+                }
+            }
+
+            int file = writtenFile ? -1 : table.Id(e.Path); // 쓰는 파일은 파일 번호표에 올리지 않음 (가변 표시의 입력이 달라지지 않게)
             for (long b = e.Offset / Block; b <= (e.Offset + Math.Max(1, e.Length) - 1) / Block; b++)
             {
                 if (((b - (e.Offset / Block)) & 4095) == 0)
                 {
                     CheckCancelled(cancelled);
+                }
+
+                _ = idleBlocks?.TryAdd(b, 0);
+                if (writtenFile)
+                {
+                    continue;
                 }
 
                 long key = LoadPhaseSet.KeyOf(file, b);
@@ -281,6 +315,15 @@ public static partial class LoadPhaseReader
             if (++checkedRows % CancelCheckRows == 0)
             {
                 CheckCancelled(cancelled);
+            }
+
+            string rowPath = io.Files[row.FileNumber].Path;
+            foreach ((LoadPhaseRecord phase, _, _, _) in phases)
+            {
+                if (phase.IdleBlocks.TryGetValue(rowPath, out Dictionary<long, long>? idleBlocks) && idleBlocks.TryGetValue(row.BlockNumber, out long latencyUs))
+                {
+                    idleBlocks[row.BlockNumber] = latencyUs + row.LatencySumUs;
+                }
             }
 
             if (fileIds[row.FileNumber] is not { } file)

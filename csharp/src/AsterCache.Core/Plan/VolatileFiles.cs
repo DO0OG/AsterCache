@@ -41,6 +41,28 @@ public static class VolatileFiles
 
     public static bool Ignored(string path) => NameReason(path) is not null;
 
+    /// 게임이 쓰는 파일을 게임이 없을 때만 올리는 기능 (유휴 전용 범위) 에서 계속 빼는 파일의 사유, 올려 볼 수 있으면 null.
+    /// 내장 브라우저 캐시, 설정·로그·세이브 (이름과 확장자 규칙), 임시 파일에 써서 바꿔 넣는 파일 (표시 사유 TempReplacedReason·ConfirmedReplacementReason) 은 게임이 제자리에서 고쳐 쓰는 파일이 아니라서 뺍니다.
+    public static string? IdleLiftExclusion(string path, IReadOnlyDictionary<string, string> marked)
+    {
+        if (NameReason(path) == BrowserCacheRule)
+        {
+            return BrowserCacheRule;
+        }
+
+        string name = Path.GetFileName(path);
+        if (name.StartsWith("settings", StringComparison.OrdinalIgnoreCase) || Extensions.Contains(Path.GetExtension(name)))
+        {
+            return NameRule;
+        }
+
+        return marked.TryGetValue(path, out string? why) && why is TempReplacedReason or ConfirmedReplacementReason ? why : null;
+    }
+
+    /// 쓰기로 집계되지 않았어도 게임이 쓰는 캐시 파일로 보는 파일인가: 위 제외에 걸리지 않고, 이름이 cache* 이거나 트레이스가 가변으로 표시한 파일.
+    public static bool IsIdleLiftCandidate(string path, IReadOnlyDictionary<string, string> marked) =>
+        IdleLiftExclusion(path, marked) is null && (Path.GetFileName(path).StartsWith("cache", StringComparison.OrdinalIgnoreCase) || marked.ContainsKey(path));
+
     /// 계획 stats 에 계획을 만들 때 반영한 트레이스 가변 표시 수를 남기는 키: 표시가 이보다 늘면 계획이 새 표시 파일을 들고 있는지 다시 봅니다.
     public const string MarksKey = "volatile_marks";
 

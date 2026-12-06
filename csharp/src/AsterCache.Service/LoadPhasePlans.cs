@@ -387,7 +387,9 @@ internal static class LoadPhasePlans
         CheckCancelled();
         var table = new LoadPhasePaths();
         var skipped = new List<(string Id, string Reason)>();
-        List<LoadPhasePlayRecord> plays = LoadPhaseReader.Read(Path.GetDirectoryName(raw) ?? string.Empty, seriesDirectory, g.Name, LoadPhaseRules.ReadPlays, table, skipped, cancelled, knownGameNames);
+        IReadOnlyDictionary<string, string> marksBefore = AutoTracer.ReadVolatile(AutoTracer.VolatilePath(g)); // 유휴 전용 후보 (게임이 쓰는 캐시 파일) 를 알아보는 입력
+        List<LoadPhasePlayRecord> plays = LoadPhaseReader.Read(Path.GetDirectoryName(raw) ?? string.Empty, seriesDirectory, g.Name, LoadPhaseRules.ReadPlays, table, skipped, cancelled, knownGameNames,
+            path => VolatileFiles.IsIdleLiftCandidate(path, marksBefore));
         CheckCancelled();
         string[] rawPaths = [.. table.Paths];
         var diskLogSkipped = new List<(string Id, string Reason)>();
@@ -442,8 +444,10 @@ internal static class LoadPhasePlans
         CheckCancelled();
         double ramMib = SystemMemory.TotalBytes() / 1048576d;
         CheckCancelled();
+        IReadOnlyDictionary<string, string> marksNow = AutoTracer.ReadVolatile(AutoTracer.VolatilePath(g)); // 이번에 새로 표시한 가변 파일까지 반영
         LoadPhaseSetFile file = LoadPhaseSetBuilder.Build(plays, table, Stat, p => unbuffered.Contains(p) || IsSparse(p), LoadPhaseRules.CapBlocks(ramMib), LoadPhaseSetRule.Default, now,
-            LoadPhaseSetRule.FillByFrequency, LoadPhaseRules.TotalCapBlocks(ramMib), unbuffered.Contains, FileReference, diskLogPlays, matchBase, ChangeTime, cancelled);
+            LoadPhaseSetRule.FillByFrequency, LoadPhaseRules.TotalCapBlocks(ramMib), unbuffered.Contains, FileReference, diskLogPlays, matchBase, ChangeTime, cancelled,
+            path => !unbuffered.Contains(path) && VolatileFiles.IdleLiftExclusion(path, marksNow) is null);
         if (matchOnly && matchBase is { } firstLoad)
         {
             file = firstLoad.WithMatchRangesFrom(file, cancelled);

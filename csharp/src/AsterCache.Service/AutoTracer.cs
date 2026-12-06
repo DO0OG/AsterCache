@@ -4275,7 +4275,7 @@ public sealed class AutoTracer
             }
 
             List<string> lines = LoadPhasePlans.Rebuild(g, _env.SeriesDirectory ?? string.Empty, _env.Now(), out bool saved,
-                sessionId, Cancelled, keepIfEmpty: upgrade, knownGameNames: [.. _settings().Games.Select(x => x.Name)], matchOnly: matchOnly);
+                sessionId, Cancelled, keepIfEmpty: upgrade, knownGameNames: [.. _settings().Games.Select(x => x.Name)], matchOnly: matchOnly, idleLift: _settings().Memory.IdleLiftWrittenFiles);
             foreach (string line in lines)
             {
                 _log.Info($"{g.Name}: {line}{logSuffix}");

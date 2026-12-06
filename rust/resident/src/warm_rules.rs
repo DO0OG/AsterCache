@@ -2,8 +2,8 @@
 //! 디스크 한가함 판정은 `Prewarm.DiskGate.cs`·`SystemProbes.cs` 의 `DiskActivity` 를 옮긴 것입니다.
 
 use crate::constants::{
-    DISK_BUSY_BYTES_PER_SEC, DISK_BUSY_IDLE_PERCENT, DISK_OBSERVE_EVERY_MS, FOREIGN_BUSY_BYTES_PER_SEC, FOREIGN_WINDOW_MAX_MS, FOREIGN_WINDOW_MIN_MS, MIB, PROBE_EVERY_MS, READ_DELAY_LIMIT,
-    READ_DELAY_LIMIT_MS, READ_DELAY_WINDOW,
+    DISK_BUSY_BYTES_PER_SEC, DISK_BUSY_IDLE_PERCENT, DISK_OBSERVE_EVERY_MS, FOREIGN_BUSY_BYTES_PER_SEC, FOREIGN_WINDOW_MAX_MS, FOREIGN_WINDOW_MIN_MS, MIB, PROBE_EVERY_MS, PROBE_RETRY_MS,
+    READ_DELAY_LIMIT, READ_DELAY_LIMIT_MS, READ_DELAY_WINDOW,
 };
 use crate::plan::{Game, Plan};
 use std::cmp::Reverse;
@@ -35,10 +35,13 @@ pub fn probe_order(plan: &Plan, usable: &dyn Fn(&Game) -> bool) -> Vec<usize> {
 }
 
 /// 빠짐 확인 회차의 진행: 회차를 시작할 때 게임 순서를 받아 두고 호출마다 하나씩 꺼냅니다.
-/// 다음 회차는 이번 회차를 시작한 때부터 `PROBE_EVERY_MS` 뒤이고, 확인을 시작하지 못한 게임은 그 회차에서 건너뜁니다.
+/// 다음 회차는 이번 회차를 시작한 때부터 `PROBE_EVERY_MS` 뒤입니다. 디스크가 바쁘거나 관측하지 못해 확인을 시작하지 못한 게임은 그 회차의 끝으로 되돌려
+/// `PROBE_RETRY_MS` 뒤에 다시 시도하고 (그 시각 전에는 다른 게임을 먼저 보며, 다음 회차가 시작되면 남은 것은 버림), 예산이 없어 건너뛴 게임은 되돌리지 않고 다음 회차에서 봅니다.
 #[derive(Debug, Default)]
 pub struct ProbeRound {
     pending: VecDeque<usize>,
+    /// 시작하지 못해 되돌려진 게임과 다시 시도할 시각.
+    retry: VecDeque<(usize, u64)>,
     next_start_ms: u64,
 }
 
@@ -51,12 +54,22 @@ impl ProbeRound {
     /// 회차를 시작합니다: 순서를 받아 두고 다음 회차 시각을 정합니다.
     pub fn begin(&mut self, now_ms: u64, order: Vec<usize>) {
         self.pending = order.into();
+        self.retry.clear(); // 지난 회차에서 되돌려진 채 남은 게임은 이번 회차의 순서에서 봄
         self.next_start_ms = now_ms.saturating_add(PROBE_EVERY_MS);
     }
 
-    /// 진행 중인 회차에서 다음 게임을 꺼냅니다 (다 돌았으면 None).
-    pub fn take_next(&mut self) -> Option<usize> {
-        self.pending.pop_front()
+    /// 진행 중인 회차에서 다음 게임을 꺼냅니다: 아직 보지 않은 게임이 먼저, 그 뒤에 되돌려진 게임 가운데 시각이 된 것 (모두 기다리는 중이거나 다 돌았으면 None).
+    pub fn take_next(&mut self, now_ms: u64) -> Option<usize> {
+        if let Some(game) = self.pending.pop_front() {
+            return Some(game);
+        }
+        let ready = self.retry.iter().position(|&(_, at_ms)| at_ms <= now_ms)?;
+        self.retry.remove(ready).map(|(game, _)| game)
+    }
+
+    /// 확인을 시작하지 못한 게임을 회차의 끝으로 되돌립니다: `PROBE_RETRY_MS` 뒤에 다시 꺼내집니다.
+    pub fn defer(&mut self, game: usize, now_ms: u64) {
+        self.retry.push_back((game, now_ms.saturating_add(PROBE_RETRY_MS)));
     }
 
     /// 다음 회차 시작을 `at_ms` 보다 늦지 않게 예약합니다 (이미 더 이른 시작이 예약돼 있으면 그대로 둠).
@@ -67,6 +80,7 @@ impl ProbeRound {
     /// 서비스 시작·새 지시 파일 세대·날짜 바뀜: 진행 중인 회차를 버리고 다음 호출에서 바로 새 회차를 시작하게 합니다.
     pub fn restart_now(&mut self, now_ms: u64) {
         self.pending.clear();
+        self.retry.clear();
         self.next_start_ms = now_ms;
     }
 }
@@ -285,12 +299,38 @@ mod tests {
         assert!(round.due(0), "서비스 시작 때는 바로 시작");
         round.begin(1_000, vec![2, 0, 1]);
         assert!(!round.due(1_000), "진행 중인 회차가 있으면 새 회차가 아님");
-        assert_eq!((round.take_next(), round.take_next(), round.take_next(), round.take_next()), (Some(2), Some(0), Some(1), None));
+        assert_eq!((round.take_next(1_000), round.take_next(1_000), round.take_next(1_000), round.take_next(1_000)), (Some(2), Some(0), Some(1), None));
         assert!(!round.due(1_000 + PROBE_EVERY_MS - 1));
         assert!(round.due(1_000 + PROBE_EVERY_MS), "다음 회차는 회차 시작에서 10분 뒤");
         round.begin(1_000 + PROBE_EVERY_MS, vec![0]);
         round.restart_now(5);
-        assert!(round.due(5) && round.take_next().is_none(), "새 세대에서는 진행 중이던 회차를 버리고 바로 시작");
+        assert!(round.due(5) && round.take_next(5).is_none(), "새 세대에서는 진행 중이던 회차를 버리고 바로 시작");
+    }
+
+    #[test]
+    fn a_game_that_could_not_start_returns_to_the_end_of_the_round_and_is_taken_again_after_sixty_seconds() {
+        let mut round = ProbeRound::default();
+        round.begin(0, vec![0, 1, 2]);
+        assert_eq!(round.take_next(1_000), Some(0));
+        round.defer(0, 1_000); // 디스크가 바빠 시작하지 못함
+                               // 되돌린 게임의 시각이 되기 전에는 다른 게임을 먼저 보고, 모두 기다리는 중이면 아무것도 꺼내지 않음
+        assert_eq!((round.take_next(2_000), round.take_next(3_000)), (Some(1), Some(2)));
+        assert_eq!(round.take_next(1_000 + PROBE_RETRY_MS - 1), None);
+        assert!(!round.due(1_000 + PROBE_RETRY_MS), "되돌린 게임이 남아 있어도 다음 회차는 회차 시작 10분 뒤");
+        assert_eq!(round.take_next(1_000 + PROBE_RETRY_MS), Some(0), "60초 뒤 그 회차 안에서 다시 시도");
+        assert_eq!(round.take_next(1_000 + PROBE_RETRY_MS), None);
+        // 다시 시작하지 못하면 다시 되돌릴 수 있고, 새 회차가 시작되면 되돌려진 채 남은 게임은 버려 새 순서에서 봄
+        round.defer(0, 70_000);
+        round.begin(PROBE_EVERY_MS, vec![1]);
+        assert_eq!((round.take_next(PROBE_EVERY_MS), round.take_next(PROBE_EVERY_MS + PROBE_RETRY_MS * 5)), (Some(1), None));
+    }
+
+    #[test]
+    fn a_game_skipped_for_budget_is_not_handed_back_within_the_round() {
+        let mut round = ProbeRound::default();
+        round.begin(0, vec![0]);
+        assert_eq!(round.take_next(0), Some(0)); // 예산이 없어 건너뜀: defer 를 부르지 않음
+        assert_eq!(round.take_next(PROBE_RETRY_MS * 3), None);
     }
 
     #[test]

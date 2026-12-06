@@ -67,12 +67,24 @@ mod tests {
     use crate::plan::{Range, SetFile, SetSource};
 
     fn file(in_roots: bool) -> SetFile {
-        SetFile { path: "x".into(), file_ref: 1, length: 1 << 40, mtime_filetime: 0, in_roots, hold: true }
+        SetFile { path: "x".into(), file_ref: 1, length: 1 << 40, mtime_filetime: 0, in_roots, hold: true, change_time: None }
     }
 
     fn set(ranges: Vec<Range>, files: Vec<SetFile>) -> SetData {
         let bytes = ranges.iter().map(|r| r.length).sum();
-        SetData { source: SetSource::LoadPhases, built_at_filetime: 0, plays: 1, cap_bytes: bytes, bytes, files, ranges, match_ranges: Vec::new(), match_ranges_problem: None, fingerprint: 0 }
+        SetData {
+            source: SetSource::LoadPhases,
+            built_at_filetime: 0,
+            plays: 1,
+            cap_bytes: bytes,
+            bytes,
+            files,
+            ranges,
+            match_ranges: Vec::new(),
+            match_ranges_problem: None,
+            idle: Default::default(),
+            fingerprint: 0,
+        }
     }
 
     #[test]

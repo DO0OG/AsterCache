@@ -303,9 +303,10 @@ public sealed record RiotSettings(bool ChampSelectPrewarm = false, int ChampSele
 
 /// 메모리 설정 (config 의 memory 객체): standby_ladder 는 예열한 캐시를 디스크 읽기 없이 다시 만져 중요한 것이 마지막에 밀려나게 하고 밀려나기 전에 새로 고침 (기본 켜짐).
 /// keep_hold_written_files 는 게임이 플레이 중에 쓰는 파일 (트레이스가 가변으로 표시한 xpak_cache 같은 것) 의 블록도 조건이 맞으면 순위 목록과 상주 지시 파일에 넣음 (기본 켜짐): 크기가 줄어든 적이 없고 업데이트 직후가 아닌 파일만. 끄면 그런 파일은 넣지 않음.
+/// idle_lift_written_files 는 게임이 제자리에서 고쳐 쓰는 캐시 파일 (xpak_cache 같은 것) 의 블록 가운데 첫 로딩에서 되풀이된 것을 지시 파일의 유휴 전용 범위 (set.idle_only) 로 내보내 상주 서비스가 게임이 없을 때만 파일 캐시에 올리게 함 (기본 꺼짐).
 /// 옛 키 keep_hold·keep_sparse (게임 실행 중 붙들기와 스파스 유지) 와 background_yield·background_io_priority·background_cpu_priority·background_yield_fast·background_in_use_memory_priority (배경 프로세스 우선순위 양보) 는 읽기만 하고 값은 쓰지 않음 (그 기능이 없어져서 설정 파일에 남아 있어도 오류로 보지 않음).
 /// hold_floor_mib 는 쥔 뷰를 놓기 시작하는 가용 메모리 바닥 (MiB, 1024~16384, 기본 4096): 상주 서비스가 지시 파일의 limits.hold_floor_mib 로 받아 이 값 아래로 가용 메모리가 내려가면 쥔 것을 등급이 낮은 것부터 놓음. 범위 밖이면 기본값을 쓰고 지시 파일을 만들 때 경고를 남김.
-public sealed record MemorySettings(bool StandbyLadder = true, bool KeepHoldWrittenFiles = true, int HoldFloorMib = MemorySettings.DefaultHoldFloorMib)
+public sealed record MemorySettings(bool StandbyLadder = true, bool KeepHoldWrittenFiles = true, int HoldFloorMib = MemorySettings.DefaultHoldFloorMib, bool IdleLiftWrittenFiles = false)
 {
     public const int DefaultHoldFloorMib = 4096;
     public const int MinHoldFloorMib = 1024;

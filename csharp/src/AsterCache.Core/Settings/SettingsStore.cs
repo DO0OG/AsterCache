@@ -25,7 +25,7 @@ public static class SettingsStore
 
     private static readonly string[] TopKeys = ["games", "poll_ms", "watcher", "language", "auto", "max_zone_mib", "riot", "update", "memory", "play"];
     // background_yield·background_io_priority·background_cpu_priority·keep_hold·keep_sparse·background_yield_fast·background_in_use_memory_priority 는 없어진 기능의 옛 키: 설정 파일에 남아 있어도 오류로 보지 않고 값은 무시합니다.
-    private static readonly string[] MemoryKeys = ["background_yield", "standby_ladder", "background_io_priority", "background_cpu_priority", "keep_hold", "keep_hold_written_files", "keep_sparse", "background_yield_fast", "background_in_use_memory_priority", "hold_floor_mib"];
+    private static readonly string[] MemoryKeys = ["background_yield", "standby_ladder", "background_io_priority", "background_cpu_priority", "keep_hold", "keep_hold_written_files", "keep_sparse", "background_yield_fast", "background_in_use_memory_priority", "hold_floor_mib", "idle_lift_written_files"];
     private static readonly string[] PlayKeys = ["frame_times", "series"];
     private static readonly string[] RiotKeys = ["champ_select_prewarm", "champ_select_budget_mib"];
     private static readonly string[] GameKeys =
@@ -151,7 +151,8 @@ public static class SettingsStore
         bool keepHoldWritten = o.TryGetValue("keep_hold_written_files", out object? w) ? w as bool? ?? throw new SettingsException("memory.keep_hold_written_files: true or false expected") : d.KeepHoldWrittenFiles;
         // 정수가 아니면 설정 오류, 정수인데 범위 밖이면 그대로 두고 쓰는 쪽 (MemorySettings.EffectiveHoldFloorMib) 이 기본값으로 대신해 경고를 남김.
         int holdFloor = o.TryGetValue("hold_floor_mib", out object? hf) ? hf is long floor ? (int)Math.Clamp(floor, int.MinValue, int.MaxValue) : throw new SettingsException("memory.hold_floor_mib: integer expected") : d.HoldFloorMib;
-        return new MemorySettings(ladder, keepHoldWritten, holdFloor);
+        bool idleLiftWritten = o.TryGetValue("idle_lift_written_files", out object? il) ? il as bool? ?? throw new SettingsException("memory.idle_lift_written_files: true or false expected") : d.IdleLiftWrittenFiles;
+        return new MemorySettings(ladder, keepHoldWritten, holdFloor, idleLiftWritten);
     }
 
     private static PlaySettings ParsePlay(object? v)

@@ -67,7 +67,7 @@ mod tests {
     use crate::plan::{Range, SetFile, SetSource};
 
     fn file(in_roots: bool) -> SetFile {
-        SetFile { path: "x".into(), file_ref: 1, length: 1 << 40, mtime_filetime: 0, in_roots, hold: true }
+        SetFile { path: "x".into(), file_ref: 1, length: 1 << 40, mtime_filetime: 0, in_roots, hold: true, change_time: None }
     }
 
     fn set(ranges: Vec<Range>, files: Vec<SetFile>) -> SetData {

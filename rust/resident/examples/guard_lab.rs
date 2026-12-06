@@ -157,7 +157,7 @@ fn main() {
     let mut ranges = Vec::new();
     for (i, path) in paths.iter().enumerate() {
         let (file_ref, length, mtime_filetime) = file_identity(&std::fs::File::open(path).unwrap()).unwrap();
-        files.push(SetFile { path: path.clone(), file_ref, length, mtime_filetime, in_roots: true, hold: true });
+        files.push(SetFile { path: path.clone(), file_ref, length, mtime_filetime, in_roots: true, hold: true, change_time: None });
         match value("--stride") {
             // `<길이 MiB>:<간격 MiB>`: 실제 집합처럼 띄엄띄엄 떨어진 범위만 읽습니다.
             Some(spec) => {

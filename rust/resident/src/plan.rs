@@ -45,6 +45,8 @@ pub struct SetFile {
     pub in_roots: bool,
     /// 쥐어도 되는 파일인가. 거짓(스파스 파일·작은 파일·손해 판정 파일·`prior_ranges`)은 게임이 없을 때 올리기와 빠짐 확인만 하고, 어떤 경로로도 매핑하지 않습니다.
     pub hold: bool,
+    /// 열린 핸들의 ChangeTime (FILETIME): 유휴 전용 파일의 선택 확인 값. 있으면 열 때 대조해 다르면 건너뜁니다 (없으면 ID·길이·수정 시각만 봄).
+    pub change_time: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,7 +149,7 @@ impl Plan {
             for disk in game.disk_keys() {
                 *shares.games_per_disk.entry(disk).or_default() += 1;
             }
-            shares.set_bytes.insert(game.name.clone(), game.set.as_ref().map_or(0, |set| set.warm_set().bytes));
+            shares.set_bytes.insert(game.name.clone(), game.set.as_ref().map_or(0, |set| set.lift_set().bytes));
         }
         shares
     }
@@ -193,11 +195,6 @@ impl SetData {
         copy.ranges.extend(self.idle.ranges.iter().map(|r| Range { file: base + r.file, ..*r }));
         copy.bytes = copy.ranges.iter().map(|r| r.length).sum();
         copy
-    }
-
-    /// 바뀐 경로가 모두 유휴 전용 파일인가 (기존 집합 파일이 하나라도 있으면 거짓).
-    pub fn is_idle_only_change(&self, normalized_paths: &HashSet<String>) -> bool {
-        !normalized_paths.is_empty() && normalized_paths.iter().all(|p| self.idle.files.iter().any(|f| normalize_path(&f.path) == *p))
     }
 
     /// 첫 로딩 범위가 참조하는 파일과 범위만 지문화해, 경기 전용 데이터가 바뀌어도 쥔 뷰를 유지합니다.
@@ -334,8 +331,19 @@ struct RawSet {
 }
 
 #[derive(Deserialize)]
+struct RawIdleFile {
+    path: String,
+    file_ref: String,
+    length: u64,
+    mtime_filetime: u64,
+    /// 선택: 열린 핸들의 ChangeTime (FILETIME).
+    #[serde(default)]
+    change_time_filetime: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct RawIdleOnly {
-    files: Vec<RawFile>,
+    files: Vec<RawIdleFile>,
     /// [파일 번호, 오프셋, 길이]
     ranges: Vec<[u64; 3]>,
 }
@@ -439,7 +447,7 @@ fn convert_set(raw: RawSet, roots: &[String]) -> Result<SetData, String> {
     for f in raw.files {
         let file_ref = parse_file_ref(&f.file_ref).ok_or_else(|| format!("bad file_ref {}", f.file_ref))?;
         let in_roots = is_clean_absolute(&f.path) && roots.iter().any(|r| is_under(&f.path, r));
-        files.push(SetFile { path: f.path, file_ref, length: f.length, mtime_filetime: f.mtime_filetime, in_roots, hold: f.hold });
+        files.push(SetFile { path: f.path, file_ref, length: f.length, mtime_filetime: f.mtime_filetime, in_roots, hold: f.hold, change_time: None });
     }
 
     // 올리기 전용 집합(`prior_ranges`)은 쥘 수 있는 파일을 담을 수 없음: 쥐지 않으려는 근거가 없는 집합은 버림
@@ -531,7 +539,7 @@ fn convert_idle_only(value: serde_json::Value, roots: &[String], set_files: &[Se
         if files.iter().any(same) {
             return Err(format!("idle_only file {} is listed twice", f.path));
         }
-        files.push(SetFile { path: f.path, file_ref, length: f.length, mtime_filetime: f.mtime_filetime, in_roots, hold: false });
+        files.push(SetFile { path: f.path, file_ref, length: f.length, mtime_filetime: f.mtime_filetime, in_roots, hold: false, change_time: f.change_time_filetime });
     }
 
     let mut ranges = Vec::with_capacity(raw.ranges.len());
@@ -1077,8 +1085,8 @@ mod tests {
     #[test]
     fn r7_warm_ranges_keep_first_load_order_and_append_only_non_overlapping_match_ranges() {
         let files = [
-            SetFile { path: String::new(), file_ref: 1, length: 1 << 20, mtime_filetime: 0, in_roots: true, hold: true },
-            SetFile { path: String::new(), file_ref: 2, length: 1 << 20, mtime_filetime: 0, in_roots: true, hold: false },
+            SetFile { path: String::new(), file_ref: 1, length: 1 << 20, mtime_filetime: 0, in_roots: true, hold: true, change_time: None },
+            SetFile { path: String::new(), file_ref: 2, length: 1 << 20, mtime_filetime: 0, in_roots: true, hold: false, change_time: None },
         ];
         let ranges = [Range { file: 1, offset: 0, length: 4096, grade: 2 }, Range { file: 0, offset: 0, length: 4096, grade: 7 }];
         let matches = [Range { file: 0, offset: 0, length: 8192, grade: 5 }, Range { file: 1, offset: 8192, length: 4096, grade: 1 }];
@@ -1279,6 +1287,24 @@ mod tests {
     }
 
     #[test]
+    fn idle_only_files_carry_an_optional_change_time_that_the_set_files_never_have() {
+        let mut v = with_idle(json!([[0, 0, 4096]]));
+        assert_eq!(idle_of(&v).files[0].change_time, None);
+        v["games"][0]["set"]["idle_only"]["files"][0]["change_time_filetime"] = json!(134090208000000123u64);
+        let set = parse_value(&v).unwrap().games.remove(0).set.unwrap();
+        assert_eq!(set.idle.files[0].change_time, Some(134090208000000123));
+        assert!(set.files.iter().all(|f| f.change_time.is_none()), "기존 files 의 모양은 그대로");
+    }
+
+    #[test]
+    fn idle_only_the_per_game_daily_share_counts_the_whole_lift_set_including_the_idle_only_ranges() {
+        let plan = parse_value(&with_idle(json!([[0, 0, 1_048_576]]))).unwrap();
+        let set = plan.games[0].set.as_ref().unwrap();
+        assert_eq!(plan.game_shares().set_bytes["Call of Duty"], set.warm_set().bytes + 1_048_576);
+        assert_eq!(set.bytes, 1_114_112, "set.bytes 의 뜻은 그대로");
+    }
+
+    #[test]
     fn idle_only_lift_set_reads_first_load_then_match_then_idle_ranges() {
         let mut v = with_idle(json!([[0, 0, 4096]]));
         v["games"][0]["set"]["match_ranges"] = json!([[0, 8_388_608, 4096, 1]]);
@@ -1334,15 +1360,5 @@ mod tests {
         assert_eq!(idle.ranges.iter().map(|r| r.offset).collect::<Vec<_>>(), [0, 2_097_152]);
         assert!(idle.problem.as_deref().is_some_and(|why| why.contains("tail dropped")));
         assert_eq!(idle.files.len(), 1);
-    }
-
-    #[test]
-    fn idle_only_change_check_accepts_only_paths_that_are_all_idle_only_files() {
-        let set = parse_value(&with_idle(json!([[0, 0, 4096]]))).unwrap().games.remove(0).set.unwrap();
-        let idle_path = normalize_path(&set.idle.files[0].path);
-        let set_path = normalize_path(&set.files[0].path);
-        assert!(set.is_idle_only_change(&HashSet::from([idle_path.clone()])));
-        assert!(!set.is_idle_only_change(&HashSet::from([idle_path, set_path])));
-        assert!(!set.is_idle_only_change(&HashSet::new()));
     }
 }

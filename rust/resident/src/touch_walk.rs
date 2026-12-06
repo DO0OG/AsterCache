@@ -110,6 +110,10 @@ pub enum SkipReason {
     IoCompletionUnconfirmed,
     /// 읽기 복사 버퍼를 할당하지 못함 (R4 회차를 멈춥니다).
     OutOfMemory,
+    /// 열 때 프로세스 표본을 완전하게 뜨지 못해 게임이 없는지 알 수 없음 (유휴 전용 파일): 그 파일은 건너뜁니다.
+    ProcessSampleUnavailable,
+    /// 이 순회 중에 변경 알림이 온 유휴 전용 파일: 읽던 것을 멈추고 이 순회에서는 다시 열지 않습니다.
+    FileChanged,
 }
 
 impl SkipReason {
@@ -129,6 +133,8 @@ impl SkipReason {
             SkipReason::ResponseThreadUnavailable => "response_thread_unavailable",
             SkipReason::IoCompletionUnconfirmed => "io_completion_unconfirmed",
             SkipReason::OutOfMemory => "out_of_memory",
+            SkipReason::ProcessSampleUnavailable => "process_sample_unavailable",
+            SkipReason::FileChanged => "file_changed",
         }
     }
 }
@@ -257,9 +263,27 @@ pub trait TouchBackend {
     fn hard_faults(&mut self) -> Option<u32>;
 }
 
+/// 파일을 열기 직전의 관문 결과: 열거나, 그 파일만 건너뛰거나, 순회를 멈춥니다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenGate {
+    Open,
+    Skip(SkipReason),
+    Stop(StopReason),
+}
+
 /// 묶음을 시작하기 전마다 불러 멈출지 묻습니다 (프로세스 표본·가용 메모리·기한·취소·변경 신호는 호출한 쪽이 봄).
 pub trait StopCheck {
     fn should_stop(&mut self, touched_bytes: u64, next_bundle_bytes: u64) -> Option<StopReason>;
+
+    /// 파일을 열기 직전마다 부릅니다 (`should_stop` 다음). 기본은 그냥 엶: 유휴 전용 파일처럼 열기 직전에 따로 확인할 것이 있는 호출자만 바꿉니다.
+    fn before_open(&mut self, _file: usize) -> OpenGate {
+        OpenGate::Open
+    }
+
+    /// 읽는 도중 (묶음 진행 1 MiB 마다) 그 파일을 더 읽지 말아야 하는가: 그 파일에만 해당하는 변경 알림용입니다.
+    fn file_interrupted(&mut self, _file: usize) -> bool {
+        false
+    }
 
     /// ReadFile 을 실제로 호출하기 직전에 요청 길이를 예산 진행량에 반영합니다.
     fn on_read_request(&mut self, _bytes: u64) {}
@@ -594,7 +618,7 @@ mod tests {
     use crate::plan::{Range, SetFile, SetSource};
 
     fn file(in_roots: bool) -> SetFile {
-        SetFile { path: "x".into(), file_ref: 1, length: 1 << 40, mtime_filetime: 0, in_roots, hold: true }
+        SetFile { path: "x".into(), file_ref: 1, length: 1 << 40, mtime_filetime: 0, in_roots, hold: true, change_time: None }
     }
 
     fn set(ranges: &[(usize, u64, u64)], files: Vec<SetFile>) -> SetData {

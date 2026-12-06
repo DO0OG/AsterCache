@@ -4,6 +4,9 @@
 //! 같은 알림 목록에서 `renamed_old` 바로 뒤의 `renamed_new` 가 집합 파일이면 확인된 교체입니다. 알림 버퍼가 넘쳐 어느 파일인지 알 수 없을 때는 경로를 비워 보내, 엔진이 게임 전체를 쉬게 합니다.
 //! 감시를 세우지 못하거나 도중에 끊기면 변경을 알 수 없으므로 `Notice::WatchFailed` 로 알려, 호출한 쪽이 그 게임의 올리기·만지기·쥐기를 하지 않게 합니다.
 //! 유휴 전용 파일(게임이 없을 때의 올리기에서만 읽는 파일)만 바뀐 알림은 `Notice::IdleChanged` 로 따로 보내고 다시 읽기 발행 문을 닫지 않습니다 (게임이 플레이마다 쓰는 파일이라서).
+//! 기존 집합 파일에 대한 판정은 유휴 전용 목록과 상관없이 이전과 같습니다: 알림 경로가 기존 집합의 어느 파일에도 (접미사 규칙 포함) 귀속되지 않고 유휴 전용 파일로 확정될 때만 유휴 전용 변경입니다.
+//! 유휴 전용 파일이 든 폴더의 만들어짐·지워짐·이름 바뀜은 기존 집합의 폴더 변경과 같이 어느 파일인지 정할 수 없는 변경 (게임 전체) 으로 봅니다: 보수적인 쪽입니다.
+//! 알림에는 감시를 세운 세대 번호 (`epoch`) 를 실어, 엔진이 옛 세대의 알림을 새 세대의 판정에 쓰지 않게 합니다.
 //! 폴더가 만들어지거나 지워지거나 이름이 바뀌어 집합 파일이 든 폴더(집합 파일의 윗 경로)의 이름이 알림에 나오면, 어느 파일이 바뀌었는지 정할 수 없는 변경으로 보아 경로를 비워 보냅니다 (엔진이 게임 전체를 쉬고 뷰를 모두 풂).
 //! 감시 뿌리 폴더 자체의 이름 바꿈은 뿌리에 건 감시에서 보고되지 않아 다루지 않습니다.
 
@@ -29,9 +32,9 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 #[derive(Debug, PartialEq, Eq)]
 pub enum Notice {
     /// 집합 파일이 바뀜: 게임 이름과 바뀐 집합 파일의 정규화한 경로 (비어 있으면 어느 파일인지 모름).
-    Changed { game: String, files: Vec<String> },
+    Changed { game: String, files: Vec<String>, epoch: u64 },
     /// 유휴 전용 파일만 바뀜: 게임 이름과 바뀐 파일의 정규화한 경로 (비어 있지 않음).
-    IdleChanged { game: String, files: Vec<String> },
+    IdleChanged { game: String, files: Vec<String>, epoch: u64 },
     /// 감시 요청을 제출하지 못하거나 대기가 실패해 더는 변경을 알 수 없음.
     WatchFailed(String),
 }
@@ -58,7 +61,7 @@ impl DirWatcher {
     /// 핸들은 만들자마자 소유 타입에 담아, 어느 단계에서 실패해도 먼저 만든 핸들이 닫힙니다.
     /// 감시 스레드가 첫 `ReadDirectoryChangesW` 를 건 뒤에 돌아오므로, 돌아온 다음의 변경은 놓치지 않습니다.
     /// 첫 요청이 실패하면 (감시 실패 알림을 보낸 뒤) None, `READY_TIMEOUT` 안에 걸리지 않으면 스레드를 떼어 멈춤 사건만 켜고 None.
-    pub fn spawn(game: String, root: &str, files: Arc<HashSet<String>>, idle_only: Arc<HashSet<String>>, tx: Sender<Notice>, publish_gate: Arc<PublishGate>) -> Option<DirWatcher> {
+    pub fn spawn(game: String, root: &str, files: Arc<HashSet<String>>, idle_only: Arc<HashSet<String>>, epoch: u64, tx: Sender<Notice>, publish_gate: Arc<PublishGate>) -> Option<DirWatcher> {
         let path = wide(root);
         // SAFETY: path 는 NUL 로 끝나는 UTF-16. 폴더를 목록 읽기 권한과 모든 공유 모드로 엶 (게임·런처의 파일 접근을 막지 않음).
         let dir = unsafe {
@@ -83,7 +86,7 @@ impl DirWatcher {
         let root = normalize_path(root);
         let thread_stop = Arc::clone(&stop_event);
         let (ready_tx, ready_rx) = channel();
-        let thread = std::thread::Builder::new().name("dir-watch".into()).spawn(move || watch(game, root, files, idle_only, tx, dir, io_event, thread_stop, publish_gate, ready_tx)).ok()?;
+        let thread = std::thread::Builder::new().name("dir-watch".into()).spawn(move || watch(game, root, files, idle_only, epoch, tx, dir, io_event, thread_stop, publish_gate, ready_tx)).ok()?;
         let mut watcher = DirWatcher { stop_event, thread: Some(thread) };
         match ready_rx.recv_timeout(READY_TIMEOUT) {
             Ok(()) => Some(watcher),
@@ -120,6 +123,7 @@ fn watch(
     root: String,
     files: Arc<HashSet<String>>,
     idle_only: Arc<HashSet<String>>,
+    epoch: u64,
     tx: Sender<Notice>,
     dir: OwnedHandle,
     io_event: OwnedHandle,
@@ -129,7 +133,7 @@ fn watch(
 ) {
     let mut ready = Some(ready);
     let (dir, io, stop) = (dir.as_raw_handle() as HANDLE, io_event.as_raw_handle() as HANDLE, stop_event.as_raw_handle() as HANDLE);
-    let mut index: Option<SetIndex> = None; // 첫 감시 요청을 건 뒤에 만듦 (색인 만들기가 `spawn` 의 기다림에 들지 않게)
+    let mut index: Option<(SetIndex, SetIndex)> = None; // (기존 집합, 유휴 전용) 색인: 첫 감시 요청을 건 뒤에 만듦 (색인 만들기가 `spawn` 의 기다림에 들지 않게)
     let mut buffer = vec![0u32; 16 * 1024]; // 64 KiB, DWORD 정렬
     let waits = [io, stop];
     loop {
@@ -179,33 +183,58 @@ fn watch(
             return;
         }
 
-        let index = index.get_or_insert_with(|| SetIndex::new(&files.union(&idle_only).cloned().collect()));
+        let (set_index, idle_index) = index.get_or_insert_with(|| (SetIndex::new(&files), SetIndex::new(&idle_only)));
         // SAFETY: 완료된 요청의 결과를 읽음.
         let ok = unsafe { GetOverlappedResult(dir, &overlapped, &mut bytes, 0) } != 0;
         // 0 바이트는 알림 버퍼가 넘친 것: 어느 파일이 바뀌었는지 모르므로 경로 없이 알림 (게임 전체가 쉼)
-        let changed = if !ok || bytes == 0 {
-            Some(Vec::new())
-        } else {
-            let (files, dir_changed) = changed_files(&buffer, bytes as usize, &root, index);
-            // 집합 파일이 든 폴더가 바뀌면 어느 파일인지 정할 수 없으므로 경로를 비워 게임 전체로 알림
-            if dir_changed {
-                Some(Vec::new())
-            } else {
-                (!files.is_empty()).then_some(files)
+        if !ok || bytes == 0 {
+            publish_gate.block();
+            if tx.send(Notice::Changed { game: game.clone(), files: Vec::new(), epoch }).is_err() {
+                return;
             }
+            continue;
+        }
+
+        let found = attribute(&read_records(&buffer, bytes as usize, &root), set_index, idle_index);
+        // 집합 파일이 든 폴더가 바뀌면 어느 파일인지 정할 수 없으므로 경로를 비워 게임 전체로 알림
+        let notices = if found.game {
+            vec![Notice::Changed { game: game.clone(), files: Vec::new(), epoch }]
+        } else {
+            let mut list = Vec::new();
+            if !found.set_files.is_empty() {
+                list.push(Notice::Changed { game: game.clone(), files: found.set_files, epoch });
+            }
+            if !found.idle_files.is_empty() {
+                list.push(Notice::IdleChanged { game: game.clone(), files: found.idle_files, epoch });
+            }
+            list
         };
-        if let Some(names) = changed {
-            // 유휴 전용 파일만 바뀐 알림은 발행 문을 닫지 않고 따로 알립니다
-            let idle_change = !names.is_empty() && names.iter().all(|f| idle_only.contains(f));
-            if !idle_change {
+        for notice in notices {
+            // 기존 집합 쪽 알림만 발행 문을 닫음: 유휴 전용 파일의 변경은 다시 읽기를 멈추지 않음
+            if matches!(notice, Notice::Changed { .. }) {
                 publish_gate.block();
             }
-            let notice = if idle_change { Notice::IdleChanged { game: game.clone(), files: names } } else { Notice::Changed { game: game.clone(), files: names } };
             if tx.send(notice).is_err() {
                 return;
             }
         }
     }
+}
+
+/// 알림 한 번의 귀속: 기존 집합 파일, 유휴 전용 파일, 또는 어느 파일인지 정할 수 없는 게임 전체.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Attribution {
+    set_files: Vec<String>,
+    idle_files: Vec<String>,
+    game: bool,
+}
+
+/// 기존 집합 색인으로 이전과 똑같이 판정하고, 그 색인의 어느 파일에도 귀속되지 않는 기록만 유휴 전용 색인으로 판정합니다.
+fn attribute(records: &[(u32, String)], set_index: &SetIndex, idle_index: &SetIndex) -> Attribution {
+    let set = judge(records, set_index);
+    let rest: Vec<(u32, String)> = records.iter().filter(|(_, path)| set_index.owner(path).is_none()).cloned().collect();
+    let idle = judge(&rest, idle_index);
+    Attribution { set_files: set.files.into_iter().map(|(file, _)| file).collect(), idle_files: idle.files.into_iter().map(|(file, _)| file).collect(), game: set.game || idle.game }
 }
 
 /// 집합 파일을 이름으로 빨리 찾는 색인: 정확히 같은 경로와, 같은 폴더 안에서 접미사가 붙은 이름을 가려내기 위한 폴더별 목록.
@@ -311,7 +340,14 @@ fn judge(records: &[(u32, String)], index: &SetIndex) -> Judgement {
 
 /// FILE_NOTIFY_INFORMATION 목록에서 바뀐 집합 파일 (정규화한 경로, 중복 없이 처음 나온 순서)과,
 /// 집합 파일이 든 폴더가 만들어지거나 지워지거나 이름이 바뀌었는지 (어느 파일인지 정할 수 없는 변경).
+#[cfg(test)]
 fn changed_files(buffer: &[u32], bytes: usize, root: &str, index: &SetIndex) -> (Vec<String>, bool) {
+    let judged = judge(&read_records(buffer, bytes, root), index);
+    (judged.files.into_iter().map(|(file, _)| file).collect(), judged.game)
+}
+
+/// FILE_NOTIFY_INFORMATION 목록을 (동작 값, 정규화한 전체 경로) 로 읽습니다.
+fn read_records(buffer: &[u32], bytes: usize, root: &str) -> Vec<(u32, String)> {
     let raw: &[u8] = {
         // SAFETY: u32 배열을 바이트로 다시 봄 (길이는 `bytes` 로 자름).
         let all = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), buffer.len() * 4) };
@@ -335,8 +371,7 @@ fn changed_files(buffer: &[u32], bytes: usize, root: &str, index: &SetIndex) -> 
         at += next;
     }
 
-    let judged = judge(&records, index);
-    (judged.files.into_iter().map(|(file, _)| file).collect(), judged.game)
+    records
 }
 
 #[cfg(test)]
@@ -488,7 +523,7 @@ mod tests {
     fn r9_a_watch_that_cannot_be_set_up_is_reported_as_none_so_the_game_is_not_acted_on() {
         let (tx, _rx) = channel();
         let missing = std::env::temp_dir().join(format!("astercache_resident_nowatch_{}", std::process::id()));
-        assert!(DirWatcher::spawn("g".into(), &missing.to_string_lossy(), Arc::new(HashSet::new()), Arc::new(HashSet::new()), tx, Arc::new(PublishGate::new())).is_none());
+        assert!(DirWatcher::spawn("g".into(), &missing.to_string_lossy(), Arc::new(HashSet::new()), Arc::new(HashSet::new()), 0, tx, Arc::new(PublishGate::new())).is_none());
     }
 
     #[test]
@@ -503,17 +538,17 @@ mod tests {
         let set_path = normalize_path(&set_file.to_string_lossy());
         let files: Arc<HashSet<String>> = Arc::new([set_path.clone()].into());
         let publish_gate = Arc::new(PublishGate::new());
-        let watcher = DirWatcher::spawn("g".into(), &dir.to_string_lossy(), files, Arc::new(HashSet::new()), tx, Arc::clone(&publish_gate)).expect("watch");
+        let watcher = DirWatcher::spawn("g".into(), &dir.to_string_lossy(), files, Arc::new(HashSet::new()), 0, tx, Arc::clone(&publish_gate)).expect("watch");
         std::fs::write(&other, b"22").unwrap();
         assert!(rx.recv_timeout(Duration::from_millis(700)).is_err(), "unrelated file must not notify");
         std::fs::write(&set_file, b"333").unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Notice::Changed { game: "g".into(), files: vec![set_path.clone()] });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Notice::Changed { game: "g".into(), files: vec![set_path.clone()], epoch: 0 });
         assert!(publish_gate.is_blocked(), "a matching set-file change must close the reread publication gate before notification");
         // 임시 파일에 쓰고 바꿔 끼우는 갱신도 그 집합 파일이 바뀐 것으로 알림
         while rx.recv_timeout(Duration::from_millis(700)).is_ok() {}
         let tmp = dir.join("set.bin.tmp");
         std::fs::write(&tmp, b"4444").unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Notice::Changed { game: "g".into(), files: vec![set_path] });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Notice::Changed { game: "g".into(), files: vec![set_path], epoch: 0 });
         let started = std::time::Instant::now();
         drop(watcher); // 멈춤 사건으로 스레드가 끝나고 핸들이 닫힘
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -531,16 +566,49 @@ mod tests {
         let (tx, rx) = channel();
         let (set_path, idle_path) = (normalize_path(&set_file.to_string_lossy()), normalize_path(&idle_file.to_string_lossy()));
         let publish_gate = Arc::new(PublishGate::new());
-        let watcher = DirWatcher::spawn("g".into(), &dir.to_string_lossy(), Arc::new([set_path.clone()].into()), Arc::new([idle_path.clone()].into()), tx, Arc::clone(&publish_gate)).expect("watch");
+        let watcher =
+            DirWatcher::spawn("g".into(), &dir.to_string_lossy(), Arc::new([set_path.clone()].into()), Arc::new([idle_path.clone()].into()), 0, tx, Arc::clone(&publish_gate)).expect("watch");
         std::fs::write(&idle_file, b"222").unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Notice::IdleChanged { game: "g".into(), files: vec![idle_path] });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Notice::IdleChanged { game: "g".into(), files: vec![idle_path], epoch: 0 });
         assert!(!publish_gate.is_blocked(), "an idle-only file change must not close the reread publication gate");
         while rx.recv_timeout(Duration::from_millis(700)).is_ok() {}
         std::fs::write(&set_file, b"333").unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Notice::Changed { game: "g".into(), files: vec![set_path] });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Notice::Changed { game: "g".into(), files: vec![set_path], epoch: 0 });
         assert!(publish_gate.is_blocked(), "a set file change must still close the gate");
         drop(watcher);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn records_of(list: &[(u32, &str)], root: &str) -> Vec<(u32, String)> {
+        list.iter().map(|(action, name)| (*action, normalize_path(&format!("{root}\\{name}")))).collect()
+    }
+
+    #[test]
+    fn idle_only_files_never_change_how_a_set_file_notification_is_judged_and_only_unclaimed_names_go_to_them() {
+        let (root, set, idle) = (r"D:\Games\X", index_of(&[r"D:\Games\X\a.bin"]), index_of(&[r"D:\Games\X\a.bin2", r"D:\Games\X\cache\c.dat"]));
+        let judged = |list: &[(u32, &str)]| attribute(&records_of(list, root), &set, &idle);
+        let only = |set_files: &[&str], idle_files: &[&str]| Attribution {
+            set_files: set_files.iter().map(|f| normalize_path(&format!("{root}\\{f}"))).collect(),
+            idle_files: idle_files.iter().map(|f| normalize_path(&format!("{root}\\{f}"))).collect(),
+            game: false,
+        };
+        // 이 변경 전에는 a.bin2 와 a.bin2.tmp 가 모두 a.bin 의 접미사 이웃으로 a.bin 의 변경이었음: 유휴 전용 a.bin2 가 가로채지 않음
+        assert_eq!(judged(&[(3, "a.bin2.tmp")]), only(&["a.bin"], &[]));
+        assert_eq!(judged(&[(3, "a.bin2")]), only(&["a.bin"], &[]));
+        assert_eq!(judged(&[(3, "a.bin")]), only(&["a.bin"], &[]));
+        // 기존 집합의 어느 파일에도 귀속되지 않는 이름만 유휴 전용 파일로 확정
+        assert_eq!(judged(&[(3, r"cache\c.dat")]), only(&[], &[r"cache\c.dat"]));
+        assert_eq!(judged(&[(3, r"cache\c.dat.tmp"), (3, "a.bin")]), only(&["a.bin"], &[r"cache\c.dat"]));
+        assert_eq!(judged(&[(3, "other.txt")]), Attribution::default());
+        // 유휴 전용 파일이 든 폴더의 이름 바뀜은 보수적으로 게임 전체
+        assert!(judged(&[(4, "cache")]).game);
+        // 알림 한 번에 대한 기존 집합 쪽 판정은 유휴 전용 색인이 비어 있을 때와 같음
+        let none = index_of(&[]);
+        for list in [&[(3, "a.bin2.tmp")][..], &[(4, "a.bin.tmp"), (5, "a.bin")], &[(2, "data")]] {
+            let with = attribute(&records_of(list, root), &set, &idle);
+            let without = attribute(&records_of(list, root), &set, &none);
+            assert_eq!((with.set_files, with.game && !without.game), (without.set_files, false), "{list:?}");
+        }
     }
 
     #[test]
@@ -552,9 +620,9 @@ mod tests {
         std::fs::write(&set_file, b"1").unwrap();
         let (tx, rx) = channel();
         let files: Arc<HashSet<String>> = Arc::new([normalize_path(&set_file.to_string_lossy())].into());
-        let watcher = DirWatcher::spawn("g".into(), &dir.to_string_lossy(), files, Arc::new(HashSet::new()), tx, Arc::new(PublishGate::new())).expect("watch");
+        let watcher = DirWatcher::spawn("g".into(), &dir.to_string_lossy(), files, Arc::new(HashSet::new()), 0, tx, Arc::new(PublishGate::new())).expect("watch");
         std::fs::rename(dir.join("data"), dir.join("data2")).unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Notice::Changed { game: "g".into(), files: vec![] });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Notice::Changed { game: "g".into(), files: vec![], epoch: 0 });
         drop(watcher);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -106,6 +106,15 @@ pub(crate) fn file_identity_handle(handle: HANDLE) -> Option<(u64, u64, u64)> {
     (ok && size_ok && length >= 0).then_some((reference, length as u64, basic.LastWriteTime as u64))
 }
 
+/// 열린 핸들의 ChangeTime (FILETIME). 조회 실패는 None.
+pub(crate) fn file_change_time_handle(handle: HANDLE) -> Option<u64> {
+    // SAFETY: 구조체는 0 으로 채운 유효한 출력 값이고 핸들은 열린 파일 핸들입니다.
+    let mut basic: FILE_BASIC_INFO = unsafe { zeroed() };
+    // SAFETY: 출력 버퍼는 API 가 요구하는 구조체 크기입니다.
+    let ok = unsafe { GetFileInformationByHandleEx(handle, FileBasicInfo, std::ptr::from_mut(&mut basic).cast(), size_of::<FILE_BASIC_INFO>() as u32) != 0 };
+    ok.then_some(basic.ChangeTime as u64)
+}
+
 /// 열린 핸들이 실제로 가리키는 파일의 최종 경로 (정션·심볼릭 링크를 따라간 뒤). 조회 실패는 None.
 pub(crate) fn final_path_handle(handle: HANDLE) -> Option<String> {
     let mut buf = vec![0u16; 1024];
@@ -427,7 +436,7 @@ mod tests {
             plays: 0,
             cap_bytes: length,
             bytes: length,
-            files: vec![SetFile { path: p, file_ref, length, mtime_filetime, in_roots: true, hold: true }],
+            files: vec![SetFile { path: p, file_ref, length, mtime_filetime, in_roots: true, hold: true, change_time: None }],
             ranges: vec![Range { file: 0, offset: 0, length, grade: 0 }],
             match_ranges: Vec::new(),
             match_ranges_problem: None,

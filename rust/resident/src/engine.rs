@@ -26,7 +26,7 @@ use crate::staged_release::{step_release, StepEnd, StepReport};
 use crate::stop::{PublishGate, StopSignal};
 use crate::store::Store;
 use crate::timefmt::{day_number, utc_string};
-use crate::touch_walk::{plan_windows, walk, SkipReason, StopCheck, StopReason, WalkOptions, WalkReport};
+use crate::touch_walk::{plan_windows, walk, OpenGate, SkipReason, StopCheck, StopReason, WalkOptions, WalkReport};
 use crate::tracker::{Event, Tracker};
 use crate::walk_stops::{idle_may_start, start_blocker, stop_label, stop_reason, BusyCause, IdleGate, Kind, SampleState, Signals, StartGate};
 use crate::warm_rules::{choose_target, disk_state, observe_due, probe_order, warm_allowance, DiskReadDelayWindow, DiskState, ForeignLoadWindow, ProbeRound};
@@ -267,6 +267,8 @@ struct World {
     changed: HashMap<String, ChangeScope>,
     /// 유휴 전용 파일만 바뀐 알림: 게임과 바뀐 파일 경로 (게임 중 다시 읽기·시작 접근을 멈추지 않으므로 `changed` 와 따로 둠).
     idle_changed: HashMap<String, HashSet<String>>,
+    /// 지금 세운 감시의 세대 번호: `rebuild_watchers` 마다 올라가고, 알림에 실린 번호가 다르면 옛 감시가 보낸 알림입니다.
+    watch_epoch: u64,
     /// 변경 감시를 세우지 못했거나 도중에 끊긴 게임: 변경을 알 수 없으므로 그 게임은 올리기·만지기·쥐기를 하지 않습니다.
     unwatched: HashSet<String>,
     last_poll_ms: u64,
@@ -289,6 +291,7 @@ impl World {
             notices,
             changed: HashMap::new(),
             idle_changed: HashMap::new(),
+            watch_epoch: 0,
             unwatched: HashSet::new(),
             last_poll_ms: 0,
             last_stamp_ms: 0,
@@ -338,9 +341,18 @@ impl World {
     /// 감시 스레드의 알림을 모읍니다. 감시 실패도 "바뀔 수 있음" 으로 다룹니다 (게임 전체).
     fn drain_notices(&mut self) {
         while let Ok(notice) = self.notices.try_recv() {
-            if let Notice::IdleChanged { game, files } = notice {
-                self.idle_changed.entry(game).or_default().extend(files);
-                continue;
+            match notice {
+                Notice::IdleChanged { game, files, epoch } if epoch == self.watch_epoch => {
+                    self.idle_changed.entry(game).or_default().extend(files);
+                    continue;
+                }
+                // 옛 감시가 유휴 전용으로 본 알림: 그 파일이 지금 지시 파일에서 기존 집합 파일일 수 있으므로 새 판정에 쓰지 않고, 기존 집합의 파일 변경으로 (보수적으로) 다룸.
+                // 그러면 그 파일의 올리기를 쉬고 다시 읽기를 멈추기만 하고 (놓친 변경이 새 세대에 남지 않게), 유휴 전용 파일이면 한 번 더 쉬는 것뿐입니다.
+                Notice::IdleChanged { game, files, .. } => {
+                    self.merge_change(game, ChangeScope::Files(files.into_iter().collect()));
+                    continue;
+                }
+                _ => {}
             }
 
             if let Notice::WatchFailed(game) = &notice {
@@ -352,11 +364,15 @@ impl World {
                 Notice::Changed { files, .. } if !files.is_empty() => ChangeScope::Files(files.into_iter().collect()),
                 _ => ChangeScope::Game,
             };
-            match self.changed.get_mut(&game) {
-                Some(seen) => seen.merge(scope),
-                None => {
-                    self.changed.insert(game, scope);
-                }
+            self.merge_change(game, scope);
+        }
+    }
+
+    fn merge_change(&mut self, game: String, scope: ChangeScope) {
+        match self.changed.get_mut(&game) {
+            Some(seen) => seen.merge(scope),
+            None => {
+                self.changed.insert(game, scope);
             }
         }
     }
@@ -604,6 +620,7 @@ impl<'a> Engine<'a> {
     /// 집합이 있는 게임의 허용 폴더마다 변경 감시를 세웁니다. 하나라도 세우지 못한 게임은 변경을 알 수 없으므로 `unwatched` 에 두어 아무것도 하지 않습니다.
     fn rebuild_watchers(&mut self, plan: &Plan) {
         self.watchers.clear();
+        self.world.watch_epoch += 1;
         self.reread_gates.clear();
         self.world.unwatched.clear();
         for game in plan.games.iter().filter(|g| g.set.is_some() && (g.allow.idle_warm || g.allow.start_touch || g.allow.hold)) {
@@ -614,7 +631,7 @@ impl<'a> Engine<'a> {
             let idle_files: Arc<HashSet<String>> = Arc::new(set.idle.files.iter().filter(|f| f.in_roots).map(|f| normalize_path(&f.path)).collect());
             let mut standing = !game.allowed_roots.is_empty();
             for root in &game.allowed_roots {
-                match DirWatcher::spawn(game.name.clone(), root, Arc::clone(&files), Arc::clone(&idle_files), self.changes_tx.clone(), Arc::clone(&publish_gate)) {
+                match DirWatcher::spawn(game.name.clone(), root, Arc::clone(&files), Arc::clone(&idle_files), self.world.watch_epoch, self.changes_tx.clone(), Arc::clone(&publish_gate)) {
                     Some(w) => self.watchers.push(w),
                     None => standing = false,
                 }
@@ -1501,6 +1518,8 @@ impl<'a> Engine<'a> {
             next_foreign_ms: 0,
             own_read_bytes: 0,
             busy_cause: None,
+            idle_from: None,
+            idle_paths: Vec::new(),
         }
     }
 
@@ -1565,6 +1584,12 @@ impl<'a> Engine<'a> {
         let mut check = self.walk_check(Kind::Idle, plan, &game_name, &disks);
         check.disk = Some(&monitor);
         check.last_observed_ms = observed_at;
+        // 올리기 집합 맨 뒤에 붙은 유휴 전용 파일: 열기 직전마다 프로세스 표본을 새로 뜨고, 순회 중 온 변경 알림을 반영함
+        let idle_from = set.files.len().saturating_sub(set.idle.files.len());
+        if idle_from < set.files.len() {
+            check.idle_from = Some(idle_from);
+            check.idle_paths = set.files[idle_from..].iter().map(|f| normalize_path(&f.path)).collect();
+        }
         let report = guarded_lift(&mut reader, set, allowance, budget_stop, &mut check);
         check.spend.settle(report.read_bytes);
         let (save_failed, busy_cause) = (check.spend.save_failed, check.busy_cause);
@@ -1933,6 +1958,9 @@ struct WalkCheck<'a> {
     own_read_bytes: u64,
     /// 마지막으로 `disk_busy` 를 돌려준 까닭 (로그 줄용).
     busy_cause: Option<BusyCause>,
+    /// 올리기만: 올리기 집합에서 유휴 전용 파일이 시작하는 파일 번호와 그 파일들의 정규화한 경로 (없으면 유휴 전용 파일이 없음).
+    idle_from: Option<usize>,
+    idle_paths: Vec<String>,
 }
 
 impl WalkCheck<'_> {
@@ -2021,6 +2049,37 @@ impl StopCheck for WalkCheck<'_> {
 
     fn should_interrupt(&mut self, _progress_bytes: u64, next_bundle_bytes: u64) -> Option<StopReason> {
         self.signals_stop(next_bundle_bytes, true)
+    }
+
+    /// 유휴 전용 파일을 열기 직전: 프로세스 표본을 새로 떠서 등록 게임과 그 업데이트 프로세스가 없고 표본이 완전할 때만 엽니다 (500 ms 표본 직후에 뜬 게임과 겹치지 않게).
+    /// 표본을 뜰 수 없으면 그 파일만 건너뛰고, 게임이나 업데이트 프로세스가 보이면 순회를 멈춥니다. 기존 범위의 파일은 지금처럼 표본을 새로 뜨지 않습니다.
+    fn before_open(&mut self, file: usize) -> OpenGate {
+        if !self.idle_from.is_some_and(|from| file >= from) {
+            return OpenGate::Open;
+        }
+        if self.file_interrupted(file) {
+            return OpenGate::Skip(SkipReason::FileChanged);
+        }
+        self.world.last_poll_ms = 0;
+        let _ = self.world.poll(self.plan, 0);
+        if self.world.sample != SampleState::Fresh {
+            return OpenGate::Skip(SkipReason::ProcessSampleUnavailable);
+        }
+        if let Some(why) = self.signals_stop(GUARDED_READ_BYTES, true) {
+            return OpenGate::Stop(why);
+        }
+        if self.world.tracker.has_update_process(self.game) {
+            return OpenGate::Stop(StopReason::UpdateProcess);
+        }
+        OpenGate::Open
+    }
+
+    /// 이 순회 중에 변경 알림이 온 유휴 전용 파일인가.
+    fn file_interrupted(&mut self, file: usize) -> bool {
+        let Some(from) = self.idle_from.filter(|&from| file >= from) else { return false };
+        self.world.drain_notices();
+        let Some(path) = self.idle_paths.get(file - from) else { return false };
+        self.world.idle_changed.get(self.game).is_some_and(|changed| changed.contains(path))
     }
 
     fn on_read_progress(&mut self, read_bytes: u64) {
@@ -2527,9 +2586,9 @@ mod tests {
     #[test]
     fn r4_candidates_cover_first_load_and_released_ranges_exclude_misses_and_deduplicate_match_ranges() {
         let files = vec![
-            crate::plan::SetFile { path: "a".into(), file_ref: 10, length: 8 * MIB, mtime_filetime: 0, in_roots: true, hold: false },
-            crate::plan::SetFile { path: "b".into(), file_ref: 11, length: 8 * MIB, mtime_filetime: 0, in_roots: true, hold: true },
-            crate::plan::SetFile { path: "c".into(), file_ref: 12, length: 8 * MIB, mtime_filetime: 0, in_roots: true, hold: false },
+            crate::plan::SetFile { path: "a".into(), file_ref: 10, length: 8 * MIB, mtime_filetime: 0, in_roots: true, hold: false, change_time: None },
+            crate::plan::SetFile { path: "b".into(), file_ref: 11, length: 8 * MIB, mtime_filetime: 0, in_roots: true, hold: true, change_time: None },
+            crate::plan::SetFile { path: "c".into(), file_ref: 12, length: 8 * MIB, mtime_filetime: 0, in_roots: true, hold: false, change_time: None },
         ];
         let set = SetData {
             source: crate::plan::SetSource::LoadPhases,
@@ -2570,7 +2629,7 @@ mod tests {
             plays: 1,
             cap_bytes: 4 * MIB,
             bytes: 2 * MIB,
-            files: vec![crate::plan::SetFile { path: "held.pak".into(), file_ref: 10, length: 8 * MIB, mtime_filetime: 0, in_roots: true, hold: true }],
+            files: vec![crate::plan::SetFile { path: "held.pak".into(), file_ref: 10, length: 8 * MIB, mtime_filetime: 0, in_roots: true, hold: true, change_time: None }],
             ranges: vec![Range { file: 0, offset: 0, length: 2 * MIB, grade: 7 }],
             match_ranges: vec![Range { file: 0, offset: 0, length: 2 * MIB, grade: 5 }],
             match_ranges_problem: None,
@@ -2593,7 +2652,7 @@ mod tests {
             plays: 0,
             cap_bytes: 16 * MIB,
             bytes: 4 * MIB,
-            files: vec![crate::plan::SetFile { path: "h".into(), file_ref: 20, length: 16 * MIB, mtime_filetime: 0, in_roots: true, hold: true }],
+            files: vec![crate::plan::SetFile { path: "h".into(), file_ref: 20, length: 16 * MIB, mtime_filetime: 0, in_roots: true, hold: true, change_time: None }],
             ranges: vec![Range { file: 0, offset: 0, length: 4 * MIB, grade: 5 }],
             match_ranges: vec![Range { file: 0, offset: 2 * MIB, length: 4 * MIB, grade: 3 }],
             match_ranges_problem: None,
@@ -2629,9 +2688,9 @@ mod tests {
     #[test]
     fn r4_candidates_leave_out_failed_and_paused_files_and_give_overlapping_bytes_to_one_cohort() {
         let files = vec![
-            crate::plan::SetFile { path: "C:/g/a.pak".into(), file_ref: 30, length: 16 * MIB, mtime_filetime: 0, in_roots: true, hold: true },
-            crate::plan::SetFile { path: "C:/g/b.pak".into(), file_ref: 31, length: 16 * MIB, mtime_filetime: 0, in_roots: true, hold: false },
-            crate::plan::SetFile { path: "C:/g/c.pak".into(), file_ref: 32, length: 16 * MIB, mtime_filetime: 0, in_roots: true, hold: false },
+            crate::plan::SetFile { path: "C:/g/a.pak".into(), file_ref: 30, length: 16 * MIB, mtime_filetime: 0, in_roots: true, hold: true, change_time: None },
+            crate::plan::SetFile { path: "C:/g/b.pak".into(), file_ref: 31, length: 16 * MIB, mtime_filetime: 0, in_roots: true, hold: false, change_time: None },
+            crate::plan::SetFile { path: "C:/g/c.pak".into(), file_ref: 32, length: 16 * MIB, mtime_filetime: 0, in_roots: true, hold: false, change_time: None },
         ];
         let set = SetData {
             source: crate::plan::SetSource::LoadPhases,
@@ -2785,7 +2844,7 @@ mod tests {
 
     #[test]
     fn r4_a_round_continues_its_unread_suffix_before_normal_candidates() {
-        let files = vec![crate::plan::SetFile { path: "a".into(), file_ref: 10, length: 8 * MIB, mtime_filetime: 0, in_roots: true, hold: false }];
+        let files = vec![crate::plan::SetFile { path: "a".into(), file_ref: 10, length: 8 * MIB, mtime_filetime: 0, in_roots: true, hold: false, change_time: None }];
         let original = RereadCandidate { range: Range { file: 0, offset: 0, length: 3 * MIB, grade: 7 }, cohort: CandidateCohort::FirstLoad, resume: false };
         let pending = [Range { file: 0, offset: MIB, length: MIB, grade: 7 }];
         let prioritized = prioritize_resume_candidates(vec![original], &pending, &files);
@@ -2925,7 +2984,7 @@ mod tests {
             plays: 0,
             cap_bytes: length,
             bytes: length,
-            files: vec![crate::plan::SetFile { path: p.clone(), file_ref, length, mtime_filetime, in_roots: true, hold: true }],
+            files: vec![crate::plan::SetFile { path: p.clone(), file_ref, length, mtime_filetime, in_roots: true, hold: true, change_time: None }],
             ranges: vec![crate::plan::Range { file: 0, offset: 0, length, grade: 0 }],
             match_ranges: Vec::new(),
             match_ranges_problem: None,
@@ -3266,7 +3325,7 @@ mod tests {
         let identity = |path: &std::path::Path| {
             let p = std::fs::canonicalize(path).unwrap().to_string_lossy().into_owned();
             let (file_ref, length, mtime_filetime) = crate::os::mapping::file_identity(&crate::os::mapping::open_shared(&p).unwrap()).unwrap();
-            crate::plan::SetFile { path: p, file_ref, length, mtime_filetime, in_roots: true, hold: true }
+            crate::plan::SetFile { path: p, file_ref, length, mtime_filetime, in_roots: true, hold: true, change_time: None }
         };
         let files = vec![identity(&a), identity(&b)];
         let ranges = vec![crate::plan::Range { file: 0, offset: 0, length: MIB, grade: 7 }, crate::plan::Range { file: 1, offset: 0, length: MIB, grade: 2 }];
@@ -3346,7 +3405,7 @@ mod tests {
         let mut play = play_holding_views(&dir, "Call of Duty");
         play.reread.started = true;
         engine.play = Some(play);
-        engine.changes_tx.send(Notice::IdleChanged { game: "Call of Duty".into(), files: vec![idle_path.clone()] }).unwrap();
+        engine.changes_tx.send(Notice::IdleChanged { game: "Call of Duty".into(), files: vec![idle_path.clone()], epoch: 0 }).unwrap();
         engine.process_changes(&plan, 1000);
         let play = engine.play.as_ref().unwrap();
         assert!(!play.reread.stopped && !play.files_changed && !play.held.is_empty(), "유휴 전용 파일의 변경은 다시 읽기와 쥔 뷰를 건드리지 않음");
@@ -3356,10 +3415,70 @@ mod tests {
         assert!(engine.paused_files("Call of Duty", &lift, 1000 + UPDATE_PAUSE_MS).is_empty(), "30분 뒤에는 풀림");
         assert!(!engine.live_set("Call of Duty", &lift, 1000).files[1].in_roots && engine.live_set("Call of Duty", &lift, 1000).files[0].in_roots);
         // 같은 쪽에서 기존 집합 파일이 바뀌면 지금처럼 다시 읽기가 멈춤
-        engine.changes_tx.send(Notice::Changed { game: "Call of Duty".into(), files: vec![set_path] }).unwrap();
+        engine.changes_tx.send(Notice::Changed { game: "Call of Duty".into(), files: vec![set_path], epoch: 0 }).unwrap();
         engine.process_changes(&plan, 2000);
         assert!(engine.play.as_ref().unwrap().reread.stopped);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn idle_only_a_change_notice_during_a_walk_skips_that_file_and_not_the_others() {
+        let dir = temp_dir("idle_only_walk");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = plan_with_idle_only_file();
+        let lift = plan.games[0].set.as_ref().unwrap().lift_set();
+        let idle_path = normalize_path(&lift.files[1].path);
+        let disks = vec!["disk 1".to_string()];
+        {
+            let mut check = engine.walk_check(Kind::Idle, &plan, "Call of Duty", &disks);
+            check.idle_from = Some(1);
+            check.idle_paths = vec![idle_path.clone()];
+            assert!(!check.file_interrupted(0) && !check.file_interrupted(1));
+            assert_eq!(check.before_open(0), OpenGate::Open, "기존 범위의 파일은 표본을 새로 뜨지 않고 그냥 엶");
+        }
+        engine.changes_tx.send(Notice::IdleChanged { game: "Call of Duty".into(), files: vec![idle_path], epoch: engine.world.watch_epoch }).unwrap();
+        let mut check = engine.walk_check(Kind::Idle, &plan, "Call of Duty", &disks);
+        check.idle_from = Some(1);
+        check.idle_paths = vec![normalize_path(&lift.files[1].path)];
+        assert!(check.file_interrupted(1) && !check.file_interrupted(0));
+        assert_eq!(check.before_open(1), OpenGate::Skip(SkipReason::FileChanged), "바뀐 유휴 전용 파일은 이 순회에서 다시 열지 않음");
+        drop(check);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn idle_only_the_idle_file_is_opened_only_after_a_fresh_process_sample_shows_no_game() {
+        let dir = temp_dir("idle_only_open");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = plan_with_idle_only_file();
+        let disks = vec!["disk 1".to_string()];
+        let mut check = engine.walk_check(Kind::Idle, &plan, "Call of Duty", &disks);
+        check.idle_from = Some(1);
+        check.idle_paths = vec!["x".into()];
+        let gate = check.before_open(1);
+        drop(check);
+        // 등록 게임이 떠 있지 않은 PC 에서는 새 표본이 완전해 열고, 표본을 뜰 수 없으면 건너뜀. 어느 쪽이든 게임이 없다는 새 표본 없이는 열지 않음.
+        assert!(matches!(gate, OpenGate::Open | OpenGate::Skip(SkipReason::ProcessSampleUnavailable) | OpenGate::Stop(_)), "{gate:?}");
+        if gate == OpenGate::Open {
+            assert_eq!(engine.world.sample, SampleState::Fresh);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn idle_only_a_notice_from_an_older_watch_generation_is_handled_as_a_set_file_change_not_as_an_idle_only_one() {
+        let (tx, rx) = channel();
+        let mut world = World::new(Instant::now(), rx);
+        world.watch_epoch = 2;
+        tx.send(Notice::IdleChanged { game: "a".into(), files: vec!["x".into()], epoch: 2 }).unwrap();
+        tx.send(Notice::IdleChanged { game: "b".into(), files: vec!["x".into()], epoch: 1 }).unwrap();
+        world.drain_notices();
+        assert_eq!(world.idle_changed["a"], HashSet::from(["x".to_string()]));
+        assert!(!world.changed.contains_key("a"));
+        assert!(!world.idle_changed.contains_key("b"));
+        assert_eq!(world.changed["b"], ChangeScope::Files(HashSet::from(["x".to_string()])), "옛 세대의 유휴 전용 알림은 기존 방식의 파일 변경");
     }
 
     #[test]
@@ -3395,7 +3514,7 @@ mod tests {
     fn r8_notices_with_paths_are_merged_per_game_and_a_notice_without_paths_or_a_failed_watch_covers_the_whole_game() {
         let (tx, rx) = channel();
         let mut world = World::new(Instant::now(), rx);
-        let changed = |game: &str, files: &[&str]| Notice::Changed { game: game.into(), files: files.iter().map(|f| f.to_string()).collect() };
+        let changed = |game: &str, files: &[&str]| Notice::Changed { game: game.into(), files: files.iter().map(|f| f.to_string()).collect(), epoch: 0 };
         tx.send(changed("a", &["x"])).unwrap();
         tx.send(changed("a", &["y", "x"])).unwrap();
         tx.send(changed("b", &["x"])).unwrap();
@@ -3413,7 +3532,7 @@ mod tests {
     fn r9_a_failed_watch_marks_the_game_unwatched_and_both_kinds_of_notice_mark_it_changed() {
         let (tx, rx) = channel();
         let mut world = World::new(Instant::now(), rx);
-        tx.send(Notice::Changed { game: "a".into(), files: vec!["x".into()] }).unwrap();
+        tx.send(Notice::Changed { game: "a".into(), files: vec!["x".into()], epoch: 0 }).unwrap();
         tx.send(Notice::WatchFailed("b".into())).unwrap();
         world.drain_notices();
         assert!(world.changed.contains_key("a") && world.changed.contains_key("b"));

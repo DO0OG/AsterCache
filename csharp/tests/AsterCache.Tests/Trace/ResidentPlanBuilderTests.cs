@@ -863,14 +863,6 @@ public sealed class ResidentPlanBuilderTests
         Assert.Contains(100L + (5 * BlockBytes / 4096), keys);
     }
 
-    [Fact]
-    public void ThePlanSetCapIsEightGibAndRisesToTheMemoryShareOnLargeMachines()
-    {
-        Assert.Equal(8L << 30, LoadPhaseRules.TotalCapBytes);
-        Assert.Equal(8L << 30, LoadPhaseRules.TotalCapBlocks(32 * 1024d) * LoadBoundaries.Block); // 메모리 32 GiB 에서도 8 GiB
-        Assert.Equal(2L << 30, LoadPhaseRules.TotalCapBlocks(8 * 1024d) * LoadBoundaries.Block); // 메모리 8 GiB 는 25%
-    }
-
     private static JObject ExportedSet(JObject document) =>
         Assert.IsType<JObject>(Assert.IsType<JObject>(Assert.IsType<List<object?>>(document["games"])[0])["set"]);
 

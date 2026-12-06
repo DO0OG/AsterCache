@@ -57,9 +57,9 @@ public static class LoadPhaseRules
     public const double ReserveMib = 1024;
     public const double GameShareOfRam = 0.40;
 
-    /// 계획 파일 범위 목록의 전체 상한 (매핑을 유지하는 부분 + 예열 전용 부분, 등급 3 포함) 은 min(8,192 MiB, 물리 메모리의 25%). 매핑을 유지하는 부분은 위의 SetCapBytes·SetRamShare 그대로입니다.
-    public const long TotalCapBytes = 8192L << 20;
-    public const double TotalRamShare = 0.25;
+    /// 계획 파일 범위 목록의 전체 상한 (매핑을 유지하는 부분 + 예열 전용 부분) 은 min(4,096 MiB, 물리 메모리의 12.5%). 매핑을 유지하는 부분은 위의 SetCapBytes·SetRamShare 그대로입니다.
+    public const long TotalCapBytes = 4096L << 20;
+    public const double TotalRamShare = 0.125;
 
     /// 계획 파일 범위의 등급 수 (0~7, 7 이 가장 값짐).
     public const int GradeCount = 8;

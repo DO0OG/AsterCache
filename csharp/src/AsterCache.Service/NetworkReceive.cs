@@ -201,7 +201,7 @@ internal sealed class NetworkReceiveSession : INetworkSource
 
     private static readonly Guid KernelNetwork = new("7DD42A49-5329-4832-8DFD-43D979153A88");
     private static readonly Guid KernelProcess = new("22FB2CD6-0E7B-422B-A0C7-2FAD1FD0E716"); // 프로세스 시작·종료 (자식 프로세스 추적): 이 PC 의 공급자 등록 정보로 확인한 번호 1 (시작), 2 (종료)
-    private const ulong ProcessKeyword = 0x10; // WINEVENT_KEYWORD_PROCESS
+    private const ulong ProcessKeyword = 0x10; // 프로세스 시작·종료 이벤트의 키워드 (WINEVENT_KEYWORD_PROCESS)
     private const ulong Ipv4AndIpv6Keywords = 0x30; // 공급자의 IPv4 키워드 (0x10) 와 IPv6 키워드 (0x20)
     private const int BufferSizeMb = 4;
 

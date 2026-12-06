@@ -339,6 +339,8 @@ This bench is for the method described in [ORBIT: prewarm order adjustment](ORBI
 
 ### Resident service mapping retention and staged release (2026-12)
 
+The behavior in this section (mapping retention and staged release) was deleted from the code afterwards. What follows is the measurement record from before the deletion.
+
 <details>
 <summary>Details: tables and records</summary>
 
@@ -522,7 +524,7 @@ No tally script is kept in the repository. Reading the line formats above with r
 
 ## Anti-cheat policy update (2026-12-03; not a measurement)
 
-The automatic disk-trace gate and the resident plan's access at game start and read-only mapping retention gate now allow Easy Anti-Cheat and BattlEye. The automatic trace read cap uses the system-wide process-I/O snapshot; the resident service maps game files from its own process. Manual trace, frame-time recording, pinning, `memory.keep_hold`, and SSD assist storage remain on their existing gates. Vanguard, kernel, unknown, mixed prohibited evidence, and incomplete detection remain blocked. No live Easy Anti-Cheat or BattlEye game was tested for this change, and anti-cheat vendor reactions are unknown. This section records a policy implementation, not a measured result.
+The automatic disk-trace gate and the resident plan's access at game start and read-only mapping retention gate were opened to Easy Anti-Cheat and BattlEye (the resident service's mapping retention and access at game start were deleted afterwards, so only the permission for automatic disk trace remains). The automatic trace read cap uses the system-wide process-I/O snapshot. Manual trace, frame-time recording, pinning, `memory.keep_hold`, and SSD assist storage remain on their existing gates. Vanguard, kernel, unknown, mixed prohibited evidence, and incomplete detection remain blocked. No live Easy Anti-Cheat or BattlEye game was tested for this change, and anti-cheat vendor reactions are unknown. This section records a policy implementation, not a measured result.
 
 ## References
 

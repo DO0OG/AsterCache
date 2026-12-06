@@ -4,7 +4,7 @@
 
 > README 의 [시작하기](../README.ko.md#시작하기)에서 이어지는 상세 설명입니다. 기록 서비스의 단계, 지원 런처, 설정 키가 들어 있습니다.
 >
-> **이 빌드의 설치 서비스는 기록 전용입니다.** 기록 서비스는 게임을 발견하고 읽기를 기록해 상주 계획(`resident_plan.json`)을 만들고, 상주 서비스(`AsterCacheResident`)가 그 계획에 따라 파일을 예열하고, 허용된 플레이에서 게임 시작 시 접근과 매핑 유지를 하거나 범위를 다시 읽습니다. 아래 3~7단계(재배치, C# 예열, 유지, 게임 중 기록과 시작 스트림, 드라이브 회복 대기), 공유 프로필과 첫 실행 선행 읽기, 부팅 예열, 고정, SSD 보조 저장은 이전 C# 서비스의 자동 경로를 설명하며 이 빌드의 설치 서비스는 실행하지 않습니다(수동 재배치·예열 명령은 사용할 수 있습니다). 기록 서비스가 학습한 `load_phases` 로 계획을 만들고, 그 범위 목록이 없으면 기존 예열 범위에서 `prior_ranges` 를 만들 수 있습니다. 상주 서비스는 이 계획을 읽으며 물리 디스크마다 하루 32 GiB 의 읽기 예산을 씁니다.
+> **이 빌드의 설치 서비스는 기록 전용입니다.** 기록 서비스는 게임을 발견하고 읽기를 기록해 상주 계획(`resident_plan.json`)을 만들고, 상주 서비스(`AsterCacheResident`)가 그 계획에 따라 게임을 실행하기 전에 파일을 예열하고, 게임이 실행되는 동안에는 서비스를 시작한 뒤 예열이 끝까지 간 범위를 파일 캐시에서만 다시 읽어 남깁니다. 파일 매핑과 게임 시작 시 접근은 없앴습니다. 아래 3~7단계(재배치, C# 예열, 유지, 게임 중 기록과 시작 스트림, 드라이브 회복 대기), 공유 프로필과 첫 실행 선행 읽기, 부팅 예열, 고정, SSD 보조 저장은 이전 C# 서비스의 자동 경로를 설명하며 이 빌드의 설치 서비스는 실행하지 않습니다(수동 재배치·예열 명령은 사용할 수 있습니다). 기록 서비스가 학습한 `load_phases` 로 계획을 만들고, 그 범위 목록이 없으면 기존 예열 범위에서 `prior_ranges` 를 만들 수 있습니다. 상주 서비스는 이 계획을 읽으며 물리 디스크마다 하루 32 GiB 의 읽기 예산을 씁니다.
 
 자동 모드는 기본으로 켜져 있습니다. 보통은 게임을 등록하거나 따로 설정할 필요가 없습니다. 각 부분은 설정 탭의 **자동 모드** 묶음이나 `config.json` 에서 끌 수 있습니다. 여기서는 설정 이름만 적고, 뜻과 기본값은 [CONFIGURATION.ko.md](CONFIGURATION.ko.md)에 있습니다. 접힌 블록(눌러서 펼침)에 조건, 예외, 수치가 들어 있습니다.
 
@@ -89,7 +89,7 @@
 - **하지 않는 것.** 자동 디스크 기록을 위해 게임 프로세스를 열지 않습니다. 프로세스별 읽기 누계는 시스템 전체 `NtQuerySystemInformation(SystemProcessInformation)` 표본에서 얻고, 표본 조회에 실패하면 상한을 적용하며 PID 를 열지 않습니다. Vanguard, kernel, unknown 판정과 불완전한 탐지는 새 자동 기록 경로를 막습니다.
 - **플레이 전체의 기록.** 디스크 기록 전용 세션은 게임이 끝날 때까지 읽기마다 한 행(`.reads.bin`, 위치·크기·요청과 완료 시각)을 플레이 전체에 대해 `play_series` 폴더에 남기고, 파일을 연 방식과 읽기 요청·완료·닫은 시각을 `.fileio.bin`(`auto.record_file_events`)에 남깁니다. 프레임 하나하나의 간격은 `.frames.bin`, 게임 프로세스의 초 단위 네트워크 송수신 바이트 수는 초 단위 플레이 기록 CSV 의 열(`net_recv_bytes` 등)에 남깁니다. 이벤트를 잃은 초는 `.diskio.csv` 의 `events_lost_n` 와 플레이 기록의 `frame_events_lost_n`·`net_events_lost_n` 열에 표시합니다. 서비스가 예열을 하지 않은 플레이(게임 항목 `mode` 가 `relocate_only` 이고 자동 재배치가 꺼진 경우)는 `play_samples.json` 에 `interventionFree` 로 표시합니다. 임시 원본과 변환본은 각각 256 MiB, 프레임 간격 기록은 64 MiB 가 상한이고, 게임별 진단 파일은 최근 8회와 합계 2 GiB 까지만 보관합니다. 기록 내용과 이용 약관 관련 주의는 [안티치트 호환](ANTICHEAT.ko.md#기록-내용과-이용-약관-주의)에 있습니다.
 - **설정.** `auto.trace`, `auto.io_summary_enabled`, `trace_cap_seconds`, `trace_cap_mib`, `trace_runs`, `trace_merge_min_mib`, `trace_late_*`.
-- Easy Anti-Cheat·BattlEye 에서는 자동 디스크 기록 외에 상주 계획 파일의 `allow.start_touch`·`allow.hold` 도 허용합니다. 기존 `auto.learn.enabled` 선행 읽기는 별도 공통 게이트를 유지해 새 기록으로 자동 활성화되지 않습니다. 등록 게임 중 Vanguard·kernel·unknown 판정이 실행 중이면 시스템 전체 ETW 세션을 열지 않으며, 수집 중 시작해도 세션을 닫고 회차를 버립니다. `auto.trace=false` 는 자동 기록을 끄고, 게임별 `mode=relocate_only` 는 추적을 유지하면서 상주 예열 동작을 끕니다.
+- Easy Anti-Cheat·BattlEye 에서는 자동 디스크 기록을 허용합니다. 기존 `auto.learn.enabled` 선행 읽기는 별도 공통 게이트를 유지해 새 기록으로 자동 활성화되지 않습니다. 등록 게임 중 Vanguard·kernel·unknown 판정이 실행 중이면 시스템 전체 ETW 세션을 열지 않으며, 수집 중 시작해도 세션을 닫고 회차를 버립니다. `auto.trace=false` 는 자동 기록을 끄고, 게임별 `mode=relocate_only` 는 추적을 유지하면서 상주 예열 동작을 끕니다.
 - **로그.** `<게임>: auto trace started (run 2/3) (path: <시작 경로>; reason: <사유>)`, `<게임>: auto trace ended (<사유>), N read events saved`
 
 <details>
@@ -330,8 +330,8 @@
 
 - **언제.** 게임이 시작될 때부터 종료까지(짧은 유예 시간 포함).
 - **무엇을.** 그 디스크의 재배치·재적용·계층 쓰기를 막고, 예열은 멈추거나 우선순위를 낮추며, 디스크 읽기량과 지연, 프레임 간격을 기록하고(`play record:`, `play_series` 폴더), 게임이 실행 직후 계속 꺼지면 그 실행에서 부가 작업을 건너뜁니다. 이전 C# 서비스의 게임 중 매핑 유지와 다른 프로그램의 우선순위 낮추기는 삭제했습니다.
-- **하지 않는 것.** 게임 프로세스의 메모리를 읽거나 바꾸지 않습니다. 옛 시작 스트림은 기존 조회 전용 핸들로 I/O 카운터를 읽지만(Easy Anti-Cheat·BattlEye 게임에서는 시작되지 않음), 새 자동 디스크 기록과 상주 서비스의 게임 시작 시 접근, 읽기 전용 매핑 유지는 게임 프로세스를 열지 않습니다. 플레이 기록은 시스템 전체 카운터·조회(디스크·CPU·메모리·그래픽 메모리)와 ETW 세션 하나의 프레임 이벤트를 쓰며, 그 자체로 게임을 빠르게 하지는 않습니다.
-- **설정.** `auto.start_stream_enabled`(`false` 면 옛 C# 시작 스트림을 하지 않음), `auto.start_stream_cap_seconds`, `auto.restream_cooldown_min`, `auto.quick_exit_seconds`, `auto.keep_awake`, `play.frame_times`, `play.series`. 게임별 `mode=relocate_only`, `mode=off` 또는 `paused=true` 는 상주 서비스의 게임 시작 시 접근과 매핑 유지를 끕니다.
+- **하지 않는 것.** 게임 프로세스의 메모리를 읽거나 바꾸지 않습니다. 옛 시작 스트림은 기존 조회 전용 핸들로 I/O 카운터를 읽지만(Easy Anti-Cheat·BattlEye 게임에서는 시작되지 않음), 새 자동 디스크 기록과 상주 서비스의 예열·다시 읽기는 게임 프로세스를 열지 않습니다. 플레이 기록은 시스템 전체 카운터·조회(디스크·CPU·메모리·그래픽 메모리)와 ETW 세션 하나의 프레임 이벤트를 쓰며, 그 자체로 게임을 빠르게 하지는 않습니다.
+- **설정.** `auto.start_stream_enabled`(`false` 면 옛 C# 시작 스트림을 하지 않음), `auto.start_stream_cap_seconds`, `auto.restream_cooldown_min`, `auto.quick_exit_seconds`, `auto.keep_awake`, `play.frame_times`, `play.series`. 게임별 `mode=relocate_only`, `mode=off` 또는 `paused=true` 는 상주 서비스의 예열을 끕니다.
 - **로그.** `<게임>: start stream skipped (<사유>)`, `<게임>: exited quickly (Ns)`, `<게임>: backing off for this run (...)`, `play record: ...`
 
 <details>

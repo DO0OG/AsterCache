@@ -40,31 +40,19 @@ pub const STALE_RECHECK_MS: u64 = 10 * 60_000;
 pub const STALE_EXIT_CHECKS: u32 = 3;
 
 // ---- 메모리 (5.6) ----
-// 하한(가용 메모리가 이 아래로 내려가면 매핑을 유지하지 않고 예열하지 않음)은 계획 파일 헤더의 `limits.hold_floor_mib` 입니다 (1,024~16,384 MiB).
-/// 처음 매핑을 유지할 때와 예열 묶음마다 `가용 >= 하한 + 묶음 + 이 여유` 를 확인합니다.
+// 하한(가용 메모리가 이 아래로 내려가면 예열하지 않음)은 계획 파일 헤더의 `limits.hold_floor_mib` 입니다 (1,024~16,384 MiB).
+/// 제어 코드 128 로 같은 게임의 예열을 다시 받아들이기까지의 최소 간격.
+pub const PREWARM_REQUEST_MIN_GAP_MS: u64 = 60_000;
+/// 가용 메모리 하한의 최저값(MiB): 계획 파일의 하한이 더 낮아도 서비스는 가용 메모리를 이 값 아래로 낮추지 않습니다.
+pub const AVAILABLE_FLOOR_MIB: u64 = 4096;
+/// 예열 묶음마다 `가용 >= 하한 + 묶음 + 이 여유` 를 확인합니다.
 pub const AVAIL_MARGIN_MIB: u64 = 1024;
-/// 매핑을 유지하는 동안 가용 메모리를 보는 간격과 해제까지 허용하는 지연.
-pub const HOLD_WATCH_MS: u64 = 1000;
-/// 단계 해제: 가용 메모리가 하한 아래로 가면 등급이 낮은 뷰부터 이만큼씩 해제하고, 해제한 뒤마다 가용 메모리를 다시 재서 하한 + 이 값 이상이면 멈춥니다.
-/// 가용 메모리는 대기 목록 변동만으로 수백 MiB 흔들리므로 하한 바로 위에서 해제와 멈춤을 반복하지 않게 둔 판단값입니다 (실측으로 고른 값이 아님).
-pub const RELEASE_HYSTERESIS_MIB: u64 = 256;
-/// 단계 해제의 한 묶음 크기.
-pub const RELEASE_BATCH_BYTES: u64 = 64 * MIB;
-/// 한 단계(1초)에 해제할 묶음 수의 상한: 매핑 해제가 초 단위 점검 단계를 막지 않게 한 단계에 해제할 양을 512 MiB 로 제한합니다. 모자라면 다음 단계에 이어서 해제합니다.
-pub const RELEASE_MAX_BATCHES_PER_STEP: u32 = 8;
-/// 한 단계(1초)에 해제할 뷰 수의 상한 (긴급 전부 해제에는 적용하지 않음): 작은 뷰가 많아도 `UnmapViewOfFile` 호출이 한 단계를 오래 막지 않게 하고, 모자라면 다음 단계에 이어서 해제합니다. 판단값입니다.
-pub const RELEASE_MAX_VIEWS_PER_STEP: usize = 1024;
-/// 커밋 여유(커밋 한도 − 커밋 사용)가 이 값 아래면 유지 중인 것을 전부 해제합니다. 읽기 전용 파일 뷰는 커밋을 쓰지 않으므로, 이 값이 모자란 것은
-/// 다른 프로그램이 메모리를 할당하지 못할 수 있는 시스템 압박 신호입니다. 1 GiB 는 판단값입니다.
-pub const COMMIT_HEADROOM_MIN_MIB: u64 = 1024;
 
 // ---- R-2 예열, R-3 캐시 점검 ----
 /// 하루 읽기 상한은 물리 디스크 하나마다 32 GiB: 이 디스크 모델의 연간 사용량 등급 55 TB 의 약 21% (32 GiB × 365 일 = 11.7 TB).
 /// 12 GiB 는 게임이 셋이면 게임당 4 GiB 라 1.4 GiB 범위 목록을 하루 두 번밖에 다시 예열하지 못했습니다. 예산은 캐시 미스 읽기만 세므로
 /// 이미 메모리에 있는 블록은 들지 않고, 같은 범위 목록을 반복해서 예열하는 데 상한을 두는 것이 역할입니다. 게임마다 따로 두지 않아 게임을 번갈아 해도 서로의 할당량을 깎지 않습니다.
 pub const DAILY_DISK_READ_BYTES: u64 = 32 * 1024 * MIB;
-/// 게임 시작 시 접근에서 하드 폴트로 어림한 읽기의 상한. 조회 때만 검사하는 어림 값이라 마지막 조회 구간만큼(앞 8 MiB 는 1 MiB, 그 뒤는 64 MiB) 넘길 수 있습니다.
-pub const START_TOUCH_READ_CAP_BYTES: u64 = 4 * MIB;
 // 판별로 센 캐시 미스 바이트는 실제 디스크 읽기와 같았습니다: 하드디스크 D: 의 디스크 성능 누계 ÷ 센 바이트가 8회 모두 1.0005 이하
 // (캐시에 없는 512 MiB 파일 전체 읽기 5회, 4 MiB 씩 8 MiB 간격으로 읽기 3회). 그래서 예산에 따로 곱하는 값 없이 센 바이트를 그대로 셉니다.
 /// 비켜 주는 읽기와 캐시 점검의 단위.
@@ -76,13 +64,12 @@ pub const REREAD_ALPHA: f64 = 0.25;
 pub const REREAD_SAMPLE_EVERY_MS: u64 = 500;
 pub const REREAD_PROCESS_SAMPLE_MAX_AGE_MS: u64 = 3_000;
 pub const REREAD_MIN_ROUND_GAP_MS: u64 = 2000;
-/// W293 최종값이 없으므로 설계의 0~7 전체 우선순위 합을 사용합니다.
-pub const REREAD_PRIORITY_FIRST: usize = 0;
-pub const REREAD_PRIORITY_LAST: usize = 7;
 /// 지킬 양이 현재 대기 목록의 1/3 을 넘지 않게 합니다.
 pub const REREAD_BETA_NUMERATOR: u64 = 1;
 pub const REREAD_BETA_DENOMINATOR: u64 = 3;
 /// 한 플레이에서 발행하는 요청 바이트의 상한 (취소 요청도 요청 길이로 셉니다).
+/// 다시 읽기가 범위마다 먼저 읽는 표본의 크기: 캐시에 없으면 이 바이트만 디스크로 갑니다.
+pub const REREAD_SAMPLE_BYTES: u64 = 4096;
 pub const REREAD_PLAY_REQUEST_CAP_BYTES: u64 = 16 * MIB;
 /// 한 플레이에서 발행하는 다시 읽기 요청 바이트 전체(캐시에서 끝난 것으로 분류한 요청 포함)의 상한: 넘으면 그 플레이의 다시 읽기를 멈춥니다.
 /// 회차당 최대 1 GiB, 첫 긴 로딩에 10~13회차, 한 플레이 수십 회차를 포함하는 값입니다. 장치에서 읽혔는데 1 ms 안에 끝나 캐시로 분류된 요청이
@@ -117,14 +104,6 @@ pub const CACHE_HIT_MAX_MS: f64 = 1.0;
 pub const READ_DELAY_LIMIT_MS: f64 = 250.0;
 pub const READ_DELAY_WINDOW: usize = 64;
 pub const READ_DELAY_LIMIT: usize = 2;
-/// 예열·게임 시작 시 접근의 묶음 크기 (5.1).
-pub const BUNDLE_BYTES: u64 = MIB;
-/// 같은 파일·같은 등급에서 바로 이어지는 묶음을 한 뷰로 묶는 상한: 뷰 수를 줄이되, 단계 해제가 64 MiB 묶음에 맞게 잘게 해제되도록 작게 둡니다.
-pub const VIEW_RUN_BYTES: u64 = 16 * MIB;
-/// 유지할 수 있는 뷰 수의 상한: 넘으면 등급이 낮은 쪽(나중에 접근하는 쪽)부터 유지하지 않습니다.
-pub const MAX_HELD_VIEWS: usize = 8192;
-/// 한 번의 디스크 읽기가 읽는 양의 상한 (StandbyTouch.FaultReadBytes): 폴트 수로 읽은 양을 어림할 때 씀.
-pub const FAULT_READ_BYTES: u64 = 64 * KIB;
 /// 게임이 실행 중이 아닐 때 캐시 점검 회차를 시작하는 주기 (R-3): 한 회차에 예열할 범위 목록이 있는 게임을 모두 차례로 점검합니다.
 pub const PROBE_EVERY_MS: u64 = 10 * 60_000;
 /// 디스크가 바쁘거나 관측하지 못해 시작하지 못한 캐시 점검을 같은 회차 안에서 다시 시도하는 간격 (예열의 디스크 재시도 간격과 같음).
@@ -140,8 +119,6 @@ pub const PROBE_SAMPLES: usize = 64;
 pub const PROBE_BYTES: u64 = 4 * KIB;
 /// 캐시에 없던 4 KiB 표본 하나는 미리 읽기까지 합쳐 이만큼의 디스크 읽기로 예산에 답니다 (W262: 캐시에 없는 읽기 하나가 주변 64 KiB 까지 예열함).
 pub const PROBE_MISS_COST_BYTES: u64 = GUARDED_READ_BYTES;
-/// 게임 시작 시 접근에서 메모리에 없던 비율이 이 비율을 넘으면 접근을 멈춥니다.
-pub const MISS_RATIO_LIMIT: f64 = 0.10;
 
 // ---- 디스크 유휴 상태 (Prewarm.DiskGate.cs, SystemProbes.cs DiskActivity 에서 옮김) ----
 /// 이보다 많이 읽고 쓰는 중이면 바쁨 (바이트/초).
@@ -171,23 +148,9 @@ pub const PLAN_STAMP_CHECK_MS: u64 = 1000;
 
 // ---- R-11 하드 폴트 조회 주기 (StandbyTouch.cs 38~60행과 같은 값) ----
 // 하드 폴트 조회(`NtQuerySystemInformation(SystemProcessInformation)` 한 번)는 약 수 ms 의 CPU 가 들어 묶음마다 하지 않습니다.
-/// 이만큼 만질 때마다 한 번 조회합니다 (`StandbyTouch.FaultCheckBytes`).
-pub const FAULT_CHECK_BYTES: u64 = 64 * MIB;
-/// 의심 조각이 나오면 앞의 조회 뒤 이만큼 이상 만졌을 때 조회합니다 (`SuspectCheckBytes`).
-pub const SUSPECT_CHECK_BYTES: u64 = 8 * MIB;
-/// 당겨진 조회는 앞의 조회 뒤 접근하는 데 이 시간(ms) 이상 걸렸을 때만 합니다 (`SuspectCheckMinMs`).
-pub const SUSPECT_CHECK_MIN_MS: f64 = 100.0;
-/// 1 MiB 당 이 시간(ms) 보다 오래 걸린 조각은 의심 조각 (`SuspectMsPerMib`), 작은 조각은 아래 하한 아래면 의심하지 않음 (`SuspectMinMs`).
-pub const SUSPECT_MS_PER_MIB: f64 = 2.0;
-pub const SUSPECT_MIN_MS: f64 = 2.0;
 /// 단계 도중 읽기 예산을 저장하는 간격 (읽은 양이 이만큼 늘 때마다).
 pub const PROGRESS_SAVE_BYTES: u64 = 64 * MIB;
-/// 매핑을 유지하는 동안 작업 집합을 재는 간격 (해제를 늦추지 않게 해제 때는 재지 않고 마지막 값을 기록).
-pub const WORKING_SET_SAMPLE_MS: u64 = 60_000;
 
-// ---- R-6 매핑 유지와 해제 ----
-/// 그 플레이의 첫 프로세스가 실행된 때부터 이만큼 지나면 해제합니다 (5.6).
-pub const HOLD_DEADLINE_MS: u64 = 300_000;
 /// 첫 긴 로딩 끝: 게임 읽기가 이만큼 넘게 이어진 뒤 이만큼 조용함.
 pub const LOAD_READ_MIN_MS: u64 = 20_000;
 pub const LOAD_QUIET_MS: u64 = 15_000;
@@ -200,8 +163,6 @@ pub const EXE_GRACE_MS: u64 = 20_000;
 pub const FAST_EXIT_MS: u64 = 60_000;
 pub const FAST_EXIT_LIMIT: u32 = 2;
 pub const UPDATE_PAUSE_MS: u64 = 30 * 60_000;
-/// 매핑을 유지하지 않는 비교용 플레이를 게임마다 이 횟수까지만 하고, 그 뒤에는 항상 매핑을 유지합니다.
-pub const NO_HOLD_PLAY_LIMIT: u32 = 2;
 
 // ---- R-11 자원 ----
 /// 프로세스 표본 주기 (한 번에 약 수 ms 의 CPU 가 들어 1 초면 한 코어의 1% 미만이고, 로딩 중 0.16 코어 목표 안에서 게임이 실행된 것을 1 초 안에 알아챔).
@@ -218,10 +179,8 @@ mod tests {
 
     #[test]
     fn r11_resource_limits_stay_small() {
-        // 읽기 한 번은 1 MiB 묶음, 폴트 조회는 64 MiB 마다, 프로세스 표본은 1초에 한 번보다 잦지 않음
+        // 프로세스 표본은 1초에 한 번보다 잦지 않음
         const {
-            assert!(BUNDLE_BYTES <= MIB);
-            assert!(FAULT_CHECK_BYTES >= 64 * MIB && SUSPECT_CHECK_BYTES >= 8 * MIB);
             assert!(TOUCH_POLL_MS >= 500 && PLAN_STAMP_CHECK_MS >= 1000);
             // 한 단계(표본 주기)는 가용 메모리가 하한 아래로 내려간 뒤 2초 안에 뷰를 해제할 수 있는 길이
             assert!(PROCESS_SAMPLE_MS + 500 <= 2000);
@@ -230,8 +189,7 @@ mod tests {
             // 매핑을 유지하는 부분은 2560 MiB, 예열 전용 부분까지 4096 MiB 를 넘지 않고, 하한의 범위는 1~16 GiB
             assert!(HOLD_SET_CAP_BYTES <= 2560 * MIB && SET_CAP_BYTES <= 4096 * MIB);
             assert!(HOLD_FLOOR_MIN_MIB >= 1024 && HOLD_FLOOR_MAX_MIB <= 16384);
-            // 단계 해제는 한 단계에 512 MiB 까지, 하루 읽기는 디스크마다 32 GiB
-            assert!(RELEASE_BATCH_BYTES * RELEASE_MAX_BATCHES_PER_STEP as u64 <= 512 * MIB);
+            // 하루 읽기는 디스크마다 32 GiB
             assert!(DAILY_DISK_READ_BYTES == 32 * 1024 * MIB);
         }
     }

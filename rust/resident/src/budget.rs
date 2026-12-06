@@ -1,7 +1,7 @@
 //! 하루 읽기 예산과 빠른 종료 횟수 (R-2, R-7, 5.1, 5.6). 서비스가 다시 시작해도 이어지도록 `state.json` 에 담는 값입니다.
 
 use crate::constants::{DAILY_DISK_READ_BYTES, FAST_EXIT_LIMIT};
-use crate::touch_walk::StopReason;
+use crate::guarded_walk::StopReason;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

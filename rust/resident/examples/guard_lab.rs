@@ -7,12 +7,12 @@
 //! 표준 입력 한 줄: `go`(읽기 시작, `--wait-go` 일 때), `stop`(멈춤 신호). 표준 출력: `READY`(시작 대기), `MID`(처리량이 N MiB 를 넘은 순간), `DONE`.
 
 use astercache_resident::guarded_walk::{lift, probe, GuardedReadBackend, ReadResult};
+use astercache_resident::guarded_walk::{SkipReason, StopCheck, StopReason};
 use astercache_resident::os::disk::DiskMonitor;
+use astercache_resident::os::guarded_read::file_identity;
 use astercache_resident::os::guarded_read::{GuardedFile, GuardedReader};
-use astercache_resident::os::mapping::file_identity;
 use astercache_resident::plan::{normalize_path, Range, SetData, SetFile, SetSource};
 use astercache_resident::probe_rules::{missing_ratio, pick_samples};
-use astercache_resident::touch_walk::{SkipReason, StopCheck, StopReason};
 use astercache_resident::warm_rules::ForeignLoadWindow;
 use serde_json::json;
 use std::io::{BufRead, Write};

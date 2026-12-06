@@ -102,6 +102,9 @@ pub struct PlayRecord {
     pub reread_open_failures: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_misses: Option<u32>,
+    /// 반환 때 대기 중이거나 오류·짧은 읽기여서 캐시 적중으로 확인되지 않은 요청 수.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_unconfirmed_requests: Option<u32>,
     /// 디스크로 간 것으로 분류한 요청의 바이트 합: 하루 디스크 읽기 예산에 청구한 양과 같습니다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_miss_request_bytes: Option<u64>,

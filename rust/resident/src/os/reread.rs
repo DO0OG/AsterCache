@@ -699,7 +699,8 @@ mod tests {
         let ranges = vec![Range { file: 0, offset: 0, length, grade: 0 }];
         let ticket = worker.start_round(roots, vec![(0, file)], ranges, 0, 0, 0, Arc::new(PublishGate::new())).expect("회차를 시작함");
         let outcome = wait_outcome(&mut worker);
-        if outcome.opened_files == 1 && outcome.misses == 0 {
+        let opened = outcome.opened_files == 1 && outcome.open_failures == 0 && outcome.open_errors == 0; // 볼륨이 RH 를 주지 않으면 건너뜀
+        if opened && outcome.misses == 0 {
             // 방금 쓴 파일은 캐시에 있어 요청이 캐시에서 끝납니다: 예산 0 이어도 끝까지 읽고 청구할 것이 없음
             assert_eq!(outcome.cache_hits, length);
             assert_eq!(outcome.stopped_reason, None);

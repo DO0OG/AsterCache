@@ -4,7 +4,7 @@ use super::guarded_read::GuardedFile;
 use crate::constants::{
     GUARDED_READ_BYTES, REREAD_CANCEL_MAX_MS, REREAD_PLAY_OPEN_FAILURE_CAP, REREAD_PLAY_REQUEST_CAP_BYTES, REREAD_ROUND_CAP_BYTES, REREAD_ROUND_CPU_MS, REREAD_ROUND_MAX_OPENS, REREAD_SAMPLE_EVERY_MS,
 };
-use crate::guarded_walk::ReadResult;
+use crate::guarded_walk::{ReadObservation, ReadResult};
 use crate::os::memory::standby_sample;
 use crate::plan::{Range, SetFile};
 use crate::reread_rules::StandbySample;
@@ -63,6 +63,8 @@ pub struct RereadOutcome {
     pub stopped_reason: Option<&'static str>,
     pub stop_play: bool,
     pub had_miss: bool,
+    /// 디스크로 간 요청이 남은 하루 예산을 넘겼는가: 취소 같은 다른 멈춤 까닭과 따로 보존해 압박이 풀려도 다시 발행하지 않게 합니다.
+    pub budget_exhausted: bool,
 }
 
 pub struct RereadWorker {
@@ -300,6 +302,7 @@ struct RereadStopCheck<'a> {
     generation_now: &'a AtomicU64,
     cancelled: &'a AtomicBool,
     requested_bytes: &'a AtomicU64,
+    disk_bytes: &'a AtomicU64,
     publish_gate: &'a PublishGate,
     round_gate: &'a PublishGate,
     issued_bytes: u64,
@@ -321,8 +324,12 @@ impl StopCheck for RereadStopCheck<'_> {
         self.requested_bytes.fetch_add(bytes, Ordering::AcqRel);
     }
 
+    fn on_disk_read(&mut self, bytes: u64) {
+        self.disk_bytes.fetch_add(bytes, Ordering::AcqRel);
+    }
+
     fn with_read_issue(&mut self, bytes: u64, issue: &mut dyn FnMut() -> bool) -> bool {
-        let RereadStopCheck { cancelled, generation_now, generation, requested_bytes, publish_gate, round_gate, issued_bytes } = self;
+        let RereadStopCheck { cancelled, generation_now, generation, requested_bytes, publish_gate, round_gate, issued_bytes, .. } = self;
         publish_gate
             .while_open(|| {
                 round_gate
@@ -431,6 +438,12 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
                 }
                 continue;
             }
+            Err(SkipReason::OutOfMemory) => {
+                // 복사 버퍼를 할당하지 못하면 시스템 전체가 메모리가 모자란 때입니다: 이 회차를 멈춥니다.
+                outcome.open_errors += 1;
+                outcome.stopped_reason = Some("buffer_allocation_failed");
+                break;
+            }
             Err(SkipReason::IoCompletionUnconfirmed) => {
                 outcome.open_errors += 1;
                 record_open_failure(&mut outcome, &mut open_failures_used);
@@ -485,6 +498,7 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
                     generation_now: &job.generation_now,
                     cancelled: &job.cancelled,
                     requested_bytes: &job.requested_bytes,
+                    disk_bytes: &job.disk_bytes,
                     publish_gate: &job.publish_gate,
                     round_gate: &job.round_gate,
                     issued_bytes: 0,
@@ -505,28 +519,9 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
                 };
                 let mut skip_range_remainder = false;
                 if let Some(observation) = observation {
-                    outcome.cancel_wait_max_ms = outcome.cancel_wait_max_ms.max(observation.cancel_wait_ms);
-                    let miss = !observation.cache_hit;
-                    if miss {
-                        outcome.misses = outcome.misses.saturating_add(1);
-                        outcome.miss_bytes = outcome.miss_bytes.saturating_add(length);
-                        miss_bytes_used = miss_bytes_used.saturating_add(length);
-                        job.disk_bytes.fetch_add(length, Ordering::AcqRel);
-                        // 하루 예산은 디스크로 간 요청에만 청구합니다: 청구할 예산이 없는 요청이 나오면 그때 멈춥니다 (캐시에서 끝난 요청은 예산과 무관).
-                        if charge_disk_request(&mut daily_remaining, length) && outcome.stopped_reason.is_none() {
-                            outcome.stopped_reason = Some("daily_read_budget");
-                        }
-                        outcome.had_miss = true;
-                        outcome.excluded_ranges.push(Range { file: file_index, offset, length: end - offset, grade: range.grade });
-                        if observation.cancel_wait_ms > REREAD_CANCEL_MAX_MS as f64 {
-                            outcome.stopped_reason = Some("cancel_completion_over_100ms");
-                            outcome.stop_play = true;
-                        }
-                        // 빗나간 조각의 나머지는 이 플레이에서 건너뜁니다.
-                        skip_range_remainder = true;
-                    } else if matches!(result, ReadResult::Completed(_)) {
-                        outcome.cache_hits = outcome.cache_hits.saturating_add(length);
-                    }
+                    let missed_range = Range { file: file_index, offset, length: end - offset, grade: range.grade };
+                    skip_range_remainder =
+                        account_observation(&mut outcome, &mut daily_remaining, &mut miss_bytes_used, &observation, matches!(result, ReadResult::Completed(_)), length, missed_range);
                 } else if !matches!(result, ReadResult::Stopped { .. }) {
                     outcome.open_errors += 1;
                 }
@@ -580,6 +575,35 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
         outcome.stop_play = true;
     }
     finish(outcome, started, cpu_end.map(|end| end.saturating_sub(cpu_start)))
+}
+
+/// 읽기 관측 하나를 회차 집계에 반영합니다 (읽기 도구와 분리해 가짜 관측으로 시험합니다). 빗나감이면 true: 그 범위의 나머지는 이 플레이에서 건너뜁니다.
+/// 디스크로 간 요청의 바이트는 읽기 도구가 취소 완료를 기다리기 전에 `on_disk_read` 로 이미 `disk_bytes` 에 더했습니다.
+fn account_observation(outcome: &mut RereadOutcome, daily_remaining: &mut u64, miss_bytes_used: &mut u64, observation: &ReadObservation, completed: bool, length: u64, missed_range: Range) -> bool {
+    outcome.cancel_wait_max_ms = outcome.cancel_wait_max_ms.max(observation.cancel_wait_ms);
+    if observation.cache_hit {
+        if completed {
+            outcome.cache_hits = outcome.cache_hits.saturating_add(length);
+        }
+        return false;
+    }
+    outcome.misses = outcome.misses.saturating_add(1);
+    outcome.miss_bytes = outcome.miss_bytes.saturating_add(length);
+    *miss_bytes_used = miss_bytes_used.saturating_add(length);
+    // 하루 예산은 디스크로 간 요청에만 청구합니다: 청구할 예산이 없는 요청이 나오면 그때 멈춥니다 (캐시에서 끝난 요청은 예산과 무관).
+    if charge_disk_request(daily_remaining, length) {
+        outcome.budget_exhausted = true;
+        if outcome.stopped_reason.is_none() {
+            outcome.stopped_reason = Some("daily_read_budget");
+        }
+    }
+    outcome.had_miss = true;
+    outcome.excluded_ranges.push(missed_range);
+    if observation.cancel_wait_ms > REREAD_CANCEL_MAX_MS as f64 {
+        outcome.stopped_reason = Some("cancel_completion_over_100ms");
+        outcome.stop_play = true;
+    }
+    true
 }
 
 /// 디스크로 간 요청 하나를 하루 예산에서 청구합니다. 남은 예산이 모자라면 true: 그 요청은 이미 디스크를 읽었으므로 예산은 0 까지 내리고 회차를 멈춥니다.
@@ -641,6 +665,7 @@ mod tests {
             generation_now: &generation_now,
             cancelled: &cancelled,
             requested_bytes: &requested_bytes,
+            disk_bytes: &AtomicU64::new(0),
             publish_gate: &publish_gate,
             round_gate: &round_gate,
             issued_bytes: 0,
@@ -683,35 +708,81 @@ mod tests {
         }
     }
 
-    #[test]
-    fn r4_a_round_with_no_daily_budget_keeps_going_while_requests_end_in_the_cache() {
-        let dir = std::env::temp_dir().join(format!("astercache_reread_budget_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("a.bin");
-        let length = 4 * GUARDED_READ_BYTES;
-        std::fs::write(&path, vec![3u8; length as usize]).unwrap();
-        let (file_ref, file_length, mtime_filetime) = super::super::mapping::file_identity(&std::fs::File::open(&path).unwrap()).unwrap();
-        let file = SetFile { path: path.to_string_lossy().into_owned(), file_ref, length: file_length, mtime_filetime, in_roots: true, hold: true };
-        let roots = vec![crate::plan::normalize_path(&dir.to_string_lossy())];
+    fn observation(cache_hit: bool, cancel_wait_ms: f64) -> ReadObservation {
+        ReadObservation { cache_hit, elapsed_ms: 0.5, pending_at_return: !cache_hit, issue_ms: 0.1, cancel_wait_ms }
+    }
 
-        let mut worker = RereadWorker::spawn(Instant::now()).unwrap();
-        let ranges = vec![Range { file: 0, offset: 0, length, grade: 0 }];
-        let ticket = worker.start_round(roots, vec![(0, file)], ranges, 0, 0, 0, Arc::new(PublishGate::new())).expect("회차를 시작함");
-        let outcome = wait_outcome(&mut worker);
-        let opened = outcome.opened_files == 1 && outcome.open_failures == 0 && outcome.open_errors == 0; // 볼륨이 RH 를 주지 않으면 건너뜀
-        if opened && outcome.misses == 0 {
-            // 방금 쓴 파일은 캐시에 있어 요청이 캐시에서 끝납니다: 예산 0 이어도 끝까지 읽고 청구할 것이 없음
-            assert_eq!(outcome.cache_hits, length);
-            assert_eq!(outcome.stopped_reason, None);
-            assert_eq!(ticket.disk_bytes.load(Ordering::Acquire), 0);
-            assert_eq!(ticket.requested_bytes.load(Ordering::Acquire), length);
-        } else if outcome.misses > 0 {
-            // 이 PC 에서 캐시에 없었다면 디스크로 간 요청에서 멈추고 그 바이트만 청구 대상
-            assert_eq!(outcome.stopped_reason, Some("daily_read_budget"));
-            assert_eq!(ticket.disk_bytes.load(Ordering::Acquire), outcome.miss_bytes);
+    fn missed() -> Range {
+        Range { file: 0, offset: 0, length: GUARDED_READ_BYTES, grade: 1 }
+    }
+
+    #[test]
+    fn r4_requests_that_end_in_the_cache_do_not_touch_a_zero_daily_budget() {
+        let (mut outcome, mut daily, mut miss_used) = (RereadOutcome::default(), 0u64, 0u64);
+        for _ in 0..3 {
+            assert!(!account_observation(&mut outcome, &mut daily, &mut miss_used, &observation(true, 0.0), true, GUARDED_READ_BYTES, missed()));
         }
-        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(outcome.cache_hits, 3 * GUARDED_READ_BYTES);
+        assert_eq!((outcome.misses, outcome.stopped_reason, outcome.budget_exhausted, miss_used), (0, None, false, 0));
+        // 취소돼 끝나지 않은 적중 분류는 캐시에서 끝난 양으로 세지 않음
+        assert!(!account_observation(&mut outcome, &mut daily, &mut miss_used, &observation(true, 0.0), false, GUARDED_READ_BYTES, missed()));
+        assert_eq!(outcome.cache_hits, 3 * GUARDED_READ_BYTES);
+    }
+
+    #[test]
+    fn r4_a_request_that_went_to_disk_stops_the_round_only_when_no_budget_is_left() {
+        let (mut outcome, mut daily, mut miss_used) = (RereadOutcome::default(), 2 * GUARDED_READ_BYTES, 0u64);
+        assert!(account_observation(&mut outcome, &mut daily, &mut miss_used, &observation(false, 0.0), true, GUARDED_READ_BYTES, missed()), "빗나감은 그 범위의 나머지를 건너뜀");
+        assert_eq!(
+            (outcome.misses, outcome.miss_bytes, miss_used, daily, outcome.budget_exhausted, outcome.stopped_reason),
+            (1, GUARDED_READ_BYTES, GUARDED_READ_BYTES, GUARDED_READ_BYTES, false, None)
+        );
+        assert_eq!(outcome.excluded_ranges, [missed()]);
+
+        daily = 0;
+        account_observation(&mut outcome, &mut daily, &mut miss_used, &observation(false, 0.0), true, GUARDED_READ_BYTES, missed());
+        assert!(outcome.budget_exhausted);
+        assert_eq!(outcome.stopped_reason, Some("daily_read_budget"));
+    }
+
+    #[test]
+    fn r4_budget_exhaustion_is_kept_even_when_a_cancel_already_named_the_stop_reason() {
+        let mut outcome = RereadOutcome { stopped_reason: Some("generation_invalidated"), ..RereadOutcome::default() };
+        let (mut daily, mut miss_used) = (0u64, 0u64);
+        // 압박 취소로 펜딩 읽기가 멈춘 뒤에도 예산 초과는 따로 남아, 압박이 풀려도 다시 발행하지 않음
+        account_observation(&mut outcome, &mut daily, &mut miss_used, &observation(false, 3.0), false, GUARDED_READ_BYTES, missed());
+        assert!(outcome.budget_exhausted);
+        assert_eq!(outcome.stopped_reason, Some("generation_invalidated"));
+        assert!(!outcome.stop_play);
+    }
+
+    #[test]
+    fn r4_a_cancel_that_takes_over_100_ms_stops_the_play() {
+        let (mut outcome, mut daily, mut miss_used) = (RereadOutcome::default(), u64::MAX, 0u64);
+        account_observation(&mut outcome, &mut daily, &mut miss_used, &observation(false, REREAD_CANCEL_MAX_MS as f64 + 1.0), false, GUARDED_READ_BYTES, missed());
+        assert!(outcome.stop_play);
+        assert_eq!(outcome.stopped_reason, Some("cancel_completion_over_100ms"));
+        assert!(outcome.cancel_wait_max_ms > REREAD_CANCEL_MAX_MS as f64);
+    }
+
+    #[test]
+    fn r4_disk_bytes_are_added_before_the_cancel_wait_through_the_stop_check_hook() {
+        let (publish_gate, round_gate) = (PublishGate::new(), PublishGate::new());
+        let (cancelled, generation_now, requested, disk) = (AtomicBool::new(false), AtomicU64::new(1), AtomicU64::new(0), AtomicU64::new(0));
+        let mut stop = RereadStopCheck {
+            generation: 1,
+            generation_now: &generation_now,
+            cancelled: &cancelled,
+            requested_bytes: &requested,
+            disk_bytes: &disk,
+            publish_gate: &publish_gate,
+            round_gate: &round_gate,
+            issued_bytes: 0,
+        };
+        stop.on_disk_read(GUARDED_READ_BYTES);
+        stop.on_disk_read(GUARDED_READ_BYTES);
+        assert_eq!(disk.load(Ordering::Acquire), 2 * GUARDED_READ_BYTES);
+        assert_eq!(requested.load(Ordering::Acquire), 0, "요청 바이트와 디스크 바이트는 따로 셈");
     }
 
     #[test]

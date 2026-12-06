@@ -108,6 +108,8 @@ pub enum SkipReason {
     ResponseThreadUnavailable,
     /// CancelIoEx·핸들 닫기 뒤에도 완료가 확인되지 않아 I/O 버퍼를 보존했습니다.
     IoCompletionUnconfirmed,
+    /// 읽기 복사 버퍼를 할당하지 못함 (R4 회차를 멈춥니다).
+    OutOfMemory,
 }
 
 impl SkipReason {
@@ -126,6 +128,7 @@ impl SkipReason {
             SkipReason::Read(_) => "read_failed",
             SkipReason::ResponseThreadUnavailable => "response_thread_unavailable",
             SkipReason::IoCompletionUnconfirmed => "io_completion_unconfirmed",
+            SkipReason::OutOfMemory => "out_of_memory",
         }
     }
 }
@@ -279,6 +282,9 @@ pub trait StopCheck {
     fn on_read_progress(&mut self, _read_bytes: u64) {}
 
     fn on_cache_read(&mut self, _cache_hit: bool, _bytes: u64, _elapsed_ms: f64) {}
+
+    /// R4: 캐시 밖(디스크)으로 간 것으로 분류한 요청을 취소 완료를 기다리기 전에 알립니다.
+    fn on_disk_read(&mut self, _bytes: u64) {}
 
     fn stop_for_read_delay(&mut self) -> Option<StopReason> {
         None

@@ -83,6 +83,12 @@ pub const REREAD_BETA_NUMERATOR: u64 = 1;
 pub const REREAD_BETA_DENOMINATOR: u64 = 3;
 /// 한 플레이에서 발행하는 요청 바이트의 상한 (취소 요청도 요청 길이로 셉니다).
 pub const REREAD_PLAY_REQUEST_CAP_BYTES: u64 = 16 * MIB;
+/// 한 플레이에서 발행하는 다시 읽기 요청 바이트 전체(캐시에서 끝난 것으로 분류한 요청 포함)의 상한: 넘으면 그 플레이의 다시 읽기를 멈춥니다.
+/// 회차당 최대 1 GiB, 첫 긴 로딩에 10~13회차, 한 플레이 수십 회차를 덮는 값입니다. 장치에서 읽혔는데 1 ms 안에 끝나 캐시로 분류된 요청이
+/// 하루 예산과 빗나감 한도를 피해 끝없이 되풀이되는 것을 막습니다.
+pub const REREAD_PLAY_TOTAL_REQUEST_CAP_BYTES: u64 = 64 * 1024 * MIB;
+/// 서비스 종료 때 취소한 회차의 마지막 결과를 기다리는 최대 시간.
+pub const REREAD_SHUTDOWN_SETTLE_MS: u64 = 1000;
 /// 회차당 읽기·파일 열기·작업 스레드 CPU 상한.
 pub const REREAD_ROUND_CAP_BYTES: u64 = 1024 * MIB;
 pub const REREAD_ROUND_MAX_OPENS: usize = 128;
@@ -99,6 +105,9 @@ pub const REREAD_PLAY_OPEN_FAILURE_CAP: u32 = 64;
 /// 다시 읽기는 커밋을 쓰지 않으므로(복사 버퍼 1 MiB) 커밋 여유는 이 판정에 넣지 않습니다.
 pub const REREAD_PAGEFILE_WINDOW_MS: u64 = 5_000;
 pub const REREAD_PAGEFILE_WRITE_MIN_BYTES: u64 = 16 * MIB;
+/// 커밋 여유(커밋 한도 − 커밋 사용)가 이 값 아래면 회차를 건너뜁니다. 다시 읽기는 파일을 열 때 1 MiB 복사 버퍼와 응답 스레드 스택만 커밋하므로
+/// 3 GiB 하한은 과했습니다. 시스템 전체의 할당이 실패하기 직전인 구간에서만 새 할당을 하지 않으려는 하한입니다.
+pub const REREAD_COMMIT_HEADROOM_MIN_MIB: u64 = 512;
 /// 한 회차에서 버퍼 복사용으로 하나만 둡니다.
 pub const REREAD_COPY_BUFFER_BYTES: u64 = MIB;
 /// `ReadFile` 호출부터 `OVERLAPPED.Internal` 을 읽은 직후까지 이 시간 이상 걸렸으면, 펜딩이 아니어도 디스크 읽기로 셉니다 (읽는 스레드가 밀린 사이에 끝난 읽기를 적중으로 세지 않음).

@@ -9,6 +9,7 @@ using Xunit;
 namespace AsterCache.Tests.Cli;
 
 /// aster learn: 인자, 출력 형식, trace.json 저장. 세션은 가짜입니다 (관리자 ETW 는 실행하지 않음).
+[Collection(CliTests.VolumeSeam)] // 안티치트 판정 정적 값을 고치고 되돌리므로 같은 정적 값을 쓰는 다른 CLI 시험과 겹쳐 돌지 않게 함
 public sealed class LearnCommandTests : IDisposable
 {
     private const long Mib = 1L << 20;

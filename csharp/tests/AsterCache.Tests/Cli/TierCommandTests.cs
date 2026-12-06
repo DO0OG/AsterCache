@@ -14,6 +14,7 @@ namespace AsterCache.Tests.Cli;
 
 /// aster tier status|apply|revert|clean: 출력 형식 (한 줄 JSON), 거부 사유, 관리자 요구, 되돌림·정리. 파일 시스템은 메모리 가짜이고 (실제 링크 왕복 하나만 임시 폴더 + 링크 권한이 있을 때),
 /// 데이터 폴더는 임시 폴더입니다 (ProgramData 의 실제 설정·저널은 쓰지 않음).
+[Collection(CliTests.VolumeSeam)] // 안티치트 판정 정적 값을 고치고 되돌리므로 같은 정적 값을 쓰는 다른 CLI 시험과 겹쳐 돌지 않게 함
 public sealed class TierCommandTests : IDisposable
 {
     private readonly (Func<bool> Admin, Func<ITierFs> Fs, Func<string, bool?> Hdd, Func<GameSettings, bool> Running, Func<GameSettings, string?> Cheat, Func<string> Sys, Func<SsdTierSettings, ITierFs, TierRootChoice> Root) _saved =

@@ -16,7 +16,7 @@ using AsterCache.Windows;
 
 namespace AsterCache.Tray;
 
-/// 고정 볼륨 한 개의 사실 (시험은 가짜 목록을 줍니다). IncursSeekPenalty: true HDD, false SSD, null 알 수 없음.
+/// 고정 볼륨 한 개의 사실 (테스트는 가짜 목록을 줍니다). IncursSeekPenalty: true HDD, false SSD, null 알 수 없음.
 public sealed record DriveFacts(string Letter, string Label, string FileSystem, long TotalBytes, long FreeBytes, string Model, bool? IncursSeekPenalty);
 
 public interface IDriveSource
@@ -79,7 +79,7 @@ public sealed class ManageViewModel(
     // 배치 판정은 백그라운드 스레드가 채우고 화면 스레드가 읽으므로 동시 사전. 마지막으로 안 판정을 계속 보여 주고, 계획·저널 수정 시각이 같으면 다시 묻지 않습니다.
     private readonly ConcurrentDictionary<string, GameStatus> _status = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, (DateTime Plan, DateTime Journal, DateTime At)> _checked = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, int> _generation = new(StringComparer.OrdinalIgnoreCase); // 게임별: 배치를 바꾸는 동작이 끝날 때마다 올림
+    private readonly ConcurrentDictionary<string, int> _generation = new(StringComparer.OrdinalIgnoreCase); // 게임별: 배치를 바꾸는 동작이 끝날 때마다 늘림
     private readonly FileMetadataCache<AutoStatusFile> _autoCache = new();
     private readonly FileMetadataCache<IReadOnlyList<LoadSample>> _samplesCache = new();
     private readonly FileMetadataCache<PlayRecords> _playCache = new();
@@ -124,13 +124,13 @@ public sealed class ManageViewModel(
 
     private IReadOnlyList<GameSettings> Games => tray.Settings?.Games ?? [];
 
-    // ---- 순수 계산 (시험 대상) ----
+    // ---- 순수 계산 (테스트 대상) ----
 
     public static string KindOf(bool? incursSeekPenalty) => incursSeekPenalty switch { true => "HDD", false => "SSD", _ => L.T("Kind_Unknown") };
 
     public static string Size(long bytes) => bytes >= 1L << 40 ? $"{bytes / (double)(1L << 40):F1} TiB" : bytes >= 1L << 30 ? $"{bytes / (double)(1L << 30):F1} GiB" : $"{bytes >> 20} MiB";
 
-    /// 핫 바이트 전체를 담는 존 크기 (MiB): 1.1 배를 16 MiB 단위로 올림, 최소 16.
+    /// 핫 바이트 전체를 담는 재배치 영역 크기 (MiB): 1.1 배를 16 MiB 단위로 올림, 최소 16.
     public static long ZoneMib(long hotBytes)
     {
         long padded = ((hotBytes * 11) + 9) / 10;
@@ -139,7 +139,7 @@ public sealed class ManageViewModel(
     }
 
     /// exe 파일 하나로 등록 입력을 채웁니다: 원점 루트·허용 루트는 exe 폴더, 이름은 파일 이름에서 (영문·숫자·. _ - 만).
-    /// 트레이스는 aster plan 이 계획 옆에 쓰는 이름 (<계획>.prefetch.json) 으로 잡습니다.
+    /// 추적 기록은 aster plan 이 계획 옆에 쓰는 이름 (<계획>.prefetch.json) 으로 잡습니다.
     public static GameInput InferGame(string exePath, string volumeLabel, string plansDir)
     {
         string folder = Path.GetDirectoryName(exePath)!.TrimEnd('\\');
@@ -332,7 +332,7 @@ public sealed class ManageViewModel(
         return Get(e, "warmed_mib") is long w && Get(e, "hot_mib") is long h && w < h ? ("partial", L.T("State_Partial", w, h)) : ("ready", L.T("State_Ready"));
     }
 
-    // 기본 화면에 남길 사유: 자동 단계의 대기·실패 사유, 예열이 준비 상태가 아닌 까닭 (마지막 시도의 건너뜀·실패), 이어 옮기기 필요·확인 오류.
+    // 기본 화면에 남길 사유: 자동 단계의 대기·실패 사유, 예열이 준비 상태가 아닌 이유 (마지막 시도의 건너뜀·실패), 이어 옮기기 필요·확인 오류.
     private string HoldReasons(string name, AutoGame? a, string prewarmKind, string verdict)
     {
         var why = new List<string>();
@@ -433,7 +433,7 @@ public sealed class ManageViewModel(
         return lines;
     }
 
-    /// 상태 탭 머리의 두 줄: 감시기 방식과 마지막 예열.
+    /// 상태 탭 상단의 두 줄: 감시기 방식과 마지막 예열.
     public (string Watcher, string LastPrewarm) StatusInfo() => (L.T("Status_Watcher", tray.Settings?.Watcher ?? L.T("Word_Unknown")), LastPrewarm());
 
     /// 자동 진행 집계 (아직 auto_status.json 을 못 읽었으면 null).
@@ -609,7 +609,7 @@ public sealed class ManageViewModel(
 
     // ---- 게임 동작 ----
 
-    /// 트레이스 수집 (관리자). 게임 프로세스가 뜬 뒤 사라지면, 또는 stop 이 취소되면 stop-file 로 aster 를 정상 종료시킵니다.
+    /// 추적 수집 (관리자). 게임 프로세스가 실행된 뒤 사라지면, 또는 stop 이 취소되면 stop-file 로 aster 를 정상 종료시킵니다.
     /// stop-file 은 일반 사용자가 쓸 수 있는 임시 폴더에 둡니다 (계획 폴더는 관리자 전용).
     public ActionResult CollectTrace(string name, Action<string> progress, CancellationToken stop)
     {
@@ -654,7 +654,7 @@ public sealed class ManageViewModel(
             : L.T("Trace_None", tray.DisplayName(g.Name)));
     }
 
-    /// 계획 만들기: 먼저 --dry-run 으로 핫 바이트를 보고 존 크기를 정한 뒤 (ZoneMib) 같은 트레이스로 계획을 씁니다 (계획 폴더는 관리자 전용이라 승격).
+    /// 계획 만들기: 먼저 --dry-run 으로 핫 바이트를 보고 재배치 영역 크기를 정한 뒤 (ZoneMib) 같은 추적 기록으로 계획을 씁니다 (계획 폴더는 관리자 전용이라 승격).
     public ActionResult MakePlan(string name, Action<string> progress)
     {
         if (Find(name) is not { } g)
@@ -714,7 +714,7 @@ public sealed class ManageViewModel(
         }
     }
 
-    /// 재배치 실행: 승격 apply --dry-run (존 시작을 정해 계획에 저장) 뒤 --execute. 진행률은 저널 줄 수. 끝나면 verify.
+    /// 재배치 실행: 승격 apply --dry-run (재배치 영역 시작을 정해 계획에 저장) 뒤 --execute. 진행률은 저널 줄 수. 끝나면 verify.
     /// 저장된 계획과 저널이 서로 다른 계획이면 (dry-run 이 "journal belongs to a different plan" 으로 거절) 활성 계획으로 잔여 재계획을 한 번 하고 dry-run 부터 한 번만 다시 시도합니다.
     public ActionResult Apply(string name, Action<string> progress)
     {
@@ -816,7 +816,7 @@ public sealed class ManageViewModel(
             + (done ? string.Empty : L.T("Apply_Resume")));
     }
 
-    /// 측정: aster prefetch --execute --timing 1회 (한 번 읽으면 파일 캐시가 데워지므로 같은 값을 다시 재려면 캐시를 비워야 함).
+    /// 측정: aster prefetch --execute --timing 1회 (한 번 읽으면 파일 캐시에 남으므로 같은 값을 다시 재려면 캐시를 비워야 함).
     public ActionResult Measure(string name)
     {
         if (Find(name) is not { } g)
@@ -1019,7 +1019,7 @@ public sealed class ManageViewModel(
         return Report(false, L.T(failKey, tray.DisplayName(name), why.Length > 300 ? why[..300] + "..." : why) + hint);
     }
 
-    /// PlanRejected 사유를 안내 문구로 바꿉니다 (영어 원문은 호출자가 메시지에 그대로 둡니다). zone_not_free 는 존 뒤 공간이 다른 파일 소유라는 뜻입니다.
+    /// PlanRejected 사유를 안내 문구로 바꿉니다 (영어 원문은 호출자가 메시지에 그대로 둡니다). zone_not_free 는 재배치 영역 뒤 공간이 다른 파일 소유라는 뜻입니다.
     public static string PlanRejectedHint(string reason) =>
         reason.StartsWith("zone_not_free", StringComparison.Ordinal) ? L.T("Plan_ZoneNotFree") : L.T("Plan_Rejected", reason);
 
@@ -1033,7 +1033,7 @@ public sealed class ManageViewModel(
 /// aster 명령줄 조립 (옵션 이름은 Cli/Commands 의 ArgOption 과 같음).
 public static class AsterArgs
 {
-    /// 트레이스 수집 상한 (초): 멈추는 길이 모두 막혀도 세션이 영원히 남지 않게 함.
+    /// 추적 수집 상한 (초): 멈추는 길이 모두 막혀도 세션이 영원히 남지 않게 함.
     public const string MaxTraceSeconds = "3600";
 
     /// 예열·자동 상태 경로는 항상 넘깁니다 (없으면 aster 가 %ProgramData% 를 읽음).
@@ -1054,7 +1054,7 @@ public static class AsterArgs
         ["plan", "--trace", trace, "--origin-root", originRoot, "--zone-mib", zoneMib.ToString(CultureInfo.InvariantCulture), .. output is null ? ["--dry-run"] : new[] { "--out", output },
             .. output is null || journal is null ? [] : new[] { "--journal", journal }];
 
-    /// 트레이스 없이 활성 계획의 Order 를 후보로 잔여 재계획 (이미 옮긴 범위는 고정, 저널은 보관).
+    /// 추적 기록 없이 활성 계획의 Order 를 후보로 잔여 재계획 (이미 옮긴 범위는 고정, 저널은 보관).
     public static string[] Replan(string plan, string journal) => ["plan", "--from-plan", plan, "--out", plan, "--journal", journal];
 
     public static string[] Apply(string plan, string journal, IEnumerable<string> allowedRoots, string label, bool execute) =>

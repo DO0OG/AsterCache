@@ -26,7 +26,7 @@ public readonly record struct PerReadDiskRead(
 /// 플레이 기록 (PlayRecorder) 의 그 플레이 세션 시작: 읽기별 기록의 시각 원점입니다 (play_series 의 t_s 와 같은 원점).
 public readonly record struct PlayOrigin(DateTimeOffset StartedAtUtc, long StartedTick);
 
-/// 추적 세션이 끝난 뒤의 개별 디스크 읽기 완료입니다. Lease 는 이 읽기들이 쥔 서비스 전체 버퍼 예산이고, 더 쓰지 않게 되면 Release 로 돌려줍니다.
+/// 추적 세션이 끝난 뒤의 개별 디스크 읽기 완료입니다. Lease 는 이 읽기들이 점유한 서비스 전체 버퍼 예산이고, 더 쓰지 않게 되면 Release 로 돌려줍니다.
 public sealed record PerReadDiskReadSnapshot(
     DateTimeOffset ObservedAtUtc,
     DateTimeOffset EndedAtUtc,
@@ -53,7 +53,7 @@ public readonly record struct PerReadFileGeneration(ulong FileReference, long Si
 /// 학습에 쓰는 플레이 메타데이터의 끝 부분: 그 플레이의 ETW 유실 수와 파일 표 (Files) 와 같은 순서의 파일 세대.
 public sealed record PerReadLearningMeta(long EventsLost, IReadOnlyList<PerReadFileGeneration> Files);
 
-/// Learning 이 없는 판 1 은 진단에만 쓰고 학습에는 쓰지 않습니다.
+/// Learning 이 없는 버전 1 은 진단에만 쓰고 학습에는 쓰지 않습니다.
 public sealed record PerReadDiskReadLog(
     string SessionId,
     DateTimeOffset PlayStartedAtUtc,
@@ -70,7 +70,7 @@ public static class PerReadDiskReadLogStore
 {
     public const int Version = 1;
 
-    /// 판 2 는 파일별 ChangeTime 이 없고 판 3 부터 이를 저장합니다.
+    /// 버전 2 는 파일별 ChangeTime 이 없고 버전 3 부터 이를 저장합니다.
     public const int PreviousLearningVersion = 2;
     public const int LearningVersion = 3;
     public const int HeaderSize = 96;
@@ -112,7 +112,7 @@ public static class PerReadDiskReadLogStore
         IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, CancellationToken cancellationToken) =>
         WriteForRun(path, snapshot, sessionId, origin, allowedRoots, layout, null, MaxFileBytes, cancellationToken, path);
 
-    /// 학습용 메타데이터를 붙여 (판 2) 플레이 진단 파일을 준비합니다. eventsLost 는 그 플레이의 ETW 유실 수이고,
+    /// 학습용 메타데이터를 붙여 (버전 2) 플레이 진단 파일을 준비합니다. eventsLost 는 그 플레이의 ETW 유실 수이고,
     /// isServiceRead (경로, 파일 오프셋, 길이, 완료 시각 µs → 서비스 자신의 읽기와 겹침) 가 참인 행에는 ServiceReadFlag 를 켭니다.
     public static bool StageForPlay(string path, PerReadDiskReadSnapshot snapshot, string sessionId, PlayOrigin origin,
         IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, long eventsLost, Func<string, long, long, long, bool>? isServiceRead, CancellationToken cancellationToken) =>
@@ -198,7 +198,7 @@ public static class PerReadDiskReadLogStore
                     RowsOf(rows, read, requestNumber, RelativeUs(read.CompletionTimestamp, origin.StartedTick), rangesByDisk, fileNumbers, cancellationToken, layout, learning?.IsServiceRead);
                     if (writtenRows + (long)rows.Count > maxRows)
                     {
-                        // 한 요청의 일부 행만 남지 않게 요청 단위로 적고, 못 들어간 행은 머리의 잘린 수에 더함
+                        // 한 요청의 일부 행만 남지 않게 요청 단위로 적고, 못 들어간 행은 헤더의 잘린 수에 더함
                         truncatedRows += (ulong)rows.Count;
                         continue;
                     }
@@ -461,7 +461,7 @@ public static class PerReadDiskReadLogStore
             long nextBytes = tableBytes + sizeof(uint) + (long)byteCount;
             if (nextBytes + reserveFixedBytes + (nextNumber * reserveBytesPerFile) + RecordSize > maxFileBytes)
             {
-                break; // 뒤에 붙는 학습용 메타데이터 몫도 남겨 둠
+                break; // 뒤에 붙는 학습용 메타데이터 자리도 남겨 둠
             }
 
             fileNumbers[i] = nextNumber++;

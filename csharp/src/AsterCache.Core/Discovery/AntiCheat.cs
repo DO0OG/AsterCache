@@ -82,7 +82,7 @@ public static class AntiCheat
 
     private static bool HasUnknownMarker(string n) => UnknownMarkers.Any(p => Has(n, p));
 
-    /// 실행 중인 프로세스 이름 (파일 이름) 이 안티치트 구성요소인가: 위 파일 이름 규칙과 같고, 사용자 세션에서 뜨는 보조 프로세스 (vgtray.exe 등 vg*.exe) 도 포함. 배경 프로세스 판정이 이런 프로세스를 열지 않으려고 씁니다.
+    /// 실행 중인 프로세스 이름 (파일 이름) 이 안티치트 구성요소인가: 위 파일 이름 규칙과 같고, 사용자 세션에서 실행되는 보조 프로세스 (vgtray.exe 등 vg*.exe) 도 포함. 배경 프로세스 판정이 이런 프로세스를 열지 않으려고 씁니다.
     public static bool IsProcessName(string exe) =>
         IsEac(exe) || IsBattlEye(exe) || IsVanguard(exe) || IsKernel(exe) || (Starts(exe, "vg") && Ends(exe, ".exe")) || Has(exe, "ricochet") || Same(exe, "randgrid.sys") || HasUnknownMarker(exe)
         || Starts(exe, "BlackCipher") || Starts(exe, "GameMon") || Ends(exe, "_BE.exe") || Starts(exe, "SGuard") || Starts(exe, "PnkBstr");
@@ -100,20 +100,20 @@ public static class AntiCheat
     public static string? RiotVanguard(string originRoot, IEnumerable<string> exeNames, bool vanguardInstalled) =>
         vanguardInstalled && (originRoot.Split('\\', '/').Any(s => Same(s, "Riot Games")) || exeNames.Any(e => RiotExes.Any(r => Same(e, r)))) ? "vanguard" : null;
 
-    /// 설정을 읽을 때: anticheat 가 비어 있는 항목 (수동 등록한 리그 오브 레전드 등) 에 Riot 규칙을 적용해 채웁니다. 트레이스·고정·티어가 모두 이 값을 봅니다. Vanguard 확인은 한 번만 합니다.
+    /// 설정을 읽을 때: anticheat 가 비어 있는 항목 (수동 등록한 리그 오브 레전드 등) 에 Riot 규칙을 적용해 채웁니다. 추적·고정·티어가 모두 이 값을 봅니다. Vanguard 확인은 한 번만 합니다.
     public static AsterSettings WithRiotRule(AsterSettings s, Func<bool> vanguardInstalled)
     {
         bool? installed = null;
         return s with { Games = [.. s.Games.Select(g => g.AntiCheat is null && RiotVanguard(g.OriginRoot, g.ExeNames, installed ??= vanguardInstalled()) is { } kind ? g with { AntiCheat = kind } : g)] };
     }
 
-    /// ETW 트레이스를 걸면 안 되는 종류인가: 커널 수준 안티치트 (eac·battleye·vanguard·kernel) 와 탐지 실패 (unknown). 등록 정보에 쓰인 값도 같은 규칙입니다.
+    /// ETW 추적을 걸면 안 되는 종류인가: 커널 수준 안티치트 (eac·battleye·vanguard·kernel) 와 탐지 실패 (unknown). 등록 정보에 쓰인 값도 같은 규칙입니다.
     public static bool ForbidsTrace(string? kind) => Capabilities.Decide(CapabilityFeature.Trace, kind).Outcome == CapabilityOutcome.Block;
 
-    /// 파일 고정 (pin) 을 하면 안 되는 종류: 트레이스 금지 종류 전부와 리코셰 (보호 드라이버가 열린 핸들을 문제 삼을 수 있음). 리코셰는 실측에서 트레이스가 문제없어 트레이스는 허용합니다. SSD 티어는 안티치트가 있으면 종류와 상관없이 거절.
+    /// 파일 고정 (pin) 을 하면 안 되는 종류: 추적 금지 종류 전부와 리코셰 (보호 드라이버가 열린 핸들을 문제 삼을 수 있음). 리코셰는 실측에서 추적이 문제없어 추적은 허용합니다. SSD 티어는 안티치트가 있으면 종류와 상관없이 거절.
     public static bool ForbidsPin(string? kind) => Capabilities.Decide(CapabilityFeature.Pin, kind).Outcome == CapabilityOutcome.Block;
 
-    /// 게임 실행 중 유지 목록 붙들기 (서비스의 읽기 전용 매핑을 게임이 끝날 때까지 유지) 를 하면 안 되는 종류: 트레이스 금지 종류와 같은 범위 (eac·battleye·vanguard·kernel·unknown). 리코셰는 고정과 달리 허용합니다.
+    /// 게임 실행 중 유지 목록 매핑 유지 (서비스의 읽기 전용 매핑을 게임이 끝날 때까지 유지) 를 하면 안 되는 종류: 추적 금지 종류와 같은 범위 (eac·battleye·vanguard·kernel·unknown). 리코셰는 고정과 달리 허용합니다.
     public static bool ForbidsHold(string? kind) => Capabilities.Decide(CapabilityFeature.Hold, kind).Outcome == CapabilityOutcome.Block;
 
     private static bool IsEac(string n) =>

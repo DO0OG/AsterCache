@@ -9,7 +9,7 @@ namespace AsterCache.Service;
 /// 디스패처 하나에 하나를 두고 (스트림은 디스패처 스레드에서 차례로 돎) 조회 주기를 스트림 사이에도 공유하며, 스트림마다 BeginStream 으로 기록값을 지웁니다.
 internal sealed class StreamHeadroom(Func<MemoryLists?> lists, Func<long> timestamp)
 {
-    /// 묶음 크기 위에 더 두는 여유: 판정과 읽기 사이에 게임이 더 잡을 몫. 실측 전에 정한 값입니다.
+    /// 묶음 크기 위에 더 두는 여유: 판정과 읽기 사이에 게임이 더 잡을 메모리. 실측 전에 정한 값입니다.
     public const long SpareBytes = 256L << 20;
 
     /// 직전 조회가 이보다 새로우면 다시 조회하지 않습니다 (초당 4 회 이하). 조회는 시스템 전체 통계를 읽는 호출 한 번이며 플레이 기록이 1 초마다 같은 조회를 합니다.

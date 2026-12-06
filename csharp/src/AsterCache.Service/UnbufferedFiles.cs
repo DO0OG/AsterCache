@@ -13,7 +13,7 @@ internal static class UnbufferedFiles
 
     /// 목록 파일이 없거나 이 게임의 가장 새 집계보다 오래됐는가 (서비스 시작 때 다시 만들지 정함, 집계가 없으면 false).
     public static bool IsStale(GameSettings g, Func<string, DateTimeOffset?> writeTime) =>
-        LoadRefillPlans.IsStale(g, writeTime, PathOf(g)) || LoadRefillPlans.IsStale(g, writeTime, NoCacheReadPathOf(g)); // 캐시 없는 읽기 목록 (붙들기용) 은 같은 때 같이 만듦: 이 목록이 없던 설치본도 서비스 시작 때 한 번 만들어짐
+        LoadRefillPlans.IsStale(g, writeTime, PathOf(g)) || LoadRefillPlans.IsStale(g, writeTime, NoCacheReadPathOf(g)); // 캐시 없는 읽기 목록 (매핑 유지용) 은 같은 때 같이 만듦: 이 목록이 없던 설치본도 서비스 시작 때 한 번 만들어짐
 
     public static string NoCacheReadPathOf(GameSettings g) => NoCacheReadFileStore.PathFor(AutoTracer.RawTracePath(g));
 
@@ -52,7 +52,7 @@ internal static class UnbufferedFiles
         });
     }
 
-    /// 붙들면 손해가 이득보다 큰 파일 (게임이 캐시 없이 읽는 몫이 커서 뷰가 그 읽기를 느리게 하는 손해가 큰 파일, 붙들기가 뺌). 목록이 없거나 읽기 방식을 기록한 플레이가 없으면 빈 집합 → 지금처럼 붙듦.
+    /// 매핑을 유지하면 손해가 이득보다 큰 파일 (게임이 캐시 없이 읽는 비율이 커서 뷰가 그 읽기를 느리게 하는 손해가 큰 파일, 매핑 유지가 뺌). 목록이 없거나 읽기 방식을 기록한 플레이가 없으면 빈 집합 → 지금처럼 매핑을 유지함.
     public static HashSet<string> NoCacheRead(GameSettings g) =>
         NoCacheReadFileStore.Read(NoCacheReadPathOf(g)) is { } list ? new HashSet<string>(list.Files, StringComparer.OrdinalIgnoreCase) : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 

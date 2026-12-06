@@ -10,7 +10,7 @@ using AsterCache.Windows;
 
 namespace AsterCache.Service;
 
-/// 구간별 집합 파일 (원시 트레이스 옆) 을 게임이 끝난 뒤의 기록 처리 때 다시 만들고, 예열이 읽을 때 목록으로 바꿉니다 (순수 계산은 Core 의 LoadPhaseReader·LoadPhaseSetBuilder).
+/// 구간별 범위 목록 파일 (원시 추적 기록 옆) 을 게임이 끝난 뒤의 기록 처리 때 다시 만들고, 예열이 읽을 때 목록으로 바꿉니다 (순수 계산은 Core 의 LoadPhaseReader·LoadPhaseSetBuilder).
 internal static class LoadPhasePlans
 {
     private sealed record Cached(string Mark, LoadPhaseSetFile? File);
@@ -78,7 +78,7 @@ internal static class LoadPhasePlans
         return file;
     }
 
-    /// 읽기 목록에 쓸 행: 집합 파일을 지금 파일 상태 (크기·수정 시각, 집합이 파일 ID 를 적었으면 ID) 로 걸러 구간 순서대로 이은 것. 게임이 실행 중이면 같은 집합 파일의 파일 상태 조회를 다시 쓰고, 실행 전·후에는 새로 조회합니다. 집합이 없거나 행이 모두 빠졌으면 null (그러면 기존 목록이 그대로).
+    /// 읽기 목록에 쓸 행: 범위 목록 파일을 지금 파일 상태 (크기·수정 시각, 범위 목록이 파일 ID 를 적었으면 ID) 로 걸러 구간 순서대로 이은 것. 게임이 실행 중이면 같은 범위 목록 파일의 파일 상태 조회를 다시 쓰고, 실행 전·후에는 새로 조회합니다. 범위 목록이 없거나 행이 모두 제외됐으면 null (그러면 기존 목록이 그대로).
     public static List<TraceEvent>? Rows(GameSettings g, Func<bool>? abort = null)
         => Rows(g, LoadRefillPlans.StatOf(g), UsnJournal.FileReference, abort);
 
@@ -189,18 +189,18 @@ internal static class LoadPhasePlans
         return rows.Count == 0 ? null : rows;
     }
 
-    /// 켜짐 설정과 추적 게이트를 통과한 게임의 집합 파일 (꺼져 있거나 추적이 금지된 게임은 파일을 조회하지 않고 null: 예전에 만든 집합이 남아 있어도 쓰지 않음).
+    /// 켜짐 설정과 추적 게이트를 통과한 게임의 범위 목록 파일 (꺼져 있거나 추적이 금지된 게임은 파일을 조회하지 않고 null: 예전에 만든 범위 목록이 남아 있어도 쓰지 않음).
     public static LoadPhaseSetFile? SetsOf(GameSettings g, Func<bool> enabled, Func<GameSettings, bool> traceBlocked) =>
         enabled() && !traceBlocked(g) ? Load(g) : null;
 
-    /// 예열 목록과 그 예산 기준·서명이 같은 게이트를 지나 구간별 집합을 보게 연결합니다 (서비스가 시작할 때 한 번).
+    /// 예열 목록과 그 예산 기준·서명이 같은 게이트를 지나 구간별 범위 목록을 보게 연결합니다 (서비스가 시작할 때 한 번).
     public static void Connect(Func<bool> enabled, Func<GameSettings, bool> traceBlocked)
     {
         PrefetchStreamer.PhaseMark = g => enabled() && !traceBlocked(g) ? ActiveMark(g) : null;
         PrefetchStreamer.PhaseRows = g => enabled() && !traceBlocked(g) ? Rows(g) : null;
     }
 
-    /// 읽는 목록의 캐시 서명: 집합 파일의 표시와 실제로 고른 목록 (행 수와 바이트 합). 집합이 목록이 되지 않으면 null.
+    /// 읽는 목록의 캐시 서명: 범위 목록 파일의 표시와 실제로 고른 목록 (행 수와 바이트 합). 범위 목록이 목록이 되지 않으면 null.
     public static string? ActiveMark(GameSettings g)
     {
         if (Rows(g) is not { } rows)
@@ -225,7 +225,7 @@ internal static class LoadPhasePlans
         return Convert.ToHexString(hash.GetHashAndReset());
     }
 
-    /// 한 열쇠 (구간) 가 읽을 목록: 지금 파일 상태로 거른 행을 디스크 위치 순으로 (캐시 없이만 읽히는 파일과 스파스 파일은 지금 예열 목록처럼 뜸). 쓸 블록이 없으면 null.
+    /// 한 키 (구간) 가 읽을 목록: 지금 파일 상태로 거른 행을 디스크 위치 순으로 (캐시 없이만 읽히는 파일과 스파스 파일은 지금 예열 목록에서와 같이 제외함). 쓸 블록이 없으면 null.
     public static List<ReadOp>? Ops(GameSettings g, LoadPhaseSetFile file, LoadPhaseKeySet key, Func<string, FileLayoutInfo?>? layout, CancellationToken stop)
     {
         stop.ThrowIfCancellationRequested();
@@ -241,7 +241,7 @@ internal static class LoadPhasePlans
         return ops.Count == 0 ? null : ops;
     }
 
-    /// 집합 파일의 입력 서명: 파일이 없으면 "-".
+    /// 범위 목록 파일의 입력 서명: 파일이 없으면 "-".
     public static string Mark(GameSettings g)
     {
         try
@@ -265,7 +265,7 @@ internal static class LoadPhasePlans
 
     /// 가변 파일을 표시 파일에 더합니다 (새로 표시한 것이 없으면 null, 있으면 로그 한 줄).
     /// (가) 플레이 기록에서 게임이 쓴 경로가 읽은 파일의 전체 경로에 짧은 접미사가 붙은 꼴이면 (임시 파일에 써서 바꿔 넣음) 그 읽은 파일.
-    /// (나) 지난 집합을 만든 뒤 파일 ID·ChangeTime 이 달라졌거나 크기·수정 시각이 바뀐 집합 파일.
+    /// (나) 지난 범위 목록을 만든 뒤 파일 ID·ChangeTime 이 달라졌거나 크기·수정 시각이 바뀐 범위 목록 파일.
     /// 업데이트인지는 같은 때에 몇 개가 바뀌었는지로만 봅니다 (VolatileFiles.BulkChangedFiles 개 이상이 BulkChangedWindow 안): 적은 수만 바뀐 작은 패치는 게임이 쓴 것으로 잘못 볼 수 있습니다.
     private static string? MarkVolatile(GameSettings g, IReadOnlyList<LoadPhasePlayRecord> plays, IReadOnlyCollection<string> rawPaths, Action checkCancelled)
     {
@@ -360,10 +360,10 @@ internal static class LoadPhasePlans
         }
     }
 
-    /// 플레이 기록으로 집합 파일을 다시 만들어 저장하고 (구간을 가진 열쇠가 없으면 낡은 파일을 지움) 로그 줄들을 돌려줍니다.
+    /// 플레이 기록으로 범위 목록 파일을 다시 만들어 저장하고 (구간을 가진 키가 없으면 낡은 파일을 지움) 로그 줄들을 돌려줍니다.
     /// sessionId 가 있으면 그 세션 (방금 끝난 플레이) 의 구간마다 처음 읽을 때 메모리에 있던 비율 (prewarm-eval 과 같은 계산, 같은 입력 필터) 한 줄도 냅니다.
-    /// keepIfEmpty 가 참이면 (이전 판의 집합을 올린 직후 다시 만드는 경우) 구간을 하나도 만들지 못해도 기존 파일을 지우지 않습니다.
-    /// cancelled 가 참이 되면 (다른 등록 게임이 시작됨) 읽기·계산을 멈추고 진행 중인 집합 저장 없이 OperationCanceledException 으로 물러납니다.
+    /// keepIfEmpty 가 참이면 (이전 버전의 범위 목록을 읽어 온 직후 다시 만드는 경우) 구간을 하나도 만들지 못해도 기존 파일을 지우지 않습니다.
+    /// cancelled 가 참이 되면 (다른 등록 게임이 시작됨) 읽기·계산을 멈추고 진행 중인 범위 목록 저장 없이 OperationCanceledException 으로 물러납니다.
     /// knownGameNames: 설정의 게임 이름 전체 (옛 키의 초 단위 기록이 다른 게임의 것인지 가림). 없으면 새 키 기록만 읽습니다.
     public static List<string> Rebuild(GameSettings g, string seriesDirectory, DateTimeOffset now, string? sessionId = null, Func<bool>? cancelled = null, bool keepIfEmpty = false, IReadOnlyCollection<string>? knownGameNames = null) =>
         Rebuild(g, seriesDirectory, now, out _, sessionId, cancelled, keepIfEmpty, knownGameNames, matchOnly: false);
@@ -394,7 +394,7 @@ internal static class LoadPhasePlans
         var diskLogSkipped = new List<(string Id, string Reason)>();
         List<LoadPhasePlayRecord> diskLogPlays = LoadPhaseReader.ReadDiskLogs(seriesDirectory, g.Name, table, diskLogSkipped, cancelled, knownGameNames); // 경기 범위에만 쓰는 입력: 첫 로딩·가변 표시·읽기 방식에는 들어가지 않음
         CheckCancelled();
-        string? volatileLine = matchOnly ? null : MarkVolatile(g, plays, rawPaths, CheckCancelled); // 집합을 만들기 전에 표시해야 표시한 파일이 이번 집합에서 빠짐
+        string? volatileLine = matchOnly ? null : MarkVolatile(g, plays, rawPaths, CheckCancelled); // 범위 목록을 만들기 전에 표시해야 표시한 파일이 이번 범위 목록에서 제외됨
         CheckCancelled();
         HashSet<string> unbuffered = UnbufferedFiles.Excluded(g);
         CheckCancelled();
@@ -439,7 +439,7 @@ internal static class LoadPhasePlans
 
         long? ChangeTime(string path) => Generation(path).ChangeTime;
 
-        // 읽기 목록의 블록 (Blocks) 은 지금 규칙 (Default, 스파스 파일 뺌) 그대로이고, 지시 파일 전용 블록 (ResidentBlocks) 은 빈도 순 규칙 (FillByFrequency, 한 번만 나온 블록·스파스 파일 포함) 으로 따로 고릅니다.
+        // 읽기 목록의 블록 (Blocks) 은 지금 규칙 (Default, 스파스 파일 뺌) 그대로이고, 계획 파일 전용 블록 (ResidentBlocks) 은 빈도 순 규칙 (FillByFrequency, 한 번만 나온 블록·스파스 파일 포함) 으로 따로 고릅니다.
         CheckCancelled();
         double ramMib = SystemMemory.TotalBytes() / 1048576d;
         CheckCancelled();

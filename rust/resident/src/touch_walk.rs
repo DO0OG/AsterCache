@@ -1,18 +1,18 @@
-//! 집합을 1 MiB 이하 묶음으로 등급이 높은 쪽부터(같은 등급 안에서는 물리 위치 순서로) 만지는 걸음 (R-5, 5.1).
-//! 만지기가 운영체제에서 하는 일(열기·매핑·읽기·하드 폴트 수 조회)은 `TouchBackend` 로 받고, 이 모듈은 순서·멈춤·예산 규칙만 가집니다.
-//! 시계도 읽지 않습니다: 묶음마다 걸린 시간은 백엔드가 재어 돌려주고, 걸음 전체의 경과 시간은 호출한 쪽이 잽니다.
+//! 범위 목록을 1 MiB 이하 묶음으로 등급이 높은 쪽부터(같은 등급 안에서는 물리 위치 순서로) 접근하는 단계 (R-5, 5.1).
+//! 게임 시작 시 접근이 운영체제에서 하는 일(열기·매핑·읽기·하드 폴트 수 조회)은 `TouchBackend` 로 받고, 이 모듈은 순서·멈춤·예산 규칙만 가집니다.
+//! 시계도 읽지 않습니다: 묶음마다 걸린 시간은 백엔드가 재어 돌려주고, 단계 전체의 경과 시간은 호출한 쪽이 잽니다.
 //!
-//! 유휴 올리기와 빠짐 확인은 `guarded_walk` 에서 실제 파일 읽기로 처리하고, 이 모듈은 게임이 뜬 순간의 만지기만 맡습니다.
-//! 쥘 수 없는 파일(`hold: false`)은 어떤 팔에서도 섹션을 만들지 않도록 입력에서 먼저 뺍니다 (섹션을 만들면 그 파일의 캐시가 버려짐).
-//! 만지기가 일으킨 읽기는 하드 폴트 수로 어림해 예산에 넣습니다: 메모리에 있던 묶음은 예산을 쓰지 않고, 식은 파일을 만지면 하루 누계에 반영합니다.
+//! 게임이 실행 중이 아닐 때의 예열과 캐시 점검은 `guarded_walk` 에서 실제 파일 읽기로 처리하고, 이 모듈은 게임이 실행된 순간의 게임 시작 시 접근만 맡습니다.
+//! 매핑을 유지할 수 없는 파일(`hold: false`)은 어떤 플레이에서도 섹션을 만들지 않도록 입력에서 먼저 뺍니다 (섹션을 만들면 그 파일의 캐시가 버려짐).
+//! 게임 시작 시 접근이 일으킨 읽기는 하드 폴트 수로 어림해 예산에 넣습니다: 메모리에 있던 묶음은 예산을 쓰지 않고, 캐시에 없는 파일에 접근하면 하루 누계에 반영합니다.
 //! 하드 폴트 조회는 약 수 ms 의 CPU 가 들므로 묶음마다 하지 않고 64 MiB 마다 (느린 조각이 나오면 8 MiB 마다) 합니다 (`StandbyTouch.cs` 와 같은 방식, R-11).
-//! 시작 만지기처럼 한도(메모리에 없던 몫의 비율·어림한 읽기 상한)를 둔 걸음은 처음 8 MiB 동안만 1 MiB 를 만질 때마다 조회해 한도를 일찍 봅니다.
+//! 게임 시작 시 접근처럼 한도(메모리에 없던 비율·어림한 읽기 상한)를 둔 단계는 처음 8 MiB 동안만 1 MiB 를 접근할 때마다 조회해 한도를 일찍 봅니다.
 
 use crate::constants::{BUNDLE_BYTES, FAULT_CHECK_BYTES, FAULT_READ_BYTES, MAX_GRADE, MIB, SUSPECT_CHECK_BYTES, SUSPECT_CHECK_MIN_MS, SUSPECT_MIN_MS, SUSPECT_MS_PER_MIB, VIEW_RUN_BYTES};
 use crate::plan::SetData;
 use std::collections::{BTreeMap, HashSet};
 
-/// 창 하나가 덮는 파일 안 구간의 폭 상한 (`StandbyTouch.ViewBytes`): 읽기 오류가 나면 그 창의 나머지를 포기하므로 창을 이만큼으로 제한합니다. 뷰의 시작은 할당 단위의 배수여야 합니다.
+/// 창 하나가 포함하는 파일 안 구간의 폭 상한 (`StandbyTouch.ViewBytes`): 읽기 오류가 나면 그 창의 나머지를 포기하므로 창을 이만큼으로 제한합니다. 뷰의 시작은 할당 단위의 배수여야 합니다.
 pub const VIEW_BYTES: u64 = 64 << 20;
 pub const VIEW_GRANULARITY: u64 = 64 << 10;
 
@@ -24,12 +24,12 @@ pub struct Window {
     /// 할당 단위로 내린 창 시작.
     pub start: u64,
     pub end: u64,
-    /// 만질 묶음 (파일 안 오프셋, 길이). 하나가 BUNDLE_BYTES 이하이고 집합의 순서 그대로.
+    /// 접근할 묶음 (파일 안 오프셋, 길이). 하나가 BUNDLE_BYTES 이하이고 범위 목록의 순서 그대로.
     pub bundles: Vec<(u64, u64)>,
 }
 
 impl Window {
-    /// 한 뷰로 덮는 묶음들: 파일 안에서 빈틈 없이 이어지고 합이 `VIEW_RUN_BYTES` 이하입니다 (뷰 수를 줄이되 단계 해제가 잘게 풀리게).
+    /// 한 뷰에 포함되는 묶음들: 파일 안에서 빈틈 없이 이어지고 합이 `VIEW_RUN_BYTES` 이하입니다 (뷰 수를 줄이되 단계 해제가 잘게 해제되게).
     pub fn runs(&self) -> Vec<&[(u64, u64)]> {
         let mut runs = Vec::new();
         let (mut from, mut bytes) = (0usize, 0u64);
@@ -51,8 +51,8 @@ impl Window {
     }
 }
 
-/// 집합의 범위를 등급이 높은 쪽부터, 같은 등급 안에서는 집합의 순서(물리 위치 순서) 그대로 창 단위로 묶습니다.
-/// `allowed_roots` 밖 파일과 쥘 수 없는 파일(`hold: false`)은 뺍니다 (건너뜀은 호출한 쪽이 따로 셈).
+/// 범위 목록의 범위를 등급이 높은 쪽부터, 같은 등급 안에서는 범위 목록의 순서(물리 위치 순서) 그대로 창 단위로 묶습니다.
+/// `allowed_roots` 밖 파일과 매핑을 유지할 수 없는 파일(`hold: false`)은 뺍니다 (건너뜀은 호출한 쪽이 따로 셈).
 pub fn plan_windows(set: &SetData) -> Vec<Window> {
     let mut windows: Vec<Window> = Vec::new();
     for grade in (0..=MAX_GRADE).rev() {
@@ -78,7 +78,7 @@ fn split_bundles(offset: u64, length: u64) -> Vec<(u64, u64)> {
     (0..length.div_ceil(BUNDLE_BYTES)).map(|i| (offset + i * BUNDLE_BYTES, BUNDLE_BYTES.min(length - i * BUNDLE_BYTES))).collect()
 }
 
-/// 묶음 하나를 덮는 뷰의 (파일 안 시작, 길이): 시작은 할당 단위(64 KiB)의 배수로 내림.
+/// 묶음 하나를 포함하는 뷰의 (파일 안 시작, 길이): 시작은 할당 단위(64 KiB)의 배수로 내림.
 pub fn view_span(offset: u64, len: u64) -> (u64, u64) {
     let start = offset & !(VIEW_GRANULARITY - 1);
     (start, offset + len - start)
@@ -90,7 +90,7 @@ pub enum SkipReason {
     Open(i32),
     /// 열 때 공유 위반.
     SharingViolation,
-    /// 파일 ID·길이·수정 시각이 지시 파일과 다름.
+    /// 파일 ID·길이·수정 시각이 계획 파일과 다름.
     IdentityChanged,
     /// 열린 핸들의 최종 경로(정션·링크를 따라간 뒤)가 허용 폴더 밖.
     OutsideRoots,
@@ -98,7 +98,7 @@ pub enum SkipReason {
     Sparse,
     /// 열린 핸들의 속성을 조회하지 못해 스파스인지 알 수 없음: 건너뜁니다.
     AttributesUnknown,
-    /// 지시 파일에서 `hold: false` 인 파일: 섹션을 만들지 않습니다.
+    /// 계획 파일에서 `hold: false` 인 파일: 섹션을 만들지 않습니다.
     HoldNotAllowed,
     /// 섹션 만들기나 뷰 매핑 실패 (오류 번호).
     Map(i32),
@@ -110,7 +110,7 @@ pub enum SkipReason {
     IoCompletionUnconfirmed,
     /// 읽기 복사 버퍼를 할당하지 못함 (R4 회차를 멈춥니다).
     OutOfMemory,
-    /// 열 때 프로세스 표본을 완전하게 뜨지 못해 게임이 없는지 알 수 없음 (유휴 전용 파일): 그 파일은 건너뜁니다.
+    /// 열 때 프로세스 표본을 완전하게 수집하지 못해 게임이 실행 중인지 알 수 없음 (게임이 실행 중이 아닐 때만 예열하는 파일): 그 파일은 건너뜁니다.
     ProcessSampleUnavailable,
     /// 이 순회 중에 변경 알림이 온 유휴 전용 파일: 읽던 것을 멈추고 이 순회에서는 다시 열지 않습니다.
     FileChanged,
@@ -139,25 +139,25 @@ impl SkipReason {
     }
 }
 
-/// 걸음이 멈춘 까닭.
+/// 단계가 멈춘 사유.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
     Completed,
     /// 게임 프로세스 읽기 누계(캐시 적중 포함)가 최근 5초에 80 MiB 를 넘음.
     GameReadRate,
-    /// 가용 메모리가 바닥에 닿음: 쥔 것은 두고, 쥐는 동안의 단계 해제가 이어받습니다.
+    /// 가용 메모리가 하한에 닿음: 유지 중인 것은 두고, 매핑을 유지하는 동안의 단계 해제가 이어받습니다.
     LowMemory,
     /// 가용 메모리를 조회하지 못함.
     MemoryUnknown,
-    /// 시스템의 메모리 부족 알림이 켜졌거나 커밋 여유가 모자람: 만든 뷰를 쥐지 않고 모두 풂.
+    /// 시스템의 메모리 부족 알림이 켜졌거나 커밋 여유가 모자람: 만든 뷰를 유지하지 않고 모두 해제함.
     MemoryEmergency,
-    /// 처음 쥘 때의 한도(가용 − 바닥 − 여유)만큼 만짐.
+    /// 처음 매핑을 유지할 때의 한도(가용 − 하한 − 여유)만큼 접근함.
     TouchCap,
-    /// 쥔 뷰 수가 상한에 닿음: 등급이 낮은 쪽은 쥐지 않습니다.
+    /// 유지 중인 뷰 수가 상한에 닿음: 등급이 낮은 쪽은 유지하지 않습니다.
     ViewCap,
     Deadline,
     GameStarted,
-    /// 걸음 도중 그 게임이 끝남 (20초 유예가 지난 플레이 종료).
+    /// 단계 도중 그 게임이 끝남 (20초 유예가 지난 플레이 종료).
     GameEnded,
     /// 완전한 표본에서 그 게임의 프로세스가 하나도 없음 (20초 유예를 기다리지 않음).
     GameAbsent,
@@ -169,19 +169,19 @@ pub enum StopReason {
     PlanIdle,
     /// 프로세스 표본이 실패하거나 불완전해 게임의 유무를 알 수 없음.
     ProcessSampleUnavailable,
-    /// 게임이 뜬 순간의 만지기 중 그 게임의 업데이트 프로세스가 뜸.
+    /// 게임이 실행된 순간의 게임 시작 시 접근 중 그 게임의 업데이트 프로세스가 실행됨.
     UpdateProcess,
-    /// 집합 파일의 변경 알림이 오거나 변경 감시를 세우지 못함.
+    /// 범위 목록 파일의 변경 알림이 오거나 변경 감시를 세우지 못함.
     FilesChanged,
-    /// 지시 파일의 길이·수정 시각이 바뀜: 걸음이 끝난 뒤 바로 다시 읽음.
+    /// 계획 파일의 길이·수정 시각이 바뀜: 단계가 끝난 뒤 바로 다시 읽음.
     PlanChanged,
     /// 읽기 예산(하루 상한이나 이번 허용량)을 다 씀.
     BudgetExhausted,
-    /// 게임별 하루 읽기 몫을 다 씀.
+    /// 게임별 하루 읽기 할당량을 다 씀.
     GameBudgetExhausted,
-    /// 만진 범위에서 메모리에 없던 몫이 10% 를 넘음.
+    /// 접근한 범위에서 메모리에 없던 비율이 10% 를 넘음.
     ColdPageShareExceeded,
-    /// 시작 만지기의 하드 폴트 읽기 어림 상한에 닿음.
+    /// 게임 시작 시 접근의 하드 폴트 읽기 어림 상한에 닿음.
     ColdReadCap,
     /// 하드 폴트 수를 읽을 수 없어 읽은 양을 가릴 수 없음.
     FaultCountUnavailable,
@@ -218,11 +218,11 @@ impl StopReason {
         }
     }
 
-    /// 걸음이 이 까닭으로 끝났을 때 만진 뷰를 계속 쥘 수 있는가. 기한·서비스 멈춤·게임 부재·모호성·업데이트·지시 파일 변경·메모리 조회 실패처럼
-    /// 곧바로 놓아야 하는 까닭이면 쥐지 않고 바로 풉니다 (쥐었다 놓는 사이의 지연도 없앰).
-    /// 가용 메모리가 바닥에 닿은 경우(`LowMemory`)는 이미 쥔 것을 전부 놓지 않고 쥐는 동안의 단계 해제가 이어받습니다.
-    /// 집합 파일 변경(`FilesChanged`)은 바뀐 파일의 뷰만 풀면 되므로 일단 쥐고, 호출한 쪽이 알림을 처리하며 그 파일의 뷰를 바로 풉니다
-    /// (변경 감시 실패나 경로를 알 수 없는 알림이면 그 게임의 뷰를 전부 풂).
+    /// 단계가 이 사유로 끝났을 때 접근한 뷰를 계속 유지할 수 있는가. 기한·서비스 멈춤·게임 부재·모호성·업데이트·계획 파일 변경·메모리 조회 실패처럼
+    /// 곧바로 해제해야 하는 사유이면 유지하지 않고 바로 해제합니다 (유지했다 해제하는 사이의 지연도 없앰).
+    /// 가용 메모리가 하한에 닿은 경우(`LowMemory`)는 이미 유지 중인 것을 전부 해제하지 않고 매핑을 유지하는 동안의 단계 해제가 이어받습니다.
+    /// 범위 목록 파일 변경(`FilesChanged`)은 바뀐 파일의 뷰만 해제하면 되므로 일단 유지하고, 호출한 쪽이 알림을 처리하며 그 파일의 뷰를 바로 해제합니다
+    /// (변경 감시 실패나 경로를 알 수 없는 알림이면 그 게임의 뷰를 전부 해제함).
     pub fn keeps_views(self) -> bool {
         matches!(
             self,
@@ -241,14 +241,14 @@ impl StopReason {
     }
 }
 
-/// 운영체제 쪽이 하는 일 (시험은 가짜로 바꿈).
+/// 운영체제 쪽이 하는 일 (테스트는 가짜로 바꿈).
 pub trait TouchBackend {
     /// 파일 하나를 연 섹션. 버려질 때 닫힘.
     type Section;
-    /// 뷰 하나. 복사할 수 없는 소유 값이라 버려지면 풀림.
+    /// 뷰 하나. 복사할 수 없는 소유 값이라 버려지면 해제됨.
     type View;
 
-    /// 집합의 파일을 열어 신원과 최종 경로를 대조하고 스파스가 아닌지 확인한 뒤 읽기 전용 섹션을 만듭니다. 파일 핸들은 바로 닫습니다.
+    /// 범위 목록의 파일을 열어 신원과 최종 경로를 대조하고 스파스가 아닌지 확인한 뒤 읽기 전용 섹션을 만듭니다. 파일 핸들은 바로 닫습니다.
     fn open_section(&mut self, file: usize) -> Result<Self::Section, SkipReason>;
 
     /// 파일 안 `[start, start + len)` 를 뷰로 매핑합니다. `start` 는 할당 단위(64 KiB)의 배수.
@@ -302,7 +302,7 @@ pub trait StopCheck {
         self.should_stop(touched_bytes, next_bundle_bytes)
     }
 
-    /// 겹친 읽기의 실제 캐시 미스 바이트 누계를 알립니다 (호출한 쪽이 예산을 걸음 도중에도 저장하게 함).
+    /// 겹친 읽기의 실제 캐시 미스 바이트 누계를 알립니다 (호출한 쪽이 예산을 단계 도중에도 저장하게 함).
     fn on_read_progress(&mut self, _read_bytes: u64) {}
 
     fn on_cache_read(&mut self, _cache_hit: bool, _bytes: u64, _elapsed_ms: f64) {}
@@ -317,24 +317,24 @@ pub trait StopCheck {
 
 #[derive(Debug, Clone, Copy)]
 pub struct WalkOptions {
-    /// 만진 뷰를 풀지 않고 쥠 (매핑 유지 팔).
+    /// 접근한 뷰를 해제하지 않고 유지함 (매핑을 유지하는 플레이).
     pub keep_views: bool,
     /// 읽기로 어림한 양이 이 값을 넘지 않게 멈춤. 다음 묶음의 최악(전부 디스크 읽기) 비용이 남은 예산을 넘으면 그 묶음을 시작하지 않습니다.
     pub read_budget_bytes: u64,
-    /// 만지는 양의 상한 (처음 쥘 때의 한도: 가용 메모리 − 바닥 − 여유). 다음 묶음을 더하면 넘는 순간 멈춥니다.
+    /// 접근하는 양의 상한 (처음 매핑을 유지할 때의 한도: 가용 메모리 − 하한 − 여유). 다음 묶음을 더하면 넘는 순간 멈춥니다.
     pub touch_cap_bytes: u64,
-    /// 쥘 뷰 수의 상한: 쥐는 팔에서 이 수만큼 쥐었으면 새 뷰를 만들지 않고 멈춥니다.
+    /// 유지할 뷰 수의 상한: 매핑을 유지하는 플레이에서 이 수만큼 유지했으면 새 뷰를 만들지 않고 멈춥니다.
     pub max_views: usize,
-    /// 일부 시작 만지기에서 묶음마다 폴트를 재고, 읽은 몫이 이 비율을 넘으면 멈춥니다.
+    /// 일부 게임 시작 시 접근에서 묶음마다 폴트를 재고, 읽은 비율이 이 비율을 넘으면 멈춥니다.
     pub stop_when_cold_share_exceeds: Option<f64>,
     /// 하드 폴트 수로 어림한 읽기의 추가 상한.
     pub max_est_read_bytes: u64,
-    /// 이 걸음에 적용한 읽기 예산을 다 썼을 때 기록할 까닭.
+    /// 이 단계에 적용한 읽기 예산을 다 썼을 때 기록할 사유.
     pub read_budget_stop_reason: StopReason,
 }
 
 impl WalkOptions {
-    /// 메모리 한도와 뷰 수 상한이 없는 설정 (시험과 실측 도구용).
+    /// 메모리 한도와 뷰 수 상한이 없는 설정 (테스트와 실측 도구용).
     pub const fn unlimited(keep_views: bool, read_budget_bytes: u64) -> Self {
         Self {
             keep_views,
@@ -348,7 +348,7 @@ impl WalkOptions {
     }
 }
 
-/// 만진 뷰 하나. 쥐는 범위는 이 뷰 안에서 실제로 만진 앞부분뿐입니다.
+/// 접근한 뷰 하나. 매핑을 유지하는 범위는 이 뷰 안에서 실제로 접근한 앞부분뿐입니다.
 #[derive(Debug)]
 pub struct HeldView<V> {
     pub view: V,
@@ -356,7 +356,7 @@ pub struct HeldView<V> {
     pub grade: u8,
     /// 파일 안에서 뷰가 시작한 오프셋.
     pub file_offset: u64,
-    /// 뷰 안에서 만진 구간의 시작과 길이: 작업 집합에 실제로 남은 몫을 이 구간만 셈하려고 둠.
+    /// 뷰 안에서 접근한 구간의 시작과 길이: 작업 집합에 실제로 남은 양을 이 구간만 셈하려고 둠.
     pub offset_in_view: u64,
     pub bytes: u64,
 }
@@ -367,7 +367,7 @@ pub struct WalkReport<V> {
     pub touched_bytes: u64,
     pub bundles: u64,
     pub hard_faults: u64,
-    /// 하드 폴트 수로 어림한 읽은 양 (조회 구간마다 `min(폴트 수 × 64 KiB, 그 구간에서 만진 양)` 을 더함).
+    /// 하드 폴트 수로 어림한 읽은 양 (조회 구간마다 `min(폴트 수 × 64 KiB, 그 구간에서 접근한 양)` 을 더함).
     pub est_read_bytes: u64,
     /// 하드 폴트 조회를 한 횟수 (R-11 의 CPU 어림에 씀).
     pub checks: u64,
@@ -386,7 +386,7 @@ pub fn read_share_exceeds(read_bytes: u64, touched_bytes: u64, limit: f64) -> bo
     touched_bytes > 0 && read_bytes as f64 / touched_bytes as f64 > limit
 }
 
-/// 하드 폴트 조회 구간의 셈: 앞의 조회 뒤 만진 양과 걸린 시간.
+/// 하드 폴트 조회 구간의 셈: 앞의 조회 뒤 접근한 양과 걸린 시간.
 struct Meter {
     before: Option<u32>,
     since_bytes: u64,
@@ -414,7 +414,7 @@ impl Meter {
     }
 }
 
-/// 한 걸음 동안 바뀌는 상태 (`walk` 와 `touch_run` 이 함께 씀).
+/// 한 단계 동안 바뀌는 상태 (`walk` 와 `touch_run` 이 함께 씀).
 struct Walk<'a, B: TouchBackend> {
     backend: &'a mut B,
     report: WalkReport<B::View>,
@@ -433,7 +433,7 @@ enum RunEnd {
 }
 
 impl<B: TouchBackend> Walk<'_, B> {
-    /// 다음 묶음(`len` 바이트)을 시작해도 되는가: 멈춤 신호 → 처음 쥘 때의 한도 → 뷰 수 상한 → 읽기 예산 순으로 보고, 안 되면 까닭을 `report.stop` 에 둡니다.
+    /// 다음 묶음(`len` 바이트)을 시작해도 되는가: 멈춤 신호 → 처음 매핑을 유지할 때의 한도 → 뷰 수 상한 → 읽기 예산 순으로 보고, 안 되면 사유를 `report.stop` 에 둡니다.
     /// 파일을 열고 섹션을 만들기 전에도 같은 판정을 하려고 `touch_run` 에서 떼어 냈습니다.
     fn admit(&mut self, len: u64, new_view: bool) -> bool {
         if let Some(why) = self.stop.should_stop(self.report.touched_bytes, len) {
@@ -471,8 +471,8 @@ impl<B: TouchBackend> Walk<'_, B> {
         true
     }
 
-    /// 이어지는 묶음 하나의 뷰를 한 번 매핑하고 묶음마다 만집니다 (멈춘 뒤에는 새 묶음을 시작하지 않고, 만지지 못한 나머지는 쥐지 않음).
-    /// 쥐는 팔이면 만진 앞부분만 쥔 뷰로 남기고, 아니면 풉니다.
+    /// 이어지는 묶음 하나의 뷰를 한 번 매핑하고 묶음마다 접근합니다 (멈춘 뒤에는 새 묶음을 시작하지 않고, 접근하지 못한 나머지는 유지하지 않음).
+    /// 매핑을 유지하는 플레이이면 접근한 앞부분만 유지 중인 뷰로 남기고, 아니면 해제합니다.
     fn touch_run(&mut self, w: &Window, section: &B::Section, run: &[(u64, u64)]) -> RunEnd {
         let run_start = run[0].0;
         let run_end = run[run.len() - 1].0 + run[run.len() - 1].1;
@@ -500,7 +500,7 @@ impl<B: TouchBackend> Walk<'_, B> {
             let Some(ms) = view.as_ref().and_then(|v| self.backend.touch(v, offset - view_start, len)) else {
                 self.report.read_errors += 1;
                 self.meter.since_bytes += len; // 복사하지 못한 요청도 디스크를 읽으려 했을 수 있으므로 다음 조회 구간에 넣음
-                touched = 0; // 읽기가 실패한 뷰는 앞서 만진 묶음까지 모두 풂 (StandbyTouch 와 같이 그 창의 나머지는 포기)
+                touched = 0; // 읽기가 실패한 뷰는 앞서 접근한 묶음까지 모두 해제함 (StandbyTouch 와 같이 그 창의 나머지는 포기)
                 end = RunEnd::WindowAbandoned;
                 break;
             };
@@ -512,7 +512,7 @@ impl<B: TouchBackend> Walk<'_, B> {
             self.meter.since_ms += ms;
             let suspect = ms > SUSPECT_MIN_MS.max(SUSPECT_MS_PER_MIB * len as f64 / MIB as f64);
             self.report.suspect_pieces += u64::from(suspect);
-            // 한도를 둔 걸음은 처음 SUSPECT_CHECK_BYTES 까지만 1 MiB 를 만질 때마다 조회하고(조회마다 수 ms 의 CPU, 작은 범위가 많아도 조회 수는 만진 양에 비례), 그 뒤는 기존 주기로 돌아갑니다.
+            // 한도를 둔 단계는 처음 SUSPECT_CHECK_BYTES 까지만 1 MiB 를 접근할 때마다 조회하고(조회마다 수 ms 의 CPU, 작은 범위가 많아도 조회 수는 접근한 양에 비례), 그 뒤는 기존 주기로 돌아갑니다.
             let limited = self.opts.stop_when_cold_share_exceeds.is_some() || self.opts.max_est_read_bytes != u64::MAX;
             let due = (limited && self.report.touched_bytes <= SUSPECT_CHECK_BYTES && self.meter.since_bytes >= MIB)
                 || self.meter.since_bytes >= FAULT_CHECK_BYTES
@@ -547,7 +547,7 @@ impl<B: TouchBackend> Walk<'_, B> {
     }
 }
 
-/// 창을 순서대로 만집니다. 멈춘 뒤에는 새 묶음을 시작하지 않고, 만지지 못한 나머지는 뷰를 만들지도 쥐지도 않습니다 (5.1).
+/// 창을 순서대로 접근합니다. 멈춘 뒤에는 새 묶음을 시작하지 않고, 접근하지 못한 나머지는 뷰를 만들지도 유지하지도 않습니다 (5.1).
 pub fn walk<B: TouchBackend>(backend: &mut B, windows: &[Window], opts: WalkOptions, stop: &mut dyn StopCheck) -> WalkReport<B::View> {
     let report = WalkReport {
         stop: StopReason::Completed,
@@ -599,7 +599,7 @@ pub fn walk<B: TouchBackend>(backend: &mut B, windows: &[Window], opts: WalkOpti
         }
     }
 
-    // 마지막 조회 뒤 만진 몫도 예산에 넣음 (멈춘 까닭이 무엇이든)
+    // 마지막 조회 뒤 접근한 양도 예산에 넣음 (멈춘 사유가 무엇이든)
     if state.meter.since_bytes > 0 {
         let outcome = state.meter.check(state.backend, &mut state.report);
         state.stop.on_read_progress(state.report.est_read_bytes);
@@ -684,18 +684,18 @@ mod tests {
         assert!(w[0].start <= w[0].bundles[0].0);
     }
 
-    // ---- 걸음 ----
+    // ---- 단계 ----
 
     #[derive(Default)]
     struct Fake {
         faults: u32,
-        /// 만지기 호출 번호(0부터)별로 늘릴 하드 폴트 수.
+        /// 접근 호출 번호(0부터)별로 늘릴 하드 폴트 수.
         fault_plan: Vec<u32>,
-        /// 만지기 호출 번호별 걸린 시간(ms). 없으면 0.1.
+        /// 접근 호출 번호별 걸린 시간(ms). 없으면 0.1.
         piece_ms: Vec<f64>,
         touched: Vec<(u64, u64)>,
         sections: Vec<usize>,
-        /// 뷰로 매핑한 (파일 안 시작, 길이): 실제 매핑 길이를 시험함.
+        /// 뷰로 매핑한 (파일 안 시작, 길이): 실제 매핑 길이를 테스트함.
         views: Vec<(u64, u64)>,
         unmapped: Vec<usize>,
         refuse_file: Option<(usize, SkipReason)>,
@@ -771,7 +771,7 @@ mod tests {
         plan_windows(&set(&[(0, 0, 2 * MIB), (1, 0, 2 * MIB)], vec![file(true), file(true)]))
     }
 
-    /// 파일 하나에 `mib` MiB 를 이어 놓은 집합의 창.
+    /// 파일 하나에 `mib` MiB 를 이어 놓은 범위 목록의 창.
     fn one_file(mib: u64) -> Vec<Window> {
         plan_windows(&set(&[(0, 0, mib * MIB)], vec![file(true)]))
     }
@@ -802,7 +802,7 @@ mod tests {
         let mut b = Fake::default();
         let r = walk(&mut b, &four_mib(), WalkOptions { keep_views: true, ..OPTS }, &mut StopAfter(MIB, StopReason::GameReadRate));
         assert_eq!((r.stop, r.touched_bytes, b.touched.len()), (StopReason::GameReadRate, MIB, 1));
-        assert_eq!(r.held.iter().map(|h| (h.file, h.bytes)).collect::<Vec<_>>(), [(0, MIB)]); // 쥔 범위는 만진 앞부분뿐
+        assert_eq!(r.held.iter().map(|h| (h.file, h.bytes)).collect::<Vec<_>>(), [(0, MIB)]); // 유지 중인 범위는 접근한 앞부분뿐
                                                                                               // 이어진 두 묶음이 뷰 하나라 뷰는 2 MiB 로 매핑되지만, 둘째 파일은 열지도 않음
         assert_eq!(b.views, [(0, 2 * MIB)]);
         assert_eq!(b.sections, [0]);
@@ -866,7 +866,7 @@ mod tests {
         let mut b = Fake { fault_plan: vec![0, 3, 100, 1], ..Fake::default() };
         let r = walk(&mut b, &four_mib(), OPTS, &mut Never);
         assert_eq!(r.hard_faults, 104);
-        assert_eq!(r.est_read_bytes, 4 * MIB); // 104 × 64 KiB = 6.5 MiB 이지만 만진 양(4 MiB)을 넘을 수 없음
+        assert_eq!(r.est_read_bytes, 4 * MIB); // 104 × 64 KiB = 6.5 MiB 이지만 접근한 양(4 MiB)을 넘을 수 없음
         let mut b = Fake { fault_plan: vec![0, 3, 0, 1], ..Fake::default() };
         let r = walk(&mut b, &four_mib(), OPTS, &mut Never);
         assert_eq!((r.hard_faults, r.est_read_bytes), (4, 4 * FAULT_READ_BYTES));
@@ -906,13 +906,13 @@ mod tests {
     fn r11_the_fault_count_is_queried_every_64_mib_not_every_bundle() {
         let mut b = Fake::default();
         let r = walk(&mut b, &one_file(130), OPTS, &mut Never);
-        // 처음 한 번 + 64 MiB·128 MiB 에서 두 번 + 마지막 2 MiB 몫 한 번
+        // 처음 한 번 + 64 MiB·128 MiB 에서 두 번 + 마지막 2 MiB 분량 한 번
         assert_eq!((b.fault_queries, r.checks), (4, 3));
         let mut b = Fake::default();
         let r = walk(&mut b, &one_file(64), OPTS, &mut Never);
         assert!(b.fault_queries <= 3, "64 MiB 를 만지는 데 조회 {}번", b.fault_queries);
         assert_eq!(r.touched_bytes, 64 * MIB);
-        // 집합 상한(2,560 MiB)을 모두 만져도 조회는 40 번 안팎
+        // 범위 목록 상한(2,560 MiB)을 모두 접근해도 조회는 40 번 안팎
         let mut b = Fake::default();
         let _ = walk(&mut b, &one_file(2560), OPTS, &mut Never);
         assert!(b.fault_queries <= 2560 / 64 + 2, "{}", b.fault_queries);
@@ -926,7 +926,7 @@ mod tests {
         assert_eq!(r.touched_bytes, 256 * MIB);
         assert!(b.fault_queries <= 8 + 256 / 64 + 1, "256 MiB 를 만지는 데 조회 {}번", b.fault_queries);
 
-        // 128 KiB 범위 64개(묶음 64개, 모두 8 MiB 안): 조회 수는 묶음 수가 아니라 만진 양(1 MiB 마다)에 비례
+        // 128 KiB 범위 64개(묶음 64개, 모두 8 MiB 안): 조회 수는 묶음 수가 아니라 접근한 양(1 MiB 마다)에 비례
         let small: Vec<_> = (0..64).map(|i| (0, i * MIB, 128 * KIB)).collect();
         let mut b = Fake::default();
         let r = walk(&mut b, &plan_windows(&set(&small, vec![file(true)])), options, &mut Never);
@@ -956,7 +956,7 @@ mod tests {
         assert_eq!(r.stop, StopReason::BudgetExhausted);
         assert_eq!(b.touched.len(), 1); // 1 바이트 남았는데 1 MiB 묶음을 더 시작하지 않음
         assert!(r.est_read_bytes <= MIB + 1);
-        // 첫 묶음의 최악(전부 디스크 읽기)부터 예산을 넘으면 하나도 만지지 않음
+        // 첫 묶음의 최악(전부 디스크 읽기)부터 예산을 넘으면 하나도 접근하지 않음
         let mut b = Fake::default();
         assert_eq!(walk(&mut b, &four_mib(), WalkOptions { read_budget_bytes: MIB - 1, ..OPTS }, &mut Never).touched_bytes, 0);
         let mut b = Fake::default();
@@ -1020,7 +1020,7 @@ mod tests {
         let r = walk(&mut b, &four_mib(), WalkOptions { keep_views: true, ..OPTS }, &mut Never);
         assert_eq!((r.read_errors, r.stop), (1, StopReason::Completed));
         assert_eq!(b.touched.len(), 3); // 첫 파일의 둘째 묶음은 실패, 둘째 파일은 모두 만짐
-        assert_eq!(b.unmapped, [0]); // 실패한 묶음이 든 뷰는 바로 풂 (그 뷰에서 앞서 만진 묶음도 함께)
+        assert_eq!(b.unmapped, [0]); // 실패한 묶음이 든 뷰는 바로 해제함 (그 뷰에서 앞서 접근한 묶음도 함께)
         assert_eq!(r.held.len(), 1); // 둘째 파일의 뷰만 쥠
     }
 
@@ -1088,7 +1088,7 @@ mod tests {
         let r = walk(&mut b, &plan_windows(&s), WalkOptions { keep_views: true, touch_cap_bytes: 3 * MIB, ..OPTS }, &mut Never);
         assert_eq!((r.stop, r.touched_bytes), (StopReason::TouchCap, 3 * MIB));
         assert_eq!(r.held.iter().map(|h| (h.file, h.grade, h.bytes)).collect::<Vec<_>>(), [(1, 6, 2 * MIB), (0, 1, MIB)]);
-        // 한도가 0 이면 하나도 만지지 않음
+        // 한도가 0 이면 하나도 접근하지 않음
         let mut b = Fake::default();
         let r = walk(&mut b, &plan_windows(&s), WalkOptions { keep_views: true, touch_cap_bytes: 0, ..OPTS }, &mut Never);
         assert_eq!((r.stop, r.touched_bytes, b.views.len()), (StopReason::TouchCap, 0, 0));
@@ -1106,7 +1106,7 @@ mod tests {
         let r = walk(&mut b, &plan_windows(&s), WalkOptions { keep_views: true, max_views: 1, ..OPTS }, &mut Never);
         assert_eq!((r.stop, r.touched_bytes, r.held.len()), (StopReason::ViewCap, 2 * MIB, 1));
         assert_eq!(r.held[0].grade, 6);
-        // 만지고 바로 푸는 팔은 뷰를 쌓지 않으므로 상한에 걸리지 않음
+        // 접근하고 바로 해제하는 플레이는 뷰를 쌓지 않으므로 상한에 걸리지 않음
         let mut b = Fake::default();
         let r = walk(&mut b, &plan_windows(&s), WalkOptions { keep_views: false, max_views: 1, ..OPTS }, &mut Never);
         assert_eq!((r.stop, r.touched_bytes), (StopReason::Completed, 4 * MIB));

@@ -12,7 +12,7 @@ public sealed partial class Prewarmer
 {
     /// 게임 설치 폴더 (origin_root) 아래의 지정한 파일들을 순서대로 파일 캐시로 읽습니다 (챔피언 선택 선읽기 같은 임의 목록). 읽은 바이트를 돌려주고, 읽지 않았으면 0.
     /// 경로는 정규화한 뒤 origin_root 아래의 것만 (".."·다른 드라이브·루트 밖 링크는 건너뜀), 이미 파일 캐시에 있는 파일은 예산을 쓰지 않고 건너뜁니다.
-    /// 예산은 budgetBytes 와 공유 RAM 예산 (예열 예산, 가용 RAM - 여유 - 이미 올린 양) 중 작은 쪽. 다른 예열이 돌고 있거나 같은 디스크에서 재배치가 시작했으면 읽지 않습니다. ct 로 멈춥니다 (예외를 내지 않음).
+    /// 예산은 budgetBytes 와 공유 RAM 예산 (예열 예산, 가용 RAM - 여유 - 이미 예열한 양) 중 작은 쪽. 다른 예열이 실행 중이거나 같은 디스크에서 재배치가 시작했으면 읽지 않습니다. ct 로 멈춥니다 (예외를 내지 않음).
     public long WarmFiles(GameSettings g, IReadOnlyList<string> paths, long budgetBytes, CancellationToken ct)
     {
         if (budgetBytes <= 0 || paths.Count == 0 || ct.IsCancellationRequested)
@@ -93,7 +93,7 @@ public sealed partial class Prewarmer
 
             try
             {
-                // 표본 읽기도 읽기 표시 안에서 (재배치가 시작했으면 위에서 이미 막힘). 표시를 세운 뒤 게임이 떴으면 NoteGameStart 와 겹쳐도 놓치지 않게 다시 봄.
+                // 표본 읽기도 읽기 표시 안에서 (재배치가 시작했으면 위에서 이미 막힘). 표시를 세운 뒤 게임이 시작됐으면 NoteGameStart 와 겹쳐도 놓치지 않게 다시 봄.
                 if (DriveHasRunningGame(g))
                 {
                     LogSkipped(g.Name, "game running", () => $"{g.Name}: warm files skipped (a game is running on this drive){BlockerNote(g)}");

@@ -5,7 +5,7 @@ using AsterCache.Core.Plan;
 namespace AsterCache.Service;
 
 /// 서비스가 게임 드라이브에서 읽은 양의 목적: Trigger 는 게임·런처 시작, 게임 종료 뒤 한 번의 다시 채우기, 서비스 시작 예열, 재배치 뒤 예열, 사용자가 시킨 명령처럼 계기가 있는 읽기 (상한 없음),
-/// Idle 은 계기 없이 주기로 도는 재예열·보충 예열·사다리와 재배치 뒤 예열 (하루 상한 대상), Recovery 는 재배치 뒤 드라이브 회복 표본 (따로 횟수·바이트 상한).
+/// Idle 은 계기 없이 주기로 도는 재예열·보충 예열·역순 다시 읽기와 재배치 뒤 예열 (하루 상한 대상), Recovery 는 재배치 뒤 드라이브 회복 표본 (따로 횟수·바이트 상한).
 /// RecoveryCut 은 끝까지 읽지 못하고 끊긴 (또는 실패한) 회복 표본의 바이트: 읽은 만큼 바이트 상한에는 들지만 하루 표본 횟수에는 세지 않습니다.
 internal enum ReadPurpose
 {
@@ -16,7 +16,7 @@ internal enum ReadPurpose
 }
 
 /// 드라이브별·목적별로 읽은 바이트를 24시간 이동 창으로 모읍니다. 상한 판정과 하루 한 번의 로그가 이 값을 쓰고, 서비스를 다시 시작해도 이어지게 예열 상태 파일 (prewarm_status.json 의 disk_reads) 에 함께 남습니다.
-/// 목적은 읽는 스레드가 정하지 않고 호출한 쪽이 Scope 로 정합니다 (재예열 점검·보충 틱·사다리 틱은 Idle, 그 밖은 Trigger): 같은 스트림 함수를 계기 있는 예열과 주기 예열이 함께 쓰기 때문입니다.
+/// 목적은 읽는 스레드가 정하지 않고 호출한 쪽이 Scope 로 정합니다 (재예열 점검·보충 주기·역순 다시 읽기 주기는 Idle, 그 밖은 Trigger): 같은 스트림 함수를 계기 있는 예열과 주기 예열이 함께 쓰기 때문입니다.
 internal sealed class DiskReadLedger(Func<DateTimeOffset> now)
 {
     /// 집계 창 (이동 창).
@@ -81,7 +81,7 @@ internal sealed class DiskReadLedger(Func<DateTimeOffset> now)
     /// path (게임 설치 루트나 드라이브 키 "D:") 가 놓인 드라이브의 키 ("D:").
     public static string DriveOf(string path) => PlanFile.SplitDrive(path) is { Length: > 0 } drive ? drive.ToUpperInvariant() : path.ToUpperInvariant();
 
-    /// path 의 드라이브에서 bytes 를 읽었다고 더합니다 (0 이하는 무시). game 을 주면 그 게임이 읽은 몫으로도 셉니다 (드라이브 합계에는 늘 들어감).
+    /// path 의 드라이브에서 bytes 를 읽었다고 더합니다 (0 이하는 무시). game 을 주면 그 게임이 읽은 양으로도 셉니다 (드라이브 합계에는 늘 들어감).
     public void Add(string path, ReadPurpose purpose, long bytes, string? game = null)
     {
         if (bytes <= 0)
@@ -107,7 +107,7 @@ internal sealed class DiskReadLedger(Func<DateTimeOffset> now)
         }
     }
 
-    /// 최근 24시간 안에 path 의 드라이브에서 purpose (와 also) 로 읽은 바이트와 항목 수 (회복 표본은 항목 하나가 표본 하나). game 을 주면 그 게임이 읽은 몫만.
+    /// 최근 24시간 안에 path 의 드라이브에서 purpose (와 also) 로 읽은 바이트와 항목 수 (회복 표본은 항목 하나가 표본 하나). game 을 주면 그 게임이 읽은 양만.
     public (long Bytes, int Count) Used(string path, ReadPurpose purpose, string? game = null, ReadPurpose? also = null)
     {
         DateTimeOffset at = now();
@@ -309,7 +309,7 @@ internal sealed class DiskReadLedger(Func<DateTimeOffset> now)
         return list;
     }
 
-    // 24시간 지난 항목을 지우고, 시계가 뒤로 가서 지금보다 뒤인 시각은 지금으로 당겨 상한이 풀리지 않게 합니다 (_lock 안에서 부름).
+    // 24시간 지난 항목을 지우고, 시계가 뒤로 가서 지금보다 뒤인 시각은 지금으로 당겨 상한이 해제되지 않게 합니다 (_lock 안에서 부름).
     private static void Fresh(List<(DateTimeOffset At, long Bytes)> list, DateTimeOffset at)
     {
         for (int i = 0; i < list.Count; i++)

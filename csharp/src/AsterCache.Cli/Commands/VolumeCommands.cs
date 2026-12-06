@@ -35,7 +35,7 @@ internal static class VolumeCommands
         new("parallel", Type: ArgType.Int, Default: AsterCache.Core.Settings.AutoSettings.DefaultRelocateParallel.ToString(System.Globalization.CultureInfo.InvariantCulture)),
     ];
 
-    /// 볼륨과 훅을 얻는 방법 (apply 와 잔여 재계획이 씀, 시험에서 바꿈).
+    /// 볼륨과 훅을 얻는 방법 (apply 와 잔여 재계획이 씀, 테스트에서 바꿈).
     internal static Func<string, string?, (IVolume Volume, ApplyHooks Hooks)> Open { get; set; } = (letter, label) => (OpenChecked(letter, label), Hooks());
 
     public static readonly ArgOption[] VerifyOptions = [new("plan", Required: true)];
@@ -103,7 +103,7 @@ internal static class VolumeCommands
         (IVolume vol, ApplyHooks hooks) = Open(plan.Volume, a.Text("require-volume-label"));
         using IVolume volume = vol;
 
-        // 존 시작이 있든 없든 같은 볼륨의 다른 게임 계획이 예약한 범위를 모아 넘김: 없으면 그 범위를 피해 새 존을 고르고, 있으면 겹칠 때 zone_not_free 로 거절 (점유 fallback 의 새 존 선택도 포함)
+        // 재배치 영역 시작이 있든 없든 같은 볼륨의 다른 게임 계획이 예약한 범위를 모아 넘김: 없으면 그 범위를 피해 새 재배치 영역을 고르고, 있으면 겹칠 때 zone_not_free 로 거절 (점유 fallback 의 새 재배치 영역 선택도 포함)
         IReadOnlyList<(long Lcn, long Clusters)>? reserved = ZoneReservations.Collect(Path.GetDirectoryName(Path.GetFullPath(planPath)) ?? string.Empty, plan.Volume, planPath);
         var options = new ApplyOptions(execute, a.Int("chunk-mib")!.Value * Mib, a.Int("write-cap-mib")!.Value * Mib, planPath, dry, Verify: a.Text("verify") ?? VerifyMode.Sample, Order: a.Text("order") ?? RelocateOrder.Target, Parallel: (int)a.Int("parallel")!.Value,
             Reserved: reserved);

@@ -15,7 +15,7 @@ public static class FileWarm
     public const long ProbePieceBytes = 64L << 20;
     private const int ChunkBytes = 1 << 20;
 
-    /// path 를 정규화해 originRoot 아래의 파일 경로로 돌려줍니다 (링크는 풀어서 검사). 상대 경로, ".." 조각, 대체 스트림, 접두어 (\\?\), 루트 밖 (다른 드라이브 포함) 은 null.
+    /// path 를 정규화해 originRoot 아래의 파일 경로로 돌려줍니다 (링크는 해석해서 검사). 상대 경로, ".." 조각, 대체 스트림, 접두어 (\\?\), 루트 밖 (다른 드라이브 포함) 은 null.
     public static string? Allowed(string originRoot, string path, Func<string, string> real)
     {
         if (string.IsNullOrWhiteSpace(path) || path.Contains('\0') || !Path.IsPathRooted(path) || path.AsSpan(Math.Min(2, path.Length)).Contains(':')

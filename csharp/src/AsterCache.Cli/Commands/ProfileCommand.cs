@@ -20,7 +20,7 @@ internal static class ProfileCommand
 
     public static readonly ArgOption[] ImportOptions = [new("file", Required: true), new("game", Required: true), new("data-dir"), new("json", ArgKind.Flag)];
 
-    /// 시험이 바꿔 끼우는 관리자 판정 (가져오기는 관리자 전용 plans 폴더에 씀).
+    /// 테스트가 바꿔 끼우는 관리자 판정 (가져오기는 관리자 전용 plans 폴더에 씀).
     internal static Func<bool> IsAdmin { get; set; } = Elevation.IsAdmin;
 
     public static int Export(ParsedArgs a, TextWriter o)
@@ -108,7 +108,7 @@ internal static class ProfileCommand
             throw new NotAdminException();
         }
 
-        string rawPath = Path.Combine(plans, g.Name + GameProfile.BootTraceSuffix); // 원시 트레이스 (.trace.json) 가 아님: 있으면 첫 실행 기록이 건너뛰어짐
+        string rawPath = Path.Combine(plans, g.Name + GameProfile.BootTraceSuffix); // 원시 추적 기록 (.trace.json) 가 아님: 있으면 첫 실행 기록이 건너뛰어짐
         var writes = new List<(string Path, byte[] Bytes)>();
         if (profile.RawTrace.Count > 0)
         {

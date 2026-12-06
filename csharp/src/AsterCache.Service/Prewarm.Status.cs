@@ -26,7 +26,7 @@ public sealed partial class Prewarmer
 
             if (root.TryGetValue("disk_reads", out object? readLog) && readLog is JObject kept)
             {
-                _reads.Load(kept); // 드라이브별 24시간 읽은 양은 재시작에도 이어짐 (상한이 서비스를 다시 시작해도 풀리지 않게)
+                _reads.Load(kept); // 드라이브별 24시간 읽은 양은 재시작에도 이어짐 (상한이 서비스를 다시 시작해도 초기화되지 않게)
             }
 
             if (!root.TryGetValue("games", out object? games) || games is not JObject all)
@@ -43,11 +43,11 @@ public sealed partial class Prewarmer
                 }
 
                 _status[name] = o;
-                LoadPartialRewarm(name, o); // 식은 앞부분 다시 읽은 횟수와 쉬는 시각은 재시작에도 이어짐
+                LoadPartialRewarm(name, o); // 캐시에서 밀려난 앞부분 다시 읽은 횟수와 일시 중지 시각은 재시작에도 이어짐
                 DateTimeOffset? okAt = LastOkAt(o);
                 if (okAt is { } earlier && earlier <= boot)
                 {
-                    _lastBeforeBoot[name] = earlier; // 부팅 전 예열: _last 로는 되살리지 않음 (캐시가 비었음), 새 트레이스로 다시 치지 않도록 LastWarmed 만 돌려줌
+                    _lastBeforeBoot[name] = earlier; // 부팅 전 예열: _last 로는 되살리지 않음 (캐시가 비었음), 새 추적으로 다시 치지 않도록 LastWarmed 만 돌려줌
                 }
 
                 if (okAt is { } when && when > boot)
@@ -80,7 +80,7 @@ public sealed partial class Prewarmer
         }
     }
 
-    // 마지막 성공 시각: last_ok_at 은 마지막 시도가 건너뜀·실패여도 남습니다 (재시작 뒤 같은 트레이스를 새 트레이스로 다시 치지 않게). 옛 파일은 result ok 의 at.
+    // 마지막 성공 시각: last_ok_at 은 마지막 시도가 건너뜀·실패여도 남습니다 (재시작 뒤 같은 추적을 새 추적으로 다시 치지 않게). 옛 파일은 result ok 의 at.
     private static DateTimeOffset? LastOkAt(JObject o)
     {
         string? text = null;
@@ -105,7 +105,7 @@ public sealed partial class Prewarmer
         }
     }
 
-    /// 이 게임을 마지막으로 예열한 시각, 예열한 적이 없으면 null. 부팅 전에 한 예열은 원시·boot 트레이스가 있는 게임에만 돌려줍니다 (재시작 뒤 같은 트레이스를 새 트레이스로 다시 치지 않게).
+    /// 이 게임을 마지막으로 예열한 시각, 예열한 적이 없으면 null. 부팅 전에 한 예열은 원시·boot 추적이 있는 게임에만 돌려줍니다 (재시작 뒤 같은 추적을 새 추적으로 다시 치지 않게).
     public DateTimeOffset? LastWarmed(string game)
     {
         DateTimeOffset? before;
@@ -205,7 +205,7 @@ public sealed partial class Prewarmer
         }
     }
 
-    // 식은 앞부분을 다시 읽은 뒤의 부분 상태를 상태 파일에 남깁니다. 그 사이 다른 예열이 부분 상태를 바꿨으면 (예열 잠금을 기다리는 동안) 더 새로운 상태를 덮지 않게 건너뜁니다.
+    // 캐시에서 밀려난 앞부분을 다시 읽은 뒤의 부분 상태를 상태 파일에 남깁니다. 그 사이 다른 예열이 부분 상태를 바꿨으면 (예열 잠금을 기다리는 동안) 더 새로운 상태를 덮지 않게 건너뜁니다.
     private void PatchPartialStatus(string game, (long WarmedMib, long HotMib) partial, bool memoryPartial)
     {
         (long warmedMib, long hotMib) = partial;
@@ -247,7 +247,7 @@ public sealed partial class Prewarmer
     // 간격 안에 같은 줄이 또 나오면 남기지 않고 세어 두었다가, 다음에 남기는 줄에 "(suppressed N)" 로 붙입니다.
     private void LogSkipped(string game, string reason, string line) => LogSkipped(game, reason, () => line);
 
-    // line 은 실제로 남길 때만 만듭니다 (억제되는 틱에는 프로세스 스냅샷 같은 비싼 일을 하지 않음).
+    // line 은 실제로 남길 때만 만듭니다 (억제되는 주기에는 프로세스 스냅샷 같은 비싼 일을 하지 않음).
     private void LogSkipped(string game, string reason, Func<string> line)
     {
         int suppressed = 0;

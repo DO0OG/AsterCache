@@ -7,7 +7,7 @@ using AsterCache.Windows;
 
 namespace AsterCache.Service;
 
-/// QuickExitGuard 의 바깥 세계 (시험은 가짜로 바꿔 끼움). Create 는 진짜 연결.
+/// QuickExitGuard 의 외부 시스템 (테스트는 가짜로 바꿔 끼움). Create 는 진짜 연결.
 public sealed record QuickExitEnv
 {
     public Func<DateTimeOffset> Now { get; init; } = () => DateTimeOffset.UtcNow;
@@ -117,7 +117,7 @@ public sealed class QuickExitGuard
         return session.BackOff;
     }
 
-    /// 다시 뜬 프로그램 앞의 실행이 5초 이상이었는지 확인합니다. 실제 분리는 StartedAgain 에서만 확정합니다.
+    /// 다시 시작된 프로그램 앞의 실행이 5초 이상이었는지 확인합니다. 실제 분리는 StartedAgain 에서만 확정합니다.
     public bool WouldSplitSession(string game, string exe, int pid, DateTimeOffset restartedAt)
     {
         lock (_lock)
@@ -130,7 +130,7 @@ public sealed class QuickExitGuard
         }
     }
 
-    /// 같은 실행 파일이 다시 떴는가. previousEndAt: 앞 실행의 끝 (분리 판정용), startedAt: 새 pid 의 시작 (저장용).
+    /// 같은 실행 파일이 다시 시작됐는가. previousEndAt: 앞 실행의 끝 (분리 판정용), startedAt: 새 pid 의 시작 (저장용).
     /// 앞 실행이 5초 미만이면 세션을 잇고 개별 pid 실행 시각만 새 시작으로 갱신합니다.
     public bool StartedAgain(string game, string exe, int pid, DateTimeOffset previousEndAt, DateTimeOffset startedAt, bool allowSplit, out bool continued)
     {

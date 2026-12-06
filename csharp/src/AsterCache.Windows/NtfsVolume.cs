@@ -10,7 +10,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace AsterCache.Windows;
 
-/// \\.\X: 핸들 (관리자 전용). Python relayout/mover.py Volume. 시험은 이 클래스를 상속해 Ioctl 을 바꿉니다.
+/// \\.\X: 핸들 (관리자 전용). Python relayout/mover.py Volume. 테스트는 이 클래스를 상속해 Ioctl 을 바꿉니다.
 public class NtfsVolume : IVolume
 {
     private readonly SafeFileHandle? _handle;
@@ -41,7 +41,7 @@ public class NtfsVolume : IVolume
 
     public (long Start, long End) MftZone { get; private set; }
 
-    /// 관리자가 아니면 볼륨을 열기 전에 NotAdminException. isAdmin 은 시험용 대체 판정입니다.
+    /// 관리자가 아니면 볼륨을 열기 전에 NotAdminException. isAdmin 은 테스트용 대체 판정입니다.
     public static NtfsVolume Open(string letter, Func<bool>? isAdmin = null)
     {
         Elevation.RequireAdmin(isAdmin);
@@ -178,7 +178,7 @@ public class NtfsVolume : IVolume
         }
     }
 
-    // 쓰던 여분 핸들이 있으면 그것을, 없으면 새로 엽니다. 열 수 없거나 시험용 볼륨 (핸들 없음) 이면 null = 기본 핸들을 공유 (이 경우 호출은 직렬화될 뿐 틀리지 않음).
+    // 쓰던 여분 핸들이 있으면 그것을, 없으면 새로 엽니다. 열 수 없거나 테스트용 볼륨 (핸들 없음) 이면 null = 기본 핸들을 공유 (이 경우 호출은 직렬화될 뿐 틀리지 않음).
     private SafeFileHandle? RentSpare()
     {
         if (_spare.TryTake(out SafeFileHandle? h))
@@ -242,7 +242,7 @@ public class NtfsVolume : IVolume
         GC.SuppressFinalize(this);
     }
 
-    /// DeviceIoControl 한 번. (성공 여부, 실패 시 Win32 오류, 출력 바이트). 시험이 대체하는 지점입니다.
+    /// DeviceIoControl 한 번. (성공 여부, 실패 시 Win32 오류, 출력 바이트). 테스트가 대체하는 지점입니다.
     protected virtual unsafe (bool Ok, int Error, byte[] Output) Ioctl(uint code, ReadOnlySpan<byte> input, int outputLength)
     {
         byte[] output = new byte[outputLength];

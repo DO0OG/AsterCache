@@ -102,10 +102,10 @@ impl StopCheck for LabStop {
     }
 }
 
-/// 읽기마다 적중 판별의 근거(호출 직후 펜딩 여부와 호출에 걸린 시간)를 모읍니다.
+/// 읽기마다 캐시 적중 판별의 근거(호출 직후 대기 중 여부와 호출에 걸린 시간)를 모읍니다.
 struct Recording<'a> {
     inner: GuardedReader<'a>,
-    /// 버킷: <0.05, <0.1, <0.2, <0.5, <1, >=1 ms. [펜딩이었음, 펜딩 아니고 적중으로 셈, 펜딩 아니지만 디스크 읽기로 셈]
+    /// 버킷: <0.05, <0.1, <0.2, <0.5, <1, >=1 ms. [대기 중이었음, 대기 중 아니고 캐시 적중으로 셈, 대기 중 아니지만 디스크 읽기로 셈]
     buckets: [[u64; 6]; 3],
 }
 
@@ -159,7 +159,7 @@ fn main() {
         let (file_ref, length, mtime_filetime) = file_identity(&std::fs::File::open(path).unwrap()).unwrap();
         files.push(SetFile { path: path.clone(), file_ref, length, mtime_filetime, in_roots: true, hold: true, change_time: None });
         match value("--stride") {
-            // `<길이 MiB>:<간격 MiB>`: 실제 집합처럼 띄엄띄엄 떨어진 범위만 읽습니다.
+            // `<길이 MiB>:<간격 MiB>`: 실제 범위 목록처럼 띄엄띄엄 떨어진 범위만 읽습니다.
             Some(spec) => {
                 let (len, step) = spec.split_once(':').map(|(a, b)| (a.parse::<u64>().unwrap() * MIB, b.parse::<u64>().unwrap() * MIB)).unwrap();
                 ranges.extend((0..).map(|k| k * step).take_while(|o| o + len <= length).map(|offset| Range { file: i, offset, length: len, grade: 0 }));
@@ -209,7 +209,7 @@ fn main() {
         let status = unsafe { NtSetInformationThread(-2, THREAD_IO_PRIORITY, std::ptr::from_ref(&hint).cast(), 4) };
         assert!(status >= 0, "NtSetInformationThread {status:#x}");
     }
-    // `--open-loop <N>`: 읽지 않고 열기(RWH 요청과 초기 조회까지)만 N 번 되풀이합니다. 다른 프로세스가 그 사이에 여는 경합을 재는 용도입니다.
+    // `--open-loop <N>`: 읽지 않고 열기(RWH 요청과 초기 조회까지)만 N 번 반복합니다. 다른 프로세스가 그 사이에 여는 경합을 재는 용도입니다.
     if let Some(n) = value("--open-loop") {
         let mut ok = 0u32;
         let mut errors = std::collections::BTreeMap::<String, u32>::new();

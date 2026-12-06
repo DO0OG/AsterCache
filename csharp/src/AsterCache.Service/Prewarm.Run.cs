@@ -8,7 +8,7 @@ using AsterCache.Prefetch;
 
 namespace AsterCache.Service;
 
-/// Prewarmer 의 핫 집합 한 게임 예열 실행: 스트림 읽기, 묶음 검사, 장치 보정.
+/// Prewarmer 의 핫 범위 목록 한 게임 예열 실행: 스트림 읽기, 묶음 검사, 장치 보정.
 public sealed partial class Prewarmer
 {
     // 한 게임의 예외가 나머지 게임의 예열을 막지 않게 합니다.
@@ -35,8 +35,8 @@ public sealed partial class Prewarmer
     }
 
     /// 한 게임을 지금 예열 (조건을 만족할 때만). 동시에 하나만 돕니다.
-    /// ct 는 스트림을 시작하기 전 (차례를 기다린 뒤) 과 핫 집합 스트림의 묶음 사이에서 확인합니다. 단 지금 읽는 그 게임이 시작되면 (NoteGameStart) 이 스트림도 다음 묶음 경계에서 멈춥니다 (keep_stream_on_game_start 가 켜졌을 때만 끝까지 읽음).
-    /// usedMib: 같은 묶음에서 앞서 올린 핫 집합의 양 (기록 없는 예열의 예산에서 뺌). roomMib: 묶음에 남은 예산 (MiB), 핫 집합이 더 크면 들어가는 만큼만 읽음 (부분 예열).
+    /// ct 는 스트림을 시작하기 전 (차례를 기다린 뒤) 과 핫 범위 목록 스트림의 묶음 사이에서 확인합니다. 단 지금 읽는 그 게임이 시작되면 (NoteGameStart) 이 스트림도 다음 묶음 경계에서 멈춥니다 (keep_stream_on_game_start 가 켜졌을 때만 끝까지 읽음).
+    /// usedMib: 같은 묶음에서 앞서 예열한 핫 범위 목록의 양 (기록 없는 예열의 예산에서 뺌). roomMib: 묶음에 남은 예산 (MiB), 핫 범위 목록이 더 크면 들어가는 만큼만 읽음 (부분 예열).
     public PrewarmResult Run(GameSettings game, string why, bool pin = true, bool ignoreCooldown = false, CancellationToken ct = default, long usedMib = 0, long? roomMib = null, bool trigger = false)
     {
         if (!trigger)
@@ -44,7 +44,7 @@ public sealed partial class Prewarmer
             return RunLocked(game, why, pin, ignoreCooldown, ct, usedMib, roomMib, trigger);
         }
 
-        // 트리거 경로는 다른 예열이 락을 쥔 동안 취소할 수 있게 기다림 (게임이 시작돼 ct 가 취소되면 기다리지 않고 포기)
+        // 트리거 경로는 다른 예열이 락을 잡은 동안 취소할 수 있게 기다림 (게임이 시작돼 ct 가 취소되면 기다리지 않고 포기)
         if (!EnterRun(game.Name, ct, trigger: true))
         {
             using IDisposable work = TrackGameWork(game.Name);
@@ -123,7 +123,7 @@ public sealed partial class Prewarmer
 
             if (DiskReadLedger.Current == ReadPurpose.Idle)
             {
-                // 읽기 잠금을 잡은 뒤 지금 남은 양 (게임 몫과 드라이브 합계 중 작은 쪽) 을 다시 읽어 이 읽기의 예산 상한으로 씀 (잠금을 기다리는 동안 다른 읽기가 썼을 수 있음)
+                // 읽기 잠금을 잡은 뒤 지금 남은 양 (게임 할당량과 드라이브 합계 중 작은 쪽) 을 다시 읽어 이 읽기의 예산 상한으로 씀 (잠금을 기다리는 동안 다른 읽기가 썼을 수 있음)
                 if (IdleReadsExhausted(game))
                 {
                     return new PrewarmResult(game.Name, false, IdleReadLimit, null, now);
@@ -132,7 +132,7 @@ public sealed partial class Prewarmer
                 roomMib = IdleReadRoom(game, roomMib);
             }
 
-            if (IsCold(game) && !(_env.ColdRefusal(game) is null && _env.PrefetchBoot(game))) // S2 가 먼저: boot 트레이스가 생기면 더는 기록 없는 게임이 아님
+            if (IsCold(game) && !(_env.ColdRefusal(game) is null && _env.PrefetchBoot(game))) // S2 가 먼저: boot 추적이 생기면 더는 기록 없는 게임이 아님
             {
                 return RunCold(game, why, now, ct, usedMib, trigger);
             }
@@ -143,17 +143,17 @@ public sealed partial class Prewarmer
             string? Skip(long? bytes) => PrewarmPolicy.SkipReason(bytes, _env.TraceExists(game), DriveHasRunningGame(game), availableRamMib,
                 game.Prewarm.MinFreeRamMib, since, TimeSpan.FromMinutes(game.Prewarm.CooldownMin));
             string? skip = Skip(zoneBytes);
-            long? hotBytes = zoneBytes; // 읽을 핫 집합의 크기 (실제 읽을 집합을 알면 그것)
+            long? hotBytes = zoneBytes; // 읽을 핫 범위 목록의 크기 (실제 읽을 범위 목록을 알면 그것)
             if (skip?.StartsWith("low memory", StringComparison.Ordinal) == true && ReadSetBytes(game) is { } readBytes && readBytes < zoneBytes)
             {
-                skip = Skip(readBytes); // 존 크기가 아니라 실제 읽을 집합 + 예비가 들어가면 진행
+                skip = Skip(readBytes); // 존 크기가 아니라 실제 읽을 범위 목록 + 예비가 들어가면 진행
                 hotBytes = readBytes;
             }
 
             GameSettings warm = game;
-            (long Mib, int Plays)? footprint = FootprintOf(game); // 게임이 실행 뒤 잡는 메모리: 알면 예비를 몫 기준으로
+            (long Mib, int Plays)? footprint = FootprintOf(game); // 게임이 실행 뒤 잡는 메모리: 알면 예비를 점유량 기준으로
             long? footprintMib = footprint?.Mib;
-            string skipNote = string.Empty; // 몫 때문에 건너뛴 사유에 붙일 실제 가용·예비
+            string skipNote = string.Empty; // 점유량 때문에 건너뛴 사유에 붙일 실제 가용·예비
             (long WarmedMib, long HotMib)? memoryPartial = null;
             long originalHotMib = 0;
             if (hotBytes is > 0 and long hotRead)
@@ -169,7 +169,7 @@ public sealed partial class Prewarmer
                 }
 
                 originalHotMib = originalMib;
-                // 몫을 알면 묶음 예산에 더해 게임이 뜬 뒤 남을 캐시 (가용 - 예비) 도 상한: 그 넘는 양은 게임이 뜰 때 밀려납니다.
+                // 점유량을 알면 묶음 예산에 더해 게임이 시작된 뒤 남을 캐시 (가용 - 예비) 도 상한: 그 넘는 양은 게임이 시작될 때 밀려납니다.
                 long? room = footprintMib is null ? roomMib : AvailableCap(game, WindowAvailableMib(availableRamMib), roomMib ?? long.MaxValue, footprintMib);
                 bool lowMemory = skip?.StartsWith("low memory", StringComparison.Ordinal) == true;
                 bool overBudget = skip is null && room is { } limit && hotMib > limit;
@@ -204,7 +204,7 @@ public sealed partial class Prewarmer
                 {
                     finalReadMib = (finalReadSize + (1 << 20) - 1) >> 20;
                     long reserveMib = ReserveMib(game, footprintMib);
-                    long allowedMib = AvailableCap(game, WindowAvailableMib(availableRamMib), Math.Min(PhysCapMib(), roomMib ?? long.MaxValue), footprintMib); // 전체가 들어가는지도 창과 같은 여유를 둠: 경계에서 0 MiB 정지가 되풀이되지 않게
+                    long allowedMib = AvailableCap(game, WindowAvailableMib(availableRamMib), Math.Min(PhysCapMib(), roomMib ?? long.MaxValue), footprintMib); // 전체가 들어가는지도 창과 같은 여유를 둠: 경계에서 0 MiB 정지가 반복되지 않게
                     if (footprint is { } known)
                     {
                         _log.Info($"{game.Name}: game footprint {known.Mib} MiB (median of {known.Plays} plays), cap {Math.Max(0, allowedMib)} MiB");
@@ -230,7 +230,7 @@ public sealed partial class Prewarmer
 
                 if (warm.MaxStreamSet && !DriveHasRunningGame(game))
                 {
-                    _ = _env.ObservedBytes(game); // 줄여 읽기 전에 출처 정보를 캐시에 올림 (스케줄 단계는 캐시만 씀)
+                    _ = _env.ObservedBytes(game); // 줄여 읽기 전에 출처 정보를 캐시에 적재함 (스케줄 단계는 캐시만 씀)
                 }
 
                 _log.Info($"{game.Name}: prewarm triggered by {TriggerCause(why)}");
@@ -261,7 +261,7 @@ public sealed partial class Prewarmer
                             SetMemoryPartialLocked(game, stats, planned.WarmedMib, planned.HotMib, listEnded: !shortFinish);
                             if (shortFinish && stats.GapBytes == 0)
                             {
-                                _resume[game.Name] = (planned.WarmedMib, stats.Bytes); // 한도로 마무리: 틈 없는 창 읽기라 사다리가 읽은 범위를 정확히 앎
+                                _resume[game.Name] = (planned.WarmedMib, stats.Bytes); // 한도로 마무리: 틈 없는 창 읽기라 역순 다시 읽기가 읽은 범위를 정확히 앎
                             }
                         }
                         else
@@ -297,7 +297,7 @@ public sealed partial class Prewarmer
                         originalHotMib = Math.Max(originalHotMib, finalReadMib);
                         memoryPartial = (fallbackCap, originalHotMib);
                         warm = game with { MaxStreamMib = (int)fallbackCap, MaxStreamSet = true };
-                        _ = _env.ObservedBytes(game); // 줄여 읽기 전에 출처 정보를 캐시에 올림 (위 사전 검사 경로와 같음)
+                        _ = _env.ObservedBytes(game); // 줄여 읽기 전에 출처 정보를 캐시에 적재함 (위 사전 검사 경로와 같음)
                         lock (_gate)
                         {
                             _memoryRunning[game.Name] = memoryPartial.Value;
@@ -348,7 +348,7 @@ public sealed partial class Prewarmer
                     lock (_gate)
                     {
                         _last[game.Name] = warmedAt;
-                        _coldMib.Remove(game.Name); // 기록이 생겨 핫 집합으로 바뀜
+                        _coldMib.Remove(game.Name); // 기록이 생겨 핫 범위 목록으로 바뀜
                         _coldSamples.Remove(game.Name);
                     }
 
@@ -468,12 +468,12 @@ public sealed partial class Prewarmer
         }
     }
 
-    // 핫 집합 스트림 한 번. 게임이 시작되면 (NoteGameStart) 다음 묶음 경계에서 멈춥니다. 단 keep_stream_on_game_start 가 켜졌고 그 게임의 스트림이면 ct 가 취소돼도 끝까지 읽습니다.
+    // 핫 범위 목록 스트림 한 번. 게임이 시작되면 (NoteGameStart) 다음 묶음 경계에서 멈춥니다. 단 keep_stream_on_game_start 가 켜졌고 그 게임의 스트림이면 ct 가 취소돼도 끝까지 읽습니다.
     // 같은 디스크에서 재배치가 시작했으면 읽지 않고 null.
     // settle: 끝까지 읽었을 때 (또는 아래 메모리 한도로 마무리했을 때, 두 번째 인자 true) StreamEnded 알림보다 먼저 부름 (읽은 통계를 받아 부분 예열 상태를 확정하거나 지움).
     // 창 읽기 (partial) 와 allowFinish 가 켜진 읽기는 메모리 한도에 걸려도 취소하지 않고 읽은 데까지로 마무리해 (Complete 와 MemoryStop 이 함께 참, CancelReason 은 가용·예비량) 돌려줍니다.
     // 틈을 메우는 계획 (partial 아님) 이 마무리하면 통계의 GapBytes > 0 이라 호출 쪽이 읽은 양을 보수적으로 세고 이어 읽을 위치는 남기지 않습니다. limitBytes: 건너뛴 앞부분을 포함해 이만큼까지만 읽음.
-    // windowMib: 읽는 창 (MiB) 의 크기, 틈 없는 창 읽기가 한도로 마무리했을 때 읽은 범위의 사다리를 만드는 데 씀 (0 이면 모름: 만들지 않음).
+    // windowMib: 읽는 창 (MiB) 의 크기, 틈 없는 창 읽기가 한도로 마무리했을 때 읽은 범위의 역순 다시 읽기 대상을 만드는 데 씀 (0 이면 모름: 만들지 않음).
     // skipBytes: 읽기 목록 앞쪽 이만큼은 이미 읽었으니 건너뜀 (끊긴 부분 예열을 이어 읽음, 틈 메우기 없는 경로에서만). onTotal: 이번에 읽을 목록의 길이 (건너뛴 앞부분 제외).
     private (StreamStats Stats, bool Complete, string? CancelReason, bool MemoryStop)? StreamHot(GameSettings game, CancellationToken ct, long? zoneBytes, long availableRamMib, bool partial = false, Action<StreamStats, bool>? settle = null, long skipBytes = 0, Action<long>? onTotal = null, long roomMib = long.MaxValue, bool allowWhileExiting = false, string? why = null, long limitBytes = long.MaxValue, bool allowFinish = false, long windowMib = 0)
     {
@@ -563,7 +563,7 @@ public sealed partial class Prewarmer
                 (stage, bytes, isData) => lease?.NoteReadIssue(stage, bytes, isData), requeue is null ? null : batch =>
                 {
                     requeue.Touch(batch, stop.Token);
-                    RequeueTally midStream = ProtectBetweenBatches(game, stop.Token, allowWhileExiting, readYield, requeue.Bytes, ref protectCheckedAt); // 묶음 읽기 → 묶음 점검 → 묶음 다시 만지기 → 다른 게임 보호
+                    RequeueTally midStream = ProtectBetweenBatches(game, stop.Token, allowWhileExiting, readYield, requeue.Bytes, ref protectCheckedAt); // 묶음 읽기 → 묶음 점검 → 묶음 다시 접근 → 다른 게임 보호
                     _requeued += midStream;
                 });
             // 읽은 것을 버리지 않아도 될 때만 (오류 없음) 마무리로 남기고, 아니면 기존 메모리 취소와 같게 둠. 틈을 메운 계획은 읽은 곳이 앞쪽과 같다고 보장할 수 없어도 마무리하되 호출 쪽이 보수적으로 셈 (GapBytes).
@@ -625,8 +625,8 @@ public sealed partial class Prewarmer
         }
     }
 
-    // 모드·맵을 모르는 시작 예열: 여러 회차에서 반복해 읽힌 common 을 핫 집합 스트림보다 먼저 올립니다 (common 이 없으면 아무것도 안 해 기존 동작 그대로).
-    // 이번 스트림이 읽을 범위의 부분집합만 읽어 RAM 예산은 그대로이고, map_initial (일부 회차에서만 읽힌 나머지) 은 기존 스트림이 이어 읽어 이득이 줄지 않습니다 (common 은 이미 올라와 있어 다시 읽어도 빠름).
+    // 모드·맵을 모르는 시작 예열: 여러 회차에서 반복해 읽힌 common 을 핫 범위 목록 스트림보다 먼저 예열합니다 (common 이 없으면 아무것도 안 해 기존 동작 그대로).
+    // 이번 스트림이 읽을 범위의 부분집합만 읽어 RAM 예산은 그대로이고, map_initial (일부 회차에서만 읽힌 나머지) 은 기존 스트림이 이어 읽어 이득이 줄지 않습니다 (common 은 이미 예열돼 있어 다시 읽어도 빠름).
     // 디스크 대여·중단 신호는 StreamHot 의 것을 그대로 씁니다. 실패하면 건너뛰고 스트림이 같은 오류를 판단합니다.
     // 최종 예약 검사는 common 을 읽기 전에 이번 스트림 전체 양으로 합니다 (거절이면 common 도 읽지 않음).
     private void WarmCommonFirst(GameSettings game, CancellationTokenSource stop, long maxBytes, long skipBytes, DiskReadCoordinator.Lease? lease,

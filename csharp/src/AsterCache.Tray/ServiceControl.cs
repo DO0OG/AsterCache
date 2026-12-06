@@ -7,7 +7,7 @@ namespace AsterCache.Tray;
 
 public enum ServiceState { NotInstalled, Stopped, Running, Pending, Unknown }
 
-/// 서비스 상태 조회와 시작/정지 요청. 시험은 가짜로 바꿉니다.
+/// 서비스 상태 조회와 시작/정지 요청. 테스트는 가짜로 바꿉니다.
 public interface IServiceControl
 {
     ServiceState Query();

@@ -6,7 +6,7 @@ using AsterCache.Windows;
 
 namespace AsterCache.Service;
 
-/// 이전 판이 낮춰 둔 프로세스 우선순위를 되돌릴 때 바깥 세계에 닿는 곳 전부. 시험은 가짜로 바꿉니다.
+/// 이전 버전이 낮춰 둔 프로세스 우선순위를 되돌릴 때 바깥 세계에 닿는 곳 전부. 테스트는 가짜로 바꿉니다.
 public sealed class BackgroundYieldEnv
 {
     public required Func<IReadOnlyList<(int Pid, string Exe)>> Processes { get; init; }
@@ -96,9 +96,9 @@ public sealed class BackgroundYieldEnv
     };
 }
 
-/// 이전 판 서비스가 낮춰 두고 비정상 종료한 프로세스 우선순위 (메모리·I/O·CPU) 를 서비스 시작 때 한 번 되돌립니다 (Recover). 새로 낮추지는 않습니다.
+/// 이전 버전 서비스가 낮춰 두고 비정상 종료한 프로세스 우선순위 (메모리·I/O·CPU) 를 서비스 시작 때 한 번 되돌립니다 (Recover). 새로 낮추지는 않습니다.
 /// 되돌릴 기록은 상태 파일 (background_yield.json) 에 있고, 같은 프로세스 (pid 와 생성 시각이 같음) 이며 현재 값이 서비스가 설정한 값일 때만 원래 값을 씁니다. 되돌리지 못한 항목은 파일에 남겨 다음 시작이 다시 시도합니다.
-/// 낮춘 프로세스가 띄운 자식은 낮은 값을 물려받으므로 부모의 기록을 근거로 함께 찾아 되돌립니다.
+/// 낮춘 프로세스가 실행한 자식은 낮은 값을 물려받으므로 부모의 기록을 근거로 함께 찾아 되돌립니다.
 /// 게임·런처·안티치트·세션 0 프로세스는 이름·세션 단계에서 걸러 어떤 권한으로도 열지 않습니다 (BackgroundProcessRules).
 public sealed partial class BackgroundYield(Func<AsterSettings> settings, BackgroundYieldEnv env, ILog log)
 {

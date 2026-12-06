@@ -3,7 +3,7 @@ using AsterCache.Core.Settings;
 
 namespace AsterCache.Service;
 
-/// Prewarmer 의 게임 설정 교체, 정책 판정, 틱, 진행 중 작업 추적.
+/// Prewarmer 의 게임 설정 교체, 정책 판정, 주기 처리, 진행 중 작업 추적.
 public sealed partial class Prewarmer
 {
     private IDisposable TrackGameWork(string game)
@@ -79,7 +79,7 @@ public sealed partial class Prewarmer
     /// 자동 모드 설정 (full_prewarm 등)을 바꿉니다. 시작 때와 설정을 다시 읽을 때 부름.
     public void SetAuto(AutoSettings auto) => _auto = auto;
 
-    // 호출자가 쥔 옛 사본이 아니라 설정을 다시 읽은 최신 항목으로 정책을 봅니다 (목록에 없으면 받은 값).
+    // 호출자가 가진 옛 사본이 아니라 설정을 다시 읽은 최신 항목으로 정책을 봅니다 (목록에 없으면 받은 값).
     private GameSettings CurrentOf(GameSettings game) => _games.FirstOrDefault(x => string.Equals(x.Name, game.Name, StringComparison.OrdinalIgnoreCase)) ?? game;
 
     /// 게임별 정책이 예열 계열 (예열·재예열·보충·시작 스트림·고정) 을 막는가. 전역 스위치·안티치트 게이트와는 따로 AND 로 봅니다.
@@ -110,7 +110,7 @@ public sealed partial class Prewarmer
 
     private static string PolicyText(GameSettings g) => g.Paused ? "paused" : GamePolicy.ModeName(g.Mode);
 
-    /// 이 게임이 기록 없는 예열 대상인가: 기능이 켜져 있고 (자동 모드, full_prewarm 이나 engine_profiles) 원시 트레이스도 prefetch 기록도 없음.
+    /// 이 게임이 기록 없는 예열 대상인가: 기능이 켜져 있고 (자동 모드, full_prewarm 이나 engine_profiles) 원시 추적도 prefetch 기록도 없음.
     public bool IsCold(GameSettings game)
     {
         AutoSettings a = _auto;
@@ -129,7 +129,7 @@ public sealed partial class Prewarmer
 
     internal IReadOnlyList<GameSettings> Games => _games;
 
-    /// 설정을 다시 읽었을 때 게임 목록만 바꿉니다 (쿨다운·상태는 유지). pin 이 꺼졌거나 빠진 게임의 고정은 풉니다.
+    /// 설정을 다시 읽었을 때 게임 목록만 바꿉니다 (쿨다운·상태는 유지). pin 이 꺼졌거나 제외된 게임의 고정은 해제합니다.
     public void SetGames(IReadOnlyList<GameSettings> games)
     {
         IReadOnlyList<GameSettings> before = _games;
@@ -140,7 +140,7 @@ public sealed partial class Prewarmer
             foreach (GameSettings gone in before.Where(g => !live.Contains(g.Name)))
             {
                 _removedGames.Add(gone.Name);
-                PrefetchStreamer.ForgetProbeOps(gone.Name); // 설정에서 빠진 게임의 표본용 목록은 남기지 않음
+                PrefetchStreamer.ForgetProbeOps(gone.Name); // 설정에서 제외된 게임의 표본용 목록은 남기지 않음
             }
 
             _removedGames.RemoveWhere(live.Contains);
@@ -152,7 +152,7 @@ public sealed partial class Prewarmer
                 bool removed = now is null;
                 if (changed || removed && !_activeWork.ContainsKey(stale) && !_relocStarted.Contains(stale))
                 {
-                    _resume.Remove(stale); // 빠진 게임, 또는 설정 (읽을 목록) 이 바뀐 게임의 이어 읽기 위치는 낡음
+                    _resume.Remove(stale); // 제외된 게임, 또는 설정 (읽을 목록) 이 바뀐 게임의 이어 읽기 위치는 낡음
                 }
             }
 
@@ -203,15 +203,15 @@ public sealed partial class Prewarmer
         }
     }
 
-    /// 한 게임의 고정을 풉니다 (그 게임 exe 가 뜰 때, 스트림보다 먼저).
+    /// 한 게임의 고정을 해제합니다 (그 게임 exe 가 시작될 때, 스트림보다 먼저).
     public void ReleasePin(string game, string why) => _pins.Release(game, why);
 
-    /// 모든 고정을 풉니다 (런처가 뜰 때). 회복 기간 고정은 남깁니다 (런처 업데이트는 파일 변경 해제로 막음).
+    /// 모든 고정을 해제합니다 (런처가 시작될 때). 회복 기간 고정은 남깁니다 (런처 업데이트는 파일 변경 해제로 막음).
     public void ReleasePins(string why) => _pins.ReleaseAll(why, keepRecovery: true);
 
     public void Shutdown()
     {
-        StopPlayTouch(); // 게임 실행 중 캐시 유지가 기다리거나 만지던 것도 멈춤
+        StopPlayTouch(); // 게임 실행 중 캐시 유지가 기다리거나 접근하던 것도 멈춤
         _pins.ReleaseAll("service stopping");
         if (_reads.HasUnsaved)
         {
@@ -219,7 +219,7 @@ public sealed partial class Prewarmer
         }
     }
 
-    /// 주기 점검 (재적용 틱마다): 가용 RAM 이 모자라면 고정 해제, 예열 유지 주기가 되면 식은 게임을 다시 예열. ct 가 취소되면 (게임 시작) 시작하지 않은 예열은 하지 않습니다.
+    /// 주기 점검 (재적용 주기마다): 가용 RAM 이 모자라면 고정 해제, 예열 유지 주기가 되면 캐시에서 밀려난 게임을 다시 예열. ct 가 취소되면 (게임 시작) 시작하지 않은 예열은 하지 않습니다.
     public void Tick(AutoSettings auto, CancellationToken ct = default)
     {
         _tickProfile.Begin();

@@ -31,7 +31,7 @@ public static class FileGuards
         return a;
     }
 
-    /// 스파스 속성 (FILE_ATTRIBUTE_SPARSE_FILE) 인가. 조회할 수 없으면 추측하지 않고 false. attrFn 으로 속성 조회를 바꿀 수 있습니다 (시험용).
+    /// 스파스 속성 (FILE_ATTRIBUTE_SPARSE_FILE) 인가. 조회할 수 없으면 추측하지 않고 false. attrFn 으로 속성 조회를 바꿀 수 있습니다 (테스트용).
     public static bool IsSparse(string path, Func<string, uint>? attrFn = null)
     {
         try
@@ -48,11 +48,11 @@ public static class FileGuards
     /// 속성을 읽지 못한 경우 (파일 없음·접근 거부·볼륨 미준비) 는 일시적일 수 있어 false 입니다. 그런 파일은 판정이 계속 "모름" 으로 셉니다.
     public static bool Unmovable(string path) => Unmovable(path, null);
 
-    /// attrFn 으로 속성 조회를 바꿀 수 있습니다 (시험용).
+    /// attrFn 으로 속성 조회를 바꿀 수 있습니다 (테스트용).
     public static bool Unmovable(string path, Func<string, uint>? attrFn) =>
         SkipReason(path, attrFn) is { } reason && !reason.StartsWith(UnreadablePrefix, StringComparison.Ordinal);
 
-    /// 옮기면 안 되는 이유 (압축·스파스·암호화 등), 없으면 null. attrFn 으로 속성 조회를 바꿀 수 있습니다 (시험용).
+    /// 옮기면 안 되는 이유 (압축·스파스·암호화 등), 없으면 null. attrFn 으로 속성 조회를 바꿀 수 있습니다 (테스트용).
     public static string? SkipReason(string path, Func<string, uint>? attrFn = null)
         => SkipReason(path, attrFn, allowSparseOnly: false);
 

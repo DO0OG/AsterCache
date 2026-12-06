@@ -58,7 +58,7 @@ internal interface IPlaySystemProbe : IDisposable
 /// DiskReads·DiskMeanReadMs 는 그 초에 디스크 표본이 없으면 null (읽기 0 건과 구별), Pauses 는 그 초에 끝난 1 초 이상 간격 수와 가장 긴 값 (ms).
 internal sealed record PlayFrameSecond(int T, double MaxMs, int Over50Ms, int Over100Ms, int Frames, ulong? DiskReads, double? DiskMeanReadMs, double? CpuPercent, int? GpuDedicatedMib, int Pauses = 0, double PauseMaxMs = 0);
 
-/// 같은 세션에서 이후에 뜬 실행 파일 하나의 시작 스트림 결과와 그 시작 기준 +30/+60/+120 초 창 (기존 창과 같은 요약 형식).
+/// 같은 세션에서 이후에 시작된 실행 파일 하나의 시작 스트림 결과와 그 시작 기준 +30/+60/+120 초 창 (기존 창과 같은 요약 형식).
 internal sealed class PlayStageStart
 {
     public string Exe { get; set; } = string.Empty;
@@ -81,7 +81,7 @@ internal sealed class PlaySampleRecord
     public bool ObservedAfterGameStart { get; set; }
     public string? PhysicalDisk { get; set; }
     public long AvailableRamMib { get; set; }
-    public long? MinAvailableRamMib { get; set; } // 시작 뒤 GameFootprint.WindowSeconds 안의 최소 가용 RAM (몫 학습용)
+    public long? MinAvailableRamMib { get; set; } // 시작 뒤 GameFootprint.WindowSeconds 안의 최소 가용 RAM (메모리 할당량 학습용)
     public PlayWarmSnapshot? StartWarm { get; set; }
     public PlayStreamResult StartStream { get; set; } = new("pending", null, null, null, null);
     public List<PlayWindowSummary> Windows { get; set; } = [];
@@ -90,7 +90,7 @@ internal sealed class PlaySampleRecord
     public List<PlayPeriodSummary> Periods { get; set; } = [];
     public string? FrameStatus { get; set; } // 프레임을 재지 못했으면 이유 한 단어 (off, blocked, unavailable, no_events), 쟀으면 ok, 기능이 없던 옛 기록은 null
     public long? FrameEventsLost { get; set; } // 세션이 버퍼 부족으로 잃은 Present 이벤트 수
-    public long? FrameEventsLate { get; set; } // 확정된 초에 늦게 도착해 버린 이벤트 수 (0 이 아니면 그 이벤트가 끝내는 간격이 빠짐)
+    public long? FrameEventsLate { get; set; } // 확정된 초에 늦게 도착해 버린 이벤트 수 (0 이 아니면 그 이벤트가 끝내는 간격이 누락됨)
     public long? FrameEventsOutOfOrder { get; set; } // 더 늦은 시각 이벤트보다 뒤에 도착한 이벤트 수 (간격은 이벤트 시각 순서로 셈)
     public double? FrameStoppedAtSeconds { get; set; } // 프레임 측정이 도중에 멈춘 시각 (시작 뒤 초): frameStatus 가 blocked 이면 이 시각 뒤가 blocked
     public List<PlayFrameSecond>? FrameSeconds { get; set; } // 끊김이 있던 초 목록 (상한 PlayRecorder.MaxFrameSeconds)
@@ -136,7 +136,7 @@ public sealed class PlayRecorder : IDisposable
     private readonly Func<GameSettings, bool>? _isTraceBlocked;
     private readonly Func<bool>? _blockedGameRunning;
     private readonly bool[] _frameSlots = new bool[FrameTimeSession.MaxSlots];
-    private readonly DiskRequestRegistry? _diskRequests; // 긴 프레임이 걸친 게임 디스크 요청을 찾는 고리 (없으면 긴 프레임 기록을 남기지 않음)
+    private readonly DiskRequestRegistry? _diskRequests; // 긴 프레임이 걸친 게임 디스크 요청을 찾는 데 쓰는 등록부 (없으면 긴 프레임 기록을 남기지 않음)
 
     /// 게임별 로딩 판정의 지금 상태: 표본 루프가 쓰고 서비스의 디스크 읽기 경로가 읽습니다 (게임이 도는 동안 로딩이면 그 경로의 디스크 읽기를 줄임).
     internal LoadPhaseBoard LoadPhases { get; }
@@ -171,7 +171,7 @@ public sealed class PlayRecorder : IDisposable
         _periodSeconds = Math.Max(1, periodSeconds);
     }
 
-    /// 그 게임의 지금 플레이 세션 시작 (UTC 와 틱): play_series 의 t_s 와 같은 원점입니다. 세션이 없으면 null.
+    /// 그 게임의 지금 플레이 세션 시작 (UTC 와 QPC 틱): play_series 의 t_s 와 같은 원점입니다. 세션이 없으면 null.
     internal PlayOrigin? SessionOrigin(string gameName)
     {
         lock (_gate)
@@ -227,7 +227,7 @@ public sealed class PlayRecorder : IDisposable
             }
             else
             {
-                reopen = session.NoteReturn(_now()) ? session : null; // 유예 중에 같은 게임의 다른 exe 가 뜸: 종료가 아님 (종료 때 닫은 프레임 세션은 다시 엶)
+                reopen = session.NoteReturn(_now()) ? session : null; // 유예 중에 같은 게임의 다른 exe 가 시작됨: 종료가 아님 (종료 때 닫은 프레임 세션은 다시 엶)
                 session.AddStageStart(start.ExeName, key, start.Timestamp > 0 ? start.Timestamp : _timestamp());
                 session.AddProcess(start.Pid, Math.Max(0, start.Timestamp));
                 session.NoteExeStart();
@@ -244,7 +244,7 @@ public sealed class PlayRecorder : IDisposable
         return true;
     }
 
-    /// 게임이 실행 뒤 잡는 메모리 (몫, MiB) 와 그 값을 낸 플레이 수: 최근 플레이 기록의 중앙값, 쓸 기록이 없으면 null.
+    /// 게임이 실행 뒤 잡는 메모리 (점유량, MiB) 와 그 값을 낸 플레이 수: 최근 플레이 기록의 중앙값, 쓸 기록이 없으면 null.
     internal (long Mib, int Plays)? Footprint(string game) => GameFootprint.Median(_store.Samples(game));
 
     /// 서비스 시작이나 설정 재적재 때 이미 실행 중인 게임의 관측을 시작합니다.
@@ -261,7 +261,7 @@ public sealed class PlayRecorder : IDisposable
 
             if (_active.TryGetValue(game.Name, out Session? current))
             {
-                reopen = current.NoteReturn(_now()) ? current : null; // 매 틱 실행 중인 게임마다 불림: 유예에서 돌아온 세션의 소멸 표시를 지움
+                reopen = current.NoteReturn(_now()) ? current : null; // 매 주기 실행 중인 게임마다 불림: 유예에서 돌아온 세션의 소멸 표시를 지움
                 if (pids is not null)
                 {
                     current.NoteLive(pids, _timestamp()); // 지금 보이지 않는 번호는 끝난 프로세스: 같은 번호를 다른 프로세스가 쓰면 프레임을 섞어 세지 않게
@@ -269,7 +269,7 @@ public sealed class PlayRecorder : IDisposable
 
                 foreach (int pid in pids ?? [])
                 {
-                    current.AddProcess(pid); // 뒤늦게 뜬 등록 실행 파일도 프레임 집계 대상으로 (이미 있으면 무시)
+                    current.AddProcess(pid); // 뒤늦게 시작된 등록 실행 파일도 프레임 집계 대상으로 (이미 있으면 무시)
                 }
             }
         }
@@ -350,7 +350,7 @@ public sealed class PlayRecorder : IDisposable
 
         if (open.Length == 0 || _isTraceBlocked?.Invoke(game) != true)
         {
-            return; // 열린 세션이 없으면 판정을 부르지 않음 (매 틱 불리므로)
+            return; // 열린 세션이 없으면 판정을 부르지 않음 (매 주기 불리므로)
         }
 
         foreach (Session session in open)
@@ -567,7 +567,7 @@ public sealed class PlayRecorder : IDisposable
                 _log.Info(loadFeed.Summary()); // 이 플레이에서 서비스가 게임 드라이브에서 읽은 양의 경로별 합계 (이미 모은 값을 적을 뿐)
                 if (stages.Summary(session.Game.Name) is { } stageTimes)
                 {
-                    _log.Info(stageTimes); // 초 단위 표본의 단계별 벽시계 시간 (CPU 시간 아님, 메모리에 모은 값을 플레이가 끝날 때 한 줄로)
+                    _log.Info(stageTimes); // 초 단위 표본의 단계별 경과 시간 (CPU 시간 아님, 메모리에 모은 값을 플레이가 끝날 때 한 줄로)
                 }
             }
 
@@ -689,10 +689,10 @@ public sealed class PlayRecorder : IDisposable
         {
             if (session.GraphicsClosed)
             {
-                series?.StopGraphics(); // 처음부터 막혔으면 열지도 않았고, 플레이 도중 막히면 CloseGraphics 가 이미 닫았음 (여기는 되풀이해도 되는 안전망)
+                series?.StopGraphics(); // 처음부터 막혔으면 열지도 않았고, 플레이 도중 막히면 CloseGraphics 가 이미 닫았음 (여기는 반복해도 되는 안전망)
             }
 
-            return series?.Read(session.GraphicsClosed ? [] : session.PidsSnapshot()); // 프레임이 막힌 게임의 번호는 조회 인자로 넘기지 않음 (그래픽 메모리 몫을 고르는 조회가 이 번호를 씀)
+            return series?.Read(session.GraphicsClosed ? [] : session.PidsSnapshot()); // 프레임이 막힌 게임의 번호는 조회 인자로 넘기지 않음 (그래픽 메모리 점유량을 고르는 조회가 이 번호를 씀)
         }
         catch (Exception e) when (e is not (StackOverflowException or OutOfMemoryException))
         {
@@ -735,7 +735,7 @@ public sealed class PlayRecorder : IDisposable
         }
     }
 
-    /// 프레임 세션을 열지 말지 정합니다: 설정이 꺼졌으면 off, 자동 트레이스를 막는 안티치트 판정이면 blocked (열지 않음), 열기에 실패하면 unavailable. 어느 쪽이든 디스크 기록은 그대로 갑니다.
+    /// 프레임 세션을 열지 말지 정합니다: 설정이 꺼졌으면 off, 자동 추적을 막는 안티치트 판정이면 blocked (열지 않음), 열기에 실패하면 unavailable. 어느 쪽이든 디스크 기록은 그대로 갑니다.
     private void OpenFrames(Session session)
     {
         if (_openFrames is null)
@@ -795,7 +795,7 @@ public sealed class PlayRecorder : IDisposable
 
     private void CloseFrames(Session session) => CloseFramesNow(session, blocked: false, atExit: false);
 
-    /// 프레임 세션을 닫습니다 (이미 닫혔으면 아무것도 안 함). blocked 면 그 뒤를 blocked 로 기록하고, atExit 면 게임이 다시 뜰 때 다시 열 수 있게 표시합니다.
+    /// 프레임 세션을 닫습니다 (이미 닫혔으면 아무것도 안 함). blocked 면 그 뒤를 blocked 로 기록하고, atExit 면 게임이 다시 시작될 때 다시 열 수 있게 표시합니다.
     private void CloseFramesNow(Session session, bool blocked, bool atExit)
     {
         if (blocked)
@@ -1063,7 +1063,7 @@ public sealed class PlayRecorder : IDisposable
         private bool _seriesWithoutFrames; // 게이트가 프레임 세션을 막았지만 추적을 허용한 게임이라 초 단위 기록은 프레임 없이 이어 감 (끄거나 일시 중지한 게임은 아님)
         private long _framelessRow = -1; // 프레임 없이 마지막으로 적은 초: 같은 초에 두 표본이 들어와도 줄은 하나
         private Action<Exception>? _seriesFailed;
-        private bool _exeStarted; // 실행 파일이 새로 떴고 표본 루프가 아직 로딩 판정에 알리지 않음
+        private bool _exeStarted; // 실행 파일이 새로 시작됐고 표본 루프가 아직 로딩 판정에 알리지 않음
 
         private readonly record struct PendingSecond(ulong Reads, double MeanReadMs, bool Slow, PlaySystemSample System, PlaySeriesPoint? Series = null, LoadState Load = LoadState.Unknown);
 
@@ -1238,7 +1238,7 @@ public sealed class PlayRecorder : IDisposable
             }
         }
 
-        /// 실행 파일이 새로 떴음을 알립니다 (다음 표본의 로딩 판정이 로딩 시작으로 봄).
+        /// 실행 파일이 새로 시작됐음을 알립니다 (다음 표본의 로딩 판정이 로딩 시작으로 봄).
         public void NoteExeStart()
         {
             lock (_gate)
@@ -1277,7 +1277,7 @@ public sealed class PlayRecorder : IDisposable
             }
         }
 
-        // 초 단위 기록의 계산·줄 만들기가 실패하면 그 플레이의 초 단위 기록만 멈추고 한 번 알림 (플레이 기록·끊긴 초 목록·디스크 표본은 이어 감). _gate 를 쥔 채 부름.
+        // 초 단위 기록의 계산·줄 만들기가 실패하면 그 플레이의 초 단위 기록만 멈추고 한 번 알림 (플레이 기록·끊긴 초 목록·디스크 표본은 이어 감). _gate 를 잡은 채 부름.
         private void StopSeries(Exception e)
         {
             Action<Exception>? notify = _seriesFailed;
@@ -1342,7 +1342,7 @@ public sealed class PlayRecorder : IDisposable
             }
         }
 
-        /// 종료 때 닫은 프레임 세션을 게임이 다시 뜰 때 다시 열 수 있게 표시합니다.
+        /// 종료 때 닫은 프레임 세션을 게임이 다시 시작될 때 다시 열 수 있게 표시합니다.
         public void MarkFramesClosedAtExit()
         {
             lock (_gate)
@@ -1480,7 +1480,7 @@ public sealed class PlayRecorder : IDisposable
             public bool Logged { get; set; }
         }
 
-        /// 같은 세션에 뜬 이후 실행 파일: 그 시작 기준 창을 따로 셈 (기존 세션 기록은 그대로).
+        /// 같은 세션에서 시작된 이후 실행 파일: 그 시작 기준 창을 따로 셈 (기존 세션 기록은 그대로).
         public void AddStageStart(string exe, ProcessKey key, long startTick)
         {
             lock (_gate)
@@ -1646,7 +1646,7 @@ public sealed class PlayRecorder : IDisposable
             {
                 if (_goneAt is not null || at <= _returnedAt)
                 {
-                    return; // 처음 본 시각을 유지, 돌아오기 전의 옛 소멸 표시는 되살리지 않음 (틱 스레드와 시작 이벤트 스레드의 경쟁)
+                    return; // 처음 본 시각을 유지, 돌아오기 전의 옛 소멸 표시는 되살리지 않음 (주기 스레드와 시작 이벤트 스레드의 경쟁)
                 }
 
                 FlushFramesLocked(); // 사라진 시각까지의 프레임을 모두 확정한 뒤 누계를 잡음

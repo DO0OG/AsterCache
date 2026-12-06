@@ -21,7 +21,7 @@ public sealed partial class AutoRelocator
         return left > TimeSpan.Zero ? left : null;
     }
 
-    /// 업데이트 뒤 트레이스를 유지한 채 곧 다시 계획하는 상태 (KeptDetail·UnchangedKeptDetail) 인가. 다시 트레이스할 때까지 기다리는 ReplanDetail 은 거짓.
+    /// 업데이트 뒤 추적 기록을 유지한 채 곧 다시 계획하는 상태 (KeptDetail·UnchangedKeptDetail) 인가. 다시 추적할 때까지 기다리는 ReplanDetail 은 거짓.
     internal static bool ReplanKept(AutoStatus status, string game) => // 보류 이유 표시로 단계가 바뀌어도 (Note) 접두가 남아 있는 동안은 참
         status.Get(game)?.Detail is { } d && (d.StartsWith(KeptDetail, StringComparison.Ordinal) || d.StartsWith(UnchangedKeptDetail, StringComparison.Ordinal));
 
@@ -35,7 +35,7 @@ public sealed partial class AutoRelocator
         ? $"{game}: waiting after update until the drive has recovered (up to {minutes} min)"
         : $"{game}: waiting {minutes} min after update (drive may still be reorganizing)";
 
-    // 틱 스레드에서: 지연 중이면 true (지연 한 번에 로그는 한 줄, 끝나면 다음 지연 때 다시).
+    // 주기 스레드에서: 지연 중이면 true (지연 한 번에 로그는 한 줄, 끝나면 다음 지연 때 다시).
     private bool PostUpdateDelayed(GameSettings g, AsterSettings s)
     {
         // probe 모드이고 이 드라이브에 쓰기 전 기준값이 있으면 같은 회복 판정을, 없으면 (업데이트는 우리가 쓴 게 아님) 고정 분을 씀.
@@ -58,10 +58,10 @@ public sealed partial class AutoRelocator
     /// 이 안에 다시 검사되지 않으면 유휴 연속 기록을 버립니다 (재적용 검사는 몇 분마다라 연속을 보장하지 못함: 같은 막힘 없이 두 번 연달아 통과해야 유휴).
     private static readonly TimeSpan ReapplyIdleGap = TimeSpan.FromMinutes(30);
 
-    private readonly Dictionary<string, (IdleTracker Tracker, DateTimeOffset Last)> _reapplyIdle = new(StringComparer.Ordinal); // 재적용 틱 스레드에서만 씀
+    private readonly Dictionary<string, (IdleTracker Tracker, DateTimeOffset Last)> _reapplyIdle = new(StringComparer.Ordinal); // 재적용 주기 스레드에서만 씀
 
-    /// 정기 재적용이 자동 재배치와 같은 게이트를 지나는지: 막는 이유 (같은 디스크 등록 게임 실행, 회복 중, 시스템 HDD, 업데이트 직후, 배터리, 디스크 바쁨, 일일 상한·예산, 유휴 시간) 또는 null.
-    /// 재적용 루프 스레드에서만 부릅니다 (재배치 틱과 같은 스레드). 하루 예산은 이동 예정 바이트를 모르므로 한 바이트라도 남아야 통과 (그날 첫 이동은 허용).
+    /// 정기 재적용이 자동 재배치와 같은 게이트를 지나는지: 막는 이유 (같은 디스크 등록 게임 실행, 회복 중, 시스템 HDD, 업데이트 직후, 배터리, 디스크 사용 중, 일일 상한·예산, 유휴 시간) 또는 null.
+    /// 재적용 루프 스레드에서만 부릅니다 (재배치 주기와 같은 스레드). 하루 예산은 이동 예정 바이트를 모르므로 한 바이트라도 남아야 통과 (그날 첫 이동은 허용).
     public ReapplyVerdict? ReapplyBlock(GameSettings g)
     {
         AsterSettings s = _settings();
@@ -101,7 +101,7 @@ public sealed partial class AutoRelocator
 
         if (WholeLayout(g, s) && _wholeNone.ContainsKey(g.Name))
         {
-            return ReapplyVerdict.NotApplied; // 통째로 놓을 파일이 없어 옮기지 않기로 한 게임: 예전 범위 계획을 다시 적용하지 않음
+            return ReapplyVerdict.NotApplied; // 파일 단위로 놓을 파일이 없어 옮기지 않기로 한 게임: 예전 범위 계획을 다시 적용하지 않음
         }
 
         // 확장 중이거나 자동 재배치를 끝내지 못한 게임의 계획에는 Zone.StartLcn 이 있어 적용됨으로 보이므로 막음 (항목 없음·Skipped 는 제외, 자동 재배치를 끈 설정이면 남은 상태가 있어도 기다릴 일이 없어 제외).
@@ -159,7 +159,7 @@ public sealed partial class AutoRelocator
         long budget = BudgetBytes(s, g); // 0 = 무제한
         run = run with { SaveTo = g.Plan };
         long left = Math.Max(0, budget - _status.RelocationBytesWithin(DailyWindow));
-        return budget > 0 ? run with { WriteCap = Math.Min(run.WriteCap, left), RaiseLimit = left } : run; // 통째 계획의 큰 첫 파일도 하루 남은 양을 넘겨 올리지 않음
+        return budget > 0 ? run with { WriteCap = Math.Min(run.WriteCap, left), RaiseLimit = left } : run; // 파일 단위 계획의 큰 첫 파일도 하루 남은 양을 넘겨 상한을 높이지 않음
     }
 
     private ApplyOptions BaseApplyOptions(AsterSettings s, GameSettings g)
@@ -179,12 +179,12 @@ public sealed partial class AutoRelocator
         BeginRecovery(g, _settings().Auto, movedBytes, null);
     }
 
-    /// 배치 풀림 경고를 낼 만한지: 재배치를 끝낸 적이 있고, 확장 중이 아니며, 직전 실행이 쓰기 상한으로 멈춘 부분 적용이 아닐 때.
+    /// 배치 해제 경고를 낼 만한지: 재배치를 끝낸 적이 있고, 확장 중이 아니며, 직전 실행이 쓰기 상한으로 멈춘 부분 적용이 아닐 때.
     public bool LayoutWarnAllowed(GameSettings g)
         => _status.Get(g.Name) is { RelocatedAt: not null } e && !IsExtending(g) && e.Detail != WriteLimitDetail;
 
-    /// 정기 재적용이 존 점유 (zone_not_free) 로 거절됐을 때 자동 재배치의 잔여 재계획에 넘김: 재배치된 게임을 처음 단계로 되돌려 다음 틱이 기존 게이트·유휴 확인·dry-run 을 거쳐 잔여만 다시 계획하게 함.
-    /// 넘기지 못하면 상태를 건드리지 않고 false (재적용이 기존대로 실패 처리). 트레이스가 없으면 NeedsWork 가 집지 못하는데 재적용만 막히므로 넘기지 않고, 무결성 실패로 멈춘 상태도 자동으로 풀지 않음.
+    /// 정기 재적용이 재배치 영역 점유 (zone_not_free) 로 거절됐을 때 자동 재배치의 잔여 재계획에 넘김: 재배치된 게임을 처음 단계로 되돌려 다음 주기가 기존 게이트·유휴 확인·dry-run 을 거쳐 잔여만 다시 계획하게 함.
+    /// 넘기지 못하면 상태를 건드리지 않고 false (재적용이 기존대로 실패 처리). 추적 기록이 없으면 NeedsWork 가 처리하지 못하는데 재적용만 막히므로 넘기지 않고, 무결성 실패로 멈춘 상태도 자동으로 해제하지 않음.
     public bool HandOffZoneBlocked(GameSettings g)
     {
         AsterSettings s = _settings();

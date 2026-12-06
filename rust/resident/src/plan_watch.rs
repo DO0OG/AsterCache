@@ -1,15 +1,15 @@
-//! 지시 파일이 믿을 만한지의 시간 규칙 (R-1, 형식 문서 8절, 5.6·5.7). 시각을 인자로 받는 순수 코드입니다.
+//! 계획 파일이 믿을 만한지의 시간 규칙 (R-1, 형식 문서 8절, 5.6·5.7). 시각을 인자로 받는 순수 코드입니다.
 
 use crate::constants::{PLAN_FIRST_MAX_AGE_FT, PLAN_FUTURE_SLACK_FT, PLAN_STALE_MS, STALE_EXIT_CHECKS, STALE_RECHECK_MS};
 use crate::plan::ConfigStamp;
 
-/// 이번 확인에서 지시 파일을 읽은 결과 (내용 전체가 아니라 판단에 필요한 값만).
+/// 이번 확인에서 계획 파일을 읽은 결과 (내용 전체가 아니라 판단에 필요한 값만).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
     Missing,
     /// 읽을 수 없거나 형식 오류.
     Invalid,
-    /// 이 서비스가 받지 않는 형식 이름이나 판 (예: 판 2): 오래됨으로 세지 않고 받을 수 있는 판을 기다림.
+    /// 이 서비스가 받지 않는 형식 이름이나 버전 (예: 버전 2): 오래됨으로 세지 않고 받을 수 있는 버전을 기다림.
     Unsupported,
     Plan {
         generation: u64,
@@ -22,11 +22,11 @@ pub enum Input {
 pub enum IdleReason {
     NoPlan,
     Invalid,
-    /// 받지 않는 판의 지시 파일이 놓여 있음: 받을 수 있는 판이 올 때까지 기다림 (스스로 끝내지 않음).
+    /// 받지 않는 버전의 계획 파일이 놓여 있음: 받을 수 있는 버전이 올 때까지 기다림 (스스로 끝내지 않음).
     Unsupported,
     /// 30분 넘게 새로 찍히지 않았거나 처음 읽을 때 너무 오래됨·미래.
     Stale,
-    /// `config.json` 의 길이·수정 시각이 지시 파일의 `config_stamp` 와 다름: 새 세대까지 기다림.
+    /// `config.json` 의 길이·수정 시각이 계획 파일의 `config_stamp` 와 다름: 새 세대까지 기다림.
     ConfigChanged,
 }
 
@@ -45,7 +45,7 @@ pub enum Verdict {
 pub struct PlanWatch {
     last_stamp: Option<u64>,
     last_change_ms: u64,
-    /// 처음 읽은 지시 파일이 시계 조건을 통과했는가 (통과하지 못한 파일은 새로 찍힐 때까지 받아들이지 않음).
+    /// 처음 읽은 계획 파일이 시계 조건을 통과했는가 (통과하지 못한 파일은 새로 찍힐 때까지 받아들이지 않음).
     accepted: bool,
     blocked_generation: Option<u64>,
     stale_since_ms: Option<u64>,
@@ -60,7 +60,7 @@ impl PlanWatch {
 
     /// `now_ms`: 단조 시계, `now_filetime`: UTC. `current_config`: 지금 `config.json` 의 길이·수정 시각 (읽을 수 없으면 None).
     pub fn observe(&mut self, now_ms: u64, now_filetime: u64, input: Input, current_config: Option<ConfigStamp>) -> Verdict {
-        // 설치본을 올린 직후 옛 서비스가 판 3 을 늦게 찍어도 상주 서비스가 살아 있게: 받지 않는 판은 오래됨으로 세지 않음
+        // 설치본을 교체한 직후 옛 서비스가 버전 3 을 늦게 찍어도 상주 서비스가 살아 있게: 받지 않는 버전은 오래됨으로 세지 않음
         if input == Input::Unsupported {
             self.stale_since_ms = None;
             self.stale_checks = 0;
@@ -127,7 +127,7 @@ impl PlanWatch {
     }
 }
 
-/// 서비스 시작 때 처음 읽는 지시 파일: 찍은 지 30분 이내이고 미래로 5분을 넘지 않아야 받아들입니다.
+/// 서비스 시작 때 처음 읽는 계획 파일: 찍은 지 30분 이내이고 미래로 5분을 넘지 않아야 받아들입니다.
 fn first_read_is_fresh(now_filetime: u64, stamped_at_filetime: u64) -> bool {
     if stamped_at_filetime > now_filetime {
         stamped_at_filetime - now_filetime <= PLAN_FUTURE_SLACK_FT
@@ -210,7 +210,7 @@ mod tests {
 
     #[test]
     fn r1_revert_to_old_installer_ends_the_service_by_itself() {
-        // 5.7: 옛 서비스가 지시 파일을 더는 쓰지 않으면 (파일이 없어지거나 남은 채 낡음) 아무 일도 하지 않고 스스로 끝남.
+        // 5.7: 옛 서비스가 계획 파일을 더는 쓰지 않으면 (파일이 없어지거나 남은 채 낡음) 아무 일도 하지 않고 스스로 끝남.
         for input in [Input::Missing, plan(1, NOW_FT)] {
             let mut w = PlanWatch::new(0);
             let mut exited_at = None;
@@ -252,7 +252,7 @@ mod tests {
             assert_eq!(w.observe(minute * MIN_MS, NOW_FT, Input::Unsupported, Some(CFG)), Verdict::Idle(IdleReason::Unsupported), "{minute}");
         }
 
-        // 세 시간 뒤 판 3 이 새로 찍혀 오면 바로 받음
+        // 세 시간 뒤 버전 3 이 새로 찍혀 오면 바로 받음
         let late = NOW_FT + 180 * MIN_FT;
         assert!(matches!(w.observe(181 * MIN_MS, late, plan(1, late), Some(CFG)), Verdict::Active { generation: 1 }));
     }
@@ -264,7 +264,7 @@ mod tests {
         assert_eq!(w.observe(30 * MIN_MS, NOW_FT, plan(1, NOW_FT), Some(CFG)), Verdict::Idle(IdleReason::Stale));
         let _ = w.observe(40 * MIN_MS, NOW_FT, plan(1, NOW_FT), Some(CFG));
         let _ = w.observe(50 * MIN_MS, NOW_FT, plan(1, NOW_FT), Some(CFG)); // 두 번째 확인
-                                                                            // 받지 않는 판이 끼면 센 횟수를 지움: 같은 오래된 판 3 이 돌아와도 처음부터 다시 셈
+                                                                            // 받지 않는 버전이 끼면 센 횟수를 지움: 같은 오래된 버전 3 이 돌아와도 처음부터 다시 셈
         assert_eq!(w.observe(55 * MIN_MS, NOW_FT, Input::Unsupported, Some(CFG)), Verdict::Idle(IdleReason::Unsupported));
         assert_eq!(w.observe(60 * MIN_MS, NOW_FT, plan(1, NOW_FT), Some(CFG)), Verdict::Idle(IdleReason::Stale));
         assert_ne!(w.observe(70 * MIN_MS, NOW_FT, plan(1, NOW_FT), Some(CFG)), Verdict::Exit);

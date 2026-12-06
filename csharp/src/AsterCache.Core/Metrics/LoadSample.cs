@@ -9,7 +9,7 @@ public enum Arm { Baseline, Candidate }
 /// 경과 구간 (0s/10s/30s/60s/5m). 기준은 두 가지입니다: 서비스 가동 시간 (기록기가 쓰는 기준, elapsed_basis 가 service_uptime) 과 설치 후 경과 (아직 쓰지 않음). 기준이 다르면 같은 구간도 뜻이 다릅니다.
 public enum ElapsedBucket { Sec0, Sec10, Sec30, Sec60, Min5 }
 
-/// 캐시 상태: Cold 설치 직후 빈 캐시, Warm 데워진 캐시, Unknown 모름 (게이트는 Unknown 을 비교 불가로 봅니다).
+/// 캐시 상태: Cold 설치 직후 빈 캐시, Warm 파일 캐시에 남은 상태, Unknown 모름 (게이트는 Unknown 을 비교 불가로 봅니다).
 public enum CacheState { Cold, Warm, Unknown }
 
 /// 로딩 표본 한 건. null 은 unobserved (측정 안 함) 이며 0 으로 대신하지 않습니다.

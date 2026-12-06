@@ -36,13 +36,13 @@ public sealed record AutoForm(
 public sealed record AdvancedForm(
     string? CacheMib, string? StartupGames, string? StartupMaxMib, string? RewarmAfterExitMin, string? MaxRelocationsPerDay, string? IdleSeconds, string? StartStreamCapSeconds);
 
-/// 파일·폴더를 기본 프로그램으로 엽니다. 시험은 가짜로 바꿉니다.
+/// 파일·폴더를 기본 프로그램으로 엽니다. 테스트는 가짜로 바꿉니다.
 public interface IShell
 {
     void Open(string path);
 }
 
-/// 트레이 메뉴가 보여주고 부르는 모든 것. UI 없이 시험할 수 있게 화면 객체를 직접 쓰지 않습니다.
+/// 트레이 메뉴가 보여주고 부르는 모든 것. UI 없이 테스트할 수 있게 화면 객체를 직접 쓰지 않습니다.
 public sealed class TrayViewModel(
     ConfigEditor config, IServiceControl service, IGameStreamer streamer, IShell shell, ILog log,
     string? trayVersion = null, string? traySettingsPath = null, bool notificationsEnabled = true)
@@ -225,7 +225,7 @@ public sealed class TrayViewModel(
             IgnoreExes = ignoreExes.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries),
         }), L.T("Msg_AutoSet"));
 
-    /// 설정 탭의 "자동 모드 적용": 모든 입력을 먼저 확인하고 auto 값·존 상한·예열 유지 주기·SSD 보조 저장·재배치 상한을 잠금 안에서 한 번에 저장합니다 (일부만 적용되지 않음).
+    /// 설정 탭의 "자동 모드 적용": 모든 입력을 먼저 확인하고 auto 값·재배치 영역 상한·예열 유지 주기·SSD 보조 저장·재배치 상한을 잠금 안에서 한 번에 저장합니다 (일부만 적용되지 않음).
     public ActionResult ApplyAuto(AutoForm f)
     {
         if (!TryZoneAndRewarm(f.ZoneLimit, f.RewarmMinutes, out int mib, out bool zoneAuto, out int minutes))
@@ -391,7 +391,7 @@ public sealed class TrayViewModel(
         return first.Length == 0 ? e.GetType().Name : e.GetType().Name + ": " + first;
     }
 
-    /// 존 상한 ("auto" 또는 MiB 숫자) 과 예열 유지 주기 (분, 0 = 끔) 를 기록합니다. 나머지 auto 값은 그대로 보존합니다.
+    /// 재배치 영역 상한 ("auto" 또는 MiB 숫자) 과 예열 유지 주기 (분, 0 = 끔) 를 기록합니다. 나머지 auto 값은 그대로 보존합니다.
     public ActionResult SetSpeed(string zoneLimit, string rewarmMinutes)
     {
         if (!TryZoneAndRewarm(zoneLimit, rewarmMinutes, out int mib, out bool auto, out int minutes))

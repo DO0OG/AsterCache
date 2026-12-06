@@ -307,7 +307,7 @@ public sealed class TierEngine
         }
     }
 
-    /// 재적용 틱마다: 저널의 active 항목이 그대로인지 봅니다. 사본이 없거나 크기가 다르면 즉시 되돌림, 링크가 일반 파일로 바뀌었거나 사본이 링크를 통해 바뀌었으면 stale 로 표시하고 파일은 그대로.
+    /// 재적용 주기마다: 저널의 active 항목이 그대로인지 봅니다. 사본이 없거나 크기가 다르면 즉시 되돌림, 링크가 일반 파일로 바뀌었거나 사본이 링크를 통해 바뀌었으면 stale 로 표시하고 파일은 그대로.
     public TierGameInfo? Maintain(string game)
     {
         (TierJournal? j, bool corrupt) = Read(game);
@@ -383,7 +383,7 @@ public sealed class TierEngine
         List<TierEntry> todo = [.. j.Entries.Where(e => e.State != TierState.Reverted).Reverse()];
         if (todo.Count == 0)
         {
-            return new TierRevertReport(0, 0, 0, false); // 할 일이 없으면 로그도 남기지 않음 (꺼진 상태에서 틱마다 불러도 조용)
+            return new TierRevertReport(0, 0, 0, false); // 할 일이 없으면 로그도 남기지 않음 (꺼진 상태에서 주기마다 불러도 조용)
         }
 
         foreach (TierEntry e in todo)

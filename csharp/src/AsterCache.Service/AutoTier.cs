@@ -8,7 +8,7 @@ using AsterCache.Core.Tier;
 
 namespace AsterCache.Service;
 
-/// SSD 보조 저장 (선택 기능, auto.ssd_tier) 의 서비스 쪽: 재배치 틱 안에서 호출됩니다 (같은 스레드라 재배치·재적용과 겹치지 않음).
+/// SSD 보조 저장 (선택 기능, auto.ssd_tier) 의 서비스 쪽: 재배치 주기 안에서 호출됩니다 (같은 스레드라 재배치·재적용과 겹치지 않음).
 /// 꺼져 있으면 (기본) 저널 폴더가 비어 있는 한 아무것도 하지 않습니다. 꺼졌거나 게임이 제거됐으면 저널에 남은 링크를 되돌립니다.
 /// 켜져 있으면 저널 유지 (링크·사본 확인), SSD 여유 부족 시 가장 오래된 게임 되돌림, 그리고 유휴일 때 재배치가 끝난 (또는 재배치가 꺼진) HDD 게임을 한 번에 하나씩 적용합니다.
 public sealed class AutoTier
@@ -25,11 +25,11 @@ public sealed class AutoTier
     private readonly TierEngine _engine;
     private readonly IdleTracker _idle = new();
     private readonly ConcurrentDictionary<string, long> _bytes = new(StringComparer.Ordinal); // 게임별 지금 SSD 로 옮겨 둔 바이트 (상태 열 표시용)
-    private readonly Dictionary<string, DateTimeOffset> _tried = new(StringComparer.Ordinal); // 틱 스레드에서만 씀
-    private readonly HashSet<string> _noted = new(StringComparer.Ordinal); // 틱 스레드에서만 씀: 이미 이유를 남긴 건너뜀
-    private readonly Dictionary<string, (string Root, string? Cheat)> _cheat = new(StringComparer.Ordinal); // 틱 스레드에서만 씀: 폴더 이름으로 짐작한 안티치트 (게임 루트가 바뀌면 무효)
-    private readonly HashSet<string> _deferNoted = new(StringComparer.Ordinal); // 틱 스레드에서만 씀: 되돌림을 미룬다고 이미 남긴 게임
-    private string? _rootWhy; // 틱 스레드에서만 씀
+    private readonly Dictionary<string, DateTimeOffset> _tried = new(StringComparer.Ordinal); // 주기 스레드에서만 씀
+    private readonly HashSet<string> _noted = new(StringComparer.Ordinal); // 주기 스레드에서만 씀: 이미 이유를 남긴 건너뜀
+    private readonly Dictionary<string, (string Root, string? Cheat)> _cheat = new(StringComparer.Ordinal); // 주기 스레드에서만 씀: 폴더 이름으로 짐작한 안티치트 (게임 루트가 바뀌면 무효)
+    private readonly HashSet<string> _deferNoted = new(StringComparer.Ordinal); // 주기 스레드에서만 씀: 되돌림을 미룬다고 이미 남긴 게임
+    private string? _rootWhy; // 주기 스레드에서만 씀
 
     public AutoTier(AutoEnv env, AutoStatus status, ILog log, TierEngine engine)
     {

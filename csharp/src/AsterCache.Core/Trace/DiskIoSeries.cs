@@ -70,13 +70,13 @@ public sealed class DiskIoSeries
         _gameDisks = gameDiskNumbers;
         _servicePid = servicePid;
         _isGame = isGame;
-        _ring = gameDiskNumbers is null ? null : ring; // 게임의 물리 디스크를 모르면 집계하지 않으므로 고리도 관찰을 켜지 않음
+        _ring = gameDiskNumbers is null ? null : ring; // 게임의 물리 디스크를 모르면 집계하지 않으므로 요청 링 버퍼도 관찰을 켜지 않음
         _ring?.Begin(Stopwatch.GetTimestamp());
     }
 
     public DateTimeOffset OriginUtc { get; }
 
-    /// 프로세스 시작 (세션 시작 때 이미 떠 있던 프로세스는 startUs 를 long.MinValue 로): 같은 PID 의 앞 항목은 재사용된 것이라 바꿉니다.
+    /// 프로세스 시작 (세션 시작 때 이미 실행 중이던 프로세스는 startUs 를 long.MinValue 로): 같은 PID 의 앞 항목은 재사용된 것이라 바꿉니다.
     public void StartProcess(int pid, string image, long startUs = long.MinValue)
     {
         if (_gameDisks is null || pid <= 0 || (!_processes.ContainsKey(pid) && _processes.Count >= MaxProcesses))
@@ -89,8 +89,8 @@ public sealed class DiskIoSeries
 
     public void StopProcess(int pid) => _processes.Remove(pid);
 
-    /// 쓰기 완료. timeUs 는 관찰 시작을 0 으로 한 마이크로초, qpc 는 이벤트의 QPC 틱 (0 이면 요청 고리에 담지 않음), latencyTicks 는 걸린 시간의 틱 (0 이면 latencyUs 에서 환산).
-    /// 초별 행이 상한에 닿아도 요청 고리는 계속 갱신합니다 (두 기록의 상한은 따로).
+    /// 쓰기 완료. timeUs 는 관찰 시작을 0 으로 한 마이크로초, qpc 는 이벤트의 QPC 틱 (0 이면 요청 링 버퍼에 담지 않음), latencyTicks 는 걸린 시간의 틱 (0 이면 latencyUs 에서 환산).
+    /// 초별 행이 상한에 닿아도 요청 링 버퍼는 계속 갱신합니다 (두 기록의 상한은 따로).
     public void AddWrite(int disk, int pid, long bytes, long latencyUs, long timeUs, long qpc = 0, long latencyTicks = 0)
     {
         if (!OnGameDisk(disk, timeUs))

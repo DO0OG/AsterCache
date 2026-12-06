@@ -8,7 +8,7 @@ using AsterCache.Windows;
 namespace AsterCache.Cli.Commands;
 
 /// 스트림 방식 비교 측정 (Python bench/prefetch_methods.py 와 같은 절차). 방식을 번갈아, 시도마다 비관리자 콜드 -> 스트림 -> 버퍼드 재생.
-/// 읽기만 합니다. --with-python 이면 각 방식의 Python 판 (prefetch.cli --execute) 을 같은 콜드 조건으로 끼워 넣습니다.
+/// 읽기만 합니다. --with-python 이면 각 방식의 Python 버전 (prefetch.cli --execute) 을 같은 콜드 조건으로 끼워 넣습니다.
 internal static class StreamBenchCommand
 {
     public static readonly ArgOption[] Options =

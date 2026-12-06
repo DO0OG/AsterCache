@@ -8,7 +8,7 @@ using AsterCache.Prefetch;
 
 namespace AsterCache.Service;
 
-/// 시작 스트림과 구간별 집합 경로가 같이 쓰는 스트림 본체 (RunStream): 읽기 카운터 표본·경계·상한·양보 판정과 묶음별 메모리 게이트. 디스패처가 직렬이라 모두 Handle 스레드에서 돕니다.
+/// 시작 스트림과 구간별 범위 목록 경로가 같이 쓰는 스트림 본체 (RunStream): 읽기 카운터 표본·경계·상한·배경 읽기 중지 판정과 묶음별 메모리 게이트. 디스패처가 직렬이라 모두 Handle 스레드에서 돕니다.
 public sealed partial class GameDispatcher
 {
     private StreamHeadroom? _headroom; // 메모리 여유 조회 (스트림은 디스패처 스레드에서 차례로 돎)
@@ -75,7 +75,7 @@ public sealed partial class GameDispatcher
     internal static string StreamReadsLine(string game, ServiceReadPath path, long batches, long requested, long accepted, long sparseBuffered, double seconds, double lowSeconds, DiskTally disk, StreamHeadroom? headroom = null) =>
         FormattableString.Invariant($"{game}: {(path == ServiceReadPath.StageStream ? "stage" : "start")} stream reads: {batches} batches, requested {requested / 1_048_576d:F1} MiB, accepted {accepted / 1_048_576d:F1} MiB, sparse buffered {sparseBuffered / 1_048_576d:F1} MiB in {seconds:F1} s, low I/O priority {lowSeconds:F1} s; {disk.Text()}; memory headroom held {headroom?.HeldBatches ?? 0} batches {headroom?.HeldSeconds ?? 0:F1} s, min {(headroom?.MinBytes is { } min ? $"{min / 1_048_576d:F0} MiB" : "none")}");
 
-    // 시작 스트림·구간별 집합 스트림 공통 본체: 읽기 카운터를 1 초마다 표본해 경계·상한·양보를 판정하고, 묶음마다 메모리 게이트와 우선순위를 적용합니다.
+    // 시작 스트림·구간별 범위 목록 스트림 공통 본체: 읽기 카운터를 1 초마다 표본을 수집해 경계·상한·배경 읽기 중지를 판정하고, 묶음마다 메모리 게이트와 우선순위를 적용합니다.
     private StreamOutcome RunStream(GameSettings g, DiskReadCoordinator.Lease? lease, CancellationToken stop, StreamSpec spec)
     {
         using var activity = ServiceActivity.Begin(ServiceOp.Stream); // 초 단위 기록의 동작 표시
@@ -251,7 +251,7 @@ public sealed partial class GameDispatcher
                 {
                     // 구간 읽기의 예산식: 이 구간에 낸 누계 + 다음 묶음 ≤ min(상한, 가용 - 게임이 더 가져갈 양 - 1,024 MiB)
                     double ram = _env.PhysicalRamMib();
-                    double growth = spec.MaxWsMib is { } maxWs ? LoadPhaseBudget.GameGrowthMib([maxWs], Interlocked.Read(ref phaseWorkingSet) / 1048576d, ram) : LoadPhaseBudget.GameGrowthMib([], 0, ram); // 이 열쇠의 지난 구간들이 쓴 작업 집합 최댓값 (없으면 물리 메모리의 40%)
+                    double growth = spec.MaxWsMib is { } maxWs ? LoadPhaseBudget.GameGrowthMib([maxWs], Interlocked.Read(ref phaseWorkingSet) / 1048576d, ram) : LoadPhaseBudget.GameGrowthMib([], 0, ram); // 이 키의 지난 구간들이 쓴 작업 집합 최댓값 (없으면 물리 메모리의 40%)
                     double limit = LoadPhaseBudget.LimitMib(_env.AvailableMib(), growth, LoadPhaseRules.CapBlocks(ram) * 64d / 1024);
                     if (!LoadPhaseBudget.CanRead(Interlocked.Read(ref requestedBytes) / 1048576d, Math.Min(StageStreamPlans.GateBatchBytes, Interlocked.Read(ref remainingBytes)) / 1048576d, limit))
                     {
@@ -316,7 +316,7 @@ public sealed partial class GameDispatcher
         }
 
         // 크기가 bytes 인 묶음을 내기 직전의 판정 (CanIssue 를 포함): 메모리 여유가 모자라면 그 묶음은 내지 않고 1 초마다 (표본 주기) 다시 보며,
-        // 시간 상한·로딩 경계·양보로 끝날 때까지 기다립니다. 더 낼 묶음이 없는 종료 확인은 CanIssue 만 부르므로 기다리지 않습니다.
+        // 시간 상한·로딩 경계·배경 읽기 중지로 끝날 때까지 기다립니다. 더 낼 묶음이 없는 종료 확인은 CanIssue 만 부르므로 기다리지 않습니다.
         bool Admit(long bytes)
         {
             long heldAt = 0;
@@ -358,7 +358,7 @@ public sealed partial class GameDispatcher
             lease?.NoteReadIssue(stage, bytes, isData);
             if (spec.PhaseBudget && ZoneStreamer.TryFragmentProgress(stage, out bool phaseDone, out long phaseProgress))
             {
-                // 로딩 판정에서 빼는 것은 실제로 디스크에서 읽은 양만 (받아들인 양 가운데 메모리에 없던 몫의 어림), 그 읽기가 일어난 표본에: 캐시 적중분은 빼지 않음. 기록기가 있을 때만 판정 입력이 있음
+                // 로딩 판정에서 빼는 것은 실제로 디스크에서 읽은 양만 (받아들인 양 가운데 메모리에 없던 양의 어림), 그 읽기가 일어난 표본에: 캐시 적중분은 빼지 않음. 기록기가 있을 때만 판정 입력이 있음
                 if (phaseDone && phaseProgress > phaseBase)
                 {
                     LoadPhases?.ServiceReads.Add(g.OriginRoot, (long)((phaseProgress - phaseBase) * (1 - spec.ResidentShare)), g.Name, spec.ReadPath);

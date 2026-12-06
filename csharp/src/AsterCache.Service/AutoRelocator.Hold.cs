@@ -22,7 +22,7 @@ public sealed partial class AutoRelocator
 
     private static bool IsLockBusy(PlanRejectedException e) => e.Message.StartsWith(DataLock.BusyMessage, StringComparison.Ordinal);
 
-    // 시간이 지나거나 환경이 바뀌면 풀리는 거절: 잠금 busy, 잠금 대기 중 계획 변경, 미검증 파일 읽기 불가, 빈 구간 부족. 검증 오류 ("unverified journal entry changed" 등) 와 달리 실패로 멈추지 않고 일시 보류 뒤 다시 시도합니다.
+    // 시간이 지나거나 환경이 바뀌면 해소되는 거절: 잠금 busy, 잠금 대기 중 계획 변경, 미검증 파일 읽기 불가, 빈 구간 부족. 검증 오류 ("unverified journal entry changed" 등) 와 달리 실패로 멈추지 않고 일시 보류 뒤 다시 시도합니다.
     private static bool IsTemporaryRejection(PlanRejectedException e) =>
         IsLockBusy(e) || e.Message.StartsWith(PlanChangedWhileWaiting, StringComparison.Ordinal)
         || e.Message.StartsWith(Applier.UnverifiedUnreadable, StringComparison.Ordinal) || e.Message.StartsWith(NoFreeRun, StringComparison.Ordinal);
@@ -35,7 +35,7 @@ public sealed partial class AutoRelocator
     /// 재개 조건 없이 멈춘 복구 (같은 사유 거절의 반복) 를 다시 평가하기까지 쉬는 시간.
     public static readonly TimeSpan StoppedRecheck = TimeSpan.FromHours(1);
 
-    // 서비스 적용 함수: 잠금을 못 잡으면 busy 보고서 (Stopped = zone_lock_busy) 이고, 잠금을 기다리는 사이 활성 계획이 바뀌어 거절돼도 같은 보고서로 돌려줍니다: 둘 다 실패가 아니라 다음 틱에 다시.
+    // 서비스 적용 함수: 잠금을 못 잡으면 busy 보고서 (Stopped = zone_lock_busy) 이고, 잠금을 기다리는 사이 활성 계획이 바뀌어 거절돼도 같은 보고서로 돌려줍니다: 둘 다 실패가 아니라 다음 주기에 다시.
     private ApplyReport ApplyOrDefer(GameSettings g, PlanFile plan, ApplyOptions options, CancellationToken token)
     {
         try
@@ -149,7 +149,7 @@ public sealed partial class AutoRelocator
         }
     }
 
-    // 이전 계획 (확장 중이면 .extend, 아니면 .stale) 이 잔여 계획인가: 잔여 재계획이 만든 표지가 있거나, 존 밖에 고정된 task 가 있음.
+    // 이전 계획 (확장 중이면 .extend, 아니면 .stale) 이 잔여 계획인가: 잔여 재계획이 만든 표지가 있거나, 재배치 영역 밖에 고정된 task 가 있음.
     private bool PreviousIsResidual(GameSettings g)
     {
         try
@@ -172,7 +172,7 @@ public sealed partial class AutoRelocator
 
     private static bool IsJournalMismatch(PlanRejectedException e) => e.Message.StartsWith("journal belongs to a different plan", StringComparison.Ordinal);
 
-    /// 점유 충돌 뒤 잔여 재계획이 다시 막혔을 때 쉬는 시간 (재시작해도 풀리지 않음).
+    /// 점유 충돌 뒤 잔여 재계획이 다시 막혔을 때 일시 중지 시간 (재시작해도 해제되지 않음).
     public static readonly TimeSpan RecoveryHold = TimeSpan.FromMinutes(30);
 
     /// 같은 점유 사유가 이 횟수째 연속되면 보류 시간을 늘리기 시작함.
@@ -185,16 +185,16 @@ public sealed partial class AutoRelocator
 
     private static long? LcnIn(string message) => RejectedLcn.Match(message) is { Success: true } m ? long.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) : null;
 
-    // 다른 프로그램이 존 자리를 차지해 막힌 사유인가 (실행 전 확인의 zone_not_free, 실행 중 연속 점유 중단).
-    // 다른 계획의 예약과 겹친 거절 (reserved by another plan) 은 그 계획이 끝나면 풀리므로 다른 프로그램의 점유로 세지 않음.
+    // 다른 프로그램이 재배치 영역 자리를 차지해 막힌 사유인가 (실행 전 확인의 zone_not_free, 실행 중 연속 점유 중단).
+    // 다른 계획의 예약과 겹친 거절 (reserved by another plan) 은 그 계획이 끝나면 해소되므로 다른 프로그램의 점유로 세지 않음.
     private static bool IsOccupiedReason(string? reason) => reason is not null
         && (reason.StartsWith("zone_not_free", StringComparison.Ordinal) && !reason.Contains("reserved by another plan", StringComparison.Ordinal) || reason == Applier.ZoneOccupied);
 
     /// 이 가까움 (클러스터) 안이면 "옮긴 조각 끝 바로 뒤" 로 봄 (4 KiB 클러스터에서 4 MiB).
     public const long ProgressNearClusters = 1024;
 
-    /// 거절된 LCN 이 존의 어디였는지: 존 앞 여유 안 / 존 안에서 옮긴 마지막 조각 끝 바로 뒤 (진행 지점) / 존 안 그 밖 / 존 밖.
-    /// runStart: 계획 stats 의 여유를 둔 빈 구간 시작 (없으면 null). progressEnd: 존 안에서 이미 옮긴 마지막 조각의 끝 (없으면 null). 계획·저널에 이미 있는 값만 씀.
+    /// 거절된 LCN 이 재배치 영역의 어디였는지: 재배치 영역 앞 여유 안 / 재배치 영역 안에서 옮긴 마지막 조각 끝 바로 뒤 (진행 지점) / 재배치 영역 안 그 밖 / 재배치 영역 밖.
+    /// runStart: 계획 stats 의 여유를 둔 빈 구간 시작 (없으면 null). progressEnd: 재배치 영역 안에서 이미 옮긴 마지막 조각의 끝 (없으면 null). 계획·저널에 이미 있는 값만 씀.
     public static string RejectedPlace(long lcn, long zoneStart, long zoneClusters, long? runStart, long? progressEnd)
     {
         if (lcn < zoneStart)
@@ -268,7 +268,7 @@ public sealed partial class AutoRelocator
         string stamp = RecoveryStamp(g);
         if (prior.NextAllowed is not null && prior.Reason == reason && prior.Stamp == stamp)
         {
-            // 보류가 끝난 뒤 같은 계획·저널·트레이스로 같은 사유로 다시 거절됨: 30 분마다 되풀이하지 않고 멈춤 (입력이 바뀌면 다시 평가)
+            // 보류가 끝난 뒤 같은 계획·저널·추적 기록으로 같은 사유로 다시 거절됨: 30 분마다 반복하지 않고 멈춤 (입력이 바뀌면 다시 평가)
             Fail(g, RecoveryStoppedDetail + ": " + reason, null);
             return;
         }
@@ -286,7 +286,7 @@ public sealed partial class AutoRelocator
         }
     }
 
-    // 거절된 입력의 표식: 활성 계획 SHA, 저널 header SHA·줄 수, 트레이스 수정 시각. 읽을 수 없는 부분은 "?" (그 사이 읽히게 되면 표식이 달라져 다시 평가).
+    // 거절된 입력의 표식: 활성 계획 SHA, 저널 header SHA·줄 수, 추적 기록 수정 시각. 읽을 수 없는 부분은 "?" (그 사이 읽히게 되면 표식이 달라져 다시 평가).
     private string RecoveryStamp(GameSettings g)
     {
         string plan = "?", journal = "?", trace = "?";

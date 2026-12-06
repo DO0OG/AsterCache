@@ -5,7 +5,7 @@ using AsterCache.Windows;
 namespace AsterCache.Prefetch;
 
 /// 비관리자 콜드 조건 (측정용). 스탠바이 목록 비우기 없이: 핫 범위를 언버퍼드로 읽어 캐시에서 내보내고,
-/// 존 밖 데이터를 언버퍼드로 읽어 드라이브 캐시를 밀어냅니다. Python bench/stream_tune.py make_cold / cold_ops / read_unbuffered.
+/// 재배치 영역 밖 데이터를 언버퍼드로 읽어 드라이브 캐시를 밀어냅니다. Python bench/stream_tune.py make_cold / cold_ops / read_unbuffered.
 public static class ColdMaker
 {
     private const long Mib = 1L << 20;

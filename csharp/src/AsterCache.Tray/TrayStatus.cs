@@ -7,7 +7,7 @@ public enum StatusTone
 {
     Gray, // 서비스 정지·미설치·알 수 없음, 또는 상태 없음
     Warn, // 실패·건너뜀·재배치 대기(보류)
-    Busy, // 트레이스·학습·재배치·예열 진행
+    Busy, // 추적·학습·재배치·예열 진행
     Ok,
 }
 
@@ -45,7 +45,7 @@ public static class TrayStatus
             warmed += phase == "warm" ? 1 : 0;
             StatusTone stage = StageTone(g.Stage, g.Detail);
             hold += stage == StatusTone.Warn ? 1 : 0;
-            busy += stage == StatusTone.Busy || phase == "warming" ? 1 : 0; // discovered 는 진행·보류 어느 쪽도 아님 (발견만 된 상태, 곧 트레이스 단계로 넘어감)
+            busy += stage == StatusTone.Busy || phase == "warming" ? 1 : 0; // discovered 는 진행·보류 어느 쪽도 아님 (발견만 된 상태, 곧 추적 단계로 넘어감)
         }
 
         var counts = new List<string>();
@@ -74,7 +74,7 @@ public static class TrayStatus
     /// 메뉴의 게임 항목: "이름 · 단계 · 예열" (비어 있는 부분은 생략).
     public static string GameItem(string display, string stage, string prewarm) => string.Join(" · ", new[] { display, stage, prewarm }.Where(p => p.Length > 0));
 
-    /// 상태 색의 짧은 말 (화면 머리의 배지 글자: 색만으로 구분하지 않음).
+    /// 상태 색의 짧은 말 (화면 상단의 배지 글자: 색만으로 구분하지 않음).
     public static string ToneWord(StatusTone tone) => L.T(tone switch { StatusTone.Ok => "Tone_Ok", StatusTone.Busy => "Tone_Busy", StatusTone.Warn => "Tone_Warn", _ => "Tone_Gray" });
 
     /// 서비스 시작/정지를 한 메뉴 항목으로: 문구 키와 눌러도 되는지. 전환 중·미설치·알 수 없음은 시작 문구를 끈 채로 보입니다.

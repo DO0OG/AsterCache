@@ -2,15 +2,15 @@
 ;
 ; 릴리즈 워크플로가 아래 정의를 넘긴다.
 ;   /DAppVersion=0.1.0  /DAppNumVersion=0.1.0  /DAppDir=<gui publish 경로>  /DOutputDir=<출력 경로>
-; 로컬 시험용 기본값은 아래 #ifndef 블록에 있다. 이 스크립트는 컴파일만 하고 실행하지 않는다.
+; 로컬 테스트용 기본값은 아래 #ifndef 블록에 있다. 이 스크립트는 컴파일만 하고 실행하지 않는다.
 ;
 ; 설치 대상은 관리 창 publish 폴더 전체(Tray, aster.exe, 서비스, 상주 서비스, 런타임)다. 서비스 등록은 [Tasks] service 를 선택했을 때만 한다.
 ; 서비스는 둘이다: 옛 서비스 AsterCache(AsterCache.Service.exe)와 새 상주 서비스 AsterCacheResident(AsterCache.Resident.exe).
-; 순서: 멈춤·삭제는 새 상주 서비스가 먼저, 시작은 옛 서비스가 먼저(옛 서비스가 지시 파일을 쓰고, 상주 서비스가 그것을 읽음).
-; 되돌리기: 상주 서비스만 멈추거나 지우면(`sc stop`/`sc delete AsterCacheResident`) 옛 서비스는 기록·추적·학습만 계속하고 예열은 하지 않는다. 이전 설치 프로그램으로 되돌리면 상주 서비스 등록이 남을 수 있으며, 그때 상주 서비스는 지시 파일이 30분 넘게 새로 찍히지 않으므로 쉬고 10분 간격 세 번 확인 뒤 스스로 끝난다.
+; 순서: 멈춤·삭제는 새 상주 서비스가 먼저, 시작은 옛 서비스가 먼저(옛 서비스가 계획 파일을 쓰고, 상주 서비스가 그것을 읽음).
+; 되돌리기: 상주 서비스만 멈추거나 지우면(`sc stop`/`sc delete AsterCacheResident`) 옛 서비스는 기록·추적·학습만 계속하고 예열은 하지 않는다. 이전 설치 프로그램으로 되돌리면 상주 서비스 등록이 남을 수 있으며, 그때 상주 서비스는 계획 파일이 30분 넘게 새로 찍히지 않으므로 일시 중지하고 10분 간격 세 번 확인 뒤 스스로 끝난다.
 ;
 ; 권한: 서비스 등록과 데이터 폴더 ACL 때문에 관리자 설치만 허용한다 (사용자 범위 설치 없음).
-; 자동 시작: 로그인 때 UAC 창 없이 권한이 올라간 채 트레이가 뜨도록 "가장 높은 권한으로 실행" 예약 작업을 만든다 (Users 그룹의 로그온 트리거. 관리자 계정은 권한이 올라간 채, 표준 사용자는 일반 권한으로 뜬다).
+; 자동 시작: 로그인 때 UAC 창 없이 권한이 상승된 채 트레이가 실행되도록 "가장 높은 권한으로 실행" 예약 작업을 만든다 (Users 그룹의 로그온 트리거. 관리자 계정은 권한이 상승된 채, 표준 사용자는 일반 권한으로 실행된다).
 ; Program Files 아래 설치일 때만 만든다 (그 밖의 쓰기 가능한 폴더에서 권한 상승 자동 실행은 위험). 그 밖에서는 예전처럼 모든 사용자 시작 프로그램 바로가기 (일반 권한). 예전 바로가기는 업그레이드 때 정리한다.
 ; 제거 때 데이터 폴더(plans, journals, logs, config.json)는 남긴다. 사용자 데이터이기 때문이다.
 
@@ -298,7 +298,7 @@ begin
   Args := 'create {#ServiceName} binPath= "\"' + App + '\{#ServiceExe}\" --data-dir \"' + Common + '\{#AppName}\"" start= auto obj= LocalSystem DisplayName= {#AppName}';
   RunRequired(ExpandConstant('{sys}\sc.exe'), Args);
   RunTool(ExpandConstant('{sys}\sc.exe'), 'description {#ServiceName} "AsterCache game detection, read tracing, and resident plan export"', False);
-  // The resident service (same quoting, same data folder). Without it the first-load set is never lifted, so a failure stops Setup like the old service's;
+  // The resident service (same quoting, same data folder). Without it the first-load range list is never prewarmed, so a failure stops Setup like the old service's;
   // the old service registered just above is started first so it is not left stopped.
   Args := 'create {#ResidentName} binPath= "\"' + App + '\{#ResidentExe}\" --data-dir \"' + Common + '\{#AppName}\"" start= auto obj= LocalSystem DisplayName= "{#AppName} Resident"';
   if not RunTool(ExpandConstant('{sys}\sc.exe'), Args, True) then

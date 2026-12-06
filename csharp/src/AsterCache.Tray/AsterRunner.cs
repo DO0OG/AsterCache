@@ -34,7 +34,7 @@ public sealed record CliResult(bool Ok, string Output, JObject? Json)
     public static CliResult Fail(string message) => new(false, message, null);
 }
 
-/// aster.exe 를 자식 프로세스로 부릅니다. 시험은 가짜로 바꿉니다.
+/// aster.exe 를 자식 프로세스로 부릅니다. 테스트는 가짜로 바꿉니다.
 public interface IAsterCli
 {
     /// elevate: 관리자 권한이 필요한 일 (이미 관리자면 그대로 실행, 아니면 UAC 확인창 뒤 승격 실행).

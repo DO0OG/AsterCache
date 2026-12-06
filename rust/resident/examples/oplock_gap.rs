@@ -2,7 +2,7 @@
 //! 어떻게 되는지 보려고 `FILE_FLAG_OPEN_REQUIRING_OPLOCK` 을 쓴 열기와 쓰지 않은 열기를 견줍니다.
 //!
 //! 사용: `oplock_gap --file <경로> [--requiring] [--gap-ms <N>] [--hold-ms <N>] [--no-request]`
-//! 표준 출력(JSON 한 줄씩): `OPENED`(열기 결과), `REQUESTED`(요청 결과), `DONE`. 다른 프로세스 쪽 시험은 Python 스크립트가 합니다.
+//! 표준 출력(JSON 한 줄씩): `OPENED`(열기 결과), `REQUESTED`(요청 결과), `DONE`. 다른 프로세스 쪽 테스트는 Python 스크립트가 합니다.
 
 use serde_json::json;
 use std::io::Write;

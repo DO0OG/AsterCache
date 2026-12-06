@@ -6,7 +6,7 @@ using Avalonia.Threading;
 
 namespace AsterCache.Tray;
 
-/// 화면 오른쪽 아래에 6 초 떠 있는 작은 알림 (활성화하지 않음). 누르면 onClick 을 부르고 닫힙니다.
+/// 화면 오른쪽 아래에 6 초 동안 표시되는 작은 알림 (활성화하지 않음). 누르면 onClick 을 부르고 닫힙니다.
 /// 왼쪽 색 띠 (상태 색) + 앱 이름 + 본문 (긴 이름은 두 줄까지, 더 길면 말줄임).
 internal sealed class AutoToast : Window
 {

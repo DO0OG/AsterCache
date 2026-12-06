@@ -27,7 +27,7 @@ const ERROR_IO_PENDING: i32 = 997;
 const ERROR_INVALID_PARAMETER: i32 = 87;
 const STATUS_PENDING: usize = 0x103;
 const STATUS_SUCCESS: usize = 0;
-/// 읽기(1) + 핸들 캐시(2). 1 만 주면 읽기 oplock 뿐이라 공유 없는 열기를 기다리게 하지 못합니다 (시험으로 확인).
+/// 읽기(1) + 핸들 캐시(2). 1 만 주면 읽기 oplock 뿐이라 공유 없는 열기를 기다리게 하지 못합니다 (테스트로 확인).
 const OPLOCK_LEVEL_READ_HANDLE: u32 = 3;
 const OPLOCK_LEVEL_READ_WRITE_HANDLE: u32 = 7;
 const FSCTL_REQUEST_OPLOCK: u32 = 0x0009_0240;
@@ -228,7 +228,7 @@ impl GuardedFile {
             Some(_) => return Err(opened.open_failed(SkipReason::IdentityChanged)),
             None => return Err(opened.open_failed(SkipReason::Open(-1))),
         }
-        // 지시 파일이 ChangeTime 을 적었으면 (유휴 전용 파일) 같은 핸들에서 대조합니다: ID·길이·수정 시각이 같은 채 덮어쓴 파일을 걸러 냄.
+        // 계획 파일이 ChangeTime 을 적었으면 (게임이 실행 중이 아닐 때만 예열하는 파일) 같은 핸들에서 대조합니다: ID·길이·수정 시각이 같은 채 덮어쓴 파일을 걸러 냄.
         if let Some(expected_change) = expected.change_time {
             match file_change_time_handle(file) {
                 Some(change) if change == expected_change => {}
@@ -282,7 +282,7 @@ impl GuardedFile {
         self.read_at_with_policy(offset, length, processed_bytes, stop, false)
     }
 
-    /// R4 용 읽기. 펜딩으로 반환되면 즉시 취소하고 완료를 받을 때까지 버퍼를 보존합니다.
+    /// R4 용 읽기. 대기 중으로 반환되면 즉시 취소하고 완료를 받을 때까지 버퍼를 보존합니다.
     pub fn read_at_reread(&mut self, offset: u64, length: u32, processed_bytes: u64, stop: &mut dyn StopCheck) -> ReadResult {
         self.read_at_with_policy(offset, length, processed_bytes, stop, true)
     }
@@ -367,7 +367,7 @@ impl GuardedFile {
 
         // 호출 직후 완료돼 있어도 호출이 오래 걸렸으면 디스크 읽기입니다 (읽는 스레드가 밀린 사이에 끝났을 수 있음).
         let pending_at_return = error == ERROR_IO_PENDING || status_at_return == STATUS_PENDING;
-        // 캐시에서 완료되는 겹친 읽기는 ReadFile 가 펜딩으로 돌아온 직후에 끝날 수 있습니다.
+        // 캐시에서 완료되는 겹친 읽기는 ReadFile 가 대기 중으로 돌아온 직후에 끝날 수 있습니다.
         // R4 는 반환 당시 판정을 그대로 쓰므로 여기서는 상태만 다시 관측합니다.
         let status_at_check = unsafe { std::ptr::read_volatile(std::ptr::addr_of!((*overlapped).internal)) };
         let completed_at_check = status_at_check != STATUS_PENDING;
@@ -617,7 +617,7 @@ mod tests {
     use std::time::Duration;
 
     const ERROR_OPLOCK_NOT_GRANTED: i32 = 300;
-    /// 시험이 교착으로 멈추지 않게 모든 기다림에 거는 상한.
+    /// 테스트가 교착으로 멈추지 않게 모든 기다림에 거는 상한.
     const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 
     struct Never;
@@ -672,7 +672,7 @@ mod tests {
         file.write_all(&vec![0x5a; length]).unwrap();
     }
 
-    /// 임시 폴더의 볼륨이 RWH 를 주는지: 못 주면 이 시험들은 건너뜁니다 (CI 의 볼륨이 달라도 멈추지 않게).
+    /// 임시 폴더의 볼륨이 RWH 를 주는지: 못 주면 이 테스트들은 건너뜁니다 (CI 의 볼륨이 달라도 멈추지 않게).
     fn volume_grants_rwh(dir: &TempDir) -> bool {
         let path = dir.0.join("probe.bin");
         write_file(&path, 4096);
@@ -766,8 +766,8 @@ mod tests {
         drop(guarded);
     }
 
-    /// 유휴 전용 파일을 올리는 중에 다른 프로그램이 쓰기 접근·공유 없음으로 그 파일을 여는 경우: 그 열기가 실패하지 않고 끝나는지와 걸린 시간을 잽니다.
-    /// 상한은 느슨하게 둠 (읽기 호출 하나가 도는 동안 응답 쪽이 같은 잠금을 기다리면 열기가 그 호출이 끝날 때까지 늦어질 수 있음: 이슈 #486, 이 시험은 그 한계의 크기를 보여 줌).
+    /// 게임이 실행 중이 아닐 때만 예열하는 파일을 예열하는 중에 다른 프로그램이 쓰기 접근·공유 없음으로 그 파일을 여는 경우: 그 열기가 실패하지 않고 끝나는지와 걸린 시간을 잽니다.
+    /// 상한은 느슨하게 둠 (읽기 호출 하나가 도는 동안 응답 쪽이 같은 잠금을 기다리면 열기가 그 호출이 끝날 때까지 늦어질 수 있음: 이슈 #486, 이 테스트는 그 한계의 크기를 보여 줌).
     #[test]
     fn an_exclusive_write_open_during_a_lift_of_an_idle_only_file_succeeds_and_its_wait_is_measured() {
         let dir = TempDir::new();
@@ -886,7 +886,7 @@ mod tests {
 
         let started = Instant::now();
         signal(shared.event(EV_OPLOCK));
-        // 이 시험의 핸들에는 실제 oplock 이 없어 공유 없는 열기가 기다려 주지 않으므로, 응답 스레드가 닫을 때까지 짧게 다시 시도합니다.
+        // 이 테스트의 핸들에는 실제 oplock 이 없어 공유 없는 열기가 기다려 주지 않으므로, 응답 스레드가 닫을 때까지 짧게 다시 시도합니다.
         let exclusive = loop {
             match exclusive_open_within_limit(path.clone()) {
                 Ok(file) => break file,
@@ -966,7 +966,7 @@ mod tests {
         assert!(matches!(guarded.read_at(0, GUARDED_READ_BYTES as u32, 0, &mut Never), ReadResult::Completed(_)));
     }
 
-    /// 읽는 도중(발행 직전·펜딩 중·완료 직후가 섞이게 지연을 바꿔 가며) 다른 프로세스 쪽의 공유 없는 열기가 늘 성공하고, 읽는 쪽은 교착 없이 끝나며, 그 뒤 핸들이 남지 않습니다.
+    /// 읽는 도중(발행 직전·대기 중·완료 직후가 섞이게 지연을 바꿔 가며) 다른 프로세스 쪽의 공유 없는 열기가 늘 성공하고, 읽는 쪽은 교착 없이 끝나며, 그 뒤 핸들이 남지 않습니다.
     #[test]
     fn an_exclusive_open_at_any_moment_of_a_read_succeeds_and_the_reader_finishes() {
         let dir = TempDir::new();

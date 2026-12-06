@@ -70,7 +70,7 @@ public sealed record TraceStageIndex(IReadOnlyList<TraceStage> Stages)
 
             File.Delete(IndexPath(full));
             File.Delete(TriedPath(full));
-            File.Delete(LoadRefillStore.PathFor(full)); // 새로 배우는 트레이스에는 낡은 로드 구간 목록을 쓰지 않음
+            File.Delete(LoadRefillStore.PathFor(full)); // 새로 배우는 추적 기록에는 낡은 로드 구간 목록을 쓰지 않음
             File.Delete(LoadRefillStore.RankedPathFor(full));
             File.Delete(LoadRefillStore.TriedPath(full));
         }
@@ -144,7 +144,7 @@ public sealed record TraceStageIndex(IReadOnlyList<TraceStage> Stages)
             AddStage(mark);
         }
 
-        // 옛 run 의 첫 표지는 그 run 의 첫 단계(0)로만 쓰고 새 단계로 만들지 않음 (첫 exe 의 시작 기록이 run 마다 있거나 없을 수 있어, 별도 단계가 되면 첫 구간 블록이 첫 스트림에서 빠짐)
+        // 옛 run 의 첫 표지는 그 run 의 첫 단계(0)로만 쓰고 새 단계로 만들지 않음 (첫 exe 의 시작 기록이 run 마다 있거나 없을 수 있어, 별도 단계가 되면 첫 구간 블록이 첫 스트림에서 제외됨)
         foreach (StageMark mark in markedRuns.Skip(1).SelectMany(x => x.Skip(1)).OrderBy(x => x.TMs))
         {
             AddStage(mark);

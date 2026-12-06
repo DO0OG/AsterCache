@@ -1,6 +1,6 @@
 namespace AsterCache.Core.Trace;
 
-/// 읽기별 기록 버퍼의 서비스 전체 예산: 동시에 둘 (한 개 16 MiB, 합 32 MiB). 예산이 없으면 그 수집기는 버퍼 없이 빠진 건수만 세며 돌고 기존 요약 수집은 그대로 합니다.
+/// 읽기별 기록 버퍼의 서비스 전체 예산: 동시에 둘 (한 개 16 MiB, 합 32 MiB). 예산이 없으면 그 수집기는 버퍼 없이 기록하지 못한 건수만 세며 돌고 기존 요약 수집은 그대로 합니다.
 public sealed class PerReadBufferBudget(int maxBuffers = PerReadBufferBudget.DefaultMaxBuffers)
 {
     public const int DefaultMaxBuffers = 2;

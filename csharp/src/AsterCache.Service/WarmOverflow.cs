@@ -4,10 +4,10 @@ using AsterCache.Core.Trace;
 namespace AsterCache.Service;
 
 /// 존이 상한까지 찬 뒤의 새 회차 블록 중 존 밖 블록을 예열 전용 목록 (warmonly) 에 덧붙일 행으로 고릅니다.
-/// 재배치·계획 파일은 건드리지 않으므로 디스크 쓰기가 없고, 시작 스트림은 warmonly 를 읽지 않아 읽는 집합이 그대로입니다.
+/// 재배치·계획 파일은 건드리지 않으므로 디스크 쓰기가 없고, 시작 스트림은 warmonly 를 읽지 않아 읽는 범위 목록이 그대로입니다.
 internal static class WarmOverflow
 {
-    /// listed: 이미 선읽기 목록에 든 행 (= 존 안 블록). stable: 가변 파일을 뺀 병합 트레이스 (병합 순서 = 최신 회차 먼저). listBytes: 이미 예열 목록에 든 바이트 (선읽기 + 예열 전용). capBytes: 캐시 예산.
+    /// listed: 이미 선읽기 목록에 든 행 (= 재배치 영역 안 블록). stable: 가변 파일을 뺀 병합 추적 (병합 순서 = 최신 회차 먼저). listBytes: 이미 예열 목록에 든 바이트 (선읽기 + 예열 전용). capBytes: 캐시 예산.
     /// 목록 전체가 capBytes 를 넘지 않는 만큼만 병합 순서대로 고릅니다. 행은 블록이 이어지면 합치고, 처음 읽은 시각 (t_ms) 을 유지하며, Overflow 표시를 붙입니다 (가변 파일의 실행 앞부분 우선 규칙에서 빼기 위해).
     internal static List<TraceEvent> Select(IReadOnlyList<TraceEvent> listed, IReadOnlyList<TraceEvent> stable, long listBytes, long capBytes)
     {

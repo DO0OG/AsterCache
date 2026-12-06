@@ -1,4 +1,4 @@
-//! 빠짐 확인(R-3)의 표본 고르기와 판정. 집합 전체에서 고르게 4 KiB 표본 64 개를 고르고 실제 읽기의 캐시 적중 여부로 판정합니다.
+//! 캐시 점검(R-3)의 표본 고르기와 판정. 범위 목록 전체에서 고르게 4 KiB 표본 64 개를 고르고 실제 읽기의 캐시 적중 여부로 판정합니다.
 
 use crate::constants::PROBE_BYTES;
 use crate::plan::SetData;
@@ -10,7 +10,7 @@ pub struct Sample {
     pub length: u64,
 }
 
-/// 집합의 범위(`allowed_roots` 안의 파일만)를 이어 붙인 누적 바이트를 `count` 등분한 칸의 한가운데에서 표본 하나씩.
+/// 범위 목록의 범위(`allowed_roots` 안의 파일만)를 이어 붙인 누적 바이트를 `count` 등분한 칸의 한가운데에서 표본 하나씩.
 /// 표본은 범위 안에서 4 KiB 경계로 내려 잡고 범위 끝을 넘지 않습니다.
 pub fn pick_samples(set: &SetData, count: usize) -> Vec<Sample> {
     let usable: Vec<_> = set.ranges.iter().filter(|r| set.files[r.file].in_roots).collect();
@@ -37,26 +37,26 @@ pub fn pick_samples(set: &SetData, count: usize) -> Vec<Sample> {
     picks
 }
 
-/// 표본마다 실제 읽기의 캐시 미스 여부로 빠진 몫을 셉니다. 실제로 본 표본이 전체의 절반(64개면 32개)에 못 미치면 None(모름):
-/// 열지 못한 표본이 많을 때 일부만으로 다시 올리기를 정하지 않으려는 것입니다.
+/// 표본마다 실제 읽기의 캐시 미스 여부로 캐시 미스 비율을 셉니다. 실제로 본 표본이 전체의 절반(64개면 32개)에 못 미치면 None(모름):
+/// 열지 못한 표본이 많을 때 일부만으로 재예열을 정하지 않으려는 것입니다.
 pub fn missing_ratio(samples: &[Option<bool>]) -> Option<f64> {
     let probed = samples.iter().flatten().count();
     let missing = samples.iter().flatten().filter(|missing| **missing).count();
     (probed > 0 && probed * 2 >= samples.len()).then(|| missing as f64 / probed as f64)
 }
 
-/// 실제로 본 표본이 충분하고 빠진 표본이 하나라도 있으면 올리기로 넘깁니다 (R-3).
-/// 올리기는 캐시에 있는 블록을 디스크에서 다시 읽지 않으므로 드는 것은 빠진 블록의 읽기뿐이고, 몫이 작아도 첫 로딩에서 그 블록이 디스크 읽기가 됩니다.
+/// 실제로 본 표본이 충분하고 캐시에 없는 표본이 하나라도 있으면 예열로 넘깁니다 (R-3).
+/// 예열은 캐시에 있는 블록을 디스크에서 다시 읽지 않으므로 드는 것은 캐시에 없는 블록의 읽기뿐이고, 비율이 작아도 첫 로딩에서 그 블록이 디스크 읽기가 됩니다.
 pub fn needs_rewarm(ratio: Option<f64>) -> bool {
     ratio.is_some_and(|r| r > 0.0)
 }
 
-/// 올리기가 끝까지 갔는데 디스크에서 읽은 것이 없었는가: 빠진 표본이 올리기가 읽을 수 없는 곳에 있어 되풀이해도 나아지지 않는 경우입니다.
+/// 예열이 끝까지 갔는데 디스크에서 읽은 것이 없었는가: 캐시에 없는 표본이 예열이 읽을 수 없는 곳에 있어 반복해도 나아지지 않는 경우입니다.
 pub fn lift_gained_nothing(completed: bool, disk_read_bytes: u64) -> bool {
     completed && disk_read_bytes == 0
 }
 
-/// 확인이 올리기 요청을 내도 되는가: 헛돈 올리기 뒤의 쉼(`pause_until_ms`)이 끝났을 때.
+/// 점검이 예열 요청을 내도 되는가: 효과 없이 끝난 예열 뒤의 일시 중지(`pause_until_ms`)이 끝났을 때.
 pub fn probe_may_request_lift(pause_until_ms: Option<u64>, now_ms: u64) -> bool {
     pause_until_ms.map_or(true, |until| now_ms >= until)
 }
@@ -144,7 +144,7 @@ mod tests {
         assert!(!needs_rewarm(missing_ratio(&f)));
         f[5] = Some(true);
         assert!(needs_rewarm(missing_ratio(&f)), "빠진 표본 하나로 올리기 요청");
-        // 본 표본이 절반(32개) 미만이면 빠진 표본이 있어도 요청하지 않음
+        // 본 표본이 절반(32개) 미만이면 캐시에 없는 표본이 있어도 요청하지 않음
         let mut few: Vec<Option<bool>> = vec![None; 64];
         few[..31].fill(Some(true));
         assert!(!needs_rewarm(missing_ratio(&few)));

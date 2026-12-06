@@ -5,13 +5,13 @@ namespace AsterCache.Service;
 /// 게임 종료 감지: 등록된 ExeNames 가 살아 있으면 실행 중이며, 사라진 뒤 Grace 가 지나면 종료입니다.
 public sealed class GameExitTracker
 {
-    /// 등록 이름이 모두 사라진 뒤 이 시간 안에 다시 뜨면 종료가 아님 (런처 -> 본체 전환 틈). 시작 스트림 쿨다운과 같은 값 재사용.
+    /// 등록 이름이 모두 사라진 뒤 이 시간 안에 다시 실행되면 종료가 아님 (런처 -> 본체 전환 틈). 시작 스트림 쿨다운과 같은 값 재사용.
     public static readonly TimeSpan Grace = GameDispatcher.Cooldown;
     private readonly HashSet<string> _running = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTimeOffset> _goneSince = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTimeOffset> _exitSince = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTimeOffset> _pendingExit = new(StringComparer.Ordinal); // 확정됐지만 아직 처리하지 않은 종료 (소멸 시각), 처리하는 쪽이 TakePendingExit 로 가져감
-    private readonly HashSet<string> _seen = new(StringComparer.Ordinal); // Poll 이 한 번이라도 띄운 등록 게임 (시작 이벤트만 있던 짧은 실행과 구분)
+    private readonly HashSet<string> _seen = new(StringComparer.Ordinal); // Poll 이 한 번이라도 실행 중으로 본 등록 게임 (시작 이벤트만 있던 짧은 실행과 구분)
     private static readonly IReadOnlyDictionary<string, DateTimeOffset> EmptyGoneSince = new Dictionary<string, DateTimeOffset>();
     private readonly object _sync = new();
     private readonly Func<DateTimeOffset> _now;
@@ -40,7 +40,7 @@ public sealed class GameExitTracker
         }
     }
 
-    /// 읽기 전용: names 기준으로 등록 이름이 모두 사라진 실행 추적 게임 (except 제외). Poll 과 달리 상태를 바꾸지 않아 종료 판정은 틱에만 남습니다.
+    /// 읽기 전용: names 기준으로 등록 이름이 모두 사라진 실행 추적 게임 (except 제외). Poll 과 달리 상태를 바꾸지 않아 종료 판정은 주기 작업에만 남습니다.
     public IReadOnlySet<string> GoneNames(IReadOnlyList<GameSettings> games, IReadOnlySet<string> names, string? except = null)
     {
         lock (_sync)
@@ -62,7 +62,7 @@ public sealed class GameExitTracker
 
     public GameExitTracker(Func<DateTimeOffset>? now = null) => _now = now ?? (() => DateTimeOffset.UtcNow);
 
-    /// 시작 이벤트는 폴링 간격보다 짧은 게임 실행도 종료 추적에 넣습니다 (자동 모드 한 판·디스크 양보 해제용). Poll 이 한 번도 보지 못한 실행은 Poll 의 unseen 으로 나옵니다.
+    /// 시작 이벤트는 폴링 간격보다 짧은 게임 실행도 종료 추적에 넣습니다 (자동 모드 한 번의 플레이·디스크 배경 읽기 중지 해제용). Poll 이 한 번도 보지 못한 실행은 Poll 의 unseen 으로 나옵니다.
     public void ObserveStarted(GameSettings game)
     {
         lock (_sync)
@@ -140,7 +140,7 @@ public sealed class GameExitTracker
         Func<string, string, bool> sameDisk, int rewarmAfterExitMin, DateTimeOffset now) =>
         HeavyWorkNotBefore(target, games, sameDisk, rewarmAfterExitMin) is not { } due || now >= due;
 
-    /// names 는 지금 떠 있는 프로세스 이미지 이름. 이번 호출에서 끝난 게임을 돌려줍니다 (설정에서 빠진 게임은 잊음). unseen 을 주면 그중 Poll 이 한 번도 보지 못한 짧은 실행을 거기에도 모읍니다.
+    /// names 는 지금 실행 중인 프로세스 이미지 이름. 이번 호출에서 끝난 게임을 돌려줍니다 (설정에서 제거된 게임은 잊음). unseen 을 주면 그중 Poll 이 한 번도 보지 못한 짧은 실행을 거기에도 모읍니다.
     /// 설치 폴더 아래 미등록 프로세스는 보지 않습니다: 등록 이름만 모두 사라지고 Grace 가 지나야 종료입니다.
     public IReadOnlyList<GameSettings> Poll(IReadOnlyList<GameSettings> games, IReadOnlySet<string> names, List<GameSettings>? unseen = null)
     {

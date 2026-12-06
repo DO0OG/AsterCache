@@ -63,7 +63,7 @@ pub struct RereadOutcome {
     pub stopped_reason: Option<&'static str>,
     pub stop_play: bool,
     pub had_miss: bool,
-    /// 디스크로 간 요청이 남은 하루 예산을 넘겼는가: 취소 같은 다른 멈춤 까닭과 따로 보존해 압박이 풀려도 다시 발행하지 않게 합니다.
+    /// 디스크로 간 요청이 남은 하루 예산을 넘겼는가: 취소 같은 다른 멈춤 사유와 따로 보존해 압박이 풀려도 다시 발행하지 않게 합니다.
     pub budget_exhausted: bool,
 }
 
@@ -177,7 +177,7 @@ impl RereadWorker {
         self.discard_samples();
     }
 
-    /// 엔진 틱보다 빠른 R4 표본을 한꺼번에 꺼냅니다.
+    /// 엔진 주기보다 빠른 R4 표본을 한꺼번에 꺼냅니다.
     pub fn take_samples(&self) -> Vec<Option<StandbySample>> {
         let mut samples = Vec::new();
         let generation = self.sample_generation.load(Ordering::Acquire);
@@ -577,7 +577,7 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
     finish(outcome, started, cpu_end.map(|end| end.saturating_sub(cpu_start)))
 }
 
-/// 읽기 관측 하나를 회차 집계에 반영합니다 (읽기 도구와 분리해 가짜 관측으로 시험합니다). 빗나감이면 true: 그 범위의 나머지는 이 플레이에서 건너뜁니다.
+/// 읽기 관측 하나를 회차 집계에 반영합니다 (읽기 도구와 분리해 가짜 관측으로 테스트합니다). 빗나감이면 true: 그 범위의 나머지는 이 플레이에서 건너뜁니다.
 /// 디스크로 간 요청의 바이트는 읽기 도구가 취소 완료를 기다리기 전에 `on_disk_read` 로 이미 `disk_bytes` 에 더했습니다.
 fn account_observation(outcome: &mut RereadOutcome, daily_remaining: &mut u64, miss_bytes_used: &mut u64, observation: &ReadObservation, completed: bool, length: u64, missed_range: Range) -> bool {
     outcome.cancel_wait_max_ms = outcome.cancel_wait_max_ms.max(observation.cancel_wait_ms);
@@ -749,7 +749,7 @@ mod tests {
     fn r4_budget_exhaustion_is_kept_even_when_a_cancel_already_named_the_stop_reason() {
         let mut outcome = RereadOutcome { stopped_reason: Some("generation_invalidated"), ..RereadOutcome::default() };
         let (mut daily, mut miss_used) = (0u64, 0u64);
-        // 압박 취소로 펜딩 읽기가 멈춘 뒤에도 예산 초과는 따로 남아, 압박이 풀려도 다시 발행하지 않음
+        // 압박 취소로 대기 중인 읽기가 멈춘 뒤에도 예산 초과는 따로 남아, 압박이 풀려도 다시 발행하지 않음
         account_observation(&mut outcome, &mut daily, &mut miss_used, &observation(false, 3.0), false, GUARDED_READ_BYTES, missed());
         assert!(outcome.budget_exhausted);
         assert_eq!(outcome.stopped_reason, Some("generation_invalidated"));

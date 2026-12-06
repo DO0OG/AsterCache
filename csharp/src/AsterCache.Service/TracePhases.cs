@@ -8,10 +8,10 @@ using AsterCache.Tracer;
 
 namespace AsterCache.Service;
 
-/// 트레이스 범위의 common / map_initial 구분. 모드·맵 정보 없이 회차별 트레이스 (run 파일) 만으로 가립니다:
+/// 추적 범위의 common / map_initial 구분. 모드·맵 정보 없이 회차별 추적 (run 파일) 만으로 가립니다:
 /// 유효한 모든 회차에서 반복해 읽힌 64 KiB 블록 = common (검증됨), 일부 회차에서만 읽힌 블록 = map_initial (모드·맵 의존 가능, 따로 저장하지 않고 나머지로 봄).
 /// 유효 회차가 MinCommonRuns 보다 적으면 아무것도 common 으로 올리지 않습니다 (보수적). 게임 프로세스에는 접근하지 않고 이미 저장된 파일만 읽습니다.
-/// 결과는 plans\<이름>.trace.common.json (계획·저널·트레이스·프로필 형식과 무관한 별도 파일) 에 입력 지문과 함께 남기고, 지문이 같으면 다시 계산하지 않습니다.
+/// 결과는 plans\<이름>.trace.common.json (계획·저널·추적·프로필 형식과 무관한 별도 파일) 에 입력 지문과 함께 남기고, 지문이 같으면 다시 계산하지 않습니다.
 public static class TracePhases
 {
     /// 최소 회차: 같은 모드·맵을 두 번 한 우연의 일치로 맵 자산이 common 이 되지 않도록 세 번 이상. shortcut: 세 번 모두 같은 맵이면 그 맵도 common 이 됨 (순서만 앞설 뿐 읽는 양은 그대로), 맵 정보를 얻는 방법이 생기면 개선.

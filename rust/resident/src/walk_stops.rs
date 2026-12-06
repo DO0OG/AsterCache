@@ -1,16 +1,16 @@
-//! 걸음(올리기·빠짐 확인·시작 만지기) 도중과 시작 전의 멈춤 판단 (R-2·R-5·R-9·R-10). 운영체제를 부르지 않는 순수 코드입니다.
-//! 서비스가 상태(프로세스 표본·알림·가용 메모리)를 모아 `Signals` 로 넘기면 어떤 까닭으로 멈출지 돌려줍니다.
+//! 단계(예열·캐시 점검·게임 시작 시 접근) 도중과 시작 전의 멈춤 판단 (R-2·R-5·R-9·R-10). 운영체제를 부르지 않는 순수 코드입니다.
+//! 서비스가 상태(프로세스 표본·알림·가용 메모리)를 모아 `Signals` 로 넘기면 어떤 사유로 멈출지 돌려줍니다.
 
 use crate::touch_walk::StopReason;
 
-/// 걸음의 종류: 게임이 뜬 순간의 만지기, 게임이 없을 때의 읽기.
+/// 단계의 종류: 게임이 실행된 순간의 게임 시작 시 접근, 게임이 실행 중이 아닐 때의 읽기.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Start,
     Idle,
 }
 
-/// 올리기·빠짐 확인이 `disk_busy` 로 멈추거나 시작을 미룰 때의 까닭: 다른 프로그램의 디스크 읽기·쓰기(100 ms 표본 창),
+/// 예열·캐시 점검이 `disk_busy` 로 멈추거나 시작을 미룰 때의 사유: 다른 프로그램의 디스크 읽기·쓰기(100 ms 표본 창),
 /// 디스크 관측(800 ms 관측에서 바쁨), 느린 읽기(250 ms 이상 두 번).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BusyCause {
@@ -32,7 +32,7 @@ impl BusyCause {
     }
 }
 
-/// 로그 줄에 쓸 멈춘 까닭: `disk_busy` 에는 까닭을 괄호로 붙입니다 (예: `disk_busy (other_io)`).
+/// 로그 줄에 쓸 멈춘 사유: `disk_busy` 에는 사유를 괄호로 붙입니다 (예: `disk_busy (other_io)`).
 pub fn stop_label(stop: StopReason, cause: Option<BusyCause>) -> String {
     match (stop, cause) {
         (StopReason::DiskBusy, Some(cause)) => format!("{} ({})", stop.label(), cause.label()),
@@ -56,7 +56,7 @@ pub enum SampleState {
 pub struct Signals {
     pub service_stopping: bool,
     pub sample: SampleState,
-    /// 등록 게임이 하나라도 떠 있음 (유휴 걸음용).
+    /// 등록 게임이 하나라도 실행 중임 (게임이 실행 중이 아닐 때의 단계용).
     pub game_active: bool,
     /// 그 게임의 플레이 종료(20초 유예가 지남)가 이미 알려짐.
     pub play_ended: bool,
@@ -65,24 +65,24 @@ pub struct Signals {
     /// 같은 이름의 프로세스가 여럿이라 어느 것이 게임인지 가를 수 없음.
     pub ambiguous: bool,
     pub overlap: bool,
-    /// 게임이 뜬 순간의 만지기만: 그 게임의 업데이트 프로세스 사건이 쌓임.
+    /// 게임이 실행된 순간의 게임 시작 시 접근만: 그 게임의 업데이트 프로세스 사건이 쌓임.
     pub update_process: bool,
     /// 게임 프로세스 읽기 누계가 최근 5초에 80 MiB 를 넘음.
     pub big_read: bool,
-    /// 그 게임의 집합 파일 변경 알림이나 감시 실패.
+    /// 그 게임의 범위 목록 파일 변경 알림이나 감시 실패.
     pub files_changed: bool,
     pub plan_changed: bool,
     pub deadline: bool,
-    /// 가용 < 바닥 + 다음 묶음 + 1,024 MiB.
+    /// 가용 < 하한 + 다음 묶음 + 1,024 MiB.
     pub memory_low: bool,
     /// 가용 메모리를 조회하지 못함 (시스템 부족 알림 조회 실패 포함).
     pub memory_unknown: bool,
-    /// 시스템의 메모리 부족 알림이 켜졌거나 커밋 여유가 모자람 (쥐는 동안의 긴급 판정과 같은 `memory_decision`): 게임이 뜬 순간의 만지기만 봄.
+    /// 시스템의 메모리 부족 알림이 켜졌거나 커밋 여유가 모자람 (매핑을 유지하는 동안의 긴급 판정과 같은 `memory_decision`): 게임이 실행된 순간의 게임 시작 시 접근만 봄.
     pub memory_emergency: bool,
 }
 
-/// 묶음(표본)을 시작하기 전마다 부릅니다. 파일이 바뀔 수 있다는 신호는 다른 모든 것보다 앞서 (열린 뷰를 바로 풀 수 있게),
-/// 그다음 "게임의 유무를 모름" 을 유휴 걸음이 시작되지 않을 까닭으로, 시스템 메모리 압박, 게임 쪽 까닭, 마지막이 메모리 여유입니다.
+/// 묶음(표본)을 시작하기 전마다 부릅니다. 파일이 바뀔 수 있다는 신호는 다른 모든 것보다 앞서 (열린 뷰를 바로 해제할 수 있게),
+/// 그다음 "게임의 유무를 모름" 을 게임이 실행 중이 아닐 때의 단계가 시작되지 않을 사유로, 시스템 메모리 압박, 게임 쪽 사유, 마지막이 메모리 여유입니다.
 pub fn stop_reason(kind: Kind, s: &Signals) -> Option<StopReason> {
     if s.service_stopping {
         return Some(StopReason::ServiceStopping);
@@ -104,7 +104,7 @@ pub fn stop_reason(kind: Kind, s: &Signals) -> Option<StopReason> {
         return Some(StopReason::ProcessSampleUnavailable);
     }
 
-    // 시스템 압박은 게임 쪽 까닭보다 앞: 어느 것이든 만든 뷰를 쥐지 않고 바로 풀게 함
+    // 시스템 압박은 게임 쪽 사유보다 앞: 어느 것이든 만든 뷰를 유지하지 않고 바로 해제하게 함
     if s.memory_emergency {
         return Some(StopReason::MemoryEmergency);
     }
@@ -133,7 +133,7 @@ pub fn stop_reason(kind: Kind, s: &Signals) -> Option<StopReason> {
     by_game.or_else(|| if s.memory_unknown { Some(StopReason::MemoryUnknown) } else { s.memory_low.then_some(StopReason::LowMemory) })
 }
 
-/// 유휴 걸음(올리기·빠짐 확인)을 시작해도 되는 상황인가.
+/// 게임이 실행 중이 아닐 때의 단계(예열·캐시 점검)를 시작해도 되는 상황인가.
 #[derive(Debug, Clone, Copy)]
 pub struct IdleGate {
     /// 이번 확인에서 완전한 프로세스 표본을 받았는가 (실패하거나 불완전하면 "게임이 없음" 이 아니라 "모름").
@@ -144,11 +144,11 @@ pub struct IdleGate {
     pub play_in_progress: bool,
     pub plan_active: bool,
     pub stopping: bool,
-    /// 그 게임의 집합 파일 변경 감시가 서 있는가 (못 세웠거나 실패했으면 변경을 알 수 없음).
+    /// 그 게임의 범위 목록 파일 변경 감시가 서 있는가 (못 세웠거나 실패했으면 변경을 알 수 없음).
     pub watched: bool,
-    /// 그 게임이 집합 파일 변경으로 쉬는 중인가.
+    /// 그 게임이 범위 목록 파일 변경으로 일시 중지 중인가.
     pub paused: bool,
-    /// 그 게임의 집합 파일 변경 알림이 아직 처리되지 않고 쌓여 있는가.
+    /// 그 게임의 범위 목록 파일 변경 알림이 아직 처리되지 않고 쌓여 있는가.
     pub update_pending: bool,
 }
 
@@ -156,32 +156,32 @@ pub fn idle_may_start(g: &IdleGate) -> bool {
     g.sampled && g.tracker_observed && !g.game_active && !g.play_in_progress && g.plan_active && !g.stopping && g.watched && !g.paused && !g.update_pending
 }
 
-/// 게임이 뜬 순간 만지기를 시작해도 되는지 가르는 상황 (R-5·R-7·R-8·R-9·R-10).
+/// 게임이 실행된 순간 게임 시작 시 접근을 시작해도 되는지 가르는 상황 (R-5·R-7·R-8·R-9·R-10).
 #[derive(Debug, Clone, Copy)]
 pub struct StartGate {
     pub plan_active: bool,
     pub game_in_plan: bool,
     pub ambiguous: bool,
-    /// 빠른 종료가 두 번 이어져 다음 정상 플레이까지 쉼 (R-7).
+    /// 빠른 종료가 두 번 이어져 다음 정상 플레이까지 일시 중지 (R-7).
     pub actions_paused: bool,
     pub overlap: bool,
     pub start_touch_allowed: bool,
     pub has_set: bool,
-    /// 집합 파일 변경 감시가 서 있지 않음.
+    /// 범위 목록 파일 변경 감시가 서 있지 않음.
     pub unwatched: bool,
-    /// 집합 파일 변경으로 30분 쉬는 중.
+    /// 범위 목록 파일 변경으로 30분 일시 중지 중.
     pub paused: bool,
-    /// 집합 파일 변경 알림이 아직 처리되지 않음.
+    /// 범위 목록 파일 변경 알림이 아직 처리되지 않음.
     pub update_pending: bool,
     /// 시작을 알아챈 표본의 게임 읽기 증가량이 이미 큰 읽기(5초에 80 MiB 초과)임.
     pub big_read_already: bool,
-    /// 게임이 뜬 것을 본 뒤 첫 파일을 열기 전에 다시 본 지시 파일이 읽은 것과 다름 (허락이 꺼졌거나 내용이 바뀜): 그 플레이는 만지지 않음.
+    /// 게임이 실행된 것을 본 뒤 첫 파일을 열기 전에 다시 본 계획 파일이 읽은 것과 다름 (허락이 꺼졌거나 내용이 바뀜): 그 플레이는 게임 시작 시 접근을 하지 않음.
     pub plan_changed: bool,
-    /// 게임의 물리 디스크 번호를 앎: 모르면 하루 읽기 예산을 물리 디스크에 매길 수 없어 디스크 읽기를 할 수 있는 만지기를 하지 않음.
+    /// 게임의 물리 디스크 번호를 앎: 모르면 하루 읽기 예산을 물리 디스크에 매길 수 없어 디스크 읽기를 할 수 있는 게임 시작 시 접근을 하지 않음.
     pub disk_known: bool,
 }
 
-/// 만지지 않을 까닭 (없으면 만짐). 기록의 `no_action_reason` 에 그대로 씁니다.
+/// 게임 시작 시 접근을 하지 않을 사유 (없으면 접근함). 기록의 `no_action_reason` 에 그대로 씁니다.
 pub fn start_blocker(g: &StartGate) -> Option<&'static str> {
     if !g.plan_active {
         Some("plan_idle")
@@ -271,7 +271,7 @@ mod tests {
     #[test]
     fn r9_a_game_start_seen_with_a_pending_file_change_or_during_the_pause_is_not_touched() {
         let mut g = open_gate();
-        g.paused = true; // 집합 파일 변경 알림이 먼저 처리되어 30분 쉼이 기록됨
+        g.paused = true; // 범위 목록 파일 변경 알림이 먼저 처리되어 30분 일시 중지가 기록됨
         assert_eq!(start_blocker(&g), Some("update_or_file_change_pause"));
         let mut g = open_gate();
         g.update_pending = true; // 아직 처리되지 않은 변경 알림
@@ -333,7 +333,7 @@ mod tests {
     fn r5_a_start_walk_stops_at_once_when_the_game_is_absent_without_waiting_for_the_20_second_grace() {
         assert_eq!(stop_reason(Kind::Start, &Signals { game_absent: true, ..calm() }), Some(StopReason::GameAbsent));
         assert_eq!(stop_reason(Kind::Start, &Signals { play_ended: true, game_absent: true, ..calm() }), Some(StopReason::GameEnded));
-        // 게임이 없다는 신호는 유휴 걸음의 까닭이 아님 (유휴 걸음은 게임이 있어야 멈춤)
+        // 게임이 없다는 신호는 게임이 실행 중이 아닐 때의 단계가 멈출 사유가 아님 (그 단계는 게임이 실행 중이어야 멈춤)
         assert_eq!(stop_reason(Kind::Idle, &Signals { game_absent: true, ..calm() }), None);
     }
 
@@ -374,7 +374,7 @@ mod tests {
             assert_eq!(stop_reason(kind, &Signals { service_stopping: true, files_changed: true, ..busy }), Some(StopReason::ServiceStopping));
         }
 
-        // 이 까닭들은 만진 뷰를 쥐지 않고 바로 풀게 함. 집합 파일 변경은 일단 쥐고 호출한 쪽이 바뀐 파일의 뷰만 풂.
+        // 이 사유들은 접근한 뷰를 유지하지 않고 바로 해제하게 함. 범위 목록 파일 변경은 일단 유지하고 호출한 쪽이 바뀐 파일의 뷰만 해제함.
         for reason in [StopReason::PlanChanged, StopReason::ServiceStopping] {
             assert!(!reason.keeps_views());
         }
@@ -389,7 +389,7 @@ mod tests {
         // 변경 신호와 서비스 멈춤은 여전히 앞
         assert_eq!(stop_reason(Kind::Start, &Signals { files_changed: true, ..busy }), Some(StopReason::FilesChanged));
         assert!(!StopReason::MemoryEmergency.keeps_views());
-        // 조회 실패는 긴급과 따로 가려짐 (지금처럼 전부 놓음)
+        // 조회 실패는 긴급과 따로 가려짐 (지금처럼 전부 해제함)
         assert_eq!(stop_reason(Kind::Start, &Signals { memory_unknown: true, ..calm() }), Some(StopReason::MemoryUnknown));
         assert!(!StopReason::MemoryUnknown.keeps_views());
     }

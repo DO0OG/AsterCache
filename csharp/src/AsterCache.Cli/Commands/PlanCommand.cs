@@ -10,10 +10,10 @@ using AsterCache.Windows;
 
 namespace AsterCache.Cli.Commands;
 
-/// relayout/cli.py cmd_plan. 트레이스에서 계획을 만들고, --dry-run 이 아니면 --out 과 <out>.prefetch.json 을 씁니다.
+/// relayout/cli.py cmd_plan. 추적 기록에서 계획을 만들고, --dry-run 이 아니면 --out 과 <out>.prefetch.json 을 씁니다.
 /// --journal 을 주고 그 저널에 행이 있으면 활성 계획을 덮어쓰지 않고 잔여 재계획 (ResidualReplan) 으로 바꿉니다: 이미 옮긴 범위는 고정하고 저널은 보관.
-/// --zone-cap-mib 가 0 보다 크면 파일 전체를 한 조각으로 zone 에 놓는 통째 배치 (그 값이 통째 파일이 쓸 zone 길이 상한), 0 (기본) 이면 범위 배치. 설정 파일은 읽지 않음.
-/// --from-plan 은 트레이스 대신 그 계획의 Order 를 후보로 써서 같은 잔여 재계획을 합니다 (--trace, --origin-root, --zone-mib 불필요, --out 기본값은 그 계획 자신).
+/// --zone-cap-mib 가 0 보다 크면 파일 전체를 한 조각으로 zone 에 놓는 파일 단위 배치 (그 값이 파일 단위 배치가 쓸 zone 길이 상한), 0 (기본) 이면 범위 배치. 설정 파일은 읽지 않음.
+/// --from-plan 은 추적 기록 대신 그 계획의 Order 를 후보로 써서 같은 잔여 재계획을 합니다 (--trace, --origin-root, --zone-mib 불필요, --out 기본값은 그 계획 자신).
 internal static class PlanCommand
 {
     public static readonly ArgOption[] Options =
@@ -132,7 +132,7 @@ internal static class PlanCommand
         return jr.Rows.Count > 0;
     }
 
-    // 후보를 잔여 재계획해 활성 계획으로 승격 (저장은 PlanOutput.Save 와 같음, 트레이스가 없으면 계획만). 예약은 같은 폴더의 다른 게임 계획.
+    // 후보를 잔여 재계획해 활성 계획으로 승격 (저장은 PlanOutput.Save 와 같음, 추적 기록이 없으면 계획만). 예약은 같은 폴더의 다른 게임 계획.
     // fromPlan 이 있으면 후보는 그 파일이라 잠금을 잡은 뒤 다시 읽음 (기다리는 동안 바뀐 계획을 옛 후보로 덮어쓰지 않음). 선읽기 파일은 세션이 없어도 승격할 계획의 Order 로 새로 씀.
     private static (PlanFile Plan, SwitchResult Switch) Replan(PlanFile candidate, string? fromPlan, string outPath, string journal, IReadOnlyList<List<TraceEvent>> sessions)
     {

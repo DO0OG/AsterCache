@@ -8,17 +8,17 @@ using AsterCache.Core.Trace;
 
 namespace AsterCache.Service;
 
-/// AutoRelocator 의 계획 만들기: 트레이스에서 계획 파일을 만들고 보류·복원·범위 계산을 다룸.
+/// AutoRelocator 의 계획 만들기: 추적 기록에서 계획 파일을 만들고 보류·복원·범위 계산을 다룸.
 public sealed partial class AutoRelocator
 {
-    // 계획 만들기: 탐색용 큰 존으로 핫 바이트를 재고, 그 크기에 맞는 존으로 다시 계획해 계획과 선읽기 파일을 저장합니다.
-    // reuseZone: 업데이트 전 계획 (.stale) 의 존 시작이 있으면 그 자리에 맞춰 계획합니다 (비어 있지 않으면 Relocate 가 reuseZone 없이 다시 부름).
+    // 계획 만들기: 탐색용 큰 재배치 영역으로 핫 바이트를 재고, 그 크기에 맞는 재배치 영역으로 다시 계획해 계획과 선읽기 파일을 저장합니다.
+    // reuseZone: 업데이트 전 계획 (.stale) 의 재배치 영역 시작이 있으면 그 자리에 맞춰 계획합니다 (비어 있지 않으면 Relocate 가 reuseZone 없이 다시 부름).
     private bool Plan(GameSettings g, AsterSettings s, bool reuseZone = true)
     {
         Note(g, AutoStage.Relocating, "planning");
         try
         {
-            string tracePath = AutoTracer.PlanTracePath(g, _env) ?? (_env.IsAutoTraceScopedKind(g) ? AutoTracer.BootTracePath(g) : AutoTracer.RawTracePath(g)); // Easy Anti-Cheat·BattlEye 게임은 자동 추적 원시 트레이스로 계획하지 않음
+            string tracePath = AutoTracer.PlanTracePath(g, _env) ?? (_env.IsAutoTraceScopedKind(g) ? AutoTracer.BootTracePath(g) : AutoTracer.RawTracePath(g)); // Easy Anti-Cheat·BattlEye 게임은 자동 추적 원시 추적 기록으로 계획하지 않음
             bool boot = tracePath == AutoTracer.BootTracePath(g);
             bool prefetch = boot && _env.TraceSource(tracePath) == PlanSourcePrefetch;
             IReadOnlyDictionary<string, string> marks = _env.LoadVolatile(AutoTracer.VolatilePath(g)); // 계획에 반영한 표시 수를 남기려고 한 번만 읽음
@@ -28,7 +28,7 @@ public sealed partial class AutoRelocator
             string? cheat = _env.TraceBlocker(g);
             if (cheat is not null)
             {
-                (trace, supplementBytes) = ProfileSupplement.Union(trace, MaxZoneMib(s, g) << 20, budget => _env.ProfileEvents(g, budget)); // 트레이스를 만들 수 없는 게임: 트레이스가 덮지 못한 엔진 프로필 구간을 존 상한 안에서 보충
+                (trace, supplementBytes) = ProfileSupplement.Union(trace, MaxZoneMib(s, g) << 20, budget => _env.ProfileEvents(g, budget)); // 추적 기록을 만들 수 없는 게임: 추적 기록이 포함하지 못한 엔진 프로필 구간을 재배치 영역 상한 안에서 보충
             }
 
             IReadOnlyList<IReadOnlyList<TraceEvent>> sessions = [prefetch ? RangesByLcn(trace) : trace];
@@ -47,8 +47,8 @@ public sealed partial class AutoRelocator
                 _log.Info($"{g.Name}: zone extension overflow {(hot >> 20) - zoneMib} MiB dropped (max zone {zoneMib} MiB), the latest blocks of the merged trace are left out");
             }
 
-            bool followResidual = _env.ReplanResidual is not null && PreviousIsResidual(g); // 이전 계획 (.extend 또는 .stale) 이 잔여 계획이면 단일 존 접두부로 가지 않고 모든 이전 task 를 승계
-            bool whole = WholeLayout(g, s) && GamePolicy.AllowsRelocate(g); // 이 게임의 방식이 통째 배치이고 재배치가 허용된 게임만 통째 계획을 만듦 (설정이 ranges 이거나 정책이 막은 게임은 범위 계획): 정책이 막은 게임에 통째 계획을 남기면 정책을 풀 때 통째로 옮겨짐
+            bool followResidual = _env.ReplanResidual is not null && PreviousIsResidual(g); // 이전 계획 (.extend 또는 .stale) 이 잔여 계획이면 단일 재배치 영역 접두부로 가지 않고 모든 이전 task 를 승계
+            bool whole = WholeLayout(g, s) && GamePolicy.AllowsRelocate(g); // 이 게임의 방식이 파일 단위 배치이고 재배치가 허용된 게임만 파일 단위 계획을 만듦 (설정이 ranges 이거나 정책이 막은 게임은 범위 계획): 정책이 막은 게임에 파일 단위 계획을 남기면 정책을 해제할 때 파일 단위로 옮겨짐
             (long? start, long usedClusters) = reuseZone && !followResidual && _env.MakePlanAt is not null ? PreviousZone(g, whole) : (null, 0);
             PlanFile Make(long? at, long used) => MakeCandidate(g, s, whole, sessions, zoneMib, at, used);
             if (extending && start is null && reuseZone && !followResidual)
@@ -64,7 +64,7 @@ public sealed partial class AutoRelocator
             }
             catch (PyValueException e) when (start is not null && !extending)
             {
-                // 존 안의 핫 파일이 접근 순서와 반대로 놓이면 (zone overlaps hot data in a cycle) 그 자리에서는 계획할 수 없음: 확장이 아니면 새 존을 찾음
+                // 재배치 영역 안의 핫 파일이 접근 순서와 반대로 놓이면 (zone overlaps hot data in a cycle) 그 자리에서는 계획할 수 없음: 확장이 아니면 새 재배치 영역을 찾음
                 _log.Info($"{g.Name}: previous zone cannot be planned in place ({FirstLine(e.Message)}), looking for a new one");
                 (start, plan) = (null, Make(null, 0));
             }
@@ -156,7 +156,7 @@ public sealed partial class AutoRelocator
 
             if (extending && start is null && !followResidual)
             {
-                _ = _env.ArchiveJournal(g); // 새 존 계획은 확장 계획의 저널과 맞지 않음
+                _ = _env.ArchiveJournal(g); // 새 재배치 영역 계획은 확장 계획의 저널과 맞지 않음
             }
 
             if ((followResidual || !extending && _env.JournalRows(g) > 0) && _env.ReplanResidual is { } residual)
@@ -166,7 +166,7 @@ public sealed partial class AutoRelocator
                 bool hadJournal = _env.JournalRows(g) > 0;
                 List<PlanFile> olds = ResidualOlds(g);
                 bool keptRecord = _status.ReapplyLimit(g.Name) is not null && olds.Count > 0; // 기록이 남은 채 다시 계획 (업데이트·확장은 기록이 이미 지워짐)
-                bool checkPlacement = _placementCheckPending.Contains(g.Name) && keptRecord; // 존이 막혀 치운 바로 그 계획 (olds[0]) 과 견줌: 가변 파일·보류 파일 때문에 다시 계획하는 것은 판정하지 않음 (표시는 다시 계획이 끝난 뒤에 지움: 일시 보류 뒤 다시 시도해도 이 주기를 놓치지 않음)
+                bool checkPlacement = _placementCheckPending.Contains(g.Name) && keptRecord; // 재배치 영역이 막혀 치운 바로 그 계획 (olds[0]) 과 견줌: 가변 파일·보류 파일 때문에 다시 계획하는 것은 판정하지 않음 (표시는 다시 계획이 끝난 뒤에 지움: 일시 보류 뒤 다시 시도해도 이 주기를 놓치지 않음)
                 try
                 {
                     long lost = checkPlacement ? LostPlacedClusters(g, olds[0]) : 0; // 잔여 재계획이 저널을 보관하기 전에 읽음: 읽기 오류는 아래 일시 보류로
@@ -230,7 +230,7 @@ public sealed partial class AutoRelocator
         }
     }
 
-    // 가변 파일 (이름 규칙, 트레이스에서 run 사이에 바뀌었거나 쓰기로 열렸다고 표시된 파일) 을 계획 입력에서 뺍니다. 뺀 파일과 사유는 계획 stats 에 남김.
+    // 가변 파일 (이름 규칙, 추적 기록에서 run 사이에 바뀌었거나 쓰기로 열렸다고 표시된 파일) 을 계획 입력에서 뺍니다. 뺀 파일과 사유는 계획 stats 에 남김.
     private (IReadOnlyList<TraceEvent> Kept, JObject Excluded, IReadOnlyList<TraceEvent> WarmOnly) DropVolatile(GameSettings g, IReadOnlyList<TraceEvent> trace, IReadOnlyDictionary<string, string>? marked = null)
     {
         marked ??= _env.LoadVolatile(AutoTracer.VolatilePath(g));
@@ -250,7 +250,7 @@ public sealed partial class AutoRelocator
 
     // 이전 계획들 (옛 계획과 읽히는 활성 계획) 에 보류로 남은 파일 중 지금도 extent 를 읽지 못하는 파일의 핫 범위와 지문을 새 후보에 승계합니다:
     // 후보 생성은 읽지 못하는 파일을 Order 에서 빼므로, 그대로 두면 잔여 재계획이 그 파일을 보지 못해 held_files·held_targets (이미 옮긴 조각의 이전 목표) 가 사라짐.
-    // 조회가 성공한 파일은 승계하지 않음 (후보에 없으면 트레이스가 더는 원하지 않는 파일, 있으면 보류가 아니라 정상 처리).
+    // 조회가 성공한 파일은 승계하지 않음 (후보에 없으면 추적 기록이 더는 원하지 않는 파일, 있으면 보류가 아니라 정상 처리).
     private PlanFile InheritHeld(GameSettings g, PlanFile candidate)
     {
         List<PlanFile> previous = ResidualOlds(g);
@@ -263,7 +263,7 @@ public sealed partial class AutoRelocator
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {
-            // 읽히지 않는 활성 계획은 승계 근거에서만 빠짐
+            // 읽히지 않는 활성 계획은 승계 근거에서만 제외됨
         }
 
         var have = candidate.Order.Select(o => o.Path).ToHashSet(StringComparer.Ordinal);
@@ -346,10 +346,10 @@ public sealed partial class AutoRelocator
 
     private static string FirstLine(string message) => message.Split('\n', 2)[0].Trim();
 
-    // boot 트레이스 (가져온 프로필 또는 프리페치 기록) 로 만든 계획인가.
+    // boot 추적 기록 (가져온 프로필 또는 프리페치 기록) 로 만든 계획인가.
     private static bool IsBootPlan(PlanFile plan) => plan.Stats.TryGetValue("source", out object? v) && v is PlanSourceBoot or PlanSourcePrefetch;
 
-    // 재배치를 마친 게임의 표시: 프리페치 기록이면 "relocated (prefetch)", 프로필이면 "relocated (profile)", 원시 트레이스면 없음.
+    // 재배치를 마친 게임의 표시: 프리페치 기록이면 "relocated (prefetch)", 프로필이면 "relocated (profile)", 원시 추적 기록이면 없음.
     private static string? RelocatedTag(PlanFile plan) =>
         !IsBootPlan(plan) ? null : plan.Stats["source"] is PlanSourcePrefetch ? RelocatedPrefetch : RelocatedProfile;
 
@@ -358,7 +358,7 @@ public sealed partial class AutoRelocator
         : e.Detail?.Contains(RelocatedPrefetch, StringComparison.Ordinal) == true ? RelocatedPrefetch
         : e.Detail?.Contains(RelocatedProfile, StringComparison.Ordinal) == true ? RelocatedProfile : null;
 
-    // 프리페치 계획의 입력: 트레이스가 참조한 범위의 앞뒤로 PrefetchPadBytes 를 더해 (겹치면 합치고 파일 크기로 자름), 파일의 물리 순서 (첫 extent 의 LCN, 오름차순) 와 오프셋 순으로.
+    // 프리페치 계획의 입력: 추적 기록이 참조한 범위의 앞뒤로 PrefetchPadBytes 를 더해 (겹치면 합치고 파일 크기로 자름), 파일의 물리 순서 (첫 extent 의 LCN, 오름차순) 와 오프셋 순으로.
     // shortcut: 프리페치 순서가 실제 접근 순서와 얼마나 맞는지 아직 재지 않아서 (τ 검증 전) 접근 순서를 따르지 않고 물리 순서로 보수적으로 정렬함, 검증되면 프리페치 순서로 바꿈.
     private List<TraceEvent> RangesByLcn(IReadOnlyList<TraceEvent> trace)
     {
@@ -398,7 +398,7 @@ public sealed partial class AutoRelocator
         return rows.OrderBy(r => r.Lcn).ThenBy(r => r.Path, StringComparer.Ordinal).ThenBy(r => r.Start).SelectMany(r => Chunks(r.Path, r.Start, r.End)).ToList();
     }
 
-    // 트레이스 이벤트 한 개의 길이는 TraceEvents.MaxLength 이하여야 하므로 큰 범위는 그 길이로 잘라 이어 붙입니다.
+    // 추적 이벤트 한 개의 길이는 TraceEvents.MaxLength 이하여야 하므로 큰 범위는 그 길이로 잘라 이어 붙입니다.
     private static IEnumerable<TraceEvent> Chunks(string path, long start, long end)
     {
         for (long at = start; at < end; at += TraceEvents.MaxLength)
@@ -408,7 +408,7 @@ public sealed partial class AutoRelocator
     }
 
     // 확장 계획이 덧붙일 구간 (옮길 목표) 이 다른 파일에 쓰이고 있는가: 적용 때의 zone_not_free 검사를 미리 합니다.
-    // 비트맵을 못 읽거나 판정에 실패하면 거짓: 확장을 시도하고, 적용 때 zone_not_free 로 거부되면 Relocate 가 새 존으로 다시 계획합니다.
+    // 비트맵을 못 읽거나 판정에 실패하면 거짓: 확장을 시도하고, 적용 때 zone_not_free 로 거부되면 Relocate 가 새 재배치 영역으로 다시 계획합니다.
     private bool ExtensionRegionInUse(GameSettings g, PlanFile plan)
     {
         try

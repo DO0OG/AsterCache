@@ -6,16 +6,16 @@ using AsterCache.Tracer;
 
 namespace AsterCache.Service;
 
-/// 업데이트가 치운 트레이스 보관본 (*.stale, *.stale.update) 의 정리. 이 보관본을 읽는 곳은 트레이스가 금지된 게임의 RestoreStaleTraces 뿐이라,
-/// 트레이스가 허용되고 원시 트레이스가 있는 게임의 보관본은 쓸 곳이 없어 쌓이기만 합니다. 계획·배치 계획의 .stale 은 잔여 재계획이 읽으므로 대상이 아닙니다.
+/// 업데이트가 치운 추적 기록 보관본 (*.stale, *.stale.update) 의 정리. 이 보관본을 읽는 곳은 추적 기록이 금지된 게임의 RestoreStaleTraces 뿐이라,
+/// 추적 기록이 허용되고 원시 추적 기록이 있는 게임의 보관본은 쓸 곳이 없어 쌓이기만 합니다. 계획·배치 계획의 .stale 은 잔여 재계획이 읽으므로 대상이 아닙니다.
 public sealed partial class AutoRelocator
 {
-    /// 트레이스 보관본을 지우기 전에 두는 기간.
+    /// 추적 기록 보관본을 지우기 전에 두는 기간.
     public static readonly TimeSpan TraceArchiveKeep = TimeSpan.FromDays(14);
 
     /// 게임별로 코드가 만드는 보관 파일 이름만 정확히 대조해 지웁니다 (접두사 대조 없음). 지운 파일 수를 돌려줍니다.
-    /// 건너뜀: 등록 게임이 하나라도 실행 중이면 전체, 트레이스 금지·판정 불명 게임, 원시 트레이스가 없는 게임, 계획 잠금을 즉시 못 잡은 게임, 14 일이 안 지난 보관본.
-    /// 인스턴스 상태가 필요 없어 (생성자의 회복 부작용을 피해) 서비스 시작에서 정적으로 부릅니다. delete 는 시험이 바꿈.
+    /// 건너뜀: 등록 게임이 하나라도 실행 중이면 전체, 추적 기록 금지·판정 불명 게임, 원시 추적 기록이 없는 게임, 계획 잠금을 즉시 못 잡은 게임, 14 일이 안 지난 보관본.
+    /// 인스턴스 상태가 필요 없어 (생성자의 회복 부작용을 피해) 서비스 시작에서 정적으로 부릅니다. delete 는 테스트가 바꿈.
     internal static int CleanTraceArchives(AutoEnv env, Func<AsterSettings> settings, ILog log, CancellationToken ct, Action<string>? delete = null)
     {
         delete ??= File.Delete;
@@ -73,12 +73,12 @@ public sealed partial class AutoRelocator
     private static bool ArchivesMayBeCleaned(AutoEnv env, GameSettings g) =>
         GamePolicy.AllowsTracking(g) && env.TraceBlocker(g) is null && env.FileExists(AutoTracer.RawTracePath(g)) && !env.AnyRunning(g.ExeNames);
 
-    // 만료는 파일 수정 시각 기준입니다. 업데이트가 트레이스를 옮길 때 (File.Move) 원본 수정 시각이 남아, 치워진 직후에도 14 일이 지난 것으로 보일 수 있습니다.
-    // 그래도 대상은 원시 트레이스가 새로 생긴 (트레이스가 허용된) 게임뿐이라, 보관본을 읽는 금지 게임의 복구 (RestoreStaleTraces) 와 겹치지 않습니다.
+    // 만료는 파일 수정 시각 기준입니다. 업데이트가 추적 기록을 옮길 때 (File.Move) 원본 수정 시각이 남아, 치워진 직후에도 14 일이 지난 것으로 보일 수 있습니다.
+    // 그래도 대상은 원시 추적 기록이 새로 생긴 (추적 기록이 허용된) 게임뿐이라, 보관본을 읽는 금지 게임의 복구 (RestoreStaleTraces) 와 겹치지 않습니다.
     private static bool ArchiveExpired(AutoEnv env, string path) =>
         env.FileExists(path) && env.FileWriteTime(path) is { } written && env.Now() - written >= TraceArchiveKeep;
 
-    // 복구 (RestoreStaleTraces) 가 읽는 것과 같은 이름: 원시 트레이스, run 파일, 단계 표지, 집계 곁 파일의 두 보관 접미사.
+    // 복구 (RestoreStaleTraces) 가 읽는 것과 같은 이름: 원시 추적 기록, run 파일, 단계 표지, 집계 곁 파일의 두 보관 접미사.
     private static IEnumerable<string> ArchiveNames(GameSettings g)
     {
         string raw = AutoTracer.RawTracePath(g);

@@ -6,7 +6,7 @@ using AsterCache.Windows;
 
 namespace AsterCache.Service;
 
-/// 구간별 집합 경로가 읽을 목록을 만들고 그 목록을 시작 스트림과 같은 묶음 경로로 흘립니다.
+/// 구간별 범위 목록 경로가 읽을 목록을 만들고 그 목록을 시작 스트림과 같은 묶음 경로로 흘립니다.
 public sealed partial class PrefetchStreamer
 {
     public IReadOnlyList<ReadOp>? PlanLoadPhase(GameSettings game, LoadPhaseSetFile set, LoadPhaseKeySet key, CancellationToken stop) => LoadPhasePlans.Ops(game, set, key, FileLayout.Get, stop);

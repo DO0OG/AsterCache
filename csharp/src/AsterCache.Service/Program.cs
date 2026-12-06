@@ -70,8 +70,8 @@ var coordinator = new DiskReadCoordinator(VolumeDisks.Shared, log); // 서비스
 Func<IReadOnlyList<string>> knownGameFolders = () => []; // 자동 모드를 만든 뒤 런처 탐색의 최근 결과로 바꿈
 BackgroundYield? backgroundYield = canApply ? new BackgroundYield(() => settings, BackgroundYieldEnv.Create(Path.Combine(dataDir, "background_yield.json"), () => knownGameFolders()), log) : null;
 // 기록 전용 서비스는 예열기를 만들지 않음 (자동 모드와 작업 루프에도 넘기지 않음)
-// 프레임 간격 측정 (play.frame_times): 자동 트레이스를 막는 안티치트 판정과 게임별 추적 정책을 그대로 재사용해, 막히면 ETW 세션을 열지 않음
-var diskRequests = new DiskRequestRegistry(); // 트레이스 세션이 받는 게임 디스크 요청을 긴 프레임 기록 (플레이 기록) 이 찾아 씀
+// 프레임 간격 측정 (play.frame_times): 자동 추적을 막는 안티치트 판정과 게임별 추적 정책을 그대로 재사용해, 막히면 ETW 세션을 열지 않음
+var diskRequests = new DiskRequestRegistry(); // 추적 세션이 받는 게임 디스크 요청을 긴 프레임 기록 (플레이 기록) 이 찾아 씀
 AutoEnv? autoEnv = canApply ? AutoEnv.Create(journalDir, log, diskRequests) : null;
 if (canApply)
 {
@@ -82,10 +82,10 @@ var playRecorder = new PlayRecorder(canApply ? Path.Combine(dataDir, "play_sampl
     openFrames: canApply ? FrameTimeSession.Open : null, frameEnabled: () => settings.Play.FrameTimes,
     frameBlocker: g => !GamePolicy.AllowsTracking(g) ? "policy" : autoEnv?.TraceBlocker(g) ?? (autoEnv is null ? "unknown" : null),
     openSystem: PlayRecorder.WindowsPlaySystemProbe.Open,
-    // 배경 양보가 새로 적용하는 일이 없어 초 단위 기록의 "그 초에 새로 적용한 수" 는 늘 0 (기록 열은 그대로 둠)
+    // 배경 프로그램 우선순위 낮추기가 새로 적용하는 일이 없어 초 단위 기록의 "그 초에 새로 적용한 수" 는 늘 0 (기록 열은 그대로 둠)
     openSeries: canApply ? graphics => WindowsPlaySeriesProbe.Open(() => 0, log, graphics) : null, seriesDirectory: canApply ? Path.Combine(dataDir, "play_series") : null, seriesEnabled: () => settings.Play.Series, diskRequests: diskRequests,
     isTraceBlocked: g => autoEnv?.TraceBlocker(g) is not null,
-    blockedGameRunning: () => settings.Games.Any(g => autoEnv?.TraceBlocker(g) is not null && DispatchEnv.IsGameRunning(g))); // 막는 게임과 같이 실행 중이면 세션을 열지 않음 (게임이 이미 떠 있는 서비스 시작 때도)
+    blockedGameRunning: () => settings.Games.Any(g => autoEnv?.TraceBlocker(g) is not null && DispatchEnv.IsGameRunning(g))); // 막는 게임과 같이 실행 중이면 세션을 열지 않음 (게임이 이미 실행 중인 서비스 시작 때도)
 if (autoEnv is not null)
 {
     autoEnv.PlayOriginOf = playRecorder.SessionOrigin; // 읽기별 기록의 시각 원점을 플레이 기록 세션 시작에 맞춤
@@ -98,7 +98,7 @@ ResidentPlanExporter? residentPlan = canApply ? new ResidentPlanExporter(dataDir
 if (auto is not null && residentPlan is { } exporter)
 {
     auto.SettingsChanged = exporter.Rebuild;
-    autoEnv!.AutoTraceVerdictChanged = () => _ = Task.Run(exporter.Rebuild); // 안티치트 탐지 결과가 바뀌면 지시 파일을 곧바로 새로 만듦 (탐지 스레드를 막지 않게)
+    autoEnv!.AutoTraceVerdictChanged = () => _ = Task.Run(exporter.Rebuild); // 안티치트 탐지 결과가 바뀌면 계획 파일을 곧바로 새로 만듦 (탐지 스레드를 막지 않게)
     auto.Tracer.LoadPhaseRebuilt = _ => exporter.Rebuild();
     knownGameFolders = () => [.. auto.Registry.LastScan.Select(g => g.InstallDir)];
     reapplyEnv.Gate = auto.ReapplyBlock; // 정기 재적용도 자동 재배치와 같은 게이트를 지남
@@ -119,7 +119,7 @@ if (auto is not null)
 // 실행 직후 종료 감지: 상태 파일을 쓰므로 canApply 일 때만, 알림은 자동 모드의 상태 파일 (auto_status.json) 로
 QuickExitGuard? quickExit = canApply ? new QuickExitGuard(QuickExitEnv.Create(Path.Combine(dataDir, "quick_exit.json"), () => settings.Auto.QuickExitSeconds, auto?.Status), log) : null;
 var reloader = new SettingsReloader(() => SettingsReloader.StampOf(configPath), LoadChecked, s => Worker.ChooseWatchers(s, admin), log, configStamp);
-Action<CancellationToken>? cleanTraceArchives = autoEnv is null ? null : ct => AutoRelocator.CleanTraceArchives(autoEnv, () => settings, log, ct); // 시작 때 한 번 (트레이스 보관본 정리)
+Action<CancellationToken>? cleanTraceArchives = autoEnv is null ? null : ct => AutoRelocator.CleanTraceArchives(autoEnv, () => settings, log, ct); // 시작 때 한 번 (추적 보관본 정리)
 builder.Services.AddHostedService(_ => LegacyServiceMode.CreateWorker(settings, log, primary, fallback, streamer, checker, auto, reloader, DispatchEnv.Create(), coordinator, playRecorder, backgroundYield, quickExit, residentPlan, cleanTraceArchives));
 await builder.Build().RunAsync();
 DiskActivity.StopSampling();

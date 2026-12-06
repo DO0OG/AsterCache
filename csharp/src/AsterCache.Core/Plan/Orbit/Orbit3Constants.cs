@@ -1,6 +1,6 @@
 namespace AsterCache.Core.Plan.Orbit;
 
-/// ORBIT-3 제안값 모음. config.json 키로 노출하지 않습니다 (이전 판 되돌리기 보호).
+/// ORBIT-3 제안값 모음. config.json 키로 노출하지 않습니다 (이전 버전으로 되돌리기 보호).
 public static class Orbit3Constants
 {
     /// 세그먼트 목표 크기: 예열 읽기 묶음(64 MiB)과 같은 단위라 세그먼트 경계가 묶음 경계와 크게 어긋나지 않습니다.
@@ -9,7 +9,7 @@ public static class Orbit3Constants
     /// 순열 대상 세그먼트 상한: 플래너의 64비트 마스크 블록 상한 24 에서 고정 접두(head) 1개를 뺀 값.
     public const int MaxTailSegments = 23;
 
-    /// 회차 안 에피소드 경계로 보는 읽기 쉼 간격.
+    /// 회차 안 에피소드 경계로 보는 읽기가 없는 간격.
     public const long EpisodeGapMs = 2000;
 
     /// 회차 사이 같은 에피소드 클래스로 묶는 블록 집합 Jaccard 하한.

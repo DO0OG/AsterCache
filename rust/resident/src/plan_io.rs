@@ -1,4 +1,4 @@
-//! 지시 파일과 `config.json` 읽기 (파일 입출력만, 해석은 `plan`). 지시 파일은 모든 공유 모드로 열어 한 번에 읽고 바로 닫아
+//! 계획 파일과 `config.json` 읽기 (파일 입출력만, 해석은 `plan`). 계획 파일은 모든 공유 모드로 열어 한 번에 읽고 바로 닫아
 //! 옛 서비스의 바꿔 끼우기를 막지 않습니다 (형식 문서 2절). `config.json` 은 내용을 해석하지 않고 길이·수정 시각만 읽습니다.
 
 use crate::constants::PLAN_MAX_BYTES;
@@ -18,19 +18,19 @@ type Stamp = (u64, u64);
 pub enum PlanRead {
     Missing,
     Invalid(String),
-    /// 이 서비스가 받지 않는 형식 이름이나 판 (예: 판 2): 받을 수 있는 판이 올 때까지 기다림.
+    /// 이 서비스가 받지 않는 형식 이름이나 버전 (예: 버전 2): 받을 수 있는 버전이 올 때까지 기다림.
     Unsupported(String),
     Ok(Arc<Plan>),
 }
 
-/// 읽지 못한 까닭의 종류 (캐시에 같이 둠).
+/// 읽지 못한 사유의 종류 (캐시에 같이 둠).
 #[derive(Clone)]
 enum Failure {
     Invalid(String),
     Unsupported(String),
 }
 
-/// 길이·수정 시각이 같으면 다시 읽지 않는 지시 파일 읽기 (형식 문서 8절).
+/// 길이·수정 시각이 같으면 다시 읽지 않는 계획 파일 읽기 (형식 문서 8절).
 pub struct PlanFile {
     path: PathBuf,
     cached: Option<(Stamp, Result<Arc<Plan>, Failure>)>,
@@ -47,7 +47,7 @@ impl PlanFile {
     }
 
     /// `read` 와 같되, 파일이 `max_bytes` 를 넘으면 읽지도 캐시하지도 않고 None 을 돌려줍니다 (`max_bytes` 가 형식 상한보다 작을 때만 나옴).
-    /// 게임이 뜬 순간의 만지기가 시작을 늦추지 않으려고 작은 상한으로 다시 읽을 때 씁니다. 이미 읽어 둔 같은 길이·시각이면 캐시를 그대로 돌려줍니다.
+    /// 게임이 실행된 순간의 게임 시작 시 접근이 시작을 늦추지 않으려고 작은 상한으로 다시 읽을 때 씁니다. 이미 읽어 둔 같은 길이·시각이면 캐시를 그대로 돌려줍니다.
     fn read_within(&mut self, max_bytes: u64) -> Option<PlanRead> {
         let Ok(meta) = std::fs::metadata(&self.path) else {
             self.cached = None;
@@ -66,13 +66,13 @@ impl PlanFile {
         Some(to_read(&result))
     }
 
-    /// 마지막으로 읽은 뒤 길이·수정 시각이 바뀌었는가 (가벼운 메타데이터 조회만). 걸음 도중 지시 파일의 변경을 알아채는 데 씀.
+    /// 마지막으로 읽은 뒤 길이·수정 시각이 바뀌었는가 (가벼운 메타데이터 조회만). 단계 도중 계획 파일의 변경을 알아채는 데 씀.
     pub fn changed_since_read(&self) -> bool {
         let now = std::fs::metadata(&self.path).ok().map(|m| (m.len(), m.modified().map_or(0, filetime_from_system_time)));
         now != self.cached.as_ref().map(|(stamp, _)| *stamp)
     }
 
-    /// 길이·수정 시각이 바뀐 파일을 `max_bytes` 까지만 다시 읽어, `plan` 과 세대·설정 표시·가용 메모리 바닥·게임마다의 모든 항목(실행 파일 이름, 업데이트 프로세스 목록, 허락, 집합)이 같은
+    /// 길이·수정 시각이 바뀐 파일을 `max_bytes` 까지만 다시 읽어, `plan` 과 세대·설정 표시·가용 메모리 하한·게임마다의 모든 항목(실행 파일 이름, 업데이트 프로세스 목록, 허락, 범위 목록)이 같은
     /// 새로 찍기인지 봅니다 (옛 서비스가 10분마다 시각만 새로 찍음). 다시 읽은 것은 캐시에 남으므로 다음 `read` 가 새로 찍힌 시각을 그대로 받습니다.
     /// 하나라도 다르거나, 읽지 못하거나, 파일이 `max_bytes` 를 넘으면 false (넘은 파일은 읽지도 캐시하지도 않음).
     pub fn is_restamp_of(&mut self, plan: &Plan, max_bytes: u64) -> bool {
@@ -119,7 +119,7 @@ fn read_capped(reader: impl Read, length: u64, max: u64) -> Result<Vec<u8>, std:
     Ok(bytes)
 }
 
-/// 새로 찍기만 한 것인가: 찍은 시각 말고는 다 같음 (세대·설정 표시·바닥, 게임마다 실행 파일·업데이트 프로세스·허락·집합(지문에 파일별 `hold`·등급·허용 폴더가 듦)·바닥 포함 모든 항목).
+/// 새로 찍기만 한 것인가: 찍은 시각 말고는 다 같음 (세대·설정 표시·하한, 게임마다 실행 파일·업데이트 프로세스·허락·범위 목록(지문에 파일별 `hold`·등급·허용 폴더가 듦)·하한 포함 모든 항목).
 fn same_plan(a: &Plan, b: &Plan) -> bool {
     a.generation == b.generation && a.config_stamp == b.config_stamp && a.hold_floor_mib == b.hold_floor_mib && a.games == b.games
 }
@@ -161,7 +161,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// 예제 지시 파일의 한 값만 바꾼 내용 (바꾼 값의 길이가 달라 수정 시각이 같은 눈금이어도 변경으로 보임).
+    /// 예제 계획 파일의 한 값만 바꾼 내용 (바꾼 값의 길이가 달라 수정 시각이 같은 눈금이어도 변경으로 보임).
     fn example_with(from: &str, to: &str) -> Vec<u8> {
         String::from_utf8(include_bytes!("../tests/data/plan_v3_example.json").to_vec()).unwrap().replacen(from, to, 1).into_bytes()
     }

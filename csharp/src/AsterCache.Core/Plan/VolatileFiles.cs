@@ -1,6 +1,6 @@
 namespace AsterCache.Core.Plan;
 
-/// 게임이 플레이 중 다시 쓰는 파일 (캐시·설정·로그·세이브): 계획에서 빼고 지문 비교에서도 무시합니다. 이름만으로 정하는 규칙 (트레이스에서 알게 된 것은 AutoTracer 의 표시 파일).
+/// 게임이 플레이 중 다시 쓰는 파일 (캐시·설정·로그·세이브): 계획에서 빼고 지문 비교에서도 무시합니다. 이름만으로 정하는 규칙 (추적 기록에서 알게 된 것은 AutoTracer 의 표시 파일).
 public static class VolatileFiles
 {
     /// 계획 stats 에 제외한 파일과 사유를 남기는 키.
@@ -41,7 +41,7 @@ public static class VolatileFiles
 
     public static bool Ignored(string path) => NameReason(path) is not null;
 
-    /// 게임이 쓰는 파일을 게임이 없을 때만 올리는 기능 (유휴 전용 범위) 에서 계속 빼는 파일의 사유, 올려 볼 수 있으면 null.
+    /// 게임이 쓰는 파일을 게임이 실행 중이 아닐 때만 예열하는 기능 (게임이 실행 중이 아닐 때만 예열하는 범위) 에서 계속 빼는 파일의 사유, 예열해 볼 수 있으면 null.
     /// 내장 브라우저 캐시, 설정·로그·세이브 (이름과 확장자 규칙), 임시 파일에 써서 바꿔 넣는 파일 (표시 사유 TempReplacedReason·ConfirmedReplacementReason) 은 게임이 제자리에서 고쳐 쓰는 파일이 아니라서 뺍니다.
     public static string? IdleLiftExclusion(string path, IReadOnlyDictionary<string, string> marked)
     {
@@ -59,12 +59,12 @@ public static class VolatileFiles
         return marked.TryGetValue(path, out string? why) && why is TempReplacedReason or ConfirmedReplacementReason ? why : null;
     }
 
-    /// 계획 stats 에 계획을 만들 때 반영한 트레이스 가변 표시 수를 남기는 키: 표시가 이보다 늘면 계획이 새 표시 파일을 들고 있는지 다시 봅니다.
+    /// 계획 stats 에 계획을 만들 때 반영한 추적 기록의 가변 표시 수를 남기는 키: 표시가 이보다 늘면 계획이 새 표시 파일을 들고 있는지 다시 봅니다.
     public const string MarksKey = "volatile_marks";
 
-    /// 게임이 플레이 중에 스스로 쓰는 파일인가: 트레이스가 가변으로 표시한 파일 (쓰기로 열었거나 플레이 사이에 수정됨, 내장 브라우저 캐시는 제외).
-    /// "opened for write" 만으로 가르지 않는 까닭: 게임이 한 플레이에서 쓰기를 기록 구간 밖에서 하거나 그 플레이에서 쓰지 않은 파일은 쓰기 표시가 아니라 "changed between runs" 로 남습니다
-    /// (2026-11-21 Call of Duty 의 xpak_cache 데이터 파일 8 개 중 6 개). 업데이트로 바뀐 파일도 같은 표시라, 붙들기는 이 판정 말고도 크기 기록·업데이트 판정·변경 확인을 따로 요구합니다.
+    /// 게임이 플레이 중에 스스로 쓰는 파일인가: 추적 기록이 가변으로 표시한 파일 (쓰기로 열었거나 플레이 사이에 수정됨, 내장 브라우저 캐시는 제외).
+    /// "opened for write" 만으로 가르지 않는 이유: 게임이 한 플레이에서 쓰기를 기록 구간 밖에서 하거나 그 플레이에서 쓰지 않은 파일은 쓰기 표시가 아니라 "changed between runs" 로 남습니다
+    /// (2026-11-21 Call of Duty 의 xpak_cache 데이터 파일 8 개 중 6 개). 업데이트로 바뀐 파일도 같은 표시라, 매핑 유지는 이 판정 말고도 크기 기록·업데이트 판정·변경 확인을 따로 요구합니다.
     public static bool IsGameWritten(string path, IReadOnlyDictionary<string, string> marked) => marked.ContainsKey(path) && NameReason(path) != BrowserCacheRule;
 
     /// 게임이 임시 파일에 쓴 뒤 원래 이름으로 바꿔 넣은 파일의 표시 사유 (예: 셰이더 캐시 .psolib 를 .psolib.tmp 로 쓰고 교체). 플레이 중 쓰기 기록에는 임시 이름만 남아 읽은 파일에 귀속되지 않던 것을 잡습니다.
@@ -208,7 +208,7 @@ public static class VolatileFiles
         return false;
     }
 
-    /// 크기나 수정 시각이 바뀐 파일 (경로, 새 수정 시각 틱) 가운데 업데이트로 한꺼번에 바뀐 것을 뺀 경로: BulkChangedWindow 안에 BulkChangedFiles 개 이상이 모여 있으면 그 파일들은 업데이트로 봅니다.
+    /// 크기나 수정 시각이 바뀐 파일 (경로, 새 수정 시각) 가운데 업데이트로 한꺼번에 바뀐 것을 뺀 경로: BulkChangedWindow 안에 BulkChangedFiles 개 이상이 모여 있으면 그 파일들은 업데이트로 봅니다.
     public static IEnumerable<string> ChangedAlone(IReadOnlyCollection<(string Path, long MTimeTicks)> changed)
     {
         (string Path, long MTimeTicks)[] sorted = [.. changed.OrderBy(c => c.MTimeTicks)];
@@ -234,6 +234,6 @@ public static class VolatileFiles
         return sorted.Where((_, i) => !bulk[i]).Select(c => c.Path);
     }
 
-    /// 이름 규칙 또는 트레이스 가변 표시 (경로 → 사유) 에 걸리면 사유, 아니면 null: 계획 입력에서 빼는 판정과 업데이트 판정이 같은 기준을 쓰게 하는 하나의 함수.
+    /// 이름 규칙 또는 추적 기록의 가변 표시 (경로 → 사유) 에 걸리면 사유, 아니면 null: 계획 입력에서 빼는 판정과 업데이트 판정이 같은 기준을 쓰게 하는 하나의 함수.
     public static string? Reason(string path, IReadOnlyDictionary<string, string> marked) => NameReason(path) ?? (marked.TryGetValue(path, out string? why) ? why : null);
 }

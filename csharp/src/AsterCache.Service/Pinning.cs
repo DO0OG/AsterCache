@@ -9,8 +9,8 @@ using AsterCache.Core.Settings;
 namespace AsterCache.Service;
 
 /// 예열한 게임의 파일을 읽기 전용 매핑으로 들고 있는 곳 (게임 프로세스는 건드리지 않음). prewarm.pin 이 켜져 있고 물리 RAM 이 16 GiB 이상일 때만 고정합니다.
-/// 런처가 떠 있는 동안은 고정하지 않습니다. 풀리는 때: 그 게임 exe 시작, 런처 시작, 가용 RAM 이 min_free_ram_mib 아래, 설정에서 pin 이 꺼짐·게임이 빠짐, 서비스 종료.
-/// 예외: 재배치 직후 예열의 "회복 기간 고정" 은 RAM 하한·런처 보류 없이 드라이브가 회복될 때까지 (최대 RecoveryPinMax) 들고 있고, 런처 시작으로는 풀리지 않으며 고정한 파일이 바뀌면 풀립니다.
+/// 런처가 실행 중인 동안은 고정하지 않습니다. 해제되는 때: 그 게임 exe 시작, 런처 시작, 가용 RAM 이 min_free_ram_mib 아래, 설정에서 pin 이 꺼짐·게임이 제외됨, 서비스 종료.
+/// 예외: 재배치 직후 예열의 "회복 기간 고정" 은 RAM 하한·런처 보류 없이 드라이브가 회복될 때까지 (최대 RecoveryPinMax) 유지하고, 런처 시작으로는 해제되지 않으며 고정한 파일이 바뀌면 해제됩니다.
 public sealed class PinKeeper
 {
     public const long MinPhysicalRamBytes = 16L << 30;
@@ -41,7 +41,7 @@ public sealed class PinKeeper
     private bool _gamesKnown; // 위 목록을 한 번이라도 받았는가 (못 받았으면 고정 저장 때 등록 여부를 따지지 않음)
     private readonly Dictionary<string, bool> _deferred = new(StringComparer.OrdinalIgnoreCase); // 게임이 돌아서 미룬 고정 (afterRelocation 값): 게임이 끝난 뒤 다음 Reconcile·CheckMemory 에서 다시 시도
     private readonly HashSet<string> _holdLogged = new(StringComparer.OrdinalIgnoreCase); // 런처 보류 사유는 하나뿐이라 게임당 한 번만 남김
-    private readonly HashSet<string> _yieldLogged = new(StringComparer.OrdinalIgnoreCase); // 디스크 양보 사유도 재시도 틱마다 반복하지 않게 게임당 한 번만 남김
+    private readonly HashSet<string> _yieldLogged = new(StringComparer.OrdinalIgnoreCase); // 게임에 디스크를 넘긴 사유도 재시도 주기마다 반복하지 않게 게임당 한 번만 남김
 
     public PinKeeper(PrewarmEnv env, ILog log, Func<DateTimeOffset>? now = null)
     {
@@ -50,7 +50,7 @@ public sealed class PinKeeper
         _now = now ?? (() => DateTimeOffset.UtcNow);
     }
 
-    /// 디스크 읽기 중재: 있으면 양보 중인 디스크의 고정 (경로 해석·파일 열기) 은 미룹니다. 시험 기본값은 없음.
+    /// 디스크 읽기 중재: 있으면 게임이 쓰는 디스크의 고정 (경로 해석·파일 열기) 은 미룹니다. 테스트 기본값은 없음.
     public DiskReadCoordinator? Coordinator { get; set; }
 
     /// 드라이브 회복 판정. null 이면 회복 기간 고정은 꺼진 것과 같습니다.
@@ -148,7 +148,7 @@ public sealed class PinKeeper
         try
         {
             using DiskReadCoordinator.Lease? lease = Coordinator?.TryBegin(game.OriginRoot, "pin");
-            bool Yielded() => Coordinator is not null && lease is not { IsValid: true }; // 시작 이벤트를 놓쳐도 양보 중인 디스크는 열지 않음
+            bool Yielded() => Coordinator is not null && lease is not { IsValid: true }; // 시작 이벤트를 놓쳐도 게임이 쓰는 디스크는 열지 않음
             if (Yielded())
             {
                 Defer(game, afterRelocation);
@@ -161,7 +161,7 @@ public sealed class PinKeeper
 
             IReadOnlyList<string> paths = _env.PinPaths(game);
             Fingerprint[] files = recovering ? [.. paths.Select(_env.FileStamp)] : []; // 고정 전에 재야 그 사이의 변경도 잡음
-            if (DiskHasRunningGame(game) || Yielded()) // 경로 탐색 중에 같은 디스크 게임이 떴으면 파일을 열지 않음
+            if (DiskHasRunningGame(game) || Yielded()) // 경로 탐색 중에 같은 디스크 게임이 시작됐으면 파일을 열지 않음
             {
                 Defer(game, afterRelocation);
                 _log.Info($"{game.Name}: pin deferred (a game started on the same disk while resolving paths; retried once it ends)");
@@ -182,9 +182,9 @@ public sealed class PinKeeper
                 return gameRunning || Yielded();
             };
             PinHandle handle = OpenPin(paths, stop, out bool stopped);
-            if (stopped || DiskHasRunningGame(game) || Yielded()) // 열기 뒤 확인은 재사용하지 않음 (직후에 같은 디스크 게임이 떴으면 바로 풂)
+            if (stopped || DiskHasRunningGame(game) || Yielded()) // 열기 뒤 확인은 재사용하지 않음 (직후에 같은 디스크 게임이 시작됐으면 바로 해제함)
             {
-                handle.Pin.Dispose(); // 고정하는 사이에 같은 디스크 게임이 떴으면 바로 풀고 끝난 뒤 다시 시도
+                handle.Pin.Dispose(); // 고정하는 사이에 같은 디스크 게임이 시작됐으면 바로 해제하고 끝난 뒤 다시 시도
                 Defer(game, afterRelocation);
                 _log.Info($"{game.Name}: pin deferred (a game started while pinning; retried once it ends)");
                 return;
@@ -305,7 +305,7 @@ public sealed class PinKeeper
         }
     }
 
-    // 이 게임이나 같은 물리 디스크의 알려진 등록 게임이 도는가. 조회가 실패하면 보호 중으로 봄. 다른 게임 목록은 Reconcile·CheckMemory 가 받은 것 (서비스는 시작할 때 Worker 가 SetGames 로 먼저 줌).
+    // 이 게임이나 같은 물리 디스크의 알려진 등록 게임이 실행 중인가. 조회가 실패하면 보호 중으로 봄. 다른 게임 목록은 Reconcile·CheckMemory 가 받은 것 (서비스는 시작할 때 Worker 가 SetGames 로 먼저 줌).
     private bool DiskHasRunningGame(GameSettings game)
     {
         try
@@ -384,7 +384,7 @@ public sealed class PinKeeper
         return cheat;
     }
 
-    // 게임이 돌아 미룬 고정을 게임이 끝났으면 다시 시도합니다 (설정에서 빠진 게임은 버림). 아직 돌면 그대로 둠.
+    // 게임이 실행 중이라 미룬 고정을 게임이 끝났으면 다시 시도합니다 (설정에서 제외된 게임은 버림). 아직 실행 중이면 그대로 둠.
     private void RetryDeferred(IReadOnlyList<GameSettings> games)
     {
         KeyValuePair<string, bool>[] pending;
@@ -437,7 +437,7 @@ public sealed class PinKeeper
         }
     }
 
-    /// 재적용 틱마다: 가용 RAM 이 그 게임의 min_free_ram_mib 아래면 풉니다.
+    /// 재적용 주기마다: 가용 RAM 이 그 게임의 min_free_ram_mib 아래면 고정을 해제합니다.
     public void CheckMemory(IReadOnlyList<GameSettings> games)
     {
         SetKnownGames(games);
@@ -455,7 +455,7 @@ public sealed class PinKeeper
         }
     }
 
-    /// 재적용 틱마다: 회복 기간 고정을 풉니다 - 드라이브가 회복됐거나, 60 분이 지났거나, 고정한 파일의 크기·수정 시각이 바뀜.
+    /// 재적용 주기마다: 회복 기간 고정을 해제합니다 - 드라이브가 회복됐거나, 60 분이 지났거나, 고정한 파일의 크기·수정 시각이 바뀜.
     public void CheckRecovery()
     {
         List<KeyValuePair<string, RecoveryPin>> pins;
@@ -476,7 +476,7 @@ public sealed class PinKeeper
             {
                 Release(name, "recovery pin expired");
             }
-            else if (!(games.FirstOrDefault(g => string.Equals(g.Name, name, StringComparison.OrdinalIgnoreCase)) is { } owner && DiskHasRunningGame(owner)) // 게임이 도는 동안은 고정 파일을 stat 하지 않음 (변경 점검은 게임이 끝난 뒤 다음 틱에)
+            else if (!(games.FirstOrDefault(g => string.Equals(g.Name, name, StringComparison.OrdinalIgnoreCase)) is { } owner && DiskHasRunningGame(owner)) // 게임이 실행 중인 동안은 고정 파일을 stat 하지 않음 (변경 점검은 게임이 끝난 뒤 다음 주기에)
                 && pin.Files.FirstOrDefault(f => ReapplyChecker.Changed(f, _env.FileStamp)) is { } changed)
             {
                 Release(name, $"file changed: {Path.GetFileName(changed.Path)}");

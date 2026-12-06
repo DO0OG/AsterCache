@@ -42,14 +42,14 @@ public static class LoadRefillPlanner
     public const long CapBytes = 4L << 30;
 
     /// 플레이 전체 기록으로 만드는 순위 목록의 고정 상한. 근거: 게임 사이 예열 예산이 5.8 GiB 안팎 (게임이 많거나 메모리가 넉넉하면 8~11 GiB) 이고,
-    /// 조사에서 예산 안에 담긴 순위 앞쪽 4~5.5 GiB 가 경기 중 지연의 대부분을 덮었으므로 예산 수준인 8 GiB 까지만 둡니다 (그 이상은 예산 밖이라 읽히지 않음).
+    /// 조사에서 예산 안에 담긴 순위 앞쪽 4~5.5 GiB 가 경기 중 지연의 대부분을 포함했으므로 예산 수준인 8 GiB 까지만 둡니다 (그 이상은 예산 밖이라 읽히지 않음).
     public const long RankedCapBytes = 8L << 30;
 
     /// 게임이 스스로 쓰는 파일의 블록이 순위에 들려면 나와야 하는 플레이 수. 근거: 2026-11-21 Call of Duty 플레이에서 가변 파일 디스크 읽기 블록의 81% (지연으로는 96%) 가 이전 세 플레이 중 하나에서도 읽힌 블록이었고,
     /// 한 플레이에만 나온 블록은 그 플레이에 새로 쓴 데이터일 수 있어 (처음 보는 블록은 지연 3% 이하) 두 플레이 이상 반복해 읽힌 블록만 정적 파일의 블록과 같은 점수 (플레이 수, 지연 합) 로 줄 세웁니다.
     public const int WrittenMinPlays = 2;
 
-    /// 유지·붙들기 목록에서 경기 가중 점수 순으로 앞에 두는 양 (스파스 파일 블록은 이 양에 세지 않음). 근거: 과거 플레이 교차 검증 (w121) 에서 2 GiB 까지는 이 점수 순이 지금 순위 (플레이 수, 지연 합) 보다 경기·뒤쪽 로딩의 페이징 읽기를 더 많이 덮었고
+    /// 유지·매핑 유지 목록에서 경기 가중 점수 순으로 앞에 두는 양 (스파스 파일 블록은 이 양에 세지 않음). 근거: 과거 플레이 교차 검증 (w121) 에서 2 GiB 까지는 이 점수 순이 지금 순위 (플레이 수, 지연 합) 보다 경기·뒤쪽 로딩의 페이징 읽기를 더 많이 포함했고
     /// (일반 파일 경기 16.9 → 22.8%, 뒤쪽 로딩 15.6 → 27.8%), 3~5 GiB 에서는 비슷하거나 지금 순위가 앞섰습니다.
     public const long PlayFrontBytes = 2L << 30;
 
@@ -62,7 +62,7 @@ public static class LoadRefillPlanner
     /// window 가 null 이면 시작 시각과 무관하게 플레이 전체 구간의 블록을 모읍니다 (시작 시각이 없는 집계도 한 플레이로 세고 Loads 는 0).
     /// window 가 null 일 때는 블록마다 경기 가중 점수도 셉니다: 페이징 읽기가 난 플레이마다 1점, 그 읽기가 한 번만 닿았고 (Requests 1) 실행 파일 시작 뒤 Window 가 지난 (경기·뒤쪽 로딩) 시각이면 PlayPhaseWeight 점.
     /// 시작 시각이 없거나 첫 시작보다 앞선 행, 이벤트 유실·상한 초과가 있는 회차의 행은 구간을 나눌 수 없어 1점입니다. 120초는 실행 직후 로딩의 근사입니다 (로드가 더 길 수 있음).
-    /// 점수는 요약이 이미 가진 정보로만 셉니다: 서비스 자신의 읽기로 판정돼 요약에서 빠진 행은 점수에 들지 않고 (서비스 읽기와 겹친 한 번짜리 페이징 읽기가 빠질 수 있어 점수는 낮게 잡히는 쪽), 캐시를 거치지 않은 행 (페이징 0) 도 뺍니다.
+    /// 점수는 요약이 이미 가진 정보로만 셉니다: 서비스 자신의 읽기로 판정돼 요약에서 제외된 행은 점수에 들지 않고 (서비스 읽기와 겹친 한 번짜리 페이징 읽기가 제외될 수 있어 점수는 낮게 잡히는 쪽), 캐시를 거치지 않은 행 (페이징 0) 도 뺍니다.
     /// 지금 파일의 크기·수정 시각이 목록을 만들 때와 다르면 (ToRows) 그 파일의 블록은 읽을 때 빠집니다.
     /// isWritten 이 있으면 (순위 목록이 게임이 쓰는 파일도 담을 때) 그 파일의 블록은 WrittenMinPlays 개 이상의 플레이에서 나온 것만 담습니다.
     /// appendOnly 가 참인 파일 (크기가 줄어든 적이 없어 덧붙이기로 보는 파일) 은 관찰 중 수정된 플레이의 읽기도 점수에 넣습니다: 이미 쓰인 위치의 내용은 바뀌지 않으므로 그 플레이에서 읽힌 위치 (시작 때 크기 안이든 덧붙인 뒤든) 는 다음 플레이에도 있습니다.
@@ -260,9 +260,9 @@ public static class LoadRefillPlanner
         return Scheduler.Schedule(ranges, "physical", null, 0, layout, null, cancellationToken: cancellationToken).Ops;
     }
 
-    /// 점수 순 블록을 그 순서 그대로 블록 하나씩의 행으로 바꿉니다 (예열 선택이 앞 단계 행과 겹치는 구간을 빼고 예산 순서로 쓰고, 유지가 만지는 순서를 정하는 데 씀).
+    /// 점수 순 블록을 그 순서 그대로 블록 하나씩의 행으로 바꿉니다 (예열 선택이 앞 단계 행과 겹치는 구간을 빼고 예산 순서로 쓰고, 유지가 접근하는 순서를 정하는 데 씀).
     /// 파일이 지금 저장할 때와 다르면 (크기·수정 시각, current 가 null 이면 없음) 그 파일 블록은 뺍니다. 마지막 블록은 파일 끝에서 자릅니다.
-    /// valid 는 파일별 대조 결과의 공유 표 (같은 목록의 다른 순서를 이어 만들 때 파일 조회를 되풀이하지 않게).
+    /// valid 는 파일별 대조 결과의 공유 표 (같은 목록의 다른 순서를 이어 만들 때 파일 조회를 반복하지 않게).
     public static List<TraceEvent> ToRows(LoadRefillList list, Func<string, LoadRefillFileStat?> current, CancellationToken cancellationToken = default, Dictionary<string, bool>? valid = null)
         => ToRows(list, list.Blocks, current, cancellationToken, valid);
 
@@ -290,7 +290,7 @@ public static class LoadRefillPlanner
     }
 }
 
-/// 게임별 로드 구간 블록 목록 파일 (계획 폴더, 원시 트레이스 옆). 임시 파일에 쓴 뒤 바꿔 끼웁니다.
+/// 게임별 로드 구간 블록 목록 파일 (계획 폴더, 원시 추적 기록 옆). 임시 파일에 쓴 뒤 바꿔 끼웁니다.
 public static class LoadRefillStore
 {
     public const int Version = 1;
@@ -298,12 +298,12 @@ public static class LoadRefillStore
 
     public static string PathFor(string rawTracePath) => rawTracePath + Suffix;
 
-    /// 플레이 전체 기록의 블록 순위 목록 (같은 형식, 로드 구간 목록과 따로 둠: 계획·존 밖 덧붙임이 쓰는 prefetch.json·warmonly.json 에 섞이지 않음).
+    /// 플레이 전체 기록의 블록 순위 목록 (같은 형식, 로드 구간 목록과 따로 둠: 계획·재배치 영역 밖 덧붙임이 쓰는 prefetch.json·warmonly.json 에 섞이지 않음).
     public const string RankedSuffix = ".ranked.json";
 
     public static string RankedPathFor(string rawTracePath) => rawTracePath + RankedSuffix;
 
-    /// 목록을 보강하려고 추가로 추적한 횟수를 남기는 곁 파일 (서비스를 다시 시작해도 유지, 원시 트레이스를 다시 쓸 때 지워짐).
+    /// 목록을 보강하려고 추가로 추적한 횟수를 남기는 곁 파일 (서비스를 다시 시작해도 유지, 원시 추적 기록을 다시 쓸 때 지워짐).
     public static string TriedPath(string rawTracePath) => rawTracePath + ".loadrefill.tried";
 
     public static int ReadTried(string rawTracePath)

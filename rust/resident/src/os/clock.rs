@@ -1,4 +1,4 @@
-//! 시각: UTC FILETIME (지시 파일·기록의 시각 단위)과 난수.
+//! 시각: UTC FILETIME (계획 파일·기록의 시각 단위)과 난수.
 
 use std::mem::zeroed;
 use windows_sys::Win32::Foundation::FILETIME;

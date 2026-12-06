@@ -323,7 +323,7 @@ public sealed class AutoRegistry
         HashSet<int> current = [.. pids];
         if (_known is null)
         {
-            _known = current; // 서비스 시작 때 떠 있던 프로세스는 제외
+            _known = current; // 서비스 시작 때 실행 중이던 프로세스는 제외
             return;
         }
 
@@ -387,7 +387,7 @@ public sealed class AutoRegistry
         return key.Length == 2 && key[1] == ':' ? null : key;
     }
 
-    // 트레이스는 다음 실행부터 잡힘: 이번 실행은 이미 시작 부분의 읽기를 놓쳤고 정확한 게임인지도 이제야 알았기 때문.
+    // 추적은 다음 실행부터 잡힘: 이번 실행은 이미 시작 부분의 읽기를 놓쳤고 정확한 게임인지도 이제야 알았기 때문.
     private void Evaluate(int pid, AutoSettings a, long read)
     {
         string? image = _env.ImagePath(pid);

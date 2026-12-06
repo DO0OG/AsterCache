@@ -35,7 +35,7 @@ internal sealed class KernelCollector
     private volatile int _active;
     private volatile bool _sawTarget;
     private readonly IoSummaryCollector? _ioSummary;
-    private readonly PerReadBufferLease? _perReadLease; // 서비스 전체 예산에서 받은 버퍼, 예산이 없으면 null (그 경우 빠진 건수만 셈)
+    private readonly PerReadBufferLease? _perReadLease; // 서비스 전체 예산에서 받은 버퍼, 예산이 없으면 null (그 경우 기록하지 못한 건수만 셈)
     private readonly PerReadDiskRead[] _perReadRecords;
     private int _perReadCount;
     private long _perReadDropped;
@@ -55,7 +55,7 @@ internal sealed class KernelCollector
         : this(exeNames, devices, listener, ioSummary, requestRing, perReadBudget, recordRaw: recordRaw)
     {
         kernel.ProcessStart += d => OnProcessStart(d, alreadyRunning: false);
-        kernel.ProcessDCStart += d => OnProcessStart(d, alreadyRunning: true); // 세션 시작 때 이미 떠 있던 프로세스
+        kernel.ProcessDCStart += d => OnProcessStart(d, alreadyRunning: true); // 세션 시작 때 이미 실행 중이던 프로세스
         kernel.ProcessStop += d => StopProcess(d.TimeStamp, d.ProcessID);
         if (trackFiles)
         {
@@ -76,7 +76,7 @@ internal sealed class KernelCollector
         }
     }
 
-    /// 이벤트 파서 없이 만드는 쪽 (시험이 이벤트 처리 메서드를 직접 부름).
+    /// 이벤트 파서 없이 만드는 쪽 (테스트가 이벤트 처리 메서드를 직접 부름).
     internal KernelCollector(IReadOnlyCollection<string> exeNames, DevicePaths devices, LiveListener? listener = null, IoSummaryCollector? ioSummary = null,
         DiskRequestRing? requestRing = null, PerReadBufferBudget? perReadBudget = null, int maxPerReadReads = PerReadDiskReadLogStore.MaxBufferedReads,
         bool recordRaw = true)
@@ -242,7 +242,7 @@ internal sealed class KernelCollector
         }
     }
 
-    /// 서비스가 등록 실행 파일의 시작을 감지해 이 세션을 열었음: 그 시작은 세션에 이미 떠 있던 프로세스 (DCStart) 로 들어와 기록에서 빠지므로 관찰 시작 (0) 의 시작으로 넣습니다.
+    /// 서비스가 등록 실행 파일의 시작을 감지해 이 세션을 열었음: 그 시작은 세션에 이미 실행 중이던 프로세스 (DCStart) 로 들어와 기록에서 제외되므로 관찰 시작 (0) 의 시작으로 넣습니다.
     internal void NoteTriggerStart()
     {
         if (_ioSummary is null)
@@ -524,7 +524,7 @@ internal sealed class KernelCollector
             }
         }
 
-        _diskIo?.AddRead(diskNumber, pid, latencyUs, timeUs, bytes, qpc, DiskRequestRing.TicksOf(elapsedMilliseconds, Stopwatch.Frequency)); // 요청 고리에는 반올림한 마이크로초가 아니라 전체 주파수의 틱으로 담음
+        _diskIo?.AddRead(diskNumber, pid, latencyUs, timeUs, bytes, qpc, DiskRequestRing.TicksOf(elapsedMilliseconds, Stopwatch.Frequency)); // 요청 링 버퍼에는 반올림한 마이크로초가 아니라 전체 주파수의 틱으로 담음
     }
 
     /// 디스크 쓰기 완료: 읽기와 같이 잠금 없이 초별 집계만 갱신합니다 (요청 표에는 넣지 않음).
@@ -544,7 +544,7 @@ internal sealed class KernelCollector
         }
     }
 
-    // 이벤트 머리의 QPC 틱 (프레임 이벤트와 같은 틱이라 변환 없이 맞춤)
+    // 이벤트 헤더의 QPC 틱 (프레임 이벤트와 같은 틱이라 변환 없이 맞춤)
 #pragma warning disable CS0618
     private static long QpcOf(Microsoft.Diagnostics.Tracing.TraceEvent data) => data.TimeStampQPC;
 #pragma warning restore CS0618

@@ -16,7 +16,7 @@ public sealed partial class DevicePaths
 
     public IReadOnlyList<(string Device, string Drive)> Map => _map;
 
-    /// 이 PC 의 A: 에서 Z: 까지. query 는 시험용 대체 (장치 이름 → 대상 문자열, 없으면 null).
+    /// 이 PC 의 A: 에서 Z: 까지. query 는 테스트용 대체 (장치 이름 → 대상 문자열, 없으면 null).
     public static DevicePaths FromSystem(Func<string, string?>? query = null)
     {
         query ??= QueryDosDevice;

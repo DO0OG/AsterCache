@@ -5,11 +5,11 @@ using AsterCache.Windows.Native;
 
 namespace AsterCache.Windows;
 
-/// Windows 프리페치 기록 (C:\Windows\Prefetch\*.pf) 읽기: 압축 해제, 게임 exe 와 맞는 기록 찾기, boot 트레이스 변환.
+/// Windows 프리페치 기록 (C:\Windows\Prefetch\*.pf) 읽기: 압축 해제, 게임 exe 와 맞는 기록 찾기, boot 추적 기록 변환.
 /// C:\Windows\Prefetch 읽기는 관리자가 필요해서 서비스 (SYSTEM) 에서만 쓰입니다. 읽기 전용이고 게임 프로세스는 건드리지 않습니다.
 public static class PrefetchFiles
 {
-    /// boot 트레이스 파일의 "source" 값: 이 표시가 있으면 프리페치 기록으로 만든 것 (가져온 프로필의 boot 와 구분).
+    /// boot 추적 기록 파일의 "source" 값: 이 표시가 있으면 프리페치 기록으로 만든 것 (가져온 프로필의 boot 와 구분).
     public const string BootSource = "prefetch";
 
     public const long MaxFileBytes = 16L << 20;
@@ -19,10 +19,10 @@ public static class PrefetchFiles
     private const int NamePrefixChars = 29;
     private const ushort CompressionFormatXpressHuff = 4; // COMPRESSION_FORMAT_XPRESS_HUFF
 
-    // 지표 플래그 0x01 = "do not prefetch" (libscca file metrics flags): 프리페처가 미리 읽지 않는 파일이라 boot 트레이스에서 뺍니다.
+    // 지표 플래그 0x01 = "do not prefetch" (libscca file metrics flags): 프리페처가 미리 읽지 않는 파일이라 boot 추적 기록에서 뺍니다.
     private const uint DoNotPrefetch = 0x01;
 
-    /// MAM 압축 (머리 "MAM\x04" + 해제 크기, XPRESS Huffman) 을 풉니다. 압축 안 된 SCCA 는 그대로 돌려주고, 그 밖이나 틀린 입력은 null.
+    /// MAM 압축 (헤더 "MAM\x04" + 해제 크기, XPRESS Huffman) 을 풉니다. 압축 안 된 SCCA 는 그대로 돌려주고, 그 밖이나 틀린 입력은 null.
     public static unsafe byte[]? Decompress(ReadOnlySpan<byte> file)
     {
         if (file.Length >= 8 && file[0] == 'M' && file[1] == 'A' && file[2] == 'M' && file[3] == 4)
@@ -104,7 +104,7 @@ public static class PrefetchFiles
         info.Files.Any(f => string.Equals(Path.GetFileName(f.Path), exeName, StringComparison.OrdinalIgnoreCase)
             && DosPath(f.Path, info.Volumes, letters) is { } dos && TraceLoader.IsRelativeTo(dos, originRoot));
 
-    /// 기록의 파일 목록 (프리페처가 읽은 순서) 을 boot 트레이스로: originRoot 안의 파일만, 플래그 0x01 (미리 읽지 않음) 제외,
+    /// 기록의 파일 목록 (프리페처가 읽은 순서) 을 boot 추적 기록으로: originRoot 안의 파일만, 플래그 0x01 (미리 읽지 않음) 제외,
     /// 길이 = 파일 크기 전체 (지표 항목에 믿을 만한 읽은 길이가 없음, PfFile 주석 참고), t_ms 0. 없는 파일·같은 파일 두 번째는 버립니다.
     public static List<TraceEvent> ToBootTrace(PfInfo info, string originRoot, IReadOnlyDictionary<uint, string> letters, Func<string, long?>? fileSize = null)
     {
@@ -125,7 +125,7 @@ public static class PrefetchFiles
         return rows;
     }
 
-    /// 게임 (exe 이름들, 설치 루트) 의 boot 트레이스: 가장 최근에 실행한 맞는 기록으로 변환합니다. 기록이 없거나 읽을 수 없으면 null.
+    /// 게임 (exe 이름들, 설치 루트) 의 boot 추적 기록: 가장 최근에 실행한 맞는 기록으로 변환합니다. 기록이 없거나 읽을 수 없으면 null.
     public static List<TraceEvent>? BootTrace(IReadOnlyCollection<string> exeNames, string originRoot, string? prefetchDir = null,
         IReadOnlyDictionary<uint, string>? letters = null, Func<string, long?>? fileSize = null)
     {

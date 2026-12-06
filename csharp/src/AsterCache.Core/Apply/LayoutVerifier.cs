@@ -37,7 +37,7 @@ public sealed record LayoutReport(
 /// relayout/apply.py 의 verify_layout: 핫 데이터를 계획 순서로 읽을 때 물리적으로 이어지는가 (계획이 약속한 구간 수 이하인가).
 public static class LayoutVerifier
 {
-    /// unmovable: 적용이 옮기지 않는 파일 (스파스·압축·암호화 …) 이면 true. 옮겨지지 않을 파일은 존 소속·구간 수 판정에서 뺌 (가변 파일과 같음).
+    /// unmovable: 적용이 옮기지 않는 파일 (스파스·압축·암호화 …) 이면 true. 옮겨지지 않을 파일은 재배치 영역 소속·구간 수 판정에서 뺌 (가변 파일과 같음).
     /// isSparse: 스파스 속성인가. 계획이 할당 기준값을 모르는 스파스 파일 (이전 형식 계획 등) 은 적용이 건너뛰므로 unmovable 과 같이 뺍니다.
     /// holdChangedSparse: 할당 구간이 기준값과 달라진 (또는 조회에 실패한) 스파스 파일도 적용이 건너뛰는 파일처럼 판정에서 뺍니다 (SparseHeldFiles 로 수만 보고, 연속 판정·SparseAllocationChangedFiles 에는 세지 않음).
     public static LayoutReport Verify(PlanFile plan, Func<string, IReadOnlyList<Extent>?> extents, Func<string, bool>? unmovable = null, Func<string, bool>? isSparse = null,
@@ -45,7 +45,7 @@ public static class LayoutVerifier
     {
         if (WholeFileLayout.WholeFiles(plan) is { } wholeFiles)
         {
-            return VerifyWholeFiles(plan, wholeFiles, extents, unmovable, isSparse, holdChangedSparse); // 통째 배치 계획: 놓기로 한 파일이 각각 한 조각으로 zone 안에 있는가
+            return VerifyWholeFiles(plan, wholeFiles, extents, unmovable, isSparse, holdChangedSparse); // 파일 단위 배치 계획: 놓기로 한 파일이 각각 한 조각으로 zone 안에 있는가
         }
 
         var skip = new Dictionary<string, bool>(StringComparer.Ordinal);
@@ -62,7 +62,7 @@ public static class LayoutVerifier
             if (VolatileFiles.Ignored(o.Path))
             {
                 lastUnmovable = false;
-                leftOut++; // 옛 계획 (excluded_files 키 없음) 에 든 가변 파일은 게임이 스스로 다시 써 존 밖으로 나가므로 존 소속·구간 수 판정에서 뺌
+                leftOut++; // 옛 계획 (excluded_files 키 없음) 에 든 가변 파일은 게임이 스스로 다시 써 재배치 영역 밖으로 나가므로 재배치 영역 소속·구간 수 판정에서 뺌
                 continue;
             }
 
@@ -70,7 +70,7 @@ public static class LayoutVerifier
                 : skip[o.Path] = unmovable?.Invoke(o.Path) == true || !plan.SparseAllocations.ContainsKey(o.Path) && isSparse?.Invoke(o.Path) == true))
             {
                 // 적용이 건너뛰는 파일 (스파스 등) 은 영원히 제자리라 남은 이동으로 세면 이어 옮기기 필요가 풀리지 않음.
-                // 연달아 빠진 범위 묶음은 이어진 구간을 한 번만 가르므로 여유도 묶음마다 1.
+                // 연달아 제외된 범위 묶음은 이어진 구간을 한 번만 가르므로 여유도 묶음마다 1.
                 if (!lastUnmovable)
                 {
                     leftOut++;
@@ -118,7 +118,7 @@ public static class LayoutVerifier
                     _ = sparseChanged.Add(o.Path);
                 }
 
-                // 계획의 범위가 지금 할당 구간으로 모두 덮여야 함: 구간이 사라진 것을 정상 완료로 세지 않음
+                // 계획의 범위가 지금 할당 구간으로 모두 포함되어야 함: 구간이 사라진 것을 정상 완료로 세지 않음
                 if (!SparseAllocation.Covers(e, o.Vcn, o.Clusters) && missingSparse.Add(o.Path))
                 {
                     missing++;
@@ -151,7 +151,7 @@ public static class LayoutVerifier
             missing == 0 && sparseChanged.Count == 0 && runs <= expected, sparseChanged.Count, sparseHeld.Count);
     }
 
-    // 통째 배치 계획의 판정: stats.whole_files 의 파일과 stats.large_pieces 의 구간이 각각 한 조각이고 허용 구간 안에 있으면 연속. 제자리로 둔 파일 (큰 조각 파일의 나머지 포함) 은 흐트러져도 판정에서 뺌.
+    // 파일 단위 배치 계획의 판정: stats.whole_files 의 파일과 stats.large_pieces 의 구간이 각각 한 조각이고 허용 구간 안에 있으면 연속. 제자리로 둔 파일 (큰 조각 파일의 나머지 포함) 은 흐트러져도 판정에서 뺌.
     // 가변·옮길 수 없음·스파스 기준값 없음·할당이 바뀐 스파스는 적용이 건너뛰므로 위 범위 판정과 같은 규칙으로 뺌 (수만 SparseHeldFiles 로 보고).
     // 허용 구간: 비잔여는 [zone 시작, 시작 + max(zone.clusters, zone_used_clusters)), 잔여는 그 파일 작업들의 목표 범위. zone 시작이 아직 없으면 한 조각이기만 하면 됨.
     private static LayoutReport VerifyWholeFiles(PlanFile plan, IReadOnlyList<string> wholeFiles, Func<string, IReadOnlyList<Extent>?> extents,
@@ -254,7 +254,7 @@ public static class LayoutVerifier
     private static bool Within(Dictionary<string, List<(long A, long B)>> targets, string path, long lcn, long clusters) =>
         targets.TryGetValue(path, out List<(long A, long B)>? ranges) && ranges.Any(r => r.A <= lcn && lcn + clusters <= r.B);
 
-    // 잔여 재계획: 존은 새 구간뿐이므로, 목표 자리 (task 의 목표 범위, 서로 겹치지 않음) 에 놓인 클러스터를 존 소속으로 셈.
+    // 잔여 재계획: 재배치 영역은 새 구간뿐이므로, 목표 자리 (task 의 목표 범위, 서로 겹치지 않음) 에 놓인 클러스터를 재배치 영역 소속으로 셈.
     private static long InTargets(PlanFile plan, List<(long Lcn, long N)> seq)
     {
         List<PlanTask> targets = [.. plan.Tasks.Where(t => t.Clusters > 0).OrderBy(t => t.TargetLcn)];

@@ -14,7 +14,7 @@ public sealed record ColdPlan(string Label, IReadOnlyList<ReadOp> Ops, long Byte
 /// 설치 폴더만 보고 만드는 예열 계획과 그 읽기. 파일은 읽기 전용으로만 열고, 연결 지점 (junction·symlink) 은 따라가지 않습니다.
 public static class FolderWarm
 {
-    /// 통째 예열 한 번에 읽는 묶음 크기 (파일 경계에서 끊음): 게임이 뜨면 이 묶음이 끝나는 곳에서 멈춥니다.
+    /// 폴더 전체 예열 한 번에 읽는 묶음 크기 (파일 경계에서 끊음): 게임이 실행되면 이 묶음이 끝나는 곳에서 멈춥니다.
     public const long BatchBytes = 64L << 20;
 
     public const int MaxDepth = 12;

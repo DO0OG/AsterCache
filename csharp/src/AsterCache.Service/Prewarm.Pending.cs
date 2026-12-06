@@ -3,7 +3,7 @@ using AsterCache.Core.Settings;
 
 namespace AsterCache.Service;
 
-/// Prewarmer 의 성공하지 못한 일시 예열 (pending warm) 추적과 한가할 때의 재시도.
+/// Prewarmer 의 성공하지 못한 일시 예열 (pending warm) 추적과 유휴 상태일 때의 재시도.
 public sealed partial class Prewarmer
 {
     internal DateTimeOffset? PendingRetryAt(string game)

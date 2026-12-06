@@ -2,7 +2,7 @@ namespace AsterCache.Core.Logging;
 
 public enum LogLevel { Debug, Info, Warn, Error }
 
-/// 서비스 로그 출력 자리. 시험은 메모리 구현으로 바꿉니다.
+/// 서비스 로그 출력 자리. 테스트는 메모리 구현으로 바꿉니다.
 public interface ILog
 {
     void Write(LogLevel level, string message, Exception? exception = null);

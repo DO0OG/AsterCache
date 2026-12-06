@@ -1,9 +1,9 @@
 namespace AsterCache.Core.Apply;
 
-/// 서비스와 CLI 가 활성 계획·저널·존 예약을 함께 만지는 구간 (예약 조회 → 계획 전환 → 적용) 을 직렬화하는 프로세스 간 잠금.
-/// 계획 폴더의 zones.lock 을 FileShare.None 으로 열어 잡고, 닫으면 풀립니다 (프로세스가 죽으면 OS 가 풀어 줌). 같은 폴더의 모든 게임이 한 잠금을 쓰므로 같은 볼륨의 존 예약도 함께 보호됩니다.
+/// 서비스와 CLI 가 활성 계획·저널·재배치 영역 예약을 함께 수정하는 구간 (예약 조회 → 계획 전환 → 적용) 을 직렬화하는 프로세스 간 잠금.
+/// 계획 폴더의 zones.lock 을 FileShare.None 으로 열어 잡고, 닫으면 해제됩니다 (프로세스가 죽으면 OS 가 해제함). 같은 폴더의 모든 게임이 한 잠금을 쓰므로 같은 볼륨의 재배치 영역 예약도 함께 보호됩니다.
 /// 저널 경로를 함께 주면 저널 폴더의 zones.lock 도 (다르면) 같이 잡습니다: 서로 다른 폴더의 계획이 같은 저널을 쓰는 호출도 직렬화됩니다. 여러 파일은 이름 순으로 잡아 교착이 없습니다.
-/// 재진입: 같은 스레드가 이미 잡은 파일은 다시 열지 않고 (참조 횟수만 올림) 통과합니다. 다른 스레드와 다른 프로세스는 계속 배제됩니다. 해제는 잡은 스레드에서 하고, 바깥 구간이 끝나야 파일이 풀립니다.
+/// 재진입: 같은 스레드가 이미 잡은 파일은 다시 열지 않고 (참조 횟수만 늘림) 통과합니다. 다른 스레드와 다른 프로세스는 계속 배제됩니다. 해제는 잡은 스레드에서 하고, 바깥 구간이 끝나야 파일이 해제됩니다.
 /// 사용: <code>using DataLock? gate = DataLock.TryAcquire(planPath); if (gate is null) { /* busy: 나중에 다시 */ return; }</code>
 public sealed class DataLock : IDisposable
 {
@@ -18,7 +18,7 @@ public sealed class DataLock : IDisposable
     /// 서비스 쪽 재계획이 잠금을 못 잡았을 때 PlanRejectedException 의 문구 (기존 보류 처리를 그대로 탐).
     public const string BusyMessage = "zone lock busy: another apply or plan switch is running";
 
-    /// 잠금을 기다리는 기본 시간 (시험이 바꿈).
+    /// 잠금을 기다리는 기본 시간 (테스트가 바꿈).
     public static TimeSpan DefaultWait { get; set; } = TimeSpan.FromSeconds(15);
 
     private static readonly TimeSpan RetryEvery = TimeSpan.FromMilliseconds(100);
@@ -55,7 +55,7 @@ public sealed class DataLock : IDisposable
     public static string PathFor(string planPath) => Path.Combine(Path.GetDirectoryName(Path.GetFullPath(planPath)) ?? ".", FileName);
 
     /// 잠금을 잡습니다. 다른 곳이 잡고 있으면 wait (기본 15 초) 까지 100 ms 간격으로 다시 시도하고, 끝내 못 잡으면 null (busy, 예외 아님).
-    /// journalPath 가 있으면 저널 폴더의 잠금도 함께 잡습니다. sleep 과 now 는 시험이 바꿉니다.
+    /// journalPath 가 있으면 저널 폴더의 잠금도 함께 잡습니다. sleep 과 now 는 테스트가 바꿉니다.
     public static DataLock? TryAcquire(string planPath, TimeSpan? wait = null, Action<TimeSpan>? sleep = null, Func<DateTime>? now = null, string? journalPath = null)
     {
         string[] paths = new[] { PathFor(planPath), journalPath is null ? null : PathFor(journalPath) }

@@ -6,10 +6,10 @@ namespace AsterCache.Service;
 /// 읽기 속도를 잰 한 곳 (LCN 과 MB/s).
 public readonly record struct ProbeSpot(long Lcn, double Mbps);
 
-/// 쓰기 직전 기준 속도: 대상 존 (비어 있어 무효면 null) 과 쓰지 않을 기준 구간 (없으면 null). 각 값은 회전 칸 1~3에서 잰 속도의 중앙값입니다.
+/// 쓰기 직전 기준 속도: 대상 재배치 영역 (비어 있어 무효면 null) 과 쓰지 않을 기준 구간 (없으면 null). 각 값은 회전 칸 1~3에서 잰 속도의 중앙값입니다.
 public sealed record DriveBaseline(ProbeSpot? Zone, ProbeSpot? Ref);
 
-/// 한 표본의 판정: Pass (기준의 90% 이상), Bad (미달), Unknown (바쁨·실패·상한 초과·기준 무효). Unknown 은 연속 통과 횟수에 넣지도 끊지도 않습니다.
+/// 한 표본의 판정: Pass (기준의 90% 이상), Bad (미달), Unknown (디스크 사용 중·실패·상한 초과·기준 무효). Unknown 은 연속 통과 횟수에 넣지도 끊지도 않습니다.
 public enum RecoveryVerdict
 {
     Pass,
@@ -19,7 +19,7 @@ public enum RecoveryVerdict
 
 /// 쓰기 (재배치) 뒤 드라이브가 회복할 때까지의 상태. probe 는 기준 속도와 견줘 연속 2 회 90% 이상이거나 두 회전의 6 표본 중 4 개 이상이 통과하면 회복으로 보고, 상한 (limit) 이 지나면 회복을 확인하지 못한 것으로 칩니다.
 /// 표본은 매번 64 MiB 씩 옮겨 읽고 (HDD 자체 캐시 적중 방지), 디스크 순차 상한 초과가 서로 다른 회전 위치에서 한 바퀴 이어지면 기준 속도 과소 측정으로 인정합니다.
-/// 기준이 없는 추적 (고정 대기) 은 limit 이 지나야 끝납니다. 시각은 AutoEnv.Now, 표본은 AutoEnv.ProbeMbps (시험은 가짜). Poll 은 틱 스레드에서, IsRecovering 은 아무 스레드에서 부릅니다.
+/// 기준이 없는 추적 (고정 대기) 은 limit 이 지나야 끝납니다. 시각은 AutoEnv.Now, 표본은 AutoEnv.ProbeMbps (테스트는 가짜). Poll 은 주기 스레드에서, IsRecovering 은 아무 스레드에서 부릅니다.
 /// status 가 있으면 추적을 auto_status.json 의 drive_recovery 에 남기고, 만들어질 때 (서비스 시작) 아직 안 끝난 추적을 되살립니다. 기준이 없거나 무효인 추적은 남은 시간 동안 고정 대기합니다.
 public sealed class DriveRecovery : IDriveRecovery
 {
@@ -27,7 +27,7 @@ public sealed class DriveRecovery : IDriveRecovery
     public const int RecoveredStreak = 2;
     public const int StatisticalWindowSamples = (DiskProbe.RotationSteps - 1) * 2;
     public const double CeilingMbps = 250; // 비버퍼드 참조 기준값이 없을 때의 디스크 순차 상한이자 유효한 기준값의 한계 (넘으면 캐시 적중 의심)
-    public const double CeilingFactor = 1.25; // 비버퍼드 참조 기준값이 있으면 (존 기준이 더 크면 그 값) × 이 배수 (CeilingMbps 를 넘지 않음)
+    public const double CeilingFactor = 1.25; // 비버퍼드 참조 기준값이 있으면 (재배치 영역 기준이 더 크면 그 값) × 이 배수 (CeilingMbps 를 넘지 않음)
     public const double SuspectFactor = 1.1; // 쓰기 직후 SuspectWindow 안의 표본이 기준의 이 배수를 넘으면 디스크 캐시 의심
     private const int MaximumUnknownIntervalMultiplier = 2; // 판정 불가가 이어질 때의 간격 상한은 SampleEvery 의 두 배 (8 분: 기본 간격을 2 분에서 4 분으로 늘리기 전과 같은 상한)
     public static readonly TimeSpan SuspectWindow = TimeSpan.FromMinutes(10);
@@ -36,7 +36,7 @@ public sealed class DriveRecovery : IDriveRecovery
     public static readonly TimeSpan SampleEvery = TimeSpan.FromMinutes(4);
 
     /// 드라이브 하나의 표본 읽기 24 시간 상한: 표본 한 번이 최대 192 MiB (ProbeRound.MaxBytes) 라 8 회가 곧 1.5 GiB. 회복이 늦어도 이만큼만 읽고, 상한에 닿으면 표본을 쉬며 선택적 재배치는 회복이 확인되지 않은 채로 보류됩니다
-    /// (보류는 recovery_hard_max_min 이 지나면 표본 없이도 풀림).
+    /// (보류는 recovery_hard_max_min 이 지나면 표본 없이도 해제됨).
     public const int MaxSamplesPerDay = 8;
     public const long MaxSampleBytesPerDay = 1536L << 20;
     public static readonly TimeSpan MaximumUnknownSampleEvery = TimeSpan.FromTicks(SampleEvery.Ticks * MaximumUnknownIntervalMultiplier);
@@ -77,7 +77,7 @@ public sealed class DriveRecovery : IDriveRecovery
         }
     }
 
-    /// 그 드라이브의 순차 읽기 상한 (MB/s): 유효한 기준값 (존과 참조 중 큰 쪽, 존이 참조보다 빠른 디스크가 있어서) 의 1.25 배 (최대 CeilingMbps), 유효한 기준이 하나도 없으면 CeilingMbps (그때는 판정하지 않고 고정 대기).
+    /// 그 드라이브의 순차 읽기 상한 (MB/s): 유효한 기준값 (재배치 영역과 참조 중 큰 쪽, 재배치 영역이 참조보다 빠른 디스크가 있어서) 의 1.25 배 (최대 CeilingMbps), 유효한 기준이 하나도 없으면 CeilingMbps (그때는 판정하지 않고 고정 대기).
     public double CeilingFor(string drive)
     {
         lock (_lock)
@@ -152,7 +152,7 @@ public sealed class DriveRecovery : IDriveRecovery
 
         public RecoveryVerdict? Verdict { get; set; }
 
-        /// 같은 물리 디스크에서 게임이 도는 동안 경과를 멈춘 시작 시점 (Stopwatch 틱), 멈추지 않았으면 null. 멈춘 시간은 Paused 에 쌓여 경과에서 빠짐.
+        /// 같은 물리 디스크에서 게임이 실행 중인 동안 경과를 멈춘 시작 시점 (Stopwatch 틱), 멈추지 않았으면 null. 멈춘 시간은 Paused 에 쌓여 경과에서 제외됨.
         public long? PausedAt { get; set; }
 
         public TimeSpan Paused { get; set; }
@@ -224,7 +224,7 @@ public sealed class DriveRecovery : IDriveRecovery
         }
     }
 
-    /// 틱마다: 상한이 지난 추적을 끝내고, 표본 차례가 된 추적을 잽니다. 판정 불가가 이어지면 최대 8 분 간격으로 늦춥니다.
+    /// 주기마다: 상한이 지난 추적을 끝내고, 표본 차례가 된 추적을 잽니다. 판정 불가가 이어지면 최대 8 분 간격으로 늦춥니다.
     public void Poll()
     {
         List<(string Key, Track Track)> due = [];
@@ -234,7 +234,7 @@ public sealed class DriveRecovery : IDriveRecovery
             foreach ((string key, Track t) in _active.ToList())
             {
                 bool protectedNow = GameRunning(key);
-                SetPaused(key, t, protectedNow); // 게임이 도는 동안은 플레이 시간이 상한을 깎지 않게 경과를 멈춤
+                SetPaused(key, t, protectedNow); // 게임이 실행 중인 동안은 플레이 시간이 상한을 깎지 않게 경과를 멈춤
                 TimeSpan elapsed = Elapsed(t);
                 if (elapsed >= t.HardLimit)
                 {
@@ -252,7 +252,7 @@ public sealed class DriveRecovery : IDriveRecovery
                 if (elapsed >= t.Limit && !t.Expired)
                 {
                     t.Expired = true;
-                    t.Verdict = RecoveryVerdict.Unknown; // 회복을 확인하지 못한 채 상한: 판정은 unknown, 표본은 계속 재서 회복하면 풀림
+                    t.Verdict = RecoveryVerdict.Unknown; // 회복을 확인하지 못한 채 상한: 판정은 unknown, 표본은 계속 재서 회복하면 해제됨
                     Save(key, t);
                     _log.Info($"drive {key} recovery not confirmed at the {(int)t.Limit.TotalMinutes} min limit, relocation stays on hold until recovered or {(int)t.HardLimit.TotalMinutes} min");
                     limitSummaries.Add((key, t));
@@ -284,7 +284,7 @@ public sealed class DriveRecovery : IDriveRecovery
         int rotationIndex = DiskProbe.RotationIndex(t.Rotation);
         SampleDiagnostics diagnostics = new();
         ProbeSample? got = Sample(key, t.Baseline!, rotationIndex, out bool deferred, out bool interruptedDuringRead, diagnostics);
-        Reads?.Add(key, got is not null ? ReadPurpose.Recovery : ReadPurpose.RecoveryCut, diagnostics.BytesRead); // 바이트는 읽은 만큼 늘 셈 (읽기 전에 미룬 회차는 0), 하루 횟수에는 끝까지 읽은 표본만 넣어 끊긴 회차가 판정 몫을 쓰지 않게 함
+        Reads?.Add(key, got is not null ? ReadPurpose.Recovery : ReadPurpose.RecoveryCut, diagnostics.BytesRead); // 바이트는 읽은 만큼 늘 셈 (읽기 전에 미룬 회차는 0), 하루 횟수에는 끝까지 읽은 표본만 넣어 끊긴 회차가 판정 횟수를 소모하지 않게 함
         lock (_lock)
         {
             if (deferred)
@@ -313,7 +313,7 @@ public sealed class DriveRecovery : IDriveRecovery
                     ResetStatisticalEvidence(t);
                 }
 
-                return; // 읽기 전 지연은 칸 순서·연속 통과 횟수를 유지하고, 바쁨은 새 통계 근거 없이 다음 시각만 늦춤
+                return; // 읽기 전 지연은 칸 순서·연속 통과 횟수를 유지하고, 디스크 사용 중이면 새 통계 근거 없이 다음 시각만 늦춤
             }
 
             t.Rotation++;
@@ -328,7 +328,7 @@ public sealed class DriveRecovery : IDriveRecovery
                 ResetCeilingLocations(t);
                 ResetStatisticalEvidence(t);
                 ScheduleUnknown(t, now);
-                Note(key, t, RecoveryVerdict.Unknown); // 바쁘거나 못 잼 (또는 기준 무효): 연속 횟수는 그대로 (단순하게 건너뛴 회차는 세지 않음)
+                Note(key, t, RecoveryVerdict.Unknown); // 디스크 사용 중이거나 못 잼 (또는 기준 무효): 연속 횟수는 그대로 (단순하게 건너뛴 회차는 세지 않음)
                 LogSample(key, t, rotationIndex, null, RecoveryVerdict.Unknown, diagnostics.Reason ?? "read failed or baseline invalid", diagnostics);
                 return;
             }
@@ -584,7 +584,7 @@ public sealed class DriveRecovery : IDriveRecovery
         }
     }
 
-    // 표본 전 디스크가 바쁘거나 읽기 실패·취소면 null.
+    // 표본 전 디스크가 사용 중이거나 읽기 실패·취소면 null.
     // deferred: 읽기 전에 게임이 돌거나 시작한 회차. interruptedDuringRead 는 읽기 시작 뒤 게임이 끼어든 경우입니다.
     private ProbeSample? Sample(string key, DriveBaseline b, int rotationIndex, out bool deferred, out bool interruptedDuringRead, SampleDiagnostics diagnostics)
     {
@@ -606,7 +606,7 @@ public sealed class DriveRecovery : IDriveRecovery
                 deferred = true;
                 lock (_lock)
                 {
-                    reason = _gameLogged.Add(key) ? "game running" : null; // 게임이 도는 동안은 표본을 시작하지 않음 (처리량이 0 이어도)
+                    reason = _gameLogged.Add(key) ? "game running" : null; // 게임이 실행 중인 동안은 표본을 시작하지 않음 (처리량이 0 이어도)
                 }
 
                 return null;
@@ -723,7 +723,7 @@ public sealed class DriveRecovery : IDriveRecovery
         }
     }
 
-    // 24시간 안에 이 드라이브에서 표본을 MaxSamplesPerDay 회 또는 MaxSampleBytesPerDay 바이트 읽었는가 (_lock 안에서 부름): 그러면 가장 오래된 표본이 창에서 빠질 때까지 쉼. 쉬기 시작할 때와 풀릴 때만 로그.
+    // 24시간 안에 이 드라이브에서 표본을 MaxSamplesPerDay 회 또는 MaxSampleBytesPerDay 바이트 읽었는가 (_lock 안에서 부름): 그러면 가장 오래된 표본이 창에서 제외될 때까지 일시 중지함. 일시 중지를 시작할 때와 해제할 때만 로그.
     private bool SampleBudgetReached(string key)
     {
         if (Reads is not { } reads)
@@ -746,10 +746,10 @@ public sealed class DriveRecovery : IDriveRecovery
         return reached;
     }
 
-    // 디스크 활동을 못 읽거나 임계 이상이면 바쁨 (기준 측정도 같은 판정을 씀).
+    // 디스크 활동을 못 읽거나 임계 이상이면 사용 중 (기준 측정도 같은 판정을 씀).
     internal static bool Busy(AutoEnv env, string key) => env.DiskBytesPerSecond(key) is not { } bps || bps >= DiskActivity.BusyBytesPerSecond;
 
-    // 같은 물리 디스크에서 등록 게임이 도는 중인가. 판정 함수가 연결되지 않았거나 조회가 실패하면 보호 중으로 봄 (게임 디스크를 읽지 않는 쪽).
+    // 같은 물리 디스크에서 등록 게임이 실행 중인가. 판정 함수가 연결되지 않았거나 조회가 실패하면 보호 중으로 봄 (게임 디스크를 읽지 않는 쪽).
     private bool GameRunning(string key)
     {
         try
@@ -973,7 +973,7 @@ public sealed class DriveRecovery : IDriveRecovery
             Track t = NewTrack(baseline, now, left, hardLeft);
             t.Verdict = Enum.TryParse(r.Verdict, true, out RecoveryVerdict v) ? v : null;
             t.Expired = left == TimeSpan.Zero && baseline is not null;
-            t.Next = TimeSpan.Zero; // 시작 직후 한 번 바로 잼 (바쁘면 건너뜀)
+            t.Next = TimeSpan.Zero; // 시작 직후 한 번 바로 잼 (사용 중이면 건너뜀)
             if (r.PausedSince is { } pausedSince)
             {
                 (t.PausedAt, t.PausedSince) = (_env.Ticks(), pausedSince); // 멈춘 채 저장됐으면 첫 Poll 의 실행 판정까지 멈춤 유지 (그 전에 다시 종료해도 PausedSince 를 잃지 않음)

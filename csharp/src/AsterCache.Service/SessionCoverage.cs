@@ -29,7 +29,7 @@ public sealed class SessionReads
     }
 }
 
-/// 존 커버리지 진단 (핫 바이트 / 세션 읽기량). 순수 계산이라 시험이 직접 부릅니다.
+/// 재배치 영역 커버리지 진단 (핫 바이트 / 세션 읽기량). 순수 계산이라 테스트가 직접 부릅니다.
 public static class SessionCoverage
 {
     private const long Mib = 1L << 20;

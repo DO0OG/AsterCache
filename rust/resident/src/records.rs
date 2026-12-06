@@ -9,45 +9,45 @@ pub struct PlayRecord {
     pub game: String,
     pub started_at: String,
     pub started_at_filetime: u64,
-    /// 이 플레이를 다룬 지시 파일의 세대.
+    /// 이 플레이를 다룬 계획 파일의 세대.
     pub plan_generation: u64,
-    /// 매핑 유지 팔 (`hold` 또는 `no_hold`), 팔을 정하지 않았으면 없음.
+    /// 매핑 유지 플레이 구분 (`hold` 또는 `no_hold`), 정하지 않았으면 없음.
     pub arm: Option<String>,
-    /// 지시 파일 집합의 크기 (MiB).
+    /// 계획 파일 범위 목록의 크기 (MiB).
     pub set_mib: u64,
-    /// 게임이 뜬 순간 메모리에 있던 몫: 집합을 만지며 늘어난 하드 폴트로 어림한 읽은 양을 만진 양에서 뺀 값 (0~1, 만지지 못했으면 없음).
+    /// 게임이 실행된 순간 메모리에 있던 비율: 범위 목록에 접근하며 늘어난 하드 폴트로 어림한 읽은 양을 접근한 양에서 뺀 값 (0~1, 접근하지 못했으면 없음).
     pub resident_share_by_touch_faults: Option<f64>,
     pub touch_bytes: u64,
     pub touch_hard_faults: u64,
     pub touch_seconds: f64,
     pub touch_stop_reason: Option<String>,
-    /// 틈에서 읽은 양 (MiB): 만지기가 일으킨 폴트 수 × 64 KiB 로 어림한 값이며 디스크 읽기량을 직접 잰 것이 아님.
+    /// 틈에서 읽은 양 (MiB): 게임 시작 시 접근이 일으킨 폴트 수 × 64 KiB 로 어림한 값이며 디스크 읽기량을 직접 잰 것이 아님.
     pub gap_read_mib_fault_estimate: f64,
-    /// 만진 뒤 쥔 뷰의 매핑 바이트(뷰 길이의 합)와, `QueryWorkingSetEx` 로 본 그 뷰의 페이지 가운데 작업 집합에 실제로 남은 바이트 (따로).
+    /// 접근한 뒤 유지 중인 뷰의 매핑 바이트(뷰 길이의 합)와, `QueryWorkingSetEx` 로 본 그 뷰의 페이지 가운데 작업 집합에 실제로 남은 바이트 (따로).
     pub mapped_bytes: u64,
     pub working_set_bytes_after_touch: Option<u64>,
-    /// 쥐는 동안 마지막으로 잰 값 (해제를 늦추지 않으려고 풀 때는 재지 않음).
+    /// 매핑을 유지하는 동안 마지막으로 잰 값 (해제를 늦추지 않으려고 해제할 때는 재지 않음).
     pub working_set_bytes_last_sampled_while_holding: Option<u64>,
-    /// 쥔 양의 최대 (MiB): 만진 뒤 쥔 뷰의 매핑 바이트 (쥔 뒤로는 늘지 않음).
+    /// 유지한 양의 최대 (MiB): 접근한 뒤 유지 중인 뷰의 매핑 바이트 (유지한 뒤로는 늘지 않음).
     pub held_peak_mib: u64,
-    /// 단계 해제: 가용 메모리가 바닥 아래로 가서 등급이 낮은 뷰부터 푼 묶음 수와 푼 양 (MiB). 풀지 않았으면 0.
+    /// 단계 해제: 가용 메모리가 하한 아래로 가서 등급이 낮은 뷰부터 해제한 묶음 수와 해제한 양 (MiB). 해제하지 않았으면 0.
     pub staged_release_batches: u32,
     pub staged_released_mib: u64,
-    /// 플레이가 끝나거나 전부 놓일 때까지 쥐고 있던 양 (MiB): 전부 놓기 직전의 매핑 바이트.
+    /// 플레이가 끝나거나 전부 해제될 때까지 유지하고 있던 양 (MiB): 전부 해제하기 직전의 매핑 바이트.
     pub held_at_end_mib: u64,
     pub held_seconds: f64,
-    /// 쥔 것을 전부 놓은 까닭 (쥔 것이 없었으면 없음).
+    /// 유지 중인 것을 전부 해제한 사유 (유지 중인 것이 없었으면 없음).
     pub release_reason: Option<String>,
-    /// 쥐는 동안 본 가용 메모리의 최소 (MiB)와 그동안 시스템이 페이지 파일에 쓴 바이트.
+    /// 매핑을 유지하는 동안 본 가용 메모리의 최소 (MiB)와 그동안 시스템이 페이지 파일에 쓴 바이트.
     pub available_min_mib_while_holding: Option<u64>,
     pub pagefile_written_bytes_while_holding: Option<u64>,
     pub skipped_files: u32,
     pub skipped_reasons: BTreeMap<String, u32>,
     pub fast_exit: bool,
-    /// 이 플레이에서 아무것도 하지 않은 까닭 (모호한 프로세스, 빠른 종료 두 번, 겹침, 허락 없음 등).
+    /// 이 플레이에서 아무것도 하지 않은 사유 (모호한 프로세스, 빠른 종료 두 번, 겹침, 허락 없음 등).
     pub no_action_reason: Option<String>,
     pub ran_seconds: f64,
-    /// R4 게임 중 다시 읽기: R4 를 켰는지, 멈춘 까닭과 우선순위 0~7 합의 마지막 표본.
+    /// R4 게임 중 다시 읽기: R4 를 켰는지, 멈춘 사유와 우선순위 0~7 합의 마지막 표본.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_started: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,7 +56,7 @@ pub struct PlayRecord {
     pub reread_standby_pages_last: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_repurposed_pages_last: Option<u64>,
-    /// 몫별 후보·지킨 바이트, 덜어 낸 바이트, 회차·시간·CPU와 oplock/열기/빗나감 계측.
+    /// 부분별 후보·지킨 바이트, 덜어 낸 바이트, 회차·시간·CPU와 oplock/열기/빗나감 계측.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_candidate_r4a1_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,7 +111,7 @@ pub struct PlayRecord {
     /// 다시 읽기가 켜져 있던 시간(초): 켠 때부터 멈춘 때(멈추지 않았으면 기록한 때)까지.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_active_seconds: Option<f64>,
-    /// 회차를 건너뛰거나 취소한 까닭별 횟수 (메모리 부족 알림, 페이지 파일 쓰기, 대기 목록 표본 없음·낡음).
+    /// 회차를 건너뛰거나 취소한 사유별 횟수 (메모리 부족 알림, 페이지 파일 쓰기, 대기 목록 표본 없음·낡음).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reread_skipped_reasons: BTreeMap<String, u32>,
 }
@@ -122,7 +122,7 @@ impl PlayRecord {
     }
 }
 
-/// 실제 겹친 읽기·빠짐 확인의 결과 한 줄 (`resident.log`).
+/// 실제 겹친 읽기·캐시 점검의 결과 한 줄 (`resident.log`).
 pub struct OpLine<'a> {
     pub op: &'a str,
     pub game: &'a str,

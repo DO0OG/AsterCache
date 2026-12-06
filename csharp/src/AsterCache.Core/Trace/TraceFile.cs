@@ -4,12 +4,12 @@ using AsterCache.Core.Json;
 
 namespace AsterCache.Core.Trace;
 
-/// 트레이스 파일을 읽은 결과. Rows 가 null 이면 행 목록이 아닌 파일입니다 ("bad trace file").
+/// 추적 기록 파일을 읽은 결과. Rows 가 null 이면 행 목록이 아닌 파일입니다 ("bad trace file").
 /// RowError 는 Rows 의 마지막 행 다음에 있던 첫 잘못된 행의 오류입니다: 옛 방식에서 행을 앞에서부터 <see cref="TraceEvents.FromJson"/> 으로 바꾸다 던지던 그 예외로, 앞의 행을 처리한 뒤에 던져야 합니다.
 public sealed record TraceFileRows(List<TraceEvent>? Rows, PyValueException? RowError);
 
-/// 트레이스 파일 ([{path, offset, length, cost, ...}, ...] 이나 {"ranges": [...]}) 을 문서 트리 없이 파일에서 바로 행으로 읽습니다.
-/// 읽은 행의 값·순서·오류는 <c>JsonRead.ReadFile</c> + <see cref="TraceEvents.FromJson"/> 과 같고 (대조 시험이 있음),
+/// 추적 기록 파일 ([{path, offset, length, cost, ...}, ...] 이나 {"ranges": [...]}) 을 문서 트리 없이 파일에서 바로 행으로 읽습니다.
+/// 읽은 행의 값·순서·오류는 <c>JsonRead.ReadFile</c> + <see cref="TraceEvents.FromJson"/> 과 같고 (대조 테스트가 있음),
 /// 같은 경로 문자열은 하나를 나눠 씁니다.
 public static class TraceFile
 {

@@ -1,4 +1,4 @@
-//! 난수 (`BCryptGenRandom`): 매핑 유지 팔 배정에만 씁니다.
+//! 난수 (`BCryptGenRandom`): 매핑 유지 플레이 배정에만 씁니다.
 
 use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 

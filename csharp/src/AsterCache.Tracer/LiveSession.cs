@@ -27,13 +27,13 @@ public sealed class LiveSession : IDisposable
     /// 세션 버퍼 총량 (MB). 256 MB 는 세션 메모리 비용이 커서 TraceEvent 기본 64 MB 로 되돌림 (유실 수는 EventsLost 로 기록).
     public const int DefaultBufferMB = 64;
 
-    /// Stop 이 처리 스레드를 기다리는 상한. 넘으면 트레이스를 버리고 TraceIncompleteException 으로 실패합니다 (멈춘 처리 스레드가 서비스 종료를 붙잡지 않게).
+    /// Stop 이 처리 스레드를 기다리는 상한. 넘으면 추적 기록을 버리고 TraceIncompleteException 으로 실패합니다 (멈춘 처리 스레드가 서비스 종료를 붙잡지 않게).
     public static readonly TimeSpan PumpWaitLimit = TimeSpan.FromSeconds(10);
 
     /// DefaultBufferMB 로 세션을 열지 못할 때 쓰는 TraceEvent 기본 크기.
     public const int FallbackBufferMB = 64;
 
-    /// 원시 트레이스 없이 디스크 완료만 모을 때 요청하는 버퍼 크기.
+    /// 원시 추적 기록 없이 디스크 완료만 모을 때 요청하는 버퍼 크기.
     public const int DiskReadLogBufferMB = 16;
 
     /// 디스크 진단 모드는 게임 중 플러시 비용을 낮추기 위해 1초마다 내립니다.
@@ -254,7 +254,7 @@ public sealed class LiveSession : IDisposable
     }
 
     /// 처리 스레드가 끝났음이 확인된 뒤에만 수집기를 정리합니다. 시간 초과면 이벤트 콜백이 아직 수집기를 고치고 있을 수 있어 (같은 목록을 동시에 건드림)
-    /// 결과를 버리고 불완전 트레이스로 실패시킵니다.
+    /// 결과를 버리고 불완전 추적 기록으로 실패시킵니다.
     internal static List<TraceRecord> FinishAfterPump(Task pump, TimeSpan limit, Func<List<TraceRecord>> finish, ILog? log)
     {
         if (!WaitPump(pump, limit))
@@ -325,5 +325,5 @@ public sealed class LiveSession : IDisposable
     }
 }
 
-/// 트레이스 처리 스레드가 제때 끝나지 않아 기록이 불완전함.
+/// 추적 처리 스레드가 제때 끝나지 않아 기록이 불완전함.
 public sealed class TraceIncompleteException(string message) : InvalidOperationException(message);

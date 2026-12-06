@@ -5,20 +5,20 @@ using AsterCache.Windows;
 
 namespace AsterCache.Service;
 
-/// Prewarmer 의 계기 없는 디스크 읽기 하루 상한: 게임 실행 계기 없이 주기로 도는 재예열·보충 예열·사다리가 드라이브마다 24시간에 읽는 양을 DiskReadLedger 로 세어 상한에 닿으면 다음 창까지 쉽니다.
+/// Prewarmer 의 계기 없는 디스크 읽기 하루 상한: 게임 실행 계기 없이 주기로 실행되는 재예열·보충 예열·역순 다시 읽기가 드라이브마다 24시간에 읽는 양을 DiskReadLedger 로 세어 상한에 닿으면 다음 창까지 일시 중지합니다.
 /// 게임 종료 뒤 한 번의 점검도 이 상한을 따릅니다 (읽은 양이 같은 집계에 세어짐). 게임·런처 시작, 서비스 시작 예열, 재배치 뒤 예열, 사용자가 시킨 명령은 상한의 대상이 아니라 세기만 합니다 (상한에 닿아도 평소처럼 읽음).
 /// 세는 값은 스트림이 받아들인 바이트 (StreamStats.Bytes) 입니다: 스트림은 캐시에 이미 있는 범위와 디스크에서 읽은 범위를 구별하지 않으므로 실제 디스크 읽기보다 많게 셀 수 있습니다.
-/// 사다리의 만지기는 디스크로 읽힌 바이트 (TouchResult.DiskBytes), 표본 점검은 느린 (디스크에서 읽힌) 표본 수 x 표본 크기로 셉니다.
+/// 역순 다시 읽기의 접근은 디스크로 읽힌 바이트 (TouchResult.DiskBytes), 표본 점검은 느린 (디스크에서 읽힌) 표본 수 x 표본 크기로 셉니다.
 public sealed partial class Prewarmer
 {
     /// 계기 없는 읽기의 하루 상한에 닿아 읽지 않고 건너뛴 예열의 사유 (재시도 대상이 아님: 다음 게임·런처 시작 예열이 채움).
     internal const string IdleReadLimit = "idle read limit";
 
-    /// 기본 상한의 바닥 (바이트): 예열 목록이 작은 드라이브도 이만큼은 읽을 수 있음.
+    /// 기본 상한의 하한 (바이트): 예열 목록이 작은 드라이브도 이만큼은 읽을 수 있음.
     internal const long IdleReadFloorBytes = 24L << 30;
 
-    /// 기본 상한은 그 드라이브 게임들의 예열 목록 합의 이 배수, 게임마다의 몫도 그 게임 목록의 이 배수 이상입니다 (목록을 하루에 여섯 번 통째로 다시 채울 수 있는 용량).
-    /// 이 값은 평소 사용을 줄이려는 것이 아니라 되풀이 읽기가 끝없이 늘어나는 것을 막는 상한입니다 (이 PC 의 최근 로그에 대입한 어림에서 2 배·3 배는 일상적으로 걸려 올렸고, 효과는 재지 않았음).
+    /// 기본 상한은 그 드라이브 게임들의 예열 목록 합의 이 배수, 게임마다의 할당량도 그 게임 목록의 이 배수 이상입니다 (목록 전체를 하루에 여섯 번 다시 채울 수 있는 용량).
+    /// 이 값은 평소 사용을 줄이려는 것이 아니라 반복 읽기가 끝없이 늘어나는 것을 막는 상한입니다 (이 PC 의 최근 로그에 대입한 어림에서 2 배·3 배는 일상적으로 걸려 높였고, 효과는 재지 않았음).
     /// 하드디스크를 더 아끼려면 auto.idle_read_gib_per_day 로 낮출 수 있고, 그때는 주기 점검의 다시 채우기가 늦어져 게임 시작이 느려질 수 있습니다. 런처·게임 시작 예열은 이 상한과 무관합니다.
     internal const int IdleReadListFactor = 6;
 
@@ -35,11 +35,11 @@ public sealed partial class Prewarmer
     /// 이 게임 드라이브의 계기 없는 읽기 하루 상한 (바이트): auto.idle_read_gib_per_day 가 0 보다 크면 그 값, 아니면 그 드라이브에 놓인 (예열이 허용된) 게임들의 예열 목록 합의 6 배와 24 GiB 가운데 큰 값.
     internal long IdleReadCap(GameSettings game) => IdleReadLimits(game).Cap;
 
-    /// 목록 크기를 모르는 게임의 하루 몫 (바이트): 이만큼과 드라이브에 남은 양 중 작은 값까지만 읽음.
+    /// 목록 크기를 모르는 게임의 하루 할당량 (바이트): 이만큼과 드라이브에 남은 양 중 작은 값까지만 읽음.
     internal const long IdleReadUnknownListShare = 1L << 30;
 
-    /// 드라이브 상한과 이 게임의 하루 몫 (바이트): 몫은 상한을 그 드라이브 게임들의 예열 목록 크기에 비례해 나눈 것이라 기본 상한에서는 그 게임 목록의 6 배 이상입니다.
-    /// 목록 크기를 모르는 게임의 몫은 IdleReadUnknownListShare. 지금 설정에 없는 (지운) 게임은 나누는 데 들지 않으므로 남은 게임의 몫을 바꾸지 않습니다 (그 게임이 쓴 양은 드라이브 합계에는 남음).
+    /// 드라이브 상한과 이 게임의 하루 할당량 (바이트): 할당량은 상한을 그 드라이브 게임들의 예열 목록 크기에 비례해 나눈 것이라 기본 상한에서는 그 게임 목록의 6 배 이상입니다.
+    /// 목록 크기를 모르는 게임의 할당량은 IdleReadUnknownListShare. 지금 설정에 없는 (지운) 게임은 나누는 데 들지 않으므로 남은 게임의 할당량을 바꾸지 않습니다 (그 게임이 쓴 양은 드라이브 합계에는 남음).
     private (long Cap, long Share) IdleReadLimits(GameSettings game)
     {
         string drive = DiskReadLedger.DriveOf(game.OriginRoot);
@@ -50,10 +50,10 @@ public sealed partial class Prewarmer
         return (cap, Math.Min(cap, own > 0 && listSum > 0 ? (long)((double)cap * own / listSum) : IdleReadUnknownListShare));
     }
 
-    /// 이 게임의 하루 몫 (바이트).
+    /// 이 게임의 하루 할당량 (바이트).
     internal long IdleReadShare(GameSettings game) => IdleReadLimits(game).Share;
 
-    /// 이 게임이 지금 계기 없이 더 읽을 수 있는 양 (바이트): 게임 몫과 드라이브 상한 가운데 남은 양이 더 작은 쪽, 다 썼으면 0.
+    /// 이 게임이 지금 계기 없이 더 읽을 수 있는 양 (바이트): 게임 할당량과 드라이브 상한 가운데 남은 양이 더 작은 쪽, 다 썼으면 0.
     internal long IdleReadRemaining(GameSettings game)
     {
         (long cap, long share) = IdleReadLimits(game);
@@ -74,9 +74,9 @@ public sealed partial class Prewarmer
         return leftMib < ZoneMib(game, estimate: true) && leftMib < (room ?? long.MaxValue) ? leftMib : room;
     }
 
-    private readonly HashSet<string> _idleReadsPaused = new(StringComparer.Ordinal); // 상한에 닿아 계기 없는 읽기를 쉬는 드라이브·게임 (쉬기 시작할 때와 풀릴 때만 로그), _gate 로 보호
+    private readonly HashSet<string> _idleReadsPaused = new(StringComparer.Ordinal); // 상한에 닿아 계기 없는 읽기를 일시 중지한 드라이브·게임 (일시 중지를 시작할 때와 해제될 때만 로그), _gate 로 보호
 
-    /// 이 게임의 계기 없는 읽기를 지금 시작하면 안 되는가: 게임의 하루 몫과 드라이브 상한 가운데 하나라도 다 썼을 때입니다. 몫 덕에 한 게임이 드라이브 상한을 다 쓰지 못합니다.
+    /// 이 게임의 계기 없는 읽기를 지금 시작하면 안 되는가: 게임의 하루 할당량과 드라이브 상한 가운데 하나라도 다 썼을 때입니다. 할당량 덕에 한 게임이 드라이브 상한을 다 쓰지 못합니다.
     /// 읽는 도중에는 끊지 않지만 읽기를 시작할 때 남은 양을 창 상한으로 넘기므로 (IdleReadRoom) 한 번의 읽기가 넘는 양은 작습니다.
     /// 가장 오래된 읽기가 24시간 창에서 빠져 다시 읽을 수 있는 시각과 함께, 쉬기 시작할 때와 풀릴 때만 로그를 남깁니다.
     internal bool IdleReadsExhausted(GameSettings game)
@@ -114,7 +114,7 @@ public sealed partial class Prewarmer
         return exhausted;
     }
 
-    /// 읽기 한 번 (스트림) 이 디스크에서 읽은 양을 어림해 집계에 더합니다 (게임별 몫으로도 셈). 시간은 스트리머가 그 읽기 자체에 대해 잰 값입니다 (대기·양보로 쉰 시간과 사다리가 만진 시간은 들지 않음: 사다리는 자기 양을 따로 더함).
+    /// 읽기 한 번 (스트림) 이 디스크에서 읽은 양을 어림해 집계에 더합니다 (게임별 할당량으로도 셈). 시간은 스트리머가 그 읽기 자체에 대해 잰 값입니다 (대기·양보로 일시 중지한 시간과 역순 다시 읽기가 접근한 시간은 들지 않음: 역순 다시 읽기는 자기 양을 따로 더함).
     /// 스트림 끝의 앞부분 다시 읽기 (Refresh) 는 Bytes·Seconds 에 들지 않으므로 따로 더합니다.
     internal void NoteStreamRead(GameSettings game, StreamStats stats)
     {

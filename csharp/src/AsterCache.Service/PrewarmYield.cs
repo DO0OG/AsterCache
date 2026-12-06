@@ -1,6 +1,6 @@
 namespace AsterCache.Service;
 
-/// 핫 집합 예열 스트림이 읽는 동안 본 디스크 부하에 대한 판정.
+/// 핫 범위 목록 예열 스트림이 읽는 동안 본 디스크 부하에 대한 판정.
 public enum ReadLoad
 {
     /// 같은 디스크에서 다른 등록 게임이 돌고 외부 부하가 바쁨: 스트림을 취소 (게임 실행 중 읽기 금지 규칙).
@@ -9,7 +9,7 @@ public enum ReadLoad
     /// 취소하지 않고 낮은 I/O 우선순위로 계속 읽음 (다른 읽기가 있거나 부하를 모름).
     Yield,
 
-    /// 보통 I/O 우선순위로 읽음 (디스크가 한가함).
+    /// 보통 I/O 우선순위로 읽음 (디스크가 유휴 상태).
     Normal,
 }
 
@@ -19,7 +19,7 @@ public static class PrewarmYield
     // 부팅 직후에는 런처·Windows 의 다른 시작 읽기와 겹칠 가능성이 커서 양보로 시작합니다.
     private static readonly TimeSpan BootWindow = TimeSpan.FromMinutes(15);
 
-    /// 다른 게임이 돌고 바쁘면 취소 (기존 규칙: 못 읽는 고장은 바쁨으로 보지 않음). 아니면 한가하다고 확인됐을 때만 보통, 바쁘거나 표본을 모르면 양보 (모르면 양보 쪽).
+    /// 다른 게임이 실행 중이고 바쁘면 취소 (기존 규칙: 못 읽는 고장은 바쁨으로 보지 않음). 아니면 유휴 상태로 확인됐을 때만 보통, 바쁘거나 표본을 모르면 양보 (모르면 양보 쪽).
     public static ReadLoad Decide(bool otherGameRunning, double? bps, DiskActivity.SampleState state)
     {
         bool busy = DiskActivity.IsBusy(bps, state);
@@ -50,7 +50,7 @@ internal readonly record struct ReadMix(long NormalBytes, double NormalSeconds, 
 /// Apply·Finish 는 읽는 스레드에서 불러야 합니다 (setLow 가 현재 스레드에만 적용됨).
 internal sealed class ReadYield(Func<bool, bool> setLow, bool startYielding)
 {
-    // 한가함이 연속 이만큼 확인되면 관측 멈춤 간격을 IdleObserveEvery 로 늘림 (한가하지 않은 결과 한 번에 바로 원래 간격). 스트림마다 새로 세므로 관측 시각 (_driveObservedAt) 과 수명이 같음.
+    // 유휴 상태가 연속 이만큼 확인되면 관측 멈춤 간격을 IdleObserveEvery 로 늘림 (유휴 상태가 아닌 결과 한 번에 바로 원래 간격). 스트림마다 새로 세므로 관측 시각 (_driveObservedAt) 과 수명이 같음.
     private const int IdleObservationsForSlow = 3;
     public static readonly TimeSpan IdleObserveEvery = TimeSpan.FromSeconds(30);
 
@@ -77,10 +77,10 @@ internal sealed class ReadYield(Func<bool, bool> setLow, bool startYielding)
     /// 낮음에서 보통으로 돌아온 횟수 (처음 돌아온 때만 로그를 남기려고).
     public int ToNormal => _toNormal;
 
-    /// 한가함이 연속 확인된 만큼 관측 간격을 늘린 값 (normal 은 평소 간격).
+    /// 유휴 상태가 연속 확인된 만큼 관측 간격을 늘린 값 (normal 은 평소 간격).
     public TimeSpan ObserveEvery(TimeSpan normal) => _idleStreak >= IdleObservationsForSlow ? IdleObserveEvery : normal;
 
-    /// 관측 결과: 한가함이 확인됐으면 연속 횟수를 늘리고, 바쁨·표본 없음·낡음은 한가함으로 세지 않아 0 으로 돌림.
+    /// 관측 결과: 유휴 상태가 확인됐으면 연속 횟수를 늘리고, 바쁨·표본 없음·낡음은 유휴 상태로 세지 않아 0 으로 돌림.
     public void NoteObservation(bool idle) => _idleStreak = idle ? _idleStreak + 1 : 0;
 
     /// 묶음 점검 때마다 누적 읽은 양 (done) 을 알림: 직전 점검 이후의 양과 시간을 지금의 (직전 점검 이후 바뀌지 않은) 우선순위로 셈. 양이 줄면 (새 읽기 목록) 기준만 다시 잡음.
@@ -101,7 +101,7 @@ internal sealed class ReadYield(Func<bool, bool> setLow, bool startYielding)
         _noted = (done, now);
     }
 
-    /// 낮은 우선순위로 읽은 시간 (초). 디스크를 읽지 않은 일 (다시 만지기) 에 쓴 시간은 뺍니다.
+    /// 낮은 우선순위로 읽은 시간 (초). 디스크를 읽지 않은 일 (다시 접근) 에 쓴 시간은 뺍니다.
     public double Seconds => Math.Max(0, (_total - _excluded).TotalSeconds);
 
     /// 낮은 우선순위인 동안 디스크를 읽지 않는 일에 seconds 를 썼음을 알려 양보 시간에서 뺍니다.

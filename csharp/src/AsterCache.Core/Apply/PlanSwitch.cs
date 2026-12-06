@@ -31,7 +31,7 @@ public static class PlanSwitch
 
     /// 후보를 활성 계획으로 바꿉니다. 저널에 행이 있고 후보의 header 가 아니면 보관 전에 hooks 로 미검증 sha_before 를 검증합니다 (불일치·읽기 불가면 PlanRejectedException, 아무것도 바꾸지 않음).
     /// 이전에 중단된 교체가 있으면 먼저 끝냅니다. savePlan 은 계획을 쓰는 방법 (기본 plan.Save): 후보를 .next 에 쓸 때 불리고 (선읽기 파일은 .next.prefetch.json 으로 나란히 저장돼 승격 때 함께 옮겨짐),
-    /// 그 파일이 없을 때만 승격에서 다시 불림. checkpoint 는 단계를 마칠 때마다 단계 이름으로 불림 (시험이 여기서 중단을 흉내).
+    /// 그 파일이 없을 때만 승격에서 다시 불림. checkpoint 는 단계를 마칠 때마다 단계 이름으로 불림 (테스트가 여기서 중단을 흉내).
     /// oldPlans: 저널 header 의 plan_sha 와 같은 옛 계획이 있으면 미검증 SHA 의 표본 구간과 이동 당시 지문을 거기서 복원합니다.
     /// 호출자는 DataLock 으로 이 호출 전체를 직렬화해야 합니다 (예약 조회부터 적용까지 같은 잠금).
     public static SwitchResult Commit(PlanFile candidate, string planPath, string journalPath, Func<DateTime> utcNow, Action<PlanFile, string>? savePlan = null,

@@ -7,7 +7,7 @@ using AsterCache.Core.Settings;
 
 namespace AsterCache.Service;
 
-/// 서비스 자동 모드의 묶음: 발견 등록, 휴리스틱, 자동 트레이스, 자동 계획·재배치, 최근 게임 예열 선택. 서비스가 관리자이고 폴더 권한이 안전할 때만 만듭니다 (쓰기·이동을 하므로).
+/// 서비스 자동 모드의 묶음: 발견 등록, 휴리스틱, 자동 추적, 자동 계획·재배치, 최근 게임 예열 선택. 서비스가 관리자이고 폴더 권한이 안전할 때만 만듭니다 (쓰기·이동을 하므로).
 /// 각 동작은 예외를 삼켜 로그로 남깁니다 (자동 동작이 서비스를 죽이지 않게). 설정은 다시 읽을 때마다 SetSettings 로 바꿉니다.
 public sealed class AutoMode
 {
@@ -27,8 +27,8 @@ public sealed class AutoMode
     private readonly bool _recordOnly;
     private readonly ProfileFeed _feed;
     private volatile AsterSettings _settings;
-    private DateTimeOffset? _summaryNext; // 재적용 틱 스레드에서만 씀
-    private readonly SemaphoreSlim _tickRequest = new(0, 1); // 발견이 새 게임을 등록했을 때 30 초 틱을 기다리지 않게 깨움 (요청은 하나로 합쳐짐)
+    private DateTimeOffset? _summaryNext; // 재적용 주기 스레드에서만 씀
+    private readonly SemaphoreSlim _tickRequest = new(0, 1); // 발견이 새 게임을 등록했을 때 30 초 주기를 기다리지 않게 즉시 실행시킴 (요청은 하나로 합쳐짐)
 
     public AutoMode(ConfigEditor editor, AutoEnv env, AutoStatus status, ILog log, AsterSettings settings, Prewarmer? prewarm = null, IFeedHttp? feedHttp = null, bool recordOnly = false)
     {
@@ -55,7 +55,7 @@ public sealed class AutoMode
             _prewarm.LastPlayedAt = name => Status.LastPlayed().TryGetValue(name, out DateTimeOffset at) ? at : null; // 하루 읽기 예산을 가장 최근에 플레이한 게임부터 씀
             _prewarm.WarmMeasured += (g, mbps) => Guard("warm mbps note", () => _relocator.NoteWarmMbps(g, mbps));
             _prewarm.WarmMeasured += (g, _) => Guard("hit percent", () => RecordHitAfterWarm(_prewarm, g)); // 예열 직후 (게임 시작 전) 에만 잼
-            _prewarm.ColdWarmed += (g, label) => Guard("cold prewarm note", () => _relocator.NoteColdWarmed(g, label)); // 서비스 시작·트리거·틱 어디서 예열하든 같은 표시
+            _prewarm.ColdWarmed += (g, label) => Guard("cold prewarm note", () => _relocator.NoteColdWarmed(g, label)); // 서비스 시작·트리거·주기 어디서 예열하든 같은 표시
             _prewarm.Progress += (g, done, total) => Guard("prewarm progress", () => _relocator.NoteProgress(g, done, total));
             _prewarm.StreamEnded += (g, complete) => Guard("prewarm end", () => _relocator.NoteStreamEnded(g, complete));
         }
@@ -63,13 +63,13 @@ public sealed class AutoMode
 
     private readonly CancellationTokenSource _stop = new(); // 서비스 종료: 게임 시작 때 도는 로딩 경계 감시를 멈춤
     private readonly ConcurrentDictionary<string, BoundaryWatch> _boundaryWatch = new(StringComparer.OrdinalIgnoreCase); // 게임별 로딩 경계 감시 (게임 종료 때 취소)
-    private readonly ConcurrentDictionary<string, string> _notNeededLogged = new(StringComparer.OrdinalIgnoreCase); // 게임별로 마지막에 남긴 "트레이스 불필요" 줄
+    private readonly ConcurrentDictionary<string, string> _notNeededLogged = new(StringComparer.OrdinalIgnoreCase); // 게임별로 마지막에 남긴 "추적 불필요" 줄
     private sealed record BoundaryWatch(CancellationTokenSource Token, DateTimeOffset StartedAt);
 
-    /// 시험용 seam: 로딩 경계 감시 본체 (비우면 LoadBoundaryWatch.Run).
+    /// 테스트용 seam: 로딩 경계 감시 본체 (비우면 LoadBoundaryWatch.Run).
     public Action<GameSettings, CancellationToken>? BoundaryRunner { get; set; }
 
-    /// 시험용 seam: 이전 추적 완료 대기 (기본은 상한과 종료 토큰을 적용).
+    /// 테스트용 seam: 이전 추적 완료 대기 (기본은 상한과 종료 토큰을 적용).
     public Func<Task, TimeSpan, CancellationToken, Task<bool>> TraceFinishWaiter { get; set; } = WaitForTraceFinishAsync;
 
     /// 로딩 경계 감시가 회차마다 얻는 중재 대여 (Program 이 넣음). 비어 있으면 대여를 얻지 못한 것으로 보고 읽지 않습니다.
@@ -79,7 +79,7 @@ public sealed class AutoMode
 
     public AsterSettings CurrentSettings => _settings;
 
-    // 예열이 방금 끝났으면 핫 집합 표본 몇 곳의 적중률을 잼. 같은 물리 디스크에서 게임이 도는 중이면 게임 디스크를 건드리지 않으려고 건너뜀.
+    // 예열이 방금 끝났으면 핫 범위 목록의 표본 몇 곳의 캐시 적중률을 잼. 같은 물리 디스크에서 게임이 실행 중이면 게임 디스크를 건드리지 않으려고 건너뜀.
     private void RecordHitAfterWarm(Prewarmer prewarm, GameSettings g)
     {
         if (!_settings.Auto.Enabled || _env.GameRunningOnDisk?.Invoke(PlanFile.SplitDrive(g.OriginRoot).ToUpperInvariant()) == true)
@@ -137,15 +137,15 @@ public sealed class AutoMode
         _relocator.SettingsReloaded(removed);
         if (s.Games.Any(g => g.Source == "auto" && old.Games.All(o => o.Name != g.Name)))
         {
-            RequestTick(); // 새로 등록된 자동 게임 (설정에 들어온 뒤라야 틱이 봄): 부트스트랩·콜드 예열을 다음 30 초 틱까지 미루지 않음
+            RequestTick(); // 새로 등록된 자동 게임 (설정에 들어온 뒤라야 주기 작업이 봄): 부트스트랩·콜드 예열을 다음 30 초 주기까지 미루지 않음
         }
         foreach (string gone in removed.Select(g => g.Name))
         {
-            Status.Remove(gone); // 설정에서 빠진 게임의 상태는 버림 (같은 이름으로 다시 등록되면 새로 시작)
+            Status.Remove(gone); // 설정에서 제거된 게임의 상태는 버림 (같은 이름으로 다시 등록되면 새로 시작)
         }
     }
 
-    /// 등록 게임 exe 가 떴을 때 (감시기 스레드 밖에서 부름): last_played 기록, 원시 트레이스가 없으면 자동 트레이스 시작. backOff 이면 (짧은 종료 뒤 물러나는 실행) last_played 만 기록하고 추적·로딩 경계 읽기는 하지 않음.
+    /// 등록 게임 exe 가 실행됐을 때 (감시기 스레드 밖에서 부름): last_played 기록, 원시 추적 기록이 없으면 자동 추적 시작. backOff 이면 (짧은 종료 뒤 물러나는 실행) last_played 만 기록하고 추적·로딩 경계 읽기는 하지 않음.
     public async Task OnGameStart(GameSettings g, bool backOff = false, DateTimeOffset? startedAt = null, Func<bool>? isLatestRunningStart = null)
     {
         LoadPhasePlans.ForgetRows(g); // 추적 설정과 무관하게 새 플레이는 파일 검증 캐시를 비움
@@ -199,7 +199,7 @@ public sealed class AutoMode
             GameSettings? currentGame = currentSettings.Games.FirstOrDefault(x => string.Equals(x.Name, g.Name, StringComparison.OrdinalIgnoreCase));
             AutoSettings currentAuto = currentSettings.Auto;
             if (!_recordOnly && currentGame is not null && currentAuto.Enabled && currentAuto.LoadBoundary && GamePolicy.AllowsTracking(currentGame)
-                && _env.TraceBlocker(currentGame) is { } cheat) // 게임 중 읽기이므로 트레이스와 같은 안티치트 정책표 결정: 금지 종류와 모름 (unknown) 은 읽지 않음
+                && _env.TraceBlocker(currentGame) is { } cheat) // 게임 중 읽기이므로 추적과 같은 안티치트 정책표 결정: 금지 종류와 모름 (unknown) 은 읽지 않음
             {
                 _log.Info($"{g.Name}: tier0 probe skipped (anti-cheat {cheat})");
             }
@@ -285,7 +285,7 @@ public sealed class AutoMode
     /// 이 게임의 등록값이나 탐지값에 Easy Anti-Cheat·BattlEye 의 증거가 있는가 (옛 시작·단계 스트림이 자동 추적 자료를 입력으로 받지 않게 막는 기준).
     public bool IsAutoTraceScopedKind(GameSettings g) => _env.IsAutoTraceScopedKind(g);
 
-    // 탐지는 폴더 이름 열거라 시작·종료·감시 스레드를 막지 않게 따로 돌립니다. 결과가 바뀌면 AutoEnv 가 지시 파일 다시 만들기를 이음.
+    // 탐지는 폴더 이름 열거라 시작·종료·감시 스레드를 막지 않게 따로 돌립니다. 결과가 바뀌면 AutoEnv 가 계획 파일 다시 만들기를 이음.
     private void RefreshAutoTraceVerdicts(IEnumerable<GameSettings> games)
     {
         GameSettings[] list = [.. games];
@@ -316,7 +316,7 @@ public sealed class AutoMode
         _tracer.EndDiskReadLogForPlay(g, identity, exitedAt);
         _tracer.ReleaseRawStartReservation(g.Name);
         RefreshAutoTraceVerdicts([g]); // 게임이 끝난 뒤 안티치트 탐지를 다시 함 (같은 경로에 새로 설치됐을 수 있음)
-        _tracer.RecordWrittenSizesAtPlayEnd(g); // 트레이스를 뜨지 않은 플레이도 크기 이력을 남김 (플레이 기록은 이 호출 앞에서 이미 저장됨)
+        _tracer.RecordWrittenSizesAtPlayEnd(g); // 추적하지 않은 플레이도 크기 이력을 남김 (플레이 기록은 이 호출 앞에서 이미 저장됨)
         if (_boundaryWatch.TryGetValue(g.Name, out BoundaryWatch? watch)
             && (exitedAt is null || exitedAt.Value >= watch.StartedAt)
             && _boundaryWatch.TryRemove(new KeyValuePair<string, BoundaryWatch>(g.Name, watch)))
@@ -471,7 +471,7 @@ public sealed class AutoMode
         }
     }
 
-    /// 정기 재적용이 존 점유로 거절됐을 때 자동 재배치의 잔여 재계획에 넘김 (재적용 루프 스레드에서 부름). 실패하면 넘기지 않음.
+    /// 정기 재적용이 재배치 영역 점유로 거절됐을 때 자동 재배치의 잔여 재계획에 넘김 (재적용 루프 스레드에서 부름). 실패하면 넘기지 않음.
     public bool ReapplyZoneBlocked(GameSettings g)
     {
         try
@@ -499,7 +499,7 @@ public sealed class AutoMode
         }
     }
 
-    /// 배치 풀림 경고를 낼 만한가 (실패하면 경고하지 않음).
+    /// 배치 해제 경고를 낼 만한가 (실패하면 경고하지 않음).
     public bool ReapplyWarnAllowed(GameSettings g)
     {
         try
@@ -525,7 +525,7 @@ public sealed class AutoMode
     /// 재적용 검사가 배치를 연속으로 봄: 나뉜 회차의 표시를 내림.
     public void ReapplyHealthy(GameSettings g) => Guard("reapply repeat note", () => _relocator.NoteReapplyHealthy(g));
 
-    /// 재적용 틱 (30 초) 마다. 호출한 스레드에서 이동까지 돌므로 재적용과 겹치지 않습니다 (예열은 따로 돌아 틱을 늦추지 않음).
+    /// 재적용 주기 (30 초) 마다. 호출한 스레드에서 이동까지 돌므로 재적용과 겹치지 않습니다 (예열은 따로 돌아 주기를 늦추지 않음).
     public void RelocateTick(ReapplyGate gate, CancellationToken ct)
     {
         if (_recordOnly)
@@ -537,7 +537,7 @@ public sealed class AutoMode
         Guard("summary", LogSummaryIfDue);
     }
 
-    /// 재적용 루프가 다음 틱을 지금 한 번 돌게 요청합니다. 틱은 재적용 루프 한 곳에서만 돌아 (재배치기는 한 번에 한 틱) 겹쳐 실행되지 않습니다.
+    /// 재적용 루프가 다음 주기를 지금 한 번 돌게 요청합니다. 주기 작업은 재적용 루프 한 곳에서만 돌아 (재배치기는 한 번에 한 주기) 겹쳐 실행되지 않습니다.
     public void RequestTick()
     {
         try
@@ -550,10 +550,10 @@ public sealed class AutoMode
         }
     }
 
-    /// 다음 틱까지 기다립니다: delay 가 지나면 false, 그 전에 RequestTick 이 불리면 true.
+    /// 다음 주기까지 기다립니다: delay 가 지나면 false, 그 전에 RequestTick 이 불리면 true.
     public Task<bool> WaitForTickAsync(TimeSpan delay, CancellationToken ct) => _tickRequest.WaitAsync(delay, ct);
 
-    /// 게임 exe 가 떴을 때 (감시기 스레드에서 바로): 자동 모드의 예열 작업을 취소합니다.
+    /// 게임 exe 가 실행됐을 때 (감시기 스레드에서 바로): 자동 모드의 예열 작업을 취소합니다.
     public void CancelWarm() => _relocator.CancelWarm();
 
     public void SetDiskReadCoordinator(DiskReadCoordinator coordinator) => _relocator.SetDiskReadCoordinator(coordinator);
@@ -563,7 +563,7 @@ public sealed class AutoMode
     /// 예열 유지 같은 다른 예열 작업이 함께 쓰는 취소 신호.
     public CancellationToken WarmToken => _relocator.WarmToken;
 
-    // 서비스 시작 뒤 첫 틱과 매 1 시간: 자동 모드의 게임 수를 한 줄로 (자동 모드가 꺼져 있으면 남기지 않음).
+    // 서비스 시작 뒤 첫 주기와 매 1 시간: 자동 모드의 게임 수를 한 줄로 (자동 모드가 꺼져 있으면 남기지 않음).
     private void LogSummaryIfDue()
     {
         AsterSettings s = _settings;
@@ -582,7 +582,7 @@ public sealed class AutoMode
             + $"relocating {Count(AutoStage.Relocating)}, done {Count(AutoStage.Done)}, prewarmed {prewarmed}, failed {Count(AutoStage.Failed)}, skipped {Count(AutoStage.Skipped)}");
     }
 
-    /// 서비스 시작 예열 뒤 추가로 예열할 게임: 최근에 한 순서로 prewarm_recent 개, 0 이면 전부, -1 이면 없음 (on_service_start 로 이미 도는 게임은 제외). 실제로 올리는 양은 예열 묶음의 RAM 예산이 정합니다.
+    /// 서비스 시작 예열 뒤 추가로 예열할 게임: 최근에 한 순서로 prewarm_recent 개, 0 이면 전부, -1 이면 없음 (on_service_start 로 이미 도는 게임은 제외). 실제로 예열하는 양은 예열 묶음의 RAM 예산이 정합니다.
     public IReadOnlyList<GameSettings> StartupRecent()
     {
         AsterSettings s = _settings;
@@ -620,7 +620,7 @@ public sealed class AutoMode
     {
         if (_recordOnly && _env.AnyRunning([.. _settings.Games.SelectMany(g => g.ExeNames).Distinct(StringComparer.OrdinalIgnoreCase)]))
         {
-            return; // 기록 전용: 발견은 런처 매니페스트를 게임 디스크에서 읽으므로 등록 게임이 도는 동안은 다음 차례 (1 시간 뒤) 로 미룸
+            return; // 기록 전용: 발견은 런처 매니페스트를 게임 디스크에서 읽으므로 등록 게임이 실행 중인 동안은 다음 차례 (1 시간 뒤) 로 미룸
         }
 
         Guard("discovery", () => _registry.DiscoverOnce());
@@ -630,7 +630,7 @@ public sealed class AutoMode
         }
     }
 
-    /// 발견 (처음 10 초 뒤, 이후 1 시간마다), 휴리스틱 (2 초마다), 트레이스 감시 (1 초마다) 를 취소될 때까지 돌립니다.
+    /// 발견 (처음 10 초 뒤, 이후 1 시간마다), 휴리스틱 (2 초마다), 추적 감시 (1 초마다) 를 취소될 때까지 돌립니다.
     public Task RunAsync(CancellationToken ct)
     {
         _ = ct.Register(_stop.Cancel);
@@ -642,7 +642,7 @@ public sealed class AutoMode
         Loop(HeuristicEvery, HeuristicEvery, "heuristic", _registry.HeuristicTick, ct),
         Loop(TraceEvery, TraceEvery, "trace", _tracer.Step, ct));
 
-    /// 서비스 종료: 돌고 있는 ETW 세션을 정리합니다.
+    /// 서비스 종료: 실행 중인 ETW 세션을 정리합니다.
     public void Shutdown()
     {
         _stop.Cancel();

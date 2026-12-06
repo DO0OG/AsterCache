@@ -5,7 +5,7 @@ using AsterCache.Windows;
 
 namespace AsterCache.Cli.Commands;
 
-/// CLI 에서의 안티치트 규칙: 설정을 읽을 때 Riot 규칙을 채우고 (서비스와 같음), 실시간 트레이스·학습은 금지 종류의 게임이면 세션을 열기 전에 거절합니다. 시험이 바꿔 끼우는 바깥 세계는 아래 두 개.
+/// CLI 에서의 안티치트 규칙: 설정을 읽을 때 Riot 규칙을 채우고 (서비스와 같음), 실시간 추적·학습은 금지 종류의 게임이면 세션을 열기 전에 거절합니다. 테스트가 바꿔 끼우는 바깥 세계는 아래 두 개.
 internal static class AntiCheatGuard
 {
     internal static Func<bool> VanguardInstalled { get; set; } = LauncherScan.IsVanguardInstalled;
@@ -46,7 +46,7 @@ internal static class AntiCheatGuard
 
     internal static AsterSettings Load(string config, string plans) => AntiCheat.WithRiotRule(SettingsStore.Load(config, plans), VanguardInstalled);
 
-    /// 트레이스를 걸면 안 되는 게임이면 거절 결과 (종료 코드 1) 를 쓰고 그 코드를, 아니면 null.
+    /// 추적을 걸면 안 되는 게임이면 거절 결과 (종료 코드 1) 를 쓰고 그 코드를, 아니면 null.
     internal static int? RefuseTrace(TextWriter o, string root, IEnumerable<string> exes)
     {
         string? kind = RegisteredKind(root);

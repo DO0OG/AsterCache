@@ -4,13 +4,13 @@ using AsterCache.Prefetch;
 
 namespace AsterCache.Service;
 
-/// 트레이스를 만들 수 없는 게임 (안티치트) 의 계획 입력 보충: 트레이스가 덮지 못한 엔진 프로필 구간을 트레이스 뒤에 우선순위 순으로 더합니다 (트레이스 ∪ 프로필).
+/// 추적을 만들 수 없는 게임 (안티치트) 의 계획 입력 보충: 추적이 포함하지 못한 엔진 프로필 구간을 추적 뒤에 우선순위 순으로 더합니다 (추적 ∪ 프로필).
 public static class ProfileSupplement
 {
     /// 보충 구간을 쪼개는 이벤트 크기: 한 이벤트의 길이 상한 (TraceEvents.MaxLength) 안.
     public const long PieceBytes = 16L << 20;
 
-    /// trace 의 고유 바이트(파일별 구간 합집합)가 capBytes 보다 작으면, profile(예산) 이 주는 우선순위 순 구간 중 trace 가 덮지 않은 부분을 capBytes 까지 trace 뒤에 더합니다.
+    /// trace 의 고유 바이트(파일별 구간 합집합)가 capBytes 보다 작으면, profile(예산) 이 주는 우선순위 순 구간 중 trace 가 포함하지 않은 부분을 capBytes 까지 trace 뒤에 더합니다.
     /// profile 에 넘기는 예산은 capBytes + trace 고유 바이트 (겹치는 만큼 빼도 capBytes 어치가 남도록). 보충이 없으면 trace 를 그대로 돌려줍니다. 경로 비교는 대소문자 무시.
     public static (IReadOnlyList<TraceEvent> Events, long SupplementBytes) Union(IReadOnlyList<TraceEvent> trace, long capBytes, Func<long, IReadOnlyList<TraceEvent>> profile)
     {

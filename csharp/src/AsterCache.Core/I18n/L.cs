@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 namespace AsterCache.Core.I18n;
 
 /// 화면·명령줄 문구 표 (ko, en). InvariantGlobalization 이라 .resx 위성 어셈블리와 CultureInfo 를 쓰지 못하므로 코드 안의 표로 둡니다.
-/// 서식 인자는 string.Format 의 {0} 자리표시자입니다. 표에 없는 키는 키 이름을 그대로 돌려줍니다 (시험이 코드의 모든 키가 표에 있는지 확인함).
+/// 서식 인자는 string.Format 의 {0} 자리표시자입니다. 표에 없는 키는 키 이름을 그대로 돌려줍니다 (테스트가 코드의 모든 키가 표에 있는지 확인함).
 public static partial class L
 {
     public const string Ko = "ko";
@@ -13,7 +13,7 @@ public static partial class L
     private const int PrimaryLanguageMask = 0x3FF;
     private const int KoreanPrimaryLanguage = 0x12;
 
-    /// 프로그램이 시작할 때 Resolve 로 정합니다. 정하기 전 (시험) 에는 ko.
+    /// 프로그램이 시작할 때 Resolve 로 정합니다. 정하기 전 (테스트) 에는 ko.
     public static string Current { get; set; } = Ko;
 
     public static bool IsLanguage(string? value) => value is Ko or En;

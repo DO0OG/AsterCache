@@ -4,7 +4,7 @@ using AsterCache.Core.Settings;
 
 namespace AsterCache.Service;
 
-/// 감시 간격 (시험은 짧게).
+/// 감시 간격 (테스트는 짧게).
 public sealed record RiotWatchTiming
 {
     /// 게임 흐름 단계를 묻는 간격 (챔피언 선택 중에도 같음).
@@ -23,7 +23,7 @@ public sealed record RiotWatchTiming
     public TimeSpan MaxBackoff { get; init; } = TimeSpan.FromSeconds(60);
 }
 
-/// 챔피언 선택 선읽기가 바깥 세계에 닿는 곳 전부. 시험은 가짜로 바꿉니다.
+/// 챔피언 선택 선읽기가 외부 시스템에 닿는 곳 전부. 테스트는 가짜로 바꿉니다.
 public sealed class RiotWatchEnv
 {
     public RiotWatchTiming Timing { get; init; } = new();
@@ -54,7 +54,7 @@ public sealed class RiotWatchEnv
 
 /// 리그 오브 레전드 챔피언 선택 선읽기 (설정 riot.champ_select_prewarm, 기본 꺼짐). Worker 가 별도 비동기 루프로 돌립니다 (30 초 재배치 루프·게임 시작 처리와 따로).
 /// 켜져 있고, 등록 게임 중 안티치트가 vanguard 이고 LeagueClient.exe 가 있는 게임이 있고, 클라이언트 실행 중일 때만 lockfile 로 로컬 API 에 접속해 단계를 봅니다.
-/// ChampSelect 동안 잠긴 챔피언 → 호버 챔피언 → 맵 순서로 데이터 파일을 WarmFiles 로 읽고, ChampSelect 를 벗어나거나 게임 exe 가 뜨면 즉시 취소합니다.
+/// ChampSelect 동안 잠긴 챔피언 → 호버 챔피언 → 맵 순서로 데이터 파일을 WarmFiles 로 읽고, ChampSelect 를 벗어나거나 게임 exe 가 시작되면 즉시 취소합니다.
 public sealed class RiotPhaseWatcher
 {
     public const string ClientExe = "LeagueClient.exe";
@@ -128,7 +128,7 @@ public sealed class RiotPhaseWatcher
     private static List<string> Names(string dir, string stem, IReadOnlyList<string> locales) =>
         [Path.Combine(dir, stem + ".wad.client"), .. locales.Select(l => Path.Combine(dir, stem + "." + l + ".wad.client"))];
 
-    /// 게임 exe 가 떴을 때 (감시기 스레드): 리그 오브 레전드 게임 exe 이면 도는 선읽기를 바로 취소하고, 단계가 ChampSelect 를 벗어날 때까지 새로 열지 않습니다.
+    /// 게임 exe 가 시작됐을 때 (감시기 스레드): 리그 오브 레전드 게임 exe 이면 실행 중인 선읽기를 바로 취소하고, 단계가 ChampSelect 를 벗어날 때까지 새로 열지 않습니다.
     public void NoteProcessStart(string exe)
     {
         if (FindGame(_settings()) is not { } g || IsClientExe(exe) || !g.ExeNames.Contains(exe, StringComparer.OrdinalIgnoreCase))

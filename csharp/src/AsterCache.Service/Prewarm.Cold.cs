@@ -10,7 +10,7 @@ using AsterCache.Windows;
 
 namespace AsterCache.Service;
 
-/// Prewarmer 의 기록 없는 (프로필·통째) 예열과 그 상주 표본.
+/// Prewarmer 의 기록 없는 (프로필·설치 폴더 전체) 예열과 그 상주 표본.
 public sealed partial class Prewarmer
 {
     /// 기록 없이 예열한 게임의 재예열 점검 표본 (그 게임이 지금도 기록 없는 예열 대상이고 예열한 적이 있을 때만), 아니면 null.
@@ -22,7 +22,7 @@ public sealed partial class Prewarmer
         }
     }
 
-    /// 게임 시작 때 핫 집합이 RAM 에 있는 비율 (%): 표본 몇 곳 (CacheProbe.PickSamples 규모) 을 읽어 느리지 않은 곳의 비율. 잴 표본이 없으면 null.
+    /// 게임 시작 때 핫 범위 목록이 RAM 에 있는 비율 (%): 표본 몇 곳 (CacheProbe.PickSamples 규모) 을 읽어 느리지 않은 곳의 비율. 잴 표본이 없으면 null.
     public int? HitPercent(GameSettings game)
     {
         ProbeResult? p = ColdSamples(game) is { } samples ? ProbeSamplesForGame(game, samples, "hit percent") : ProbeReadMsForGame(game, "hit percent");
@@ -47,7 +47,7 @@ public sealed partial class Prewarmer
         return !reduced && LastWarmed(game.Name) is { } prev && now - prev < cooldown ? $"cooldown ({Math.Ceiling((cooldown - (now - prev)).TotalMinutes)} min left)" : null;
     }
 
-    // 기록 (원시 트레이스·prefetch 기록) 이 없는 게임: 설치 폴더가 예산 이하면 통째로, 크면 엔진 프로필로. 쿨다운은 항상 지킵니다 (같은 폴더를 연달아 두 번 읽지 않게): 재예열도 쿨다운 안이면 다음 점검으로 미룸.
+    // 기록 (원시 추적·prefetch 기록) 이 없는 게임: 설치 폴더가 예산 이하면 전체를, 크면 엔진 프로필로. 쿨다운은 항상 지킵니다 (같은 폴더를 연달아 두 번 읽지 않게): 재예열도 쿨다운 안이면 다음 점검으로 미룸.
     // 순서: 드라이브 거부 (시스템 SSD·SSD·판정 불가) → 게임 실행 중 → 쿨다운 → 디스크 유휴 → RAM 예산 → 폴더 열거 (비싼 일은 마지막).
     private PrewarmResult RunCold(GameSettings game, string why, DateTimeOffset now, CancellationToken ct, long usedMib, bool trigger)
     {
@@ -77,13 +77,13 @@ public sealed partial class Prewarmer
         long held = usedMib + ColdMib(game.Name);
         long avail = _env.AvailableRamMib();
         long availBudget = avail - game.Prewarm.MinFreeRamMib - held; // MiB
-        long ram = Math.Min(availBudget, PhysCapMib() - held); // min(예열 예산, 가용 RAM - 여유) - 이미 올린 양
+        long ram = Math.Min(availBudget, PhysCapMib() - held); // min(예열 예산, 가용 RAM - 여유) - 이미 예열한 양
         long fullMib = !a.FullPrewarm ? 0 : Math.Min(a.FullPrewarmMaxMib > 0 ? a.FullPrewarmMaxMib : DefaultFullPrewarmMib, availBudget);
         long profileMib = !a.EngineProfiles ? 0 : a.FullPrewarm && a.FullPrewarmMaxMib > 0 ? Math.Min(ram, fullMib) : ram;
         string windowKey = string.Empty; // 계기 없는 읽기의 남은 양이 계획 창을 줄였으면 그 크기: 줄어든 창에서 못 맞춘 프로필을 _coldReduced 에 기억해, 시작 계기의 예열은 쿨다운을 적용하지 않고 더 큰 범위를 읽게 함
         if (skip is null && DiskReadLedger.Current == ReadPurpose.Idle)
         {
-            // 계기 없는 읽기 (자동 틱, 주기 재예열) 는 게임 몫과 드라이브 남은 양 가운데 작은 값까지만 읽음: 기록이 없어 목록 크기를 모르는 게임은 IdleReadRoom 이 줄이지 못하므로 계획 창을 여기서 줄임
+            // 계기 없는 읽기 (자동 주기, 주기 재예열) 는 게임 할당량과 드라이브 남은 양 가운데 작은 값까지만 읽음: 기록이 없어 목록 크기를 모르는 게임은 IdleReadRoom 이 줄이지 못하므로 계획 창을 여기서 줄임
             long left = IdleReadRemaining(game) >> 20;
             windowKey = left < Math.Max(fullMib, profileMib) ? $"|{left}" : string.Empty;
             (fullMib, profileMib) = (Math.Min(fullMib, left), Math.Min(profileMib, left));
@@ -147,7 +147,7 @@ public sealed partial class Prewarmer
 
         if (stats is { Bytes: > 0 })
         {
-            NoteReadBytes(game, stats.Bytes, stats.Seconds); // 하루 읽기 집계: 자동 틱이 시작한 읽기는 Idle (상한 대상), 게임·런처·서비스 시작이 시작한 읽기는 Trigger (세기만 함). 취소돼 일부만 읽어도 읽은 만큼 셈
+            NoteReadBytes(game, stats.Bytes, stats.Seconds); // 하루 읽기 집계: 자동 주기가 시작한 읽기는 Idle (상한 대상), 게임·런처·서비스 시작이 시작한 읽기는 Trigger (세기만 함). 취소돼 일부만 읽어도 읽은 만큼 셈
         }
 
         if (skip is not null || stats is null)
@@ -227,6 +227,6 @@ public sealed partial class Prewarmer
         }
     }
 
-    // 안티치트 게임은 기록 (트레이스) 을 만들지 않으므로 "trace needed" 라고 하지 않습니다.
+    // 안티치트 게임은 기록 (추적) 을 만들지 않으므로 "trace needed" 라고 하지 않습니다.
     private string ProfileSkip(GameSettings game) => AntiCheat.ForbidsTrace(game.AntiCheat) || AntiCheat.ForbidsTrace(_env.AntiCheatOf(game)) ? "no profile" : "no profile; trace needed";
 }

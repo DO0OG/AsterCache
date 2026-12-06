@@ -34,7 +34,7 @@ public static class OrbitApply
             seen[index] = true;
         }
 
-        // Build 는 L 을 끝까지 덮어야 합니다. 끝이 어긋나면 일부 op 를 잃으므로 적용하지 않습니다.
+        // Build 는 L 을 끝까지 채워야 합니다. 끝이 어긋나면 일부 op 를 잃으므로 적용하지 않습니다.
         int covered = set.Segments.Count == 0 ? set.HeadCount : set.Segments[^1].Start + set.Segments[^1].Count;
         if (covered != ops.Count)
         {
@@ -146,7 +146,7 @@ public static class OrbitApply
         return true;
     }
 
-    /// Trace 원본이 빠진 재채점 사본에서는 B 의 보존 접두와 세그먼트 순열로 head 크기를 복원합니다.
+    /// Trace 원본이 없는 재채점 사본에서는 B 의 보존 접두와 세그먼트 순열로 head 크기를 복원합니다.
     internal static bool TryInferHeadBytes(IReadOnlyList<ReadOp> incumbent, IReadOnlyList<ReadOp> candidate,
         long defaultHeadBytes, out long inferredHeadBytes, out string reason)
     {

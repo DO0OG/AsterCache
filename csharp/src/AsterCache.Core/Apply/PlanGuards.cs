@@ -6,10 +6,10 @@ using AsterCache.Core.Volume;
 
 namespace AsterCache.Core.Apply;
 
-/// relayout/apply.py 의 계획 거부 검사와 존 확인: inside, check_roots, check_plan, done_prefix, check_zone_free, resolve_zone.
+/// relayout/apply.py 의 계획 거부 검사와 재배치 영역 확인: inside, check_roots, check_plan, done_prefix, check_zone_free, resolve_zone.
 public static class PlanGuards
 {
-    /// 자동 존 시작 정렬 (클러스터). 4 = 16 KiB (4 KiB 클러스터), 섀도 복사본에 맞는 크기.
+    /// 자동 재배치 영역 시작 정렬 (클러스터). 4 = 16 KiB (4 KiB 클러스터), 섀도 복사본에 맞는 크기.
     public const long ZoneAlign = 4;
 
     /// os.path.normcase: 소문자, '/' 를 역슬래시로.
@@ -185,7 +185,7 @@ public static class PlanGuards
     }
 
     /// 남은 목표 클러스터는 비어 있거나 계획 자신의 파일이 차지해야 합니다 (이동이 먼저 비웁니다).
-    /// reserved: 다른 게임 계획이 예약한 존 범위. 남은 목표가 겹치면 같은 zone_not_free 로 거절합니다.
+    /// reserved: 다른 게임 계획이 예약한 재배치 영역 범위. 남은 목표가 겹치면 같은 zone_not_free 로 거절합니다.
     public static void CheckZoneFree(PlanFile plan, VolumeBitmap bitmap, Func<string, IReadOnlyList<Extent>?> extents,
         IReadOnlyList<(long Lcn, long Clusters)>? reserved = null, IReadOnlySet<string>? ignoredPaths = null)
     {
@@ -215,12 +215,12 @@ public static class PlanGuards
         }
     }
 
-    /// 존 시작을 정하고 (계획에 없으면 비트맵의 빈 구간) 목표를 확인합니다.
+    /// 재배치 영역 시작을 정하고 (계획에 없으면 비트맵의 빈 구간) 목표를 확인합니다.
     public static PlanFile ResolveZone(PlanFile plan, IVolume vol, Func<string, IReadOnlyList<Extent>?> extents) =>
         ResolveZone(plan, vol, extents, null, out _);
 
     /// journalPath 를 주면, 이미 정한 존이 다른 파일에 막혔고 (zone_not_free) 그 저널에 끝나지 않은 단계가 없으며 계획이 제자리 조각 없이
-    /// 존 오프셋만으로 된 것이면 (in_place_bytes == 0) 새 빈 구간을 찾아 목표를 옮깁니다 (rezoned = true). 이어할 단계가 있으면 기존처럼 거부합니다.
+    /// 재배치 영역 오프셋만으로 된 것이면 (in_place_bytes == 0) 새 빈 구간을 찾아 목표를 옮깁니다 (rezoned = true). 이어할 단계가 있으면 기존처럼 거부합니다.
     public static PlanFile ResolveZone(PlanFile plan, IVolume vol, Func<string, IReadOnlyList<Extent>?> extents, string? journalPath, out bool rezoned,
         IReadOnlyList<(long Lcn, long Clusters)>? reserved = null, IReadOnlySet<string>? ignoredPaths = null)
     {

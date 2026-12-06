@@ -14,7 +14,7 @@ public sealed class UpdateHttp : IDisposable
     private readonly HttpClient _client;
     private readonly UpdateLimits _limits;
 
-    /// handler 를 주면 그것을 씁니다 (시험용 가짜). 없으면 리디렉션 자동 추적을 끈 기본 핸들러.
+    /// handler 를 주면 그것을 씁니다 (테스트용 가짜). 없으면 리디렉션 자동 추적을 끈 기본 핸들러.
     public UpdateHttp(string productVersion, UpdateLimits limits, HttpMessageHandler? handler = null)
     {
         _limits = limits;

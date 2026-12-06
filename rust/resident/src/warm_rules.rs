@@ -1,5 +1,5 @@
-//! 게임이 없을 때의 올리기(R-2)를 정하는 규칙: 대상 고르기, 읽을 양, 디스크가 한가한지. 순수 코드입니다.
-//! 디스크 한가함 판정은 `Prewarm.DiskGate.cs`·`SystemProbes.cs` 의 `DiskActivity` 를 옮긴 것입니다.
+//! 게임이 실행 중이 아닐 때의 예열(R-2)을 정하는 규칙: 대상 고르기, 읽을 양, 디스크가 유휴 상태인지. 순수 코드입니다.
+//! 디스크 유휴 상태 판정은 `Prewarm.DiskGate.cs`·`SystemProbes.cs` 의 `DiskActivity` 를 옮긴 것입니다.
 
 use crate::constants::{
     DISK_BUSY_BYTES_PER_SEC, DISK_BUSY_IDLE_PERCENT, DISK_OBSERVE_EVERY_MS, FOREIGN_BUSY_BYTES_PER_SEC, FOREIGN_WINDOW_MAX_MS, FOREIGN_WINDOW_MIN_MS, MIB, PROBE_EVERY_MS, PROBE_RETRY_MS,
@@ -9,7 +9,7 @@ use crate::plan::{Game, Plan};
 use std::cmp::Reverse;
 use std::collections::VecDeque;
 
-/// 올릴 게임 하나: 가장 최근에 한 게임. 올릴 집합과 `idle_warm` 이 있는 게임 가운데 `usable`(변경 감시가 서 있고 쉬는 중이 아님 등)인 것만 후보입니다.
+/// 예열할 게임 하나: 가장 최근에 한 게임. 예열할 범위 목록과 `idle_warm` 이 있는 게임 가운데 `usable`(변경 감시가 서 있고 일시 중지 중이 아님 등)인 것만 후보입니다.
 pub fn choose_target(plan: &Plan, usable: &dyn Fn(&Game) -> bool) -> Option<usize> {
     let eligible = |i: &usize| plan.games[*i].warm_set().is_some() && usable(&plan.games[*i]);
     let mut best: Option<(usize, u64)> = None;
@@ -23,8 +23,8 @@ pub fn choose_target(plan: &Plan, usable: &dyn Fn(&Game) -> bool) -> Option<usiz
     best.map(|(i, _)| i)
 }
 
-/// 한 빠짐 확인 회차에서 확인할 게임을 차례대로: 올릴 집합이 있고 `usable` 인 게임 전부.
-/// 최근에 끝난 플레이가 가까운 게임부터, 플레이 기록이 없는 게임은 맨 뒤(그 안에서는 지시 파일 순서)입니다.
+/// 한 캐시 점검 회차에서 점검할 게임을 차례대로: 예열할 범위 목록이 있고 `usable` 인 게임 전부.
+/// 최근에 끝난 플레이가 가까운 게임부터, 플레이 기록이 없는 게임은 맨 뒤(그 안에서는 계획 파일 순서)입니다.
 pub fn probe_order(plan: &Plan, usable: &dyn Fn(&Game) -> bool) -> Vec<usize> {
     let mut order: Vec<usize> = (0..plan.games.len()).filter(|&i| plan.games[i].warm_set().is_some() && usable(&plan.games[i])).collect();
     order.sort_by_key(|&i| {
@@ -34,7 +34,7 @@ pub fn probe_order(plan: &Plan, usable: &dyn Fn(&Game) -> bool) -> Vec<usize> {
     order
 }
 
-/// 빠짐 확인 회차의 진행: 회차를 시작할 때 게임 순서를 받아 두고 호출마다 하나씩 꺼냅니다.
+/// 캐시 점검 회차의 진행: 회차를 시작할 때 게임 순서를 받아 두고 호출마다 하나씩 꺼냅니다.
 /// 다음 회차는 이번 회차를 시작한 때부터 `PROBE_EVERY_MS` 뒤입니다. 디스크가 바쁘거나 관측하지 못해 확인을 시작하지 못한 게임은 그 회차의 끝으로 되돌려
 /// `PROBE_RETRY_MS` 뒤에 다시 시도하고 (그 시각 전에는 다른 게임을 먼저 보며, 다음 회차가 시작되면 남은 것은 버림), 예산이 없어 건너뛴 게임은 되돌리지 않고 다음 회차에서 봅니다.
 #[derive(Debug, Default)]
@@ -77,7 +77,7 @@ impl ProbeRound {
         self.next_start_ms = self.next_start_ms.min(at_ms);
     }
 
-    /// 서비스 시작·새 지시 파일 세대·날짜 바뀜: 진행 중인 회차를 버리고 다음 호출에서 바로 새 회차를 시작하게 합니다.
+    /// 서비스 시작·새 계획 파일 세대·날짜 바뀜: 진행 중인 회차를 버리고 다음 호출에서 바로 새 회차를 시작하게 합니다.
     pub fn restart_now(&mut self, now_ms: u64) {
         self.pending.clear();
         self.retry.clear();
@@ -92,7 +92,7 @@ pub struct DiskReadDelayWindow {
 }
 
 impl DiskReadDelayWindow {
-    /// 캐시에 없던 읽기의 지연을 셉니다 (64 KiB 올리기와 4 KiB 빠짐 확인 모두: 크기와 상관없이 250 ms 이상 걸린 읽기는 느린 읽기).
+    /// 캐시에 없던 읽기의 지연을 셉니다 (64 KiB 예열과 4 KiB 캐시 점검 모두: 크기와 상관없이 250 ms 이상 걸린 읽기는 느린 읽기).
     pub fn observe(&mut self, cache_hit: bool, elapsed_ms: f64) {
         if cache_hit {
             return;
@@ -161,7 +161,7 @@ impl ForeignLoadWindow {
     }
 }
 
-/// 이번에 읽어도 되는 양의 상한: 집합 크기, 올린 뒤에도 가용 메모리가 바닥(지시 파일의 `hold_floor_mib`) 밑으로 내려가지 않을 양, 오늘 그 디스크에 남은 예산 가운데 가장 작은 값.
+/// 이번에 읽어도 되는 양의 상한: 범위 목록 크기, 예열한 뒤에도 가용 메모리가 하한(계획 파일의 `hold_floor_mib`) 밑으로 내려가지 않을 양, 오늘 그 디스크에 남은 예산 가운데 가장 작은 값.
 /// 가용 메모리를 모르면 0 (읽지 않음).
 pub fn warm_allowance(set_bytes: u64, available_mib: Option<u64>, floor_mib: u64, daily_room: u64) -> u64 {
     let headroom = available_mib.map_or(0, |a| a.saturating_sub(floor_mib).saturating_mul(MIB));
@@ -174,7 +174,7 @@ pub struct DiskCounters {
     pub disk_number: u32,
     pub read_bytes: u64,
     pub write_bytes: u64,
-    /// 읽기와 쓰기 요청 수의 누계: 쉬는 시간 비율이 믿을 만한 구간인지 가르는 데 씁니다.
+    /// 읽기와 쓰기 요청 수의 누계: 유휴 시간 비율이 믿을 만한 구간인지 가르는 데 씁니다.
     pub requests: u64,
     /// 조회한 순간 처리 중인 요청 수: 구간을 가로지르는 긴 요청은 끝나지 않아 요청 수 누계에 잡히지 않음.
     pub queue_depth: u64,
@@ -187,15 +187,15 @@ pub enum DiskState {
     Idle,
     /// 우리가 읽기를 멈춘 구간에 다른 읽기·쓰기가 보임.
     Busy,
-    /// 표본이 모자라거나 이상함: 한가하다고 보지 않습니다.
+    /// 표본이 모자라거나 이상함: 유휴 상태라고 보지 않습니다.
     Unknown,
 }
 
-/// 우리 읽기를 멈춘 구간의 앞뒤 표본으로 판정: 처리량(읽기+쓰기)이 4 MiB/초 이상이거나, 요청이 있었던 디스크의 쉬는 시간 비율이 75% 미만이면 바쁨.
-/// 쉬는 시간 누계(`IdleTime`)는 요청이 없는 디스크에서 고르게 늘지 않고 몇 초 주기로 몰아서 늘어나, 읽기·쓰기가 하나도 없는 0.8 초 구간에서도 0~90% 로 읽힙니다
-/// (이 PC 의 게임 디스크 실측: 요청·바이트가 모두 0 인 0.8 초 구간 23 개 가운데 19 개가 75% 미만). 그래서 요청이 하나도 없던 구간은 쉬는 시간 비율을 보지 않고 한가함으로 봅니다.
+/// 우리 읽기를 멈춘 구간의 앞뒤 표본으로 판정: 처리량(읽기+쓰기)이 4 MiB/초 이상이거나, 요청이 있었던 디스크의 유휴 시간 비율이 75% 미만이면 바쁨.
+/// 유휴 시간 누계(`IdleTime`)는 요청이 없는 디스크에서 고르게 늘지 않고 몇 초 주기로 몰아서 늘어나, 읽기·쓰기가 하나도 없는 0.8 초 구간에서도 0~90% 로 읽힙니다
+/// (이 PC 의 게임 디스크 실측: 요청·바이트가 모두 0 인 0.8 초 구간 23 개 가운데 19 개가 75% 미만). 그래서 요청이 하나도 없던 구간은 유휴 시간 비율을 보지 않고 유휴 상태로 봅니다.
 /// 앞뒤 표본 가운데 하나라도 처리 중인 요청(대기열 깊이)이 있으면 요청이 없던 구간으로 보지 않습니다.
-/// shortcut: 탐색이 드는 디스크(HDD)인지 가리지 않고 쉬는 시간 비율을 모든 디스크에 적용합니다 (SSD 는 병렬 처리라 한가해도 바쁨으로 읽힐 수 있음). SSD 게임 디스크를 다루게 되면 탐색 비용 조회를 더할 것.
+/// shortcut: 탐색이 드는 디스크(HDD)인지 가리지 않고 유휴 시간 비율을 모든 디스크에 적용합니다 (SSD 는 병렬 처리라 유휴 상태여도 바쁨으로 읽힐 수 있음). SSD 게임 디스크를 다루게 되면 탐색 비용 조회를 더할 것.
 pub fn disk_state(before: &[DiskCounters], after: &[DiskCounters]) -> DiskState {
     if before.is_empty() || before.len() != after.len() {
         return DiskState::Unknown;
@@ -272,7 +272,7 @@ mod tests {
         assert_eq!(choose_target(&plan_with((true, Some(5)), (false, Some(9))), &|_| true), Some(0));
         assert_eq!(choose_target(&plan_with((false, Some(5)), (false, Some(9))), &|_| true), None);
         let example = parse(include_bytes!("../tests/data/plan_v3_example.json")).unwrap();
-        assert_eq!(choose_target(&example, &|_| true), Some(0)); // VALORANT 은 집합이 없음
+        assert_eq!(choose_target(&example, &|_| true), Some(0)); // VALORANT 은 범위 목록이 없음
     }
 
     #[test]
@@ -361,7 +361,7 @@ mod tests {
             window.observe(false, 1.0);
         }
         assert!(!window.disk_busy());
-        // 4 KiB 빠짐 확인 읽기도 같은 규칙: 느린 읽기 두 번이면 바쁨
+        // 4 KiB 캐시 점검 읽기도 같은 규칙: 느린 읽기 두 번이면 바쁨
         window.observe(false, 500.0);
         assert!(!window.disk_busy());
         window.observe(false, 500.0);
@@ -375,7 +375,7 @@ mod tests {
     #[test]
     fn our_own_reads_alone_never_look_like_another_program() {
         let mut window = ForeignLoadWindow::default();
-        // 100 MiB/초로 읽고, 디스크는 우리가 센 것의 1.0005 배(미리 읽기 몫)를 읽음
+        // 100 MiB/초로 읽고, 디스크는 우리가 센 것의 1.0005 배(미리 읽기 비율)를 읽음
         for i in 0..40u64 {
             let own = i * 10 * MIB;
             assert!(!window.push(sample(i * 100, own + own / 2000, 0, own)), "false stop at {i}");
@@ -416,7 +416,7 @@ mod tests {
     fn r2_allowance_is_the_smallest_of_set_headroom_and_daily_room() {
         assert_eq!(warm_allowance(100 * MIB, Some(10_000), 4096, 1000 * MIB), 100 * MIB);
         assert_eq!(warm_allowance(3000 * MIB, Some(5000), 4096, 4000 * MIB), 904 * MIB); // 5000 - 4096
-        assert_eq!(warm_allowance(3000 * MIB, Some(5000), 2048, 4000 * MIB), 2952 * MIB); // 바닥은 지시 파일이 정함
+        assert_eq!(warm_allowance(3000 * MIB, Some(5000), 2048, 4000 * MIB), 2952 * MIB); // 하한은 계획 파일이 정함
         assert_eq!(warm_allowance(100 * MIB, Some(10_000), 4096, 7 * MIB), 7 * MIB);
         assert_eq!(warm_allowance(100 * MIB, Some(4096), 4096, u64::MAX), 0);
         assert_eq!(warm_allowance(100 * MIB, Some(100), 4096, u64::MAX), 0);
@@ -451,14 +451,14 @@ mod tests {
 
     #[test]
     fn r2_a_window_without_any_request_is_idle_whatever_the_idle_time_counter_shows() {
-        // 요청도 바이트도 없는데 쉬는 시간 누계가 0 인 구간 (누계가 몰아서 늘어나는 디스크의 실측 모양)
+        // 요청도 바이트도 없는데 유휴 시간 누계가 0 인 구간 (누계가 몰아서 늘어나는 디스크의 실측 모양)
         let b = disk(0, 0, 0, 0);
         assert_eq!(disk_state(&[b], &[disk(0, 0, 0, 8_000_000)]), DiskState::Idle);
-        // 요청이 있으면 쉬는 시간 비율을 그대로 봄
+        // 요청이 있으면 유휴 시간 비율을 그대로 봄
         let mut one_request = disk(0, 0, 0, 8_000_000);
         one_request.requests = 1;
         assert_eq!(disk_state(&[b], &[one_request]), DiskState::Busy);
-        // 끝난 요청은 없어도 처리 중인 요청이 있으면 (대기열 깊이 1) 쉬는 시간 비율을 그대로 봄
+        // 끝난 요청은 없어도 처리 중인 요청이 있으면 (대기열 깊이 1) 유휴 시간 비율을 그대로 봄
         let mut in_flight = disk(0, 0, 0, 8_000_000);
         in_flight.queue_depth = 1;
         assert_eq!(disk_state(&[b], &[in_flight]), DiskState::Busy);

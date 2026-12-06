@@ -23,7 +23,7 @@ internal static class TierCommand
 
     public static readonly ArgOption[] CleanOptions = [new("data-dir")];
 
-    /// 시험이 바꿔 끼우는 바깥 세계: 관리자 판정, 파일 시스템, 'X:' 가 HDD 인가, 게임 실행 여부, 안티치트, 시스템 드라이브.
+    /// 테스트가 바꿔 끼우는 바깥 세계: 관리자 판정, 파일 시스템, 'X:' 가 HDD 인가, 게임 실행 여부, 안티치트, 시스템 드라이브.
     internal static Func<bool> IsAdmin { get; set; } = Elevation.IsAdmin;
 
     internal static Func<ITierFs> Fs { get; set; } = () => new TierFs(new IoPriorityHint(_ => { }));
@@ -36,7 +36,7 @@ internal static class TierCommand
 
     internal static Func<string> SystemDrive { get; set; } = () => Path.GetPathRoot(Environment.GetFolderPath(Environment.SpecialFolder.Windows))![..2].ToUpperInvariant();
 
-    /// 사본 폴더 선택 (시험이 바꿔 끼움: 시험 임시 폴더는 HDD 와 SSD 판정을 따로 줄 수 없어서).
+    /// 사본 폴더 선택 (테스트가 바꿔 끼움: 테스트 임시 폴더는 HDD 와 SSD 판정을 따로 줄 수 없어서).
     internal static Func<SsdTierSettings, ITierFs, TierRootChoice> ResolveRoot { get; set; } = (t, fs) => TierRoot.Resolve(t, SystemDrive(), fs.FixedDrives(), IsHdd, fs.FreeBytes);
 
     public static int Status(ParsedArgs a, TextWriter o)

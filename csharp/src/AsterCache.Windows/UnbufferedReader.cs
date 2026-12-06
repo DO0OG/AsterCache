@@ -9,7 +9,7 @@ namespace AsterCache.Windows;
 /// Python bench/replay.UnbufferedReader 와 relayout/mover._read_unbuffered.
 public sealed unsafe class UnbufferedReader : IDisposable
 {
-    private const int Sector = 4096; // 512e 와 4Kn 모두 덮음
+    private const int Sector = 4096; // 512e 와 4Kn 모두 지원함
 
     private readonly uint _share;
     private readonly IoPriorityHint? _hint;

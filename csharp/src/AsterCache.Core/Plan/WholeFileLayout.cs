@@ -21,28 +21,28 @@ public enum Placement
     LargePieces,
 }
 
-/// 큰 조각 배치로 고른 파일의 한 구간 [Vcn, Vcn + Clusters). Rank 는 구간이 처음 접근되는 핫 범위의 order 위치 (zone 안 순서를 통째 파일과 함께 정함).
+/// 큰 조각 배치로 고른 파일의 한 구간 [Vcn, Vcn + Clusters). Rank 는 구간이 처음 접근되는 핫 범위의 order 위치 (zone 안 순서를 파일 단위 배치 파일과 함께 정함).
 public sealed record PieceDecision(long Vcn, long Clusters, long HotClusters, long Rank);
 
-/// 파일 하나의 배치 결정. Reason 은 제자리일 때의 사유 (통째·큰 조각이면 null). Rank 는 파일이 처음 접근되는 핫 범위의 order 위치, Pieces 는 큰 조각 배치일 때의 구간 (VCN 순).
+/// 파일 하나의 배치 결정. Reason 은 제자리일 때의 사유 (파일 단위 배치·큰 조각이면 null). Rank 는 파일이 처음 접근되는 핫 범위의 order 위치, Pieces 는 큰 조각 배치일 때의 구간 (VCN 순).
 public sealed record FileDecision(string Path, int FirstAccess, long HotClusters, long FileClusters, Placement Placement, string? Reason, IReadOnlyList<PieceDecision>? Pieces = null, long Rank = 0);
 
-/// 통째 배정 결과: 작업·통계·접근 순서 (ZoneAllocator 와 같은 모양) 와 실제로 쓴 파일별 결정 (구멍이 있어 제자리로 내린 파일 반영).
-/// Offsets: 통째 파일마다 zone 시작에서 그 파일이 놓일 자리까지의 클러스터 수 (이미 그 자리에 있어 작업이 없는 파일 포함).
+/// 파일 단위 배정 결과: 작업·통계·접근 순서 (ZoneAllocator 와 같은 모양) 와 실제로 쓴 파일별 결정 (구멍이 있어 제자리로 내린 파일 반영).
+/// Offsets: 파일 단위 배치 파일마다 zone 시작에서 그 파일이 놓일 자리까지의 클러스터 수 (이미 그 자리에 있어 작업이 없는 파일 포함).
 /// PieceOffsets: 큰 조각마다 (경로, 시작 vcn) 별 zone 시작 기준 자리.
 public sealed record WholePlan(AllocResult Alloc, IReadOnlyList<FileDecision> Decisions, IReadOnlyDictionary<string, long> Offsets,
     IReadOnlyDictionary<(string Path, long Vcn), long>? PieceOffsets = null);
 
 /// 파일 전체를 한 조각으로 zone 에 놓는 배치 (예약 드라이브 최적화가 한 조각 파일은 옮기지 않는다는 관찰에 기대). ZoneAllocator 는 건드리지 않고 옆에 둠: ranges 방식이 설정으로 계속 쓰임.
-/// 계획 형식은 version 을 올리지 않고 stats 의 표지 (layout_rule) 로 구분합니다: 표지가 없으면 예전 범위 계획, 알려진 키 밖의 stats 는 읽을 때 그대로 보존됨.
+/// 계획 형식은 version 을 높이지 않고 stats 의 표지 (layout_rule) 로 구분합니다: 표지가 없으면 예전 범위 계획, 알려진 키 밖의 stats 는 읽을 때 그대로 보존됨.
 public static class WholeFileLayout
 {
-    /// 계획 stats 의 표지: 통째 배치 규칙으로 만든 계획.
+    /// 계획 stats 의 표지: 파일 단위 배치 규칙으로 만든 계획.
     public const string RuleKey = "layout_rule";
 
     public const long RuleVersion = 1;
 
-    /// 계획 stats: 통째로 놓은 파일 경로 (첫 접근 순).
+    /// 계획 stats: 파일 단위로 놓은 파일 경로 (첫 접근 순).
     public const string WholeFilesKey = "whole_files";
 
     /// 계획 stats: 제자리로 둔 파일 수의 사유별 합 (진단용).
@@ -57,7 +57,7 @@ public static class WholeFileLayout
 
     public const string LargeOffsetsKey = "large_offsets";
 
-    /// 큰 조각의 최소 길이: 예약 드라이브 최적화를 46분 넘게 돌린 시험 (2026-11-23) 에서 조각 1~56 MiB 는 56개 중 1개만, 64 MiB 는 9개 중 6개, 80 MiB 는 9개 중 9개, 128 MiB 는 10개 중 10개가 제자리에 남아 경계인 64 MiB 를 피함.
+    /// 큰 조각의 최소 길이: 예약 드라이브 최적화를 46분 넘게 돌린 테스트 (2026-11-23) 에서 조각 1~56 MiB 는 56개 중 1개만, 64 MiB 는 9개 중 6개, 80 MiB 는 9개 중 9개, 128 MiB 는 10개 중 10개가 제자리에 남아 경계인 64 MiB 를 피함.
     public const long LargePieceMinBytes = 80L << 20;
 
     /// 큰 조각으로 고르는 구간의 핫 바이트 비율 하한 (구간 길이 대비).
@@ -71,12 +71,12 @@ public static class WholeFileLayout
     public const string ZoneFullReason = "zone_full";
     public const string UnknownSizeReason = "unknown_size";
 
-    /// 통째 배치 대상 파일 크기의 상한: 핫 바이트의 이 배수.
+    /// 파일 단위 배치 대상 파일 크기의 상한: 핫 바이트의 이 배수.
     public const double WholeFileRatio = 2.0;
 
-    /// 파일별로 통째로 놓을지, 큰 조각 몇 개만 놓을지, 제자리에 둘지 정함 (디스크를 읽지 않는 순수 함수). 결과는 첫 접근 순서.
+    /// 파일별로 파일 단위로 놓을지, 큰 조각 몇 개만 놓을지, 제자리에 둘지 정함 (디스크를 읽지 않는 순수 함수). 결과는 첫 접근 순서.
     /// 규칙 (처음 맞는 것): 호출자가 준 제자리 사유 (가변·옮길 수 없음·구멍 있는 스파스) → 크기 모름 → 크기 > 핫 × ratio (스파스가 아니고 largePieceMinBytes > 0 이면 큰 조각 배치를 먼저 따짐: 아래) →
-    /// 크기 > maxFileBytes (하루 예산) → 후보 (통째 파일과 큰 조각을 첫 접근 순서로 섞은 것) 의 크기 누적이 capacityClusters 를 넘는 첫 후보부터 끝까지 (늦게 접근하는 것부터 제자리, ZoneAllocator 의 가득 참 규칙과 같은 모양).
+    /// 크기 > maxFileBytes (하루 예산) → 후보 (파일 단위 배치 파일과 큰 조각을 첫 접근 순서로 섞은 것) 의 크기 누적이 capacityClusters 를 넘는 첫 후보부터 끝까지 (늦게 접근하는 것부터 제자리, ZoneAllocator 의 가득 참 규칙과 같은 모양).
     /// 큰 조각 배치: 파일을 largePieceMinBytes 길이 (16 클러스터 배수로 올림) 의 구간으로 나눠 (끝에 걸려 그 길이가 안 되는 구간은 뺌) 핫 비율이 LargePieceHotRatio 이상인 구간을 고르고 이웃한 구간은 하나로 합침.
     /// shortcut: 스파스 파일은 큰 조각 대상에서 뺌 (잔여 재계획과 검사가 스파스 조각 규칙을 따로 가짐), 필요해지면 그 규칙에 맞춰 넓힘.
     public static List<FileDecision> Classify(IReadOnlyList<PlanRange> order, IReadOnlyDictionary<string, long> sizes, long clusterBytes, long capacityClusters,
@@ -231,20 +231,20 @@ public static class WholeFileLayout
         return result;
     }
 
-    /// 파일을 통째로 놓을 수 없는 사유 (가변 파일, 옮길 수 없는 파일, 구멍 있는 스파스), 없으면 null. 계획을 처음 만들 때와 예전 계획을 이행할 때가 같은 규칙을 씀.
+    /// 파일을 파일 단위로 놓을 수 없는 사유 (가변 파일, 옮길 수 없는 파일, 구멍 있는 스파스), 없으면 null. 계획을 처음 만들 때와 예전 계획을 이행할 때가 같은 규칙을 씀.
     public static string? InPlaceReason(string path, IReadOnlyList<Extent>? extents, long size, long clusterBytes, bool sparse, Func<string, bool>? unmovable) =>
         VolatileFiles.Ignored(path) ? VolatileReason
         : unmovable?.Invoke(path) == true ? UnmovableReason
         : sparse && HasHoles(extents, CeilDiv(size, clusterBytes)) ? SparseHolesReason : null;
 
-    /// 파일의 [0, fileClusters) 가 디스크 구간으로 빠짐없이 덮이지 않으면 (구멍 있는 스파스 등) true: 한 조각을 보장할 수 없어 제자리로 둠.
+    /// 파일의 [0, fileClusters) 가 디스크 구간으로 빠짐없이 채워지지 않으면 (구멍 있는 스파스 등) true: 한 조각을 보장할 수 없어 제자리로 둠.
     public static bool HasHoles(IReadOnlyList<Extent>? extents, long fileClusters) =>
         extents is null || ZoneAllocator.Pieces(extents, 0, fileClusters).Sum(p => p.N) != fileClusters;
 
-    /// 통째로 놓을 파일을 first access 순서로 zone 에 하나씩 이어 붙임. 파일 하나의 목표는 [zoneStart + off, + fileClusters) 입니다.
+    /// 파일 단위로 놓을 파일을 first access 순서로 zone 에 하나씩 이어 붙임. 파일 하나의 목표는 [zoneStart + off, + fileClusters) 입니다.
     /// 파일의 지금 조각 가운데 목표 자리에 이미 있는 것은 그대로 두고, 나머지만 작업으로 만듦 (같은 파일의 이어진 조각은 한 작업으로 합침: 소스가 여러 조각이어도 작업은 하나).
     /// fixedClusters: 같은 zone 을 이어 쓰는 계획에서 이미 쓰던 앞부분 — 그 안에 한 조각으로 있는 파일은 그 자리를 그대로 쓰고, 새 파일은 그 뒤에 붙임.
-    /// zoneStartLcn 이 null 이면 zone 을 아직 못 정한 것: ZoneAllocator 처럼 목표를 존 시작 기준 오프셋으로 돌려줌.
+    /// zoneStartLcn 이 null 이면 zone 을 아직 못 정한 것: ZoneAllocator 처럼 목표를 재배치 영역 시작 기준 오프셋으로 돌려줌.
     /// 결과 Order 는 입력 order 그대로 (예열 목록과 hot_bytes 를 쓰는 곳이 바뀌지 않게).
     public static WholePlan Allocate(IReadOnlyList<PlanRange> order, IReadOnlyList<FileDecision> decisions,
         IReadOnlyDictionary<string, IReadOnlyList<Extent>?> extentsByFile, long? zoneStartLcn, long clusterBytes,
@@ -268,7 +268,7 @@ public static class WholeFileLayout
         var offsets = new Dictionary<string, long>(StringComparer.Ordinal);
         var pieceOffsets = new Dictionary<(string Path, long Vcn), long>();
         long inPlaceBytes = 0, overflowBytes = 0, misaligned = 0, wholeCount = 0;
-        var entries = new List<(FileDecision D, long Vcn, long Length, long Rank)>(); // zone 에 놓을 구간: 통째 파일은 [0, 파일 클러스터), 큰 조각은 고른 구간
+        var entries = new List<(FileDecision D, long Vcn, long Length, long Rank)>(); // zone 에 놓을 구간: 파일 단위 배치 파일은 [0, 파일 클러스터), 큰 조각은 고른 구간
         foreach (FileDecision d in decisions)
         {
             if (d.Placement != Placement.InPlace && HasHoles(extentsByFile[d.Path]!, d.FileClusters))
@@ -405,7 +405,7 @@ public static class WholeFileLayout
     }
 
     // 스파스 파일 (구멍 없음): 작업은 16 클러스터 경계로만 (SupportsMove). 16 배수가 아니면 [0, 꼬리 시작) 과 꼬리로 나눔 (ZoneAllocator 의 꼬리 규칙과 같음).
-    // shortcut: 파일이 이미 목표에 한 조각이 아니면 파일 전체를 옮김 (일부가 목표에 있어도 제외하지 않음), 실제로 통째 조건에 드는 스파스 파일이 없어 이 이상은 만들지 않음.
+    // shortcut: 파일이 이미 목표에 한 조각이 아니면 파일 전체를 옮김 (일부가 목표에 있어도 제외하지 않음), 실제로 파일 단위 배치 조건에 드는 스파스 파일이 없어 이 이상은 만들지 않음.
     private static void AddSparseTasks(FileDecision d, List<(long Vcn, long Lcn, long N)> pieces, IReadOnlyList<Extent> ext, long target,
         List<PlanTask> tasks, List<List<(long Lcn, long N)>> sources, ref long inPlaceBytes, long cb)
     {
@@ -424,7 +424,7 @@ public static class WholeFileLayout
         }
     }
 
-    /// 통째 계획의 stats 표지: layout_rule, whole_files (첫 접근 순), 큰 조각이 있으면 large_pieces·large_offsets (zone 안 순서), in_place_files (사유별 파일 수).
+    /// 파일 단위 배치 계획의 stats 표지: layout_rule, whole_files (첫 접근 순), 큰 조각이 있으면 large_pieces·large_offsets (zone 안 순서), in_place_files (사유별 파일 수).
     public static void AddStats(JObject stats, IReadOnlyList<FileDecision> decisions, IReadOnlyDictionary<string, long>? offsets = null,
         IReadOnlyDictionary<(string Path, long Vcn), long>? pieceOffsets = null)
     {
@@ -460,8 +460,8 @@ public static class WholeFileLayout
     private static readonly string[] RebuildDropKeys = [ResidualPlanner.HeldKey, ResidualPlanner.HeldTargetsKey, ResidualPlanner.AdjacentKey, ResidualPlanner.GenerationKey,
         "residual", "fixed_clusters", PlanGuards.ZoneMarginKey, PlanGuards.ZoneRunStartKey];
 
-    /// 예전 범위 계획을 통째 배치 계획으로 다시 세움 (이행): 접근 순서 (order) 와 지문은 그대로 쓰고, 파일 크기는 지문에서, 지금 배치는 extentsFn 으로 읽음.
-    /// zone 시작은 미정으로 둬서 적용 때 빈 구간을 새로 고름 (예전 zone 의 조각은 고정하지 않음: 고정하면 파일이 통째가 되지 않음).
+    /// 예전 범위 계획을 파일 단위 배치 계획으로 다시 세움 (이행): 접근 순서 (order) 와 지문은 그대로 쓰고, 파일 크기는 지문에서, 지금 배치는 extentsFn 으로 읽음.
+    /// zone 시작은 미정으로 둬서 적용 때 빈 구간을 새로 고름 (예전 zone 의 조각은 고정하지 않음: 고정하면 파일 단위 배치가 되지 않음).
     /// 읽지 못하는 파일 (extents null) 이 있으면 지금은 판단할 수 없어 null: 호출자가 나중에 다시 시도. 디스크 구간이 없는 파일 (크기 0·MFT 상주) 은 계획에서 빼고 skipped_files 에 셈.
     public static PlanFile? Rebuild(PlanFile old, Func<string, IReadOnlyList<Extent>?> extentsFn, Func<string, bool> sparseFn, Func<string, bool>? unmovableFn, long capacityBytes, long maxFileBytes = long.MaxValue)
     {
@@ -515,7 +515,7 @@ public static class WholeFileLayout
         };
     }
 
-    /// 통째 배치 계획이면 통째로 놓은 파일 경로 (첫 접근 순), 예전 범위 계획이면 null.
+    /// 파일 단위 배치 계획이면 파일 단위로 놓은 파일 경로 (첫 접근 순), 예전 범위 계획이면 null.
     public static IReadOnlyList<string>? WholeFiles(PlanFile plan)
     {
         if (!plan.Stats.ContainsKey(RuleKey))
@@ -526,7 +526,7 @@ public static class WholeFileLayout
         return plan.Stats.TryGetValue(WholeFilesKey, out object? raw) && raw is List<object?> rows ? rows.OfType<string>().ToList() : [];
     }
 
-    /// 통째 배치 계획의 파일별 목표 자리 (경로, zone 시작 기준 오프셋). 예전 계획이거나 오프셋이 없으면 비어 있음.
+    /// 파일 단위 배치 계획의 파일별 목표 자리 (경로, zone 시작 기준 오프셋). 예전 계획이거나 오프셋이 없으면 비어 있음.
     public static IReadOnlyList<(string Path, long Offset)> WholeOffsets(PlanFile plan)
     {
         IReadOnlyList<string>? files = WholeFiles(plan);
@@ -534,7 +534,7 @@ public static class WholeFileLayout
             ? [.. files.Select((p, i) => (p, (long)rows[i]!))] : [];
     }
 
-    /// 통째 배치 계획에서 큰 조각 배치로 zone 에 놓은 구간 (경로, 시작 vcn, 클러스터 수, zone 시작 기준 오프셋 — 기록이 없으면 null). 없으면 비어 있음.
+    /// 파일 단위 배치 계획에서 큰 조각 배치로 zone 에 놓은 구간 (경로, 시작 vcn, 클러스터 수, zone 시작 기준 오프셋 — 기록이 없으면 null). 없으면 비어 있음.
     public static IReadOnlyList<(string Path, long Vcn, long Clusters, long? Offset)> LargePieces(PlanFile plan)
     {
         if (!plan.Stats.TryGetValue(LargePiecesKey, out object? raw) || raw is not List<object?> rows)
@@ -556,7 +556,7 @@ public static class WholeFileLayout
         return [.. pieces.Select((x, i) => (x.Path, x.Vcn, x.Clusters, placed ? (long?)(long)((List<object?>)rawOffsets!)[i]! : null))];
     }
 
-    /// 통째 배치 계획이 zone 에 놓은 것이 (통째 파일이든 큰 조각이든) 하나라도 있는가.
+    /// 파일 단위 배치 계획이 zone 에 놓은 것이 (파일 단위 배치 파일이든 큰 조각이든) 하나라도 있는가.
     public static bool HasPlacements(PlanFile plan) => WholeFiles(plan) is { Count: > 0 } || LargePieces(plan).Count > 0;
 
     private static long CeilDiv(long x, long y) => (x + y - 1) / y;

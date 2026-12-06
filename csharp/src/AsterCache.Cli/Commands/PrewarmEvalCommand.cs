@@ -10,8 +10,8 @@ using AsterCache.Windows;
 namespace AsterCache.Cli.Commands;
 
 /// <summary>
-/// 지금 있는 기록 (회차별 논리 트레이스·디스크 읽기 집계·초 단위 기록) 만으로, 앞선 플레이들로 배워 다음 플레이에 적용했을 때의
-/// 로딩 구간 제때 비율·헛읽는 비율·읽는 시간을 방식 셋 (지금 방식의 잰 값, 틈 읽기만, 미리 올려 두고 틈에서 빠진 것만 채움) 에 대해 냅니다.
+/// 지금 있는 기록 (회차별 논리 추적 기록·디스크 읽기 집계·초 단위 기록) 만으로, 앞선 플레이들로 배워 다음 플레이에 적용했을 때의
+/// 로딩 구간 제때 비율·쓰이지 않은 읽기의 비율·읽는 시간을 방식 셋 (지금 방식의 잰 값, 틈 읽기만, 미리 예열하고 틈에서 캐시에 없는 것만 채움) 에 대해 냅니다.
 /// 게임 데이터 파일은 읽지 않고 (파일 속성·배치 조회만) 입력 기록을 고치지 않으며 출력은 새 파일에만 씁니다. 서비스 동작과 무관한 읽기 전용 평가입니다.
 /// </summary>
 internal static class PrewarmEvalCommand
@@ -19,7 +19,7 @@ internal static class PrewarmEvalCommand
     private const double Mib = 1048576;
     private const long Block = LoadBoundaries.Block;
 
-    /// <summary>미리 올린 핫 집합 가운데 게임이 시작될 때 남아 있던 몫: 2026-12-02 00:59:17 서비스 로그의 시작 예열 5,324/11,936 MiB (플레이 한 번의 관측).</summary>
+    /// <summary>미리 예열한 핫 범위 목록 가운데 게임이 시작될 때 남아 있던 비율: 2026-12-02 00:59:17 서비스 로그의 시작 예열 5,324/11,936 MiB (플레이 한 번의 관측).</summary>
     private const double ObservedResidentShare = 5324d / 11936;
 
     public static readonly ArgOption[] Options =
@@ -37,12 +37,12 @@ internal static class PrewarmEvalCommand
         new("json"),
     ];
 
-    /// <summary>설정 파일 읽기와 장치 보정값 읽기 (시험이 바꿈). 보정값은 plan estimate 와 같은 읽기 전용 경로입니다.</summary>
+    /// <summary>설정 파일 읽기와 장치 보정값 읽기 (테스트가 바꿈). 보정값은 plan estimate 와 같은 읽기 전용 경로입니다.</summary>
     internal static Func<string, AsterSettings> SettingsReader { get; set; } = path => AntiCheatGuard.Load(path, Path.Combine(Path.GetDirectoryName(path) ?? string.Empty, "plans"));
 
     internal static Func<string, string, RelocationEstimateCommand.DeviceCalibrationValues?> CalibrationReader { get; set; } = (dataDir, root) => RelocationEstimateCommand.CalibrationReader(dataDir, root);
 
-    /// <summary>등록 게임이 실행 중인지 (배치 조회 단계를 거절하는 데 씀). 시험이 바꿉니다.</summary>
+    /// <summary>등록 게임이 실행 중인지 (배치 조회 단계를 거절하는 데 씀). 테스트가 바꿉니다.</summary>
     internal static Func<GameSettings, bool> GameRunning { get; set; } = g => OrbitBenchCommand.GameRunning(g);
 
     private sealed record FileMeta(long Length, IReadOnlyList<Extent>? Extents, int Cluster);

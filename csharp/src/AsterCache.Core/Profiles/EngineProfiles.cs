@@ -18,7 +18,7 @@ public sealed record ProfileSelection(IReadOnlyList<string> Engines, IReadOnlyLi
     public long TotalBytes => Picks.Sum(p => p.Bytes);
 }
 
-/// 엔진 기본 프로필 (engines.json, 임베디드 리소스): 기록이 없는 큰 게임에서 "로딩 초반에 반드시 읽는 파일 집합" 을 고릅니다.
+/// 엔진 기본 프로필 (engines.json, 임베디드 리소스): 기록이 없는 큰 게임에서 "로딩 초반에 반드시 읽는 파일 목록" 을 고릅니다.
 /// glob: '/' 또는 '\' 로 나눈 칸마다 '*' '?' (대소문자 무시), 한 칸 전체가 '**' 이면 0 개 이상의 폴더. '&lt;name&gt;' 같은 꺾쇠 이름은 한 칸 와일드카드.
 /// 읽기 전용 순수 계산이며 파일에는 닿지 않습니다 (파일 목록은 호출자가 줌).
 public sealed class EngineProfiles

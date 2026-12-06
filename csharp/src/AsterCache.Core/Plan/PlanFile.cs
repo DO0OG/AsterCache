@@ -48,7 +48,7 @@ public sealed record PlanFile(
         AllocResult alloc;
         if (capacityBytes > 0)
         {
-            // 통째 배치: zone.clusters 는 핫 예산 기준 길이 그대로 두고, 통째 파일이 쓸 수 있는 길이만 capacityBytes 로 따로 받음 (예열 예산이 함께 늘지 않게)
+            // 파일 단위 배치: zone.clusters 는 핫 예산 기준 길이 그대로 두고, 파일 단위 배치 파일이 쓸 수 있는 길이만 capacityBytes 로 따로 받음 (예열 예산이 함께 늘지 않게)
             (List<PlanRange> hotOrder, int skippedFiles) = ZoneAllocator.HotRanges(units, ext, clusterBytes, block, sizes, sparsePaths);
             List<FileDecision> classified = WholeFileLayout.Classify(hotOrder, sizes, clusterBytes, capacityBytes / clusterBytes,
                 p => WholeFileLayout.InPlaceReason(p, ext[p], sizes[p], clusterBytes, sparsePaths.Contains(p), unmovableFn), maxFileBytes, largePieceMinBytes: largePieceMinBytes, sparse: sparsePaths.Contains);
@@ -60,7 +60,7 @@ public sealed record PlanFile(
             alloc = ZoneAllocator.Allocate(units, ext, zoneStartLcn, zc, clusterBytes, block, sizes, preserveBytes, alignClusters, fixedClusters, sparsePaths);
         }
 
-        // 제자리·존 가득·보존으로 조각이 빠져 지원하지 못하는 작업 (16클러스터 경계 밖) 이 생기는 스파스 파일은 그 파일만 대상에서 빼고 다시 배정합니다 (뺀 파일은 skipped_files 에 셈).
+        // 제자리·재배치 영역 가득·보존으로 조각이 제외되어 지원하지 못하는 작업 (16클러스터 경계 밖) 이 생기는 스파스 파일은 그 파일만 대상에서 빼고 다시 배정합니다 (뺀 파일은 skipped_files 에 셈).
         var unsupported = new HashSet<string>(StringComparer.Ordinal);
         while (decisions is null && sparsePaths.Count > 0)
         {
@@ -271,13 +271,13 @@ public sealed record PlanFile(
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(PyJson.Dumps(keep, sortKeys: true))));
     }
 
-    /// zone 이 실제로 차지하는 길이 (클러스터): 통째 배치 계획은 zone.clusters (핫 예산 기준) 보다 길 수 있어 zone_used_clusters 와 큰 쪽, 범위 계획은 zone.clusters 그대로. 진단·표시용.
+    /// zone 이 실제로 차지하는 길이 (클러스터): 파일 단위 배치 계획은 zone.clusters (핫 예산 기준) 보다 길 수 있어 zone_used_clusters 와 큰 쪽, 범위 계획은 zone.clusters 그대로. 진단·표시용.
     public long ZoneLength => Stats.ContainsKey(WholeFileLayout.RuleKey) && Stats.TryGetValue("zone_used_clusters", out object? used) && used is long u ? Math.Max(Zone.Clusters, u) : Zone.Clusters;
 
     /// 잔여 재계획이 만든 계획인가 (ResidualPlanner 가 stats.residual = 1 을 적음): 이때 Zone 은 새로 옮길 구간뿐 (전부 제자리면 길이 0) 이고 핫셋은 task 전체입니다.
     public bool IsResidual => Stats.TryGetValue("residual", out object? r) && r is 1L;
 
-    /// 존 시작이 아직 없으면 baseLcn 으로 정하고 목표를 그만큼 옮긴 계획. 이미 있으면 같은 객체.
+    /// 재배치 영역 시작이 아직 없으면 baseLcn 으로 정하고 목표를 그만큼 옮긴 계획. 이미 있으면 같은 객체.
     public PlanFile Resolve(long baseLcn) => Zone.StartLcn is not null
         ? this
         : this with
@@ -286,7 +286,7 @@ public sealed record PlanFile(
             Tasks = Tasks.Select(t => t with { TargetLcn = t.TargetLcn + baseLcn }).ToList(),
         };
 
-    /// 계획의 핫 범위를 존 (= 접근) 순서로 그대로 읽는 선읽기 입력. 크기 합은 stats.hot_bytes.
+    /// 계획의 핫 범위를 재배치 영역 (= 접근) 순서로 그대로 읽는 선읽기 입력. 크기 합은 stats.hot_bytes.
     public List<TraceEvent> PrefetchTrace(IReadOnlyList<IReadOnlyList<TraceEvent>> sessions)
     {
         var cost = new Dictionary<BlockKey, double>();
@@ -421,7 +421,7 @@ public sealed record PlanFile(
         return low;
     }
 
-    /// 트레이스에서 뽑은 읽기 전용 예열 범위: 계획과 같은 핫셋 예산으로 고릅니다.
+    /// 추적 기록에서 뽑은 읽기 전용 예열 범위: 계획과 같은 핫셋 예산으로 고릅니다.
     public static List<TraceEvent> PrefetchHotSetTrace(IReadOnlyList<IReadOnlyList<TraceEvent>> sessions, long budgetBytes)
     {
         List<BlockKey> selected = HotSet.Select(sessions, budgetBytes, HotSet.Block).Blocks;
@@ -483,7 +483,7 @@ public sealed record PlanFile(
         return rows;
     }
 
-    /// 가변 파일이 재배치 판단에 영향을 주지 않도록 쓰는 안정 트레이스 지문입니다.
+    /// 가변 파일이 재배치 판단에 영향을 주지 않도록 쓰는 안정 추적 기록 지문입니다.
     public static string TraceFingerprint(IReadOnlyList<TraceEvent> trace)
     {
         using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);

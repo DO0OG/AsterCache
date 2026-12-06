@@ -65,7 +65,7 @@ public static class TraceBuilder
         return (events, new BuildStats(reads, events.Count, ignored, truncated));
     }
 
-    /// 대상 프로세스 트리가 쓴 루트 안의 파일 (대소문자 무시). 읽기 트레이스와 따로 보는 이유: 쓰는 파일은 계획에서 빼기 위함.
+    /// 대상 프로세스 트리가 쓴 루트 안의 파일 (대소문자 무시). 읽기 추적 기록과 따로 보는 이유: 쓰는 파일은 계획에서 빼기 위함.
     public static HashSet<string> WrittenPaths(IEnumerable<TraceRecord> records, IReadOnlyCollection<string> exeNames, string rootPrefix)
     {
         var tree = new ProcessTree(exeNames);

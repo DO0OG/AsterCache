@@ -20,7 +20,7 @@ public sealed partial class AutoRelocator
 
         if (_prewarm is { } warm && !warm.TryBeginRelocation(g.Name)) // 예열 읽기가 없음을 확인하면서 재배치 시작 표시를 세움 (한 번에): 이후 같은 디스크의 예열은 읽기를 시작하지 못함
         {
-            Note(g, AutoStage.WaitingIdle, WaitDetail(g, StartupPrewarmBusy)); // 유휴 판정 뒤에 예열이 읽기 시작했음: 쓰기를 시작하지 않고 다음 틱에
+            Note(g, AutoStage.WaitingIdle, WaitDetail(g, StartupPrewarmBusy)); // 유휴 판정 뒤에 예열이 읽기 시작했음: 쓰기를 시작하지 않고 다음 주기에
             return;
         }
 
@@ -29,7 +29,7 @@ public sealed partial class AutoRelocator
             using IDisposable? zone = _env.Lock(g); // 계획 만들기·적용·되돌리기·보관 전체를 한 번의 잠금으로 감쌈 (안쪽 호출은 재진입): CLI 가 끼어들어 계획을 바꾸지 못함
             if (zone is null)
             {
-                Note(g, AutoStage.WaitingIdle, ZoneLockBusyDetail); // 아무것도 바꾸지 않음: 다음 틱에 다시
+                Note(g, AutoStage.WaitingIdle, ZoneLockBusyDetail); // 아무것도 바꾸지 않음: 다음 주기에 다시
                 return;
             }
 
@@ -74,7 +74,7 @@ public sealed partial class AutoRelocator
             {
                 _log.Info(changed ? $"{g.Name}: source files changed since the plan, planning again"
                     : markedCount > 0 ? $"{g.Name}: plan holds {markedCount} file(s) the trace marked as rewritten by the game ({markedReasons}), planning again"
-                    : $"{g.Name}: plan holds files the game rewrites by itself, planning again"); // 없어진 파일은 새 계획에서 빠짐
+                    : $"{g.Name}: plan holds files the game rewrites by itself, planning again"); // 없어진 파일은 새 계획에서 제외됨
                 if (changed)
                 {
                     DropChangedRanges(g, plan);
@@ -93,7 +93,7 @@ public sealed partial class AutoRelocator
             bool extending = IsExtending(g);
             if (extending && plan.Stats.TryGetValue("in_place_bytes", out object? inPlace) && inPlace is 0L)
             {
-                BlockExtension(g, "the existing zone is no longer in place"); // 존을 옮겨 다시 잡게 되므로 확장이 아니라 전체 재배치가 됨
+                BlockExtension(g, "the existing zone is no longer in place"); // 재배치 영역을 옮겨 다시 잡게 되므로 확장이 아니라 전체 재배치가 됨
                 return;
             }
 
@@ -103,14 +103,14 @@ public sealed partial class AutoRelocator
             {
                 if (!extending && _env.JournalPlanSha(g) is { } journalSha && journalSha != plan.Sha())
                 {
-                    throw new PlanRejectedException("journal belongs to a different plan"); // 존이 정해진 계획은 dry-run 이 저널을 보지 않으므로 여기서 미리 (실행 때 거절되기 전에)
+                    throw new PlanRejectedException("journal belongs to a different plan"); // 재배치 영역이 정해진 계획은 dry-run 이 저널을 보지 않으므로 여기서 미리 (실행 때 거절되기 전에)
                 }
 
-                dry = ApplyOrDefer(g, plan, dryRun, token); // 존 시작을 정해 계획에 저장 (이어하기를 위해 남김)
+                dry = ApplyOrDefer(g, plan, dryRun, token); // 재배치 영역 시작을 정해 계획에 저장 (이어하기를 위해 남김)
             }
             catch (PlanRejectedException e) when (extending && (!IsZoneNotFree(e) || IsSupplementExtension(g)))
             {
-                BlockExtension(g, e.Message); // 존 뒤가 비어 있는 것과 무관한 거부 (프로필 보충은 비어 있지 않아도): 새 존을 찾지 않음
+                BlockExtension(g, e.Message); // 재배치 영역 뒤가 비어 있는 것과 무관한 거부 (프로필 보충은 비어 있지 않아도): 새 재배치 영역을 찾지 않음
                 return;
             }
             catch (PlanRejectedException e) when (!extending && _env.ReplanResidual is not null
@@ -145,7 +145,7 @@ public sealed partial class AutoRelocator
                     return;
                 }
 
-                extending = IsExtending(g); // 새 존 계획으로 바뀌었으면 확장 중이 아님 (.extend 는 Plan 이 .stale 로 치움)
+                extending = IsExtending(g); // 새 재배치 영역 계획으로 바뀌었으면 확장 중이 아님 (.extend 는 Plan 이 .stale 로 치움)
                 plan = _env.LoadPlan(g.Plan);
                 ReapplyChecker.CheckPaths(plan, g, _env.RealPath);
                 dry = ApplyOrDefer(g, plan, dryRun, token);
@@ -153,7 +153,7 @@ public sealed partial class AutoRelocator
 
             if (dry.Stopped == DataLock.BusyReason)
             {
-                Note(g, AutoStage.WaitingIdle, ZoneLockBusyDetail); // 잠금을 못 잡은 dry-run 은 아무것도 보지 못한 빈 보고서: "이미 제자리" 로 확정하지 않고 다음 틱에 다시
+                Note(g, AutoStage.WaitingIdle, ZoneLockBusyDetail); // 잠금을 못 잡은 dry-run 은 아무것도 보지 못한 빈 보고서: "이미 제자리" 로 확정하지 않고 다음 주기에 다시
                 return;
             }
 
@@ -210,7 +210,7 @@ public sealed partial class AutoRelocator
                     }
                     if (verified.MovedBytes > 0 || verified.TasksTodo != 0)
                     {
-                        return; // 옮긴 조각이나 남은 할 일이 있으면 완료로 확정하지 않음: 예산 집계는 다음 틱의 일반 경로에서 처리
+                        return; // 옮긴 조각이나 남은 할 일이 있으면 완료로 확정하지 않음: 예산 집계는 다음 주기의 일반 경로에서 처리
                     }
 
                 }
@@ -251,14 +251,14 @@ public sealed partial class AutoRelocator
                     return;
                 }
 
-                run = run with { WriteCap = Math.Min(run.WriteCap, left), RaiseLimit = left }; // 한 번의 적용은 회당 상한과 하루 남은 양 중 작은 쪽까지만 쓰고 나머지는 이어하기가 다시 셈 (통째 계획의 큰 첫 파일도 하루 남은 양까지만 올림)
+                run = run with { WriteCap = Math.Min(run.WriteCap, left), RaiseLimit = left }; // 한 번의 적용은 회당 상한과 하루 남은 양 중 작은 쪽까지만 쓰고 나머지는 이어하기가 다시 셈 (파일 단위 계획의 큰 첫 파일도 하루 남은 양까지만 상한을 높임)
             }
 
             long bytes = Applier.EstimateWrite(plan, dry.BytesTodo, run.WriteCap, run.RaiseLimit);
             (DriveBaseline? baseline, bool interrupted) = s.Auto.PostRelocateRecovery == AutoSettings.RecoveryProbe ? MeasureBaseline(g, plan, token) : (null, false);
             if (interrupted)
             {
-                Note(g, AutoStage.WaitingIdle, "baseline interrupted (game start or disk busy), will retry"); // 기준 없이 강행하지 않음: 이번 틱에는 쓰지 않음
+                Note(g, AutoStage.WaitingIdle, "baseline interrupted (game start or disk busy), will retry"); // 기준 없이 강행하지 않음: 이번 주기에는 쓰지 않음
                 return;
             }
 
@@ -277,7 +277,7 @@ public sealed partial class AutoRelocator
             BeginRecovery(g, s.Auto, rep.MovedBytes, baseline);
             if (rep.Stopped == DataLock.BusyReason)
             {
-                Note(g, AutoStage.WaitingIdle, ZoneLockBusyDetail); // 아무것도 옮기지 않음 (SetLastRelocationBytes(0) 이 일일 횟수 기록도 지움): 다음 틱에 다시
+                Note(g, AutoStage.WaitingIdle, ZoneLockBusyDetail); // 아무것도 옮기지 않음 (SetLastRelocationBytes(0) 이 일일 횟수 기록도 지움): 다음 주기에 다시
             }
             else if (rep.Stopped == "cancelled")
             {
@@ -292,11 +292,11 @@ public sealed partial class AutoRelocator
                     return;
                 }
 
-                SetAsideForReplan(g); // 존이 막혔으니 계획을 낡은 것으로 치워 다음 틱에 같은 트레이스로 (새 존을 찾아) 다시 계획
+                SetAsideForReplan(g); // 재배치 영역이 막혔으니 계획을 낡은 것으로 치워 다음 주기에 같은 추적 기록으로 (새 재배치 영역을 찾아) 다시 계획
             }
             else if (rep.DeferredFiles > 0 && rep.MovedBytes == 0)
             {
-                HoldDeferred(g, rep); // 하루 남은 예산이 다음 파일보다 작아 오늘은 더 옮길 수 없음: 짧은 주기로 되풀이하지 않고 쉼
+                HoldDeferred(g, rep); // 하루 남은 예산이 다음 파일보다 작아 오늘은 더 옮길 수 없음: 짧은 주기로 반복하지 않고 일시 중지함
             }
             else if (rep.Stopped is not null)
             {
@@ -374,7 +374,7 @@ public sealed partial class AutoRelocator
         }
     }
 
-    // 게임이 안 돌 때만, 이번 자동 적용이 저널에 쓴 줄 (mark 줄 뒤) 만 되돌립니다 (최선 노력). 앞선 적용의 줄은 이어하기·수동 되돌리기의 몫이라 건드리지 않음.
+    // 게임이 실행 중이 아닐 때만, 이번 자동 적용이 저널에 쓴 줄 (mark 줄 뒤) 만 되돌립니다 (최선 노력). 앞선 적용의 줄은 이어하기·수동 되돌리기가 담당하므로 건드리지 않음.
     // 되돌리기를 끝냈으면 참 (되돌릴 것이 없었던 경우 포함), 게임 실행·중단·실패로 못 끝냈으면 거짓.
     private bool Undo(GameSettings g, int mark, CancellationToken token, bool newRound = false)
     {
@@ -426,7 +426,7 @@ public sealed partial class AutoRelocator
         }
     }
 
-    // 하루 남은 쓰기 예산보다 큰 파일만 남아 이번 회에 옮긴 것이 없음: 예산 창이 풀리기를 기다림 (ResourceRetry 뒤 다시).
+    // 하루 남은 쓰기 예산보다 큰 파일만 남아 이번 회에 옮긴 것이 없음: 예산 창이 해제되기를 기다림 (ResourceRetry 뒤 다시).
     private void HoldDeferred(GameSettings g, ApplyReport rep)
     {
         DateTimeOffset until = _env.Now() + ResourceRetry;

@@ -34,7 +34,7 @@ public sealed class FeedReply(int status, string? etag = null, Stream? body = nu
     }
 }
 
-/// 묶음 zip 을 받는 곳. 시험은 파일 기반 가짜로 바꿉니다. 실패는 HttpRequestException·IOException·TaskCanceledException 으로 알립니다.
+/// 묶음 zip 을 받는 곳. 테스트는 파일 기반 가짜로 바꿉니다. 실패는 HttpRequestException·IOException·TaskCanceledException 으로 알립니다.
 public interface IFeedHttp
 {
     /// etag 가 있으면 If-None-Match 로 보냅니다. stop 은 서비스 종료 신호로, 헤더 대기와 본문 읽기 모두를 끊습니다.
@@ -84,7 +84,7 @@ public sealed class HttpFeedClient : IFeedHttp
     }
 }
 
-/// 공유 프로필 묶음 (auto.shared_profiles): 다른 PC 에서 만든 기록을 받아, 설치 파일이 같다고 확인된 게임에만 첫 실행 없이 쓸 수 있는 부트 트레이스 (plans\<이름>.boot.trace.json) 로 둡니다.
+/// 공유 프로필 묶음 (auto.shared_profiles): 다른 PC 에서 만든 기록을 받아, 설치 파일이 같다고 확인된 게임에만 첫 실행 없이 쓸 수 있는 부트 추적 (plans\<이름>.boot.trace.json) 로 둡니다.
 /// 서비스 시작 뒤 첫 발견 주기와 그 뒤 7 일마다 묶음 zip 하나만 받고 (개별 조회 없음, ETag 로 304 면 캐시 사용), 매 발견 주기마다 캐시를 새 게임에 맞춰 봅니다.
 /// 묶음은 신뢰 경계 밖입니다: 다운로드 상한 64 MiB (읽는 중 넘으면 즉시 중단), zip 항목 수·해제 크기 상한, 안전하지 않은 항목 이름이 하나라도 있으면 묶음 전체 거부,
 /// 프로필은 GameProfile 의 형식 검사와 Verify (파일별 크기·표본 SHA) 를 모두 통과해야 저장합니다. 서비스만 캐시를 씁니다.
@@ -95,7 +95,7 @@ public sealed class ProfileFeed
     public const string IndexFormat = "astercache-profile-index";
     public const long MaxDownloadBytes = 64L << 20;
     public const int MaxZipEntries = 4096;
-    public const long MaxZipBytes = 256L << 20; // zip 이 말하는 해제 크기의 합, 그리고 한 번에 풀어 읽는 프로필 바이트의 합
+    public const long MaxZipBytes = 256L << 20; // zip 이 말하는 해제 크기의 합, 그리고 한 번에 압축 해제해 읽는 프로필 바이트의 합
     public const long MaxIndexBytes = 4L << 20;
     public const int MaxMatchesTried = 3;
     public const string StateFormat = "astercache-profile-feed-state";
@@ -139,7 +139,7 @@ public sealed class ProfileFeed
     /// 받기 백오프와 게임별 재시도 시각 (config.json 이 아니라 여기에 둠). 없거나 깨졌으면 무시합니다.
     public string StatePath => Path.Combine(_dir, "feed.state.json");
 
-    /// 받을 때가 되었으면 받고, 캐시를 아직 맞춰 보지 않은 게임에 맞춰 저장합니다. 저장한 부트 트레이스 수를 돌려줍니다. 한 번에 한 줄만 로그를 남깁니다 (할 일이 없으면 남기지 않음).
+    /// 받을 때가 되었으면 받고, 캐시를 아직 맞춰 보지 않은 게임에 맞춰 저장합니다. 저장한 부트 추적 수를 돌려줍니다. 한 번에 한 줄만 로그를 남깁니다 (할 일이 없으면 남기지 않음).
     /// stop 은 서비스 종료 신호 (호출자가 주지 않으면 none): 종료로 끊긴 받기는 실패로 세지 않고, 시간 초과만 일시 오류로 셉니다.
     public int Run(AsterSettings s, IReadOnlyList<DiscoveredGame> scan, CancellationToken stop = default)
     {
@@ -177,7 +177,7 @@ public sealed class ProfileFeed
 
         foreach (string gone in _nextTry.Keys.Where(k => !s.Games.Any(g => string.Equals(g.Name, k, StringComparison.OrdinalIgnoreCase))).ToList())
         {
-            _nextTry.Remove(gone); // 설정에서 빠진 게임
+            _nextTry.Remove(gone); // 설정에서 제외된 게임
         }
 
         int saved = Apply(s, scan, now, parts);
@@ -344,7 +344,7 @@ public sealed class ProfileFeed
         _nextFetch = now + (delay < MaxBackoff ? delay : MaxBackoff);
     }
 
-    // 시작할 때 상태 파일을 읽음. 없거나 형식이 어긋나면 통째로 무시 (기본 동작: 바로 받아 볼 수 있음).
+    // 시작할 때 상태 파일을 읽음. 없거나 형식이 어긋나면 전체를 무시 (기본 동작: 바로 받아 볼 수 있음).
     private void LoadState()
     {
         try
@@ -552,7 +552,7 @@ public sealed class ProfileFeed
         _ = ReadIndex(zip, new Budget());
     }
 
-    // 캐시를 아직 맞춰 보지 않은 게임 (원시 트레이스가 없는 것) 을 맞춰 부트 트레이스를 저장합니다.
+    // 캐시를 아직 맞춰 보지 않은 게임 (원시 추적이 없는 것) 을 맞춰 부트 추적을 저장합니다.
     private int Apply(AsterSettings s, IReadOnlyList<DiscoveredGame> scan, DateTimeOffset now, List<string> parts)
     {
         if (!File.Exists(ZipPath))
@@ -842,7 +842,7 @@ public sealed class ProfileFeed
             : throw new PyValueException("index: exactly one of steam, epic, exe expected");
     }
 
-    // 항목 하나를 풀어 읽음. 이름이 정확히 같은 것만, 말한 크기와 실제로 푼 크기 모두 limit 이하여야 하고, 푼 바이트는 budget 에 더해져 묶음 전체 상한 (MaxZipBytes) 을 넘으면 중단.
+    // 항목 하나를 압축 해제해 읽음. 이름이 정확히 같은 것만, 말한 크기와 실제로 해제한 크기 모두 limit 이하여야 하고, 해제한 바이트는 budget 에 더해져 묶음 전체 상한 (MaxZipBytes) 을 넘으면 중단.
     private static byte[] ReadEntry(ZipArchive zip, string name, long limit, Budget budget)
     {
         ZipArchiveEntry entry = zip.Entries.FirstOrDefault(e => e.FullName == name) ?? throw new InvalidDataException("zip: entry missing");

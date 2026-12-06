@@ -86,7 +86,7 @@ public sealed record IoSummaryQuality(
         || ReadModeDroppedRequests > 0 || !ReadModeFilesDroppedExact;
 }
 
-/// TargetStartsUs: 관찰 중 등록 실행 파일이 새로 시작한 시각 (관찰 시작을 0 으로 한 마이크로초, 게임이 이미 떠 있던 프로세스 제외). 옛 집계에는 없어 null 입니다.
+/// TargetStartsUs: 관찰 중 등록 실행 파일이 새로 시작한 시각 (관찰 시작을 0 으로 한 마이크로초, 게임이 이미 실행 중이던 프로세스 제외). 옛 집계에는 없어 null 입니다.
 /// WriteFiles: 쓰기가 많은 순으로 IoSummaryCollector.MaxWriteFilesSaved 개까지의 파일별 쓰기 기록. 옛 집계에는 없어 null 입니다.
 public sealed record IoSummary(
     DateTimeOffset ObservedAtUtc,

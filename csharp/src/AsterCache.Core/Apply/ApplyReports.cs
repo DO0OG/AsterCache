@@ -47,10 +47,10 @@ public sealed class ApplyReport
         (SparseMovedBytes > 0 ? $", sparse moved {SparseMovedBytes} bytes" : string.Empty)
         + (SparseAllocationChangedFiles > 0 ? $", {SparseAllocationChangedFiles} sparse file(s) held (allocation changed)" : string.Empty);
 
-    /// 통째 배치 계획에서 하루 남은 예산보다 커서 이번 회에 시작하지 않고 미룬 파일 수.
+    /// 파일 단위 배치 계획에서 하루 남은 예산보다 커서 이번 회에 시작하지 않고 미룬 파일 수.
     public long DeferredFiles { get; set; }
 
-    /// 서비스 로그에 덧붙이는 통째 배치 요약. 미룬 파일이 없으면 빈 문자열.
+    /// 서비스 로그에 덧붙이는 파일 단위 배치 요약. 미룬 파일이 없으면 빈 문자열.
     public string DeferredSummary => DeferredFiles > 0 ? $", {DeferredFiles} file(s) larger than the remaining daily write budget deferred" : string.Empty;
 
     public List<FailedStep> Failed { get; } = [];
@@ -177,10 +177,10 @@ public sealed class ApplyTimings
 
     public double DigestBeforeS => Seconds(DigestBeforeTicks);
 
-    /// 모든 작업자의 이동 호출 시간을 더한 값 (동시 실행이면 벽시계보다 큼).
+    /// 모든 작업자의 이동 호출 시간을 더한 값 (동시 실행이면 경과 시간보다 큼).
     public double MoveS => Seconds(MoveTicks);
 
-    /// 이동 호출이 하나라도 진행 중이던 벽시계 시간 (순차면 MoveS 와 같음).
+    /// 이동 호출이 하나라도 진행 중이던 경과 시간 (순차면 MoveS 와 같음).
     public double MoveWallS => Seconds(MoveWallTicks);
 
     public double DigestAfterS => Seconds(DigestAfterTicks);

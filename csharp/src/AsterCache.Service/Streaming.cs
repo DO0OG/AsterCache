@@ -15,7 +15,7 @@ using AsterCache.Windows;
 
 namespace AsterCache.Service;
 
-/// 게임 한 개의 선읽기 스트림. 시험은 가짜로 바꿉니다.
+/// 게임 한 개의 선읽기 스트림. 테스트는 가짜로 바꿉니다.
 public interface IGameStreamer
 {
     StreamStats Stream(GameSettings game);
@@ -49,12 +49,12 @@ public interface IGameStreamer
     (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue, Action<string, long, bool>? noteIssue) =>
         StreamPrewarmCoordinated(game, stop, progress, maxBytes, skipBytes, canIssue);
 
-    /// afterBatch: 묶음 하나를 읽고 진행 알림을 낸 직후, 그 묶음이 요청한 읽기 목록으로 부름 (읽은 범위를 호출부가 곧바로 다시 만지게 함). 묶음을 모르는 스트리머는 부르지 않습니다.
+    /// afterBatch: 묶음 하나를 읽고 진행 알림을 낸 직후, 그 묶음이 요청한 읽기 목록으로 부름 (읽은 범위를 호출부가 곧바로 다시 접근하게 함). 묶음을 모르는 스트리머는 부르지 않습니다.
     (StreamStats Stats, bool Complete) StreamPrewarmCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, long maxBytes, long skipBytes, Func<bool> canIssue, Action<string, long, bool>? noteIssue,
         Action<IReadOnlyList<ReadOp>>? afterBatch) =>
         StreamPrewarmCoordinated(game, stop, progress, maxBytes, skipBytes, canIssue, noteIssue);
 
-    /// 예열이 읽는 목록 (틈 메우기 제외, 부분 예열 뒤 표본을 고르는 것과 같은 기준: game 의 MaxStreamMib 로 잘린 읽은 범위), 모르면 null. 캐시를 디스크 읽기 없이 다시 만지는 사다리 (Solar) 의 대상입니다.
+    /// 예열이 읽는 목록 (틈 메우기 제외, 부분 예열 뒤 표본을 고르는 것과 같은 기준: game 의 MaxStreamMib 로 잘린 읽은 범위), 모르면 null. 캐시를 디스크 읽기 없이 다시 접근하는 역순 다시 읽기 (Solar) 의 대상입니다.
     IReadOnlyList<ReadOp>? PlannedPrewarmReads(GameSettings game) => null;
 
     /// 예열이 실제로 읽을 원래 범위의 바이트 (틈 제외), 모르면 null. 최초 메모리 게이트가 존 크기 대신 씁니다.
@@ -82,13 +82,13 @@ public interface IGameStreamer
     void StreamHeadCoordinated(GameSettings game, CancellationToken stop, Action<long, long>? progress, Func<bool> canIssue, Action<string, long, bool>? noteIssue) =>
         StreamHeadCoordinated(game, stop, progress, canIssue);
 
-    /// 로딩 앞부분의 바이트 (원시 트레이스에 t_ms 가 있어 경계를 계산했을 때), 아니면 null.
+    /// 로딩 앞부분의 바이트 (원시 추적에 t_ms 가 있어 경계를 계산했을 때), 아니면 null.
     long? LoadHeadBytes(GameSettings game) => null;
 
     /// 시작 스트림이 메모리 게이트 아래에서 흘릴 시작 목록 (게이트를 위해 잘라 흘림), 모르면 null (StreamCoordinated 가 스스로 만듦).
     IReadOnlyList<ReadOp>? StartOps(GameSettings game, CancellationToken stop) => null;
 
-    /// 구간별 집합 파일의 한 열쇠 (구간) 가 읽을 목록 (디스크 위치 순, 지금 파일 상태로 거른 것). 쓸 블록이 없으면 null (그 구간은 지금 동작 그대로).
+    /// 구간별 범위 목록 파일의 한 키 (구간) 가 읽을 목록 (디스크 위치 순, 지금 파일 상태로 거른 것). 쓸 블록이 없으면 null (그 구간은 지금 동작 그대로).
     IReadOnlyList<ReadOp>? PlanLoadPhase(GameSettings game, LoadPhaseSetFile set, LoadPhaseKeySet key, CancellationToken stop) => null;
 
     /// 주어진 목록을 StreamCoordinated 와 같은 묶음 경로로 흘립니다. 기본은 시작 목록 전체 (StreamCoordinated).
@@ -99,15 +99,15 @@ public interface IGameStreamer
         StreamOpsCoordinated(game, ops, stop, progress, canIssue, noteIssue);
 }
 
-/// 게임의 .prefetch.json 을 Python prefetch.cli 기본값 (physical, 간격 0, 파일 30% 이상이면 통째) 으로 스케줄해 PrefetchVirtualMemory 로 읽습니다.
-/// 예산은 계획의 존 크기 (계획이 없거나 존이 0 이면 추적의 총 바이트) 이고, 게임별 max_stream_mib 가 상한입니다. 고정 1 GiB 는 더 큰 핫 집합을 잘랐습니다.
+/// 게임의 .prefetch.json 을 Python prefetch.cli 기본값 (physical, 간격 0, 파일 30% 이상이면 파일 전체) 으로 스케줄해 PrefetchVirtualMemory 로 읽습니다.
+/// 예산은 계획의 존 크기 (계획이 없거나 존이 0 이면 추적의 총 바이트) 이고, 게임별 max_stream_mib 가 상한입니다. 고정 1 GiB 는 더 큰 핫 범위 목록을 잘랐습니다.
 public sealed partial class PrefetchStreamer : IGameStreamer
 {
     private sealed record TraceSourceCacheEntry(long Length, long LastWriteTicks, IReadOnlyList<TraceEvent> Rows);
 
     private static readonly object TraceSourceCacheLock = new();
 
-    /// 시험용: 원시 트레이스를 실제로 파싱한 횟수 (경로별).
+    /// 테스트용: 원시 추적을 실제로 파싱한 횟수 (경로별).
     internal static readonly ConcurrentDictionary<string, int> SourceTraceParses = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, TraceSourceCacheEntry> TraceSourceCache = new(StringComparer.OrdinalIgnoreCase);
     private static int _sourceCacheGeneration; // TraceSourceCache 가 바뀔 때마다 늘림 (캐시에서만 찾는 예산 추정의 재사용 키)
@@ -135,8 +135,8 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         }
     }
 
-    /// 켜진 대상 게임의 예열 목록을 로딩 구간별 집합으로 바꾸는 연결 (기본 null = 지금 동작 그대로). PhaseRows 는 구간 순서대로 이은 읽기 행, PhaseMark 는 그 입력의 서명으로
-    /// 둘 다 대상이 아닌 게임·꺼짐이면 null 입니다. 예열 목록 (withWarmOnly) 과 그 예산 추정만 바꾸고 시작 스트림·만지기·붙들기가 쓰는 시작 목록은 그대로입니다.
+    /// 켜진 대상 게임의 예열 목록을 로딩 구간별 범위 목록으로 바꾸는 연결 (기본 null = 지금 동작 그대로). PhaseRows 는 구간 순서대로 이은 읽기 행, PhaseMark 는 그 입력의 서명으로
+    /// 둘 다 대상이 아닌 게임·꺼짐이면 null 입니다. 예열 목록 (withWarmOnly) 과 그 예산 추정만 바꾸고 시작 스트림·접근·매핑 유지가 쓰는 시작 목록은 그대로입니다.
     internal static Func<GameSettings, List<TraceEvent>?>? PhaseRows { get; set; }
 
     internal static Func<GameSettings, string?>? PhaseMark { get; set; }
@@ -173,11 +173,11 @@ public sealed partial class PrefetchStreamer : IGameStreamer
             cancellationToken.ThrowIfCancellationRequested();
             if (withWarmOnly && view != ZoneView.Plan && PhaseMark?.Invoke(game) is not null && PhaseRows?.Invoke(game) is { } phaseRows)
             {
-                return phaseRows.Sum(r => r.Length); // 구간별 집합이 예열 목록이면 그 크기가 예열 예산의 기준
+                return phaseRows.Sum(r => r.Length); // 구간별 범위 목록이 예열 목록이면 그 크기가 예열 예산의 기준
             }
 
             PlanFile plan = PlanFile.Load(game.Plan);
-            // 통째 배치 계획은 zone 이 핫보다 길고 잔여 작업에 차가운 바이트가 들어가므로, 예열 예산은 핫 범위 (order) 합으로 셈 (예산·파일 전체 승격이 zone 길이를 따라 커지지 않게)
+            // 파일 단위 배치 계획은 zone 이 핫보다 길고 잔여 작업에 차가운 바이트가 들어가므로, 예열 예산은 핫 범위 (order) 합으로 셈 (예산·파일 전체 승격이 zone 길이를 따라 커지지 않게)
             long planBytes = (plan.Stats.ContainsKey(WholeFileLayout.RuleKey) ? plan.Order.Sum(o => o.Clusters) : plan.IsResidual ? plan.Tasks.Sum(t => t.Clusters) : plan.Zone.Clusters) * plan.ClusterBytes;
             long plannedWarmBytes = 0;
             long volatileBytes = 0;
@@ -222,7 +222,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
     public static long Budget(GameSettings game, long? zoneBytes, long traceBytes) =>
         zoneBytes is > 0 ? Math.Min(game.StreamCapBytes(zoneBytes.Value), zoneBytes.Value) : Math.Min((long)game.MaxStreamMib << 20, traceBytes);
 
-    /// 접근 순서 앞쪽 이만큼 (게임 시작에 먼저 필요한 부분) 을 먼저 읽고 나머지는 물리 순서로. 원시 트레이스에 t_ms 가 없을 때의 값 (있으면 로딩 경계 전 tier0 바이트).
+    /// 접근 순서 앞쪽 이만큼 (게임 시작에 먼저 필요한 부분) 을 먼저 읽고 나머지는 물리 순서로. 원시 추적에 t_ms 가 없을 때의 값 (있으면 로딩 경계 전 tier0 바이트).
     public const long HeadBytes = 256L << 20;
 
     /// 이 게임의 앞부분 바이트: 로딩 경계의 tier0 (0 이면 옛 값), 경계를 모르면 HeadBytes.
@@ -262,7 +262,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         }
     }
 
-    // 예산 추정 (WarmBytes·ObservedBytes) 이 읽는 입력의 (존재, 길이, 수정 시각): 목록의 입력 (PrewarmRun.InputStamp) 에 원시·boot 트레이스를 더함. 메타데이터 조회뿐이며 만들 수 없으면 null.
+    // 예산 추정 (WarmBytes·ObservedBytes) 이 읽는 입력의 (존재, 길이, 수정 시각): 목록의 입력 (PrewarmRun.InputStamp) 에 원시·boot 추적을 더함. 메타데이터 조회뿐이며 만들 수 없으면 null.
     // ZoneBytes·LoadRows·LoadSourceTraceRows·LoadTiers.For 의 입력이 바뀌면 여기도 고칠 것.
     // fromMemoryCaches: 출처를 메모리 캐시에서만 찾는 추정은 그 캐시의 세대도 입력이라 서명에 더함.
     internal static string? EstimateStamp(GameSettings game, bool fromMemoryCaches)
@@ -437,7 +437,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
             StreamStats s = ZoneStreamer.Run(batch, StreamMethod.Pvm, ct: stop, noteIssue: noteIssue);
             done += s.Bytes;
             progress?.Invoke(done, total);
-            afterBatch?.Invoke(batch); // 진행 알림 (묶음 점검) 뒤에 부름: 점검이 스트림을 멈췄으면 호출부가 만지지 않음
+            afterBatch?.Invoke(batch); // 진행 알림 (묶음 점검) 뒤에 부름: 점검이 스트림을 멈췄으면 호출부가 접근하지 않음
             return s;
         });
         return stop.IsCancellationRequested || (canIssue is not null && !canIssue())
@@ -504,7 +504,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         using ClusterScope clusters = ClusterScope.Begin(); // 두 번의 스케줄이 같은 볼륨의 클러스터 크기를 한 번만 물음
         cancellationToken.ThrowIfCancellationRequested();
         (List<ReadOp> original, _, long frontBytes) = ScheduleOps(game, true, trimLast: totalBudgetBytes == 0, cancellationToken: cancellationToken);
-        (List<ReadOp> expanded, long gapBytes, bool fitsBudget) = FillPrewarmGaps(original, PhaseMark?.Invoke(game) is not null ? 0 : Math.Max(0, totalBudgetBytes), p => // 구간별 집합은 정밀한 목록이라 틈을 메워 집합 밖의 블록을 더 읽지 않음
+        (List<ReadOp> expanded, long gapBytes, bool fitsBudget) = FillPrewarmGaps(original, PhaseMark?.Invoke(game) is not null ? 0 : Math.Max(0, totalBudgetBytes), p => // 구간별 범위 목록은 정밀한 목록이라 틈을 메워 범위 목록 밖의 블록을 더 읽지 않음
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!File.Exists(p))
@@ -671,7 +671,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
     // restoreSources: false 면 출처 복원 (관찰 여부로 행을 쪼갬) 을 건너뜀: 길이 합만 쓰는 호출용 (복원은 행을 쪼갤 뿐 길이 합·경로·덧붙임 표시는 그대로)
     private static List<TraceEvent> LoadRows(GameSettings game, bool withWarmOnly, out int warmOnlyStart, CancellationToken cancellationToken, bool allowSourceRead, bool restoreSources = true)
     {
-        // 열쇠: 입력 파일의 길이·수정 시각과 원시 트레이스 경로 (같은 트레이스를 쓰는 두 게임도 출처 복원 입력이 다르면 나누지 않고, 범위 안에서 파일이 바뀌면 낡은 행을 쓰지 않음)
+        // 키: 입력 파일의 길이·수정 시각과 원시 추적 경로 (같은 추적을 쓰는 두 게임도 출처 복원 입력이 다르면 나누지 않고, 범위 안에서 파일이 바뀌면 낡은 행을 쓰지 않음)
         (List<TraceEvent> rows, warmOnlyStart) = ParseScope.Loaded(() => RowsKey(game, withWarmOnly, allowSourceRead, restoreSources), () =>
         {
             List<TraceEvent> built = BuildRows(game, withWarmOnly, out int start, cancellationToken, allowSourceRead, restoreSources);
@@ -701,7 +701,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         }
     }
 
-    // 같은 경로를 트레이스·예열 전용 옆 파일이 각각 풀지 않도록, 이 한 번의 계산 안에서만 기억하는 함수 (호출 사이에는 남지 않음)
+    // 같은 경로를 추적·예열 전용 옆 파일이 각각 해석하지 않도록, 이 한 번의 계산 안에서만 기억하는 함수 (호출 사이에는 남지 않음)
     internal static Func<string, T> MemoByPath<T>(Func<string, T> compute)
     {
         var known = new Dictionary<string, T>(StringComparer.Ordinal);
@@ -722,7 +722,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         if (withWarmOnly && PhaseMark?.Invoke(game) is not null && PhaseRows?.Invoke(game) is { } phaseRows)
         {
             warmOnlyStart = phaseRows.Count;
-            return [.. phaseRows]; // 구간별 집합: 핫 집합 대신 구간 순서대로 이은 목록 (모두 관찰된 행)
+            return [.. phaseRows]; // 구간별 범위 목록: 핫 범위 목록 대신 구간 순서대로 이은 목록 (모두 관찰된 행)
         }
 
         Func<string, long?> size = p =>
@@ -983,7 +983,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         return kept;
     }
 
-    // 실행 앞부분의 끝 (ms): 로딩 경계를 알면 그 시각, 모르면 120 초. allowParse 가 거짓이면 이미 캐시에 있는 경계만 봅니다 (게임 실행 중 경로에서 원시 트레이스를 파싱하지 않음).
+    // 실행 앞부분의 끝 (ms): 로딩 경계를 알면 그 시각, 모르면 120 초. allowParse 가 거짓이면 이미 캐시에 있는 경계만 봅니다 (게임 실행 중 경로에서 원시 추적을 파싱하지 않음).
     private static long FrontMs(GameSettings game, CancellationToken cancellationToken, bool allowParse) =>
         LoadTiers.For(game, cancellationToken, allowParse)?.BoundaryMs is > 0 and long ms ? ms : DefaultFrontMs;
 
@@ -1030,7 +1030,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
             throw new PlanRejectedException("origin_root resolves outside allowed roots");
         }
 
-        List<TraceEvent> rows = LoadRows(game, withWarmOnly, out int warmOnlyStart, cancellationToken, allowSourceRead: false); // 게임 시작 경로에서도 불리므로 원시 트레이스는 읽지 않고 캐시만 씀 (캐시는 예열 쪽 ObservedBytes 가 채움)
+        List<TraceEvent> rows = LoadRows(game, withWarmOnly, out int warmOnlyStart, cancellationToken, allowSourceRead: false); // 게임 시작 경로에서도 불리므로 원시 추적은 읽지 않고 캐시만 씀 (캐시는 예열 쪽 ObservedBytes 가 채움)
         cancellationToken.ThrowIfCancellationRequested();
         long total = rows.Sum(r => r.Length);
         // 예열 목록의 예산은 배정·표시가 쓰는 목록 기준 (Warm): 잔여 계획의 task 합계를 예산으로 쓰면 스케줄러의 파일 전체 승격이 배정량을 넘어 목록을 다 읽고도 부분 예열로 남음
@@ -1038,8 +1038,8 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         long frontBytes = 0;
         if (budget < total)
         {
-            // 순위 목록이 있으면 스트림 (trimLast 아님) 과 사다리·만지기·유지 목록 (trimLast) 이 같은 선택 규칙을 써서 같은 범위 집합을 고름. 없으면 이전과 같이 trimLast 일 때만 자름.
-            List<TraceEvent>? ranked = withWarmOnly && PhaseMark?.Invoke(game) is null ? LoadRefillPlans.RankedRows(game, cancellationToken) : null; // 구간별 집합이 목록이면 순위 목록이 집합 밖의 블록을 끼워 넣지 않음
+            // 순위 목록이 있으면 스트림 (trimLast 아님) 과 역순 다시 읽기·접근·유지 목록 (trimLast) 이 같은 선택 규칙을 써서 같은 범위 목록을 고름. 없으면 이전과 같이 trimLast 일 때만 자름.
+            List<TraceEvent>? ranked = withWarmOnly && PhaseMark?.Invoke(game) is null ? LoadRefillPlans.RankedRows(game, cancellationToken) : null; // 구간별 범위 목록이 목록이면 순위 목록이 범위 목록 밖의 블록을 끼워 넣지 않음
             if (trimLast || ranked is not null)
             {
                 (rows, frontBytes) = TrimToBudget(game, rows, warmOnlyStart, budget, cancellationToken, allowParse: true, ranked);
@@ -1052,9 +1052,9 @@ public sealed partial class PrefetchStreamer : IGameStreamer
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 return new FileInfo(p).Length;
-            }, fullFileRatio: withWarmOnly && PhaseMark?.Invoke(game) is not null ? 2 : 0.3, // 구간별 집합은 정밀한 범위라 파일 일부가 30% 를 넘어도 통째로 키우지 않음
+            }, fullFileRatio: withWarmOnly && PhaseMark?.Invoke(game) is not null ? 2 : 0.3, // 구간별 범위 목록은 정밀한 범위라 파일 일부가 30% 를 넘어도 파일 전체로 키우지 않음
             headBytes: HeadBytesOf(game, cancellationToken) + frontBytes, cancellationToken: cancellationToken); // 앞부분 가변 범위 (목록 맨 앞) 도 접근 순서로 먼저 읽음
-        return (SparseWarmExclusion.Without(game, UnbufferedFiles.Without(game, ops)), budget, frontBytes); // 캐시 없이만 읽히는 파일은 예열·스트림·고정 목록에서 뺌 (예산 창은 그대로라 빠진 만큼 메모리가 남음), 스파스 표시가 있는 게임 사본은 스파스 구간도 뺌
+        return (SparseWarmExclusion.Without(game, UnbufferedFiles.Without(game, ops)), budget, frontBytes); // 캐시 없이만 읽히는 파일은 예열·스트림·고정 목록에서 뺌 (예산 창은 그대로라 제외된 만큼 메모리가 남음), 스파스 표시가 있는 게임 사본은 스파스 구간도 뺌
     }
 
     /// 고정할 파일: 선읽기 목록의 파일 중 허용 루트 안인 것 (읽기 전용으로만 쓰임). 매핑 총합이 capBytes 를 넘기 전의 앞쪽 파일만.
@@ -1099,7 +1099,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
 
     // 표본을 고르는 잘라낸 목록. 만드는 데 계획 해석과 파일마다 물리 배치 조회로 1~2초 (12만 행) 가 드는데, reuse 면 아래 조건이 모두 같은 동안만 점검 사이에 재사용합니다.
     // 입력 파일 서명, 게임 설정, 목록에 든 모든 파일의 (존재, 길이, 수정 시각), 기한 (ProbeOpsMaxAge), 무효화 세대 (새 예열 회·재배치 시작과 끝·게임 삭제). 하나라도 다르거나 확인할 수 없으면 새로 만듭니다.
-    // 읽을 파일 범위의 집합은 입력과 파일 크기로만 정해지고 물리 배치는 그 순서만 바꾸므로, 배치 변화 (조각 모음 포함) 로는 표본이 읽은 앞부분 밖에서 고르지 않습니다. 이어 읽기 판정은 순서에 의존하므로 재사용하지 않습니다 (ProbeScheduledHead).
+    // 읽을 파일 범위 목록은 입력과 파일 크기로만 정해지고 물리 배치는 그 순서만 바꾸므로, 배치 변화 (조각 모음 포함) 로는 표본이 읽은 앞부분 밖에서 고르지 않습니다. 이어 읽기 판정은 순서에 의존하므로 재사용하지 않습니다 (ProbeScheduledHead).
     private static List<ReadOp> ProbeOps(GameSettings game, bool reuse)
     {
         if (!reuse)
@@ -1142,12 +1142,12 @@ public sealed partial class PrefetchStreamer : IGameStreamer
 
     private static readonly Dictionary<string, ProbeOpsEntry> ProbeOpsCache = new(StringComparer.OrdinalIgnoreCase); // 자기 자신으로 잠금
     internal static readonly TimeSpan ProbeOpsMaxAge = TimeSpan.FromMinutes(60);
-    internal static long ProbeOpsMaxBytes { get; set; } = 64L << 20; // 보관하는 목록 전체의 대략 크기 상한 (시험이 줄일 수 있음)
-    internal static Func<long> ProbeOpsClock { get; set; } = () => Environment.TickCount64; // 시험이 시간을 옮길 수 있게 함
+    internal static long ProbeOpsMaxBytes { get; set; } = 64L << 20; // 보관하는 목록 전체의 대략 크기 상한 (테스트가 줄일 수 있음)
+    internal static Func<long> ProbeOpsClock { get; set; } = () => Environment.TickCount64; // 테스트가 시간을 옮길 수 있게 함
     private static readonly Dictionary<string, long> ProbeOpsGenerations = new(StringComparer.OrdinalIgnoreCase); // 게임별 무효화 횟수, ProbeOpsCache 로 잠금
     private static readonly Dictionary<string, int> ProbeOpsBuildCounts = new(StringComparer.OrdinalIgnoreCase); // 게임별 새로 만든 횟수, ProbeOpsCache 로 잠금
 
-    /// 그 게임의 표본용 목록을 새로 만든 횟수 (시험이 재사용을 확인하는 데 씀).
+    /// 그 게임의 표본용 목록을 새로 만든 횟수 (테스트가 재사용을 확인하는 데 씀).
     internal static int ProbeOpsBuildsOf(string game)
     {
         lock (ProbeOpsCache)
@@ -1164,7 +1164,7 @@ public sealed partial class PrefetchStreamer : IGameStreamer
         }
     }
 
-    /// 그 게임들의 기억한 표본용 목록의 수와 대략 크기 합 (시험용).
+    /// 그 게임들의 기억한 표본용 목록의 수와 대략 크기 합 (테스트용).
     internal static (int Count, long Bytes) ProbeOpsHeld(params string[] games)
     {
         lock (ProbeOpsCache)
@@ -1290,7 +1290,7 @@ internal sealed class PrewarmRun : IDisposable
         }
     }
 
-    // 목록의 입력 (계획·트레이스·예열 전용 옆 파일·가변 표지·캐시 없이 읽는 파일 목록·블록 순위 목록) 의 (존재, 길이, 수정 시각). 메타데이터 조회뿐이며 읽지 못하면 null (재사용 안 함).
+    // 목록의 입력 (계획·추적·예열 전용 옆 파일·가변 표지·캐시 없이 읽는 파일 목록·블록 순위 목록) 의 (존재, 길이, 수정 시각). 메타데이터 조회뿐이며 읽지 못하면 null (재사용 안 함).
     internal static string? InputStamp(GameSettings game) =>
         Stamp(() => [game.Plan, game.Trace, PlanOutput.WarmOnlyPath(game.Trace), AutoTracer.VolatilePath(game), UnbufferedFiles.PathOf(game), LoadRefillPlans.RankedPathOf(game)]) is { } files && PrefetchStreamer.PhaseMark?.Invoke(game) is var phase ? $"{files}|{phase}" : null;
 
@@ -1404,16 +1404,16 @@ internal sealed class PrewarmRun : IDisposable
     }
 }
 
-/// 게임 시작 스트림을 건너뛸 조건의 입력 (기본은 모두 건너뛰지 않음, 시험용). Create 는 진짜 판정.
+/// 게임 시작 스트림을 건너뛸 조건의 입력 (기본은 모두 건너뛰지 않음, 테스트용). Create 는 진짜 판정.
 public sealed record DispatchEnv
 {
-    /// 새 프로세스가 이 시간보다 늦게 시작했으면 같은 시작 무리로 보고 (게임 exe 와 보조 exe 가 동시에 뜸) 이미 돌던 것으로 세지 않습니다.
+    /// 새 프로세스가 이 시간보다 늦게 시작했으면 같은 시작 무리로 보고 (게임 exe 와 보조 exe 가 동시에 시작됨) 이미 실행 중이던 것으로 세지 않습니다.
     public static readonly TimeSpan Settle = TimeSpan.FromSeconds(10);
 
     /// 이 프로세스가 시작되기 전에 이미 돌던 이 게임의 다른 프로세스가 있는가.
     public Func<GameSettings, ProcessStart, bool> OtherRunning { get; init; } = (_, _) => false;
 
-    /// 지금 떠 있는 이 게임의 등록 이름 프로세스 (시작한 pid 와 서비스 자신은 뺌). 나이는 GameDispatcher 가 관측한 시작 시각으로 따집니다.
+    /// 지금 실행 중인 이 게임의 등록 이름 프로세스 (시작한 pid 와 서비스 자신은 뺌). 나이는 GameDispatcher 가 관측한 시작 시각으로 따집니다.
     public Func<GameSettings, ProcessStart, IReadOnlyList<(int Pid, string Exe)>> OtherProcesses { get; init; } = (_, _) => [];
 
     /// 그 게임의 물리 디스크가 바쁜가 (읽지 못하면 바쁘지 않은 것으로 봄: 지표 없이 첫 시작 스트림까지 막지 않게).
@@ -1422,7 +1422,7 @@ public sealed record DispatchEnv
     /// 이 프로세스가 감지된 지 얼마나 됐는가 (Settle 안이면 막 시작한 게임: 그 게임 자신의 읽기를 디스크 바쁨으로 세지 않음).
     public Func<ProcessStart, TimeSpan> Age { get; init; } = s => System.Diagnostics.Stopwatch.GetElapsedTime(s.Timestamp);
 
-    /// 그 게임의 핫 집합이 이미 파일 캐시에 있는가 (Prewarmer.AlreadyWarm). null 은 표본을 얻지 못함 (최근 실제 표본으로 보완).
+    /// 그 게임의 핫 범위 목록이 이미 파일 캐시에 있는가 (Prewarmer.AlreadyWarm). null 은 표본을 얻지 못함 (최근 실제 표본으로 보완).
     public Func<GameSettings, bool?> IsWarm { get; init; } = _ => null;
 
     /// 현재 표본을 얻지 못했을 때 쓸, 같은 계획·trace 세대의 최근 warm 표본 시각.
@@ -1441,17 +1441,17 @@ public sealed record DispatchEnv
     /// auto.start_stream_enabled: 거짓이면 게임 시작 스트림을 하지 않습니다 (다른 예열은 그대로).
     public Func<bool> StartStreamEnabled { get; init; } = () => AutoSettings.Default.StartStreamEnabled;
 
-    /// auto.load_phase_prewarm_enabled: 참이면 구간별 집합이 있는 게임의 실행 파일이 뜰 때 시작 스트림 대신 그 구간의 집합을 다시 참조하고 빠진 것만 채움 (기본 거짓).
+    /// auto.load_phase_prewarm_enabled: 참이면 구간별 범위 목록이 있는 게임의 실행 파일이 시작될 때 시작 스트림 대신 그 구간의 범위 목록을 다시 접근하고 캐시에 없는 것만 채움 (기본 거짓).
     public Func<bool> LoadPhasePrewarmEnabled { get; init; } = () => false;
 
-    /// 구간별 집합 (순서대로 이은 읽기 목록) 의 표본 16곳을 4 KiB 씩 버퍼드로 읽어 (표본 수, 디스크에서 읽힌 느린 표본 수) 를 돌려줌 (상주 여부만 묻는 조회는 없어 표본이 디스크를 읽을 수 있고, 호출한 쪽이 그 읽기를 계상함).
+    /// 구간별 범위 목록 (순서대로 이은 읽기 목록) 의 표본 16곳을 4 KiB 씩 버퍼드로 읽어 (표본 수, 디스크에서 읽힌 느린 표본 수) 를 돌려줌 (상주 여부만 묻는 조회는 없어 표본이 디스크를 읽을 수 있고, 호출한 쪽이 그 읽기를 계상함).
     /// 표본마다 canIssue 를 확인해 거짓이면 멈추고 null (취소·게임 종료·마감). 재지 못하면 null.
     public Func<GameSettings, IReadOnlyList<ReadOp>, Func<bool>, (int Samples, int Slow)?> ResidentProbe { get; init; } = (_, _, _) => null;
 
-    /// 프로세스를 열지 않는 시스템 조회 (ProcessFaults 의 SystemProcessInformation) 로 얻는 등록 이름 프로세스의 (번호, 읽은 누적 바이트, 작업 집합 바이트). 조회할 수 없으면 null: 그 게임에서 구간별 집합 경로를 쓰지 않습니다.
+    /// 프로세스를 열지 않는 시스템 조회 (ProcessFaults 의 SystemProcessInformation) 로 얻는 등록 이름 프로세스의 (번호, 읽은 누적 바이트, 작업 집합 바이트). 조회할 수 없으면 null: 그 게임에서 구간별 범위 목록 경로를 쓰지 않습니다.
     public Func<IReadOnlyCollection<string>, IReadOnlyList<(int Pid, long ReadBytes, long WorkingSetBytes)>?> PhaseUsage { get; init; } = _ => null;
 
-    /// 추적이 금지된 게임인가 (등록값 또는 폴더 탐지): 집합을 만드는 쪽과 쓰는 쪽이 같은 게이트를 씁니다. 기본은 아님.
+    /// 추적이 금지된 게임인가 (등록값 또는 폴더 탐지): 범위 목록을 만드는 쪽과 쓰는 쪽이 같은 게이트를 씁니다. 기본은 아님.
     public Func<GameSettings, bool> TraceBlocked { get; init; } = _ => false;
 
     /// 등록값이나 탐지값에 Easy Anti-Cheat·BattlEye 의 증거가 있는 게임인가 (더 엄한 증거가 함께 있어도 참): 자동 추적이 만든 자료를 입력으로 받아 대상 프로세스의 읽기량을 조회하는 시작·단계 스트림을 시작하지 않습니다. 기본은 아님.
@@ -1492,7 +1492,7 @@ public sealed record DispatchEnv
         PhaseUsage = ReadPhaseUsage,
     };
 
-    // 구간별 집합 목록에서 앞쪽 4곳 + 고르게 12곳의 첫 4 KiB 를 버퍼드로 읽어 0.5 ms 를 넘는 (디스크에서 읽힌) 표본 수를 셈
+    // 구간별 범위 목록에서 앞쪽 4곳 + 고르게 12곳의 첫 4 KiB 를 버퍼드로 읽어 0.5 ms 를 넘는 (디스크에서 읽힌) 표본 수를 셈
     private static (int Samples, int Slow)? SampleResident(GameSettings game, IReadOnlyList<ReadOp> ops, Func<bool> canIssue)
     {
         List<(string Path, long Offset, int Bytes)> samples = [.. CacheProbe.PickSamples(ops, head: 4, spread: 12, round: CacheProbe.NextRound(game.Name)).Select(s => (s.Path, s.Offset, 4096))];
@@ -1541,7 +1541,7 @@ public sealed record DispatchEnv
     }
 
     /// 게임 실행 중 판정의 근거가 된 프로세스를 "이름(pid) 경로" 로 최대 3개 돌려줍니다 (없으면 null, 로그용).
-    // 건너뛴 사유 로그용이라 공유 스냅샷을 씀: 같은 디스크의 등록 게임 전체를 게임마다 설명하므로 호출마다 새로 찍으면 한 틱에 수백 번 (한 번 약 10 ms) 찍음.
+    // 건너뛴 사유 로그용이라 공유 스냅샷을 씀: 같은 디스크의 등록 게임 전체를 게임마다 설명하므로 호출마다 새로 찍으면 한 주기에 수백 번 (한 번 약 10 ms) 찍음.
     internal static string? DescribeBlockers(GameSettings g) => DescribeBlockers(g, ProcessSnapshot.TakeShared(), ProcessSnapshot.ImagePath);
 
     internal static string? DescribeBlockers(GameSettings g, IReadOnlyList<(int Pid, string Exe)> processes, Func<int, string?> imagePath)
@@ -1733,7 +1733,7 @@ public sealed partial class GameDispatcher
 
         if (HandlePhase(g, start, stop) is { } phaseHandled)
         {
-            return phaseHandled; // 켜진 대상 게임의 구간: 시작 스트림 대신 구간별 집합 경로가 맡음
+            return phaseHandled; // 켜진 대상 게임의 구간: 시작 스트림 대신 구간별 범위 목록 경로가 맡음
         }
 
         DateTimeOffset now = _now();

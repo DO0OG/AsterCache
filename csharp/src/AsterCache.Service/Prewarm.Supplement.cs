@@ -3,7 +3,7 @@ using AsterCache.Core.Settings;
 
 namespace AsterCache.Service;
 
-/// Prewarmer 의 부분 예열 상태: 시작 상한이나 메모리 한도로 핫 집합의 앞부분만 읽은 게임을 기억해, 전체 예열로 오인되지 않게 함.
+/// Prewarmer 의 부분 예열 상태: 시작 상한이나 메모리 한도로 핫 범위 목록의 앞부분만 읽은 게임을 기억해, 전체 예열로 오인되지 않게 함.
 public sealed partial class Prewarmer
 {
     private readonly HashSet<string> _rangeUnknown = new(StringComparer.OrdinalIgnoreCase); // 읽은 범위를 같은 방식으로 다시 만들 수 없는 부분 상태 (메모리로 멈추거나 한도로 마무리해 창이 없음, 옛 형식의 상태 파일), _gate 로 보호

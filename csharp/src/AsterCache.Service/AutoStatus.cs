@@ -39,7 +39,7 @@ public sealed record DriveRecoveryRecord(string Drive, DateTimeOffset Started, D
 public sealed record RecoveryAttempt(string? PlanSha, long? RejectedLcn, int Replans, DateTimeOffset? NextAllowed, string? Reason = null, string? Stamp = null, int OccupiedStreak = 0);
 
 /// 원본과 배치 방식이 그대로인 재적용 회차의 시각. SourceKey 가 빈 문자열이면 다음에 보는 계획의 지문 목록을 기준으로 삼음 (원본이 그대로인 채 계획만 다시 만든 경우).
-/// HandoffPending: 다음 자동 재배치의 첫 이동을 한 회차로 셈. SplitPending: 직전 회차가 회당 쓰기 상한·취소로 나뉘어 남은 몫이 있음 (그 이어 옮기기는 세지 않음).
+/// HandoffPending: 다음 자동 재배치의 첫 이동을 한 회차로 셈. SplitPending: 직전 회차가 회당 쓰기 상한·취소로 나뉘어 남은 양이 있음 (그 이어 옮기기는 세지 않음).
 /// SplitRemaining: 나뉜 회차가 멈춘 때 남은 바이트. 다음 회차가 시작할 때 옮길 것이 이보다 늘었으면 이미 끝낸 조각이 제자리를 잃은 것이라 새 회차로 셈.
 public sealed record ReapplyLimitRecord(string SourceKey, string Layout, IReadOnlyList<DateTimeOffset> Rounds, bool HandoffPending = false, bool SplitPending = false, long SplitRemaining = 0);
 
@@ -66,14 +66,14 @@ public sealed class AutoStatus
     private readonly Dictionary<string, AutoGameEntry> _games = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _replanSeq = new(StringComparer.Ordinal); // 게임마다 ResetForReplan 때 올라가는 재계획 세대 번호: 그림자 계산이 시작한 뒤 그 게임이 재계획됐는지 가립니다
     private readonly List<(DateTimeOffset At, long Bytes, long? Ticks)> _relocations = []; // Ticks: 이번 실행에서 시작한 기록의 Stopwatch 시작값 (파일에서 읽은 기록은 null)
-    private DateTimeOffset? _holdUntil; // 상태 파일을 못 읽었을 때 재배치를 막는 벽시계 시각 (relocation_hold_until)
+    private DateTimeOffset? _holdUntil; // 상태 파일을 못 읽었을 때 재배치를 막는 시스템 시계 시각 (relocation_hold_until)
     private readonly List<AutoEvent> _events = [];
     private readonly Dictionary<string, DriveRecoveryRecord> _driveRecovery = new(StringComparer.Ordinal);
     private readonly Dictionary<string, RecoveryAttempt> _attempts = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ReapplyLimitRecord> _reapplyLimits = new(StringComparer.Ordinal);
     private const long SplitGrowthSlackBytes = 1 << 20; // 이어 옮기기 판정에서 옮긴 양 계산의 오차로 보는 크기
 
-    /// sleep 은 파일 교체를 다시 시도하기 전의 대기 (시험이 바꿈, 기본은 MoveRetryDelay 만큼 실제로 잠). ticks 는 세션 안 경과 판정용 Stopwatch 틱 (시험이 바꿈).
+    /// sleep 은 파일 교체를 다시 시도하기 전의 대기 (테스트가 바꿈, 기본은 MoveRetryDelay 만큼 실제로 잠). ticks 는 세션 안 경과 판정용 Stopwatch 틱 (테스트가 바꿈).
     public AutoStatus(string? path, ILog log, Func<DateTimeOffset>? now = null, Action<TimeSpan>? sleep = null, Func<long>? ticks = null)
     {
         _path = path;
@@ -142,7 +142,7 @@ public sealed class AutoStatus
         }
     }
 
-    /// 게임 exe 가 떴음: last_played 를 기록합니다. 항목이 없으면 initialStage 로 만듭니다.
+    /// 게임 exe 가 실행됨: last_played 를 기록합니다. 항목이 없으면 initialStage 로 만듭니다.
     public void MarkPlayed(string name, string source, string initialStage, DateTimeOffset at)
     {
         lock (_lock)
@@ -219,7 +219,7 @@ public sealed class AutoStatus
         }
     }
 
-    /// 게임 시작 때 잰 핫 집합의 RAM 상주율 (%)과 측정 시각. 항목이 없으면 남기지 않습니다.
+    /// 게임 시작 때 잰 핫 범위 목록의 RAM 상주율 (%)과 측정 시각. 항목이 없으면 남기지 않습니다.
     public void RecordHit(string name, int percent, DateTimeOffset at)
     {
         lock (_lock)
@@ -254,7 +254,7 @@ public sealed class AutoStatus
         }
     }
 
-    /// 그림자 계획 결과 (덮어씀). 항목이 없거나 계산을 시작한 뒤 재계획이 있었으면 남기지 않습니다.
+    /// 적용하지 않고 계산만 한 계획 결과 (덮어씀). 항목이 없거나 계산을 시작한 뒤 재계획이 있었으면 남기지 않습니다.
     public void RecordOrbitShadow(string name, OrbitShadowRecord record)
     {
         lock (_lock)
@@ -267,7 +267,7 @@ public sealed class AutoStatus
         }
     }
 
-    /// ORBIT-3 결정 요약 (덮어씀, 그림자 계획 기록과 따로 둠). 항목이 없거나 재계획이 있었으면 남기지 않습니다.
+    /// ORBIT-3 결정 요약 (덮어씀, 계산만 한 계획 기록과 따로 둠). 항목이 없거나 재계획이 있었으면 남기지 않습니다.
     public void RecordOrbitRuntime(string name, OrbitRuntimeRecord record)
     {
         lock (_lock)
@@ -280,7 +280,7 @@ public sealed class AutoStatus
         }
     }
 
-    /// 게임 종료 때 잰 존 커버리지 (%). 항목이 없으면 남기지 않습니다. 완료 단계에서 PartialBelowPercent 미만이면 detail 에 "partial (N%)", 넘으면 그 표시를 지움.
+    /// 게임 종료 때 잰 재배치 영역 커버리지 (%). 항목이 없으면 남기지 않습니다. 완료 단계에서 PartialBelowPercent 미만이면 detail 에 "partial (N%)", 넘으면 그 표시를 지움.
     public void RecordCoverage(string name, int percent)
     {
         lock (_lock)
@@ -297,7 +297,7 @@ public sealed class AutoStatus
         }
     }
 
-    /// 부팅 뒤 콜드 비용 진단 결과를 남깁니다 (덮어씀). 항목이 없으면 남기지 않습니다.
+    /// 부팅 뒤 캐시가 비어 있을 때의 비용 진단 결과를 남깁니다 (덮어씀). 항목이 없으면 남기지 않습니다.
     public void RecordBootProbe(string name, AutoBootProbe probe)
     {
         lock (_lock)
@@ -460,7 +460,7 @@ public sealed class AutoStatus
     }
 
     /// 한 회차를 셉니다. 옮긴 바이트가 0 이면 세지 않고, 직전 회차가 나뉘어 이어 옮기는 회차 (SplitPending) 도 세지 않습니다.
-    /// partial 은 이번 회차가 회당 쓰기 상한·취소로 멈춰 남은 몫이 있다는 뜻입니다. 자동 재배치의 첫 이동 (handoffOnly) 은 넘김 표시가 있을 때만 세고, 이어 옮기기 표시는 건드리지 않습니다.
+    /// partial 은 이번 회차가 회당 쓰기 상한·취소로 멈춰 남은 양이 있다는 뜻입니다. 자동 재배치의 첫 이동 (handoffOnly) 은 넘김 표시가 있을 때만 세고, 이어 옮기기 표시는 건드리지 않습니다.
     public (int Count, bool ReachedLimit) RecordReapplyRound(string name, long movedBytes, TimeSpan window, int limit, bool handoffOnly = false, bool partial = false, long todoBytes = 0)
     {
         lock (_lock)
@@ -550,7 +550,7 @@ public sealed class AutoStatus
         }
     }
 
-    /// 업데이트로 계획이 낡음: relocated_at 을 지우고 discovered 로 되돌려 다음 실행의 트레이스 → 계획 → 재배치를 다시 타게 합니다. 이미 센 일일 상한 기록은 그대로입니다.
+    /// 업데이트로 계획이 낡음: relocated_at 을 지우고 discovered 로 되돌려 다음 실행의 추적 → 계획 → 재배치를 다시 타게 합니다. 이미 센 일일 상한 기록은 그대로입니다.
     public void ResetForReplan(string name, string detail, bool preserveReapplyLimit = false)
     {
         lock (_lock)
@@ -575,7 +575,7 @@ public sealed class AutoStatus
         }
     }
 
-    // 창 안인가: 기록의 벽시계 시각과 이번 실행의 Stopwatch 경과 중 더 늦게 끝나는 쪽을 따릅니다 (실행 중 시계가 앞으로 튀어도 창이 일찍 끝나지 않음).
+    // 창 안인가: 기록의 시스템 시계 시각과 이번 실행의 Stopwatch 경과 중 더 늦게 끝나는 쪽을 따릅니다 (실행 중 시계가 앞으로 튀어도 창이 일찍 끝나지 않음).
     private bool InWindow((DateTimeOffset At, long Bytes, long? Ticks) r, TimeSpan window, DateTimeOffset since) =>
         r.At > since || (r.Ticks is { } t && System.Diagnostics.Stopwatch.GetElapsedTime(t, _ticks()) < window);
 
@@ -592,7 +592,7 @@ public sealed class AutoStatus
         }
     }
 
-    /// 상태 파일을 못 읽어 재배치를 막고 있으면 그 해제 시각 (벽시계), 아니면 null.
+    /// 상태 파일을 못 읽어 재배치를 막고 있으면 그 해제 시각 (시스템 시계 기준), 아니면 null.
     public DateTimeOffset? RelocationHeldUntil()
     {
         lock (_lock)
@@ -636,7 +636,7 @@ public sealed class AutoStatus
     {
         lock (_lock)
         {
-            if (_games.Remove(name) | _attempts.Remove(name) | _reapplyLimits.Remove(name)) // 같은 이름으로 다시 등록하면 쉼 기록도 새로 시작
+            if (_games.Remove(name) | _attempts.Remove(name) | _reapplyLimits.Remove(name)) // 같은 이름으로 다시 등록하면 일시 중지 기록도 새로 시작
             {
                 Save();
             }
@@ -782,7 +782,7 @@ public sealed class AutoStatus
 
                 if (r.PausedSince is { } paused)
                 {
-                    o.Add("paused_since", Iso(paused)); // 게임이 도는 동안 경과를 멈춘 추적만: until·hard_until 은 이 시점 기준의 잔여
+                    o.Add("paused_since", Iso(paused)); // 게임이 실행 중인 동안 경과를 멈춘 추적만: until·hard_until 은 이 시점 기준의 잔여
                 }
 
                 if (r.Zone is { } z)
@@ -814,7 +814,7 @@ public sealed class AutoStatus
 
                 if (a.Reason is not null)
                 {
-                    o.Add("reason", a.Reason); // 마지막 거절 사유와 그때의 입력 표식 (계획·저널·트레이스): 같은 입력으로 같은 사유가 되풀이되면 멈추려고
+                    o.Add("reason", a.Reason); // 마지막 거절 사유와 그때의 입력 표식 (계획·저널·추적 기록): 같은 입력으로 같은 사유가 반복되면 멈추려고
                     o.Add("stamp", a.Stamp);
                 }
 
@@ -893,7 +893,7 @@ public sealed class AutoStatus
 
             if (root.TryGetValue("relocations", out object? rel) && rel is List<object?> times)
             {
-                List<object?> sizes = root.TryGetValue("relocation_bytes", out object? rb) && rb is List<object?> bl ? bl : []; // 옛 파일은 없음: 빠진 항목은 0
+                List<object?> sizes = root.TryGetValue("relocation_bytes", out object? rb) && rb is List<object?> bl ? bl : []; // 옛 파일은 없음: 없는 항목은 0
                 _relocations.AddRange(times.Select((v, i) => (At: Time(v), Bytes: i < sizes.Count && sizes[i] is long n && n > 0 ? n : 0L)).Where(r => r.At is not null).Select(r => (r.At!.Value, r.Bytes, (long?)null)));
                 _holdUntil = Time(root, "relocation_hold_until");
             }

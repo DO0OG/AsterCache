@@ -15,7 +15,7 @@ public sealed partial class Prewarmer
     /// 로그용 예열 원인: "trigger X.exe" → "X.exe", "auto cold start" → "cold start", 그 밖은 앞의 "auto " 만 뗌.
     public static string TriggerCause(string why) => why.StartsWith("trigger ", StringComparison.Ordinal) ? why["trigger ".Length..] : why.StartsWith("auto ", StringComparison.Ordinal) ? why["auto ".Length..] : why;
 
-    /// 트리거 프로그램이 떴을 때: 그 프로그램을 trigger_exes 에 둔 게임을 차례로. narrow 가 있으면 그 목록에서 예열할 게임만 고릅니다.
+    /// 트리거 프로그램이 시작됐을 때: 그 프로그램을 trigger_exes 에 둔 게임을 차례로. narrow 가 있으면 그 목록에서 예열할 게임만 고릅니다.
     public IReadOnlyList<PrewarmResult> OnProcessStart(ProcessStart start, Func<IReadOnlyList<GameSettings>, IEnumerable<GameSettings>>? narrow = null, CancellationToken ct = default)
     {
         if (DuplicateTrigger(start.ExeName))
@@ -45,13 +45,13 @@ public sealed partial class Prewarmer
             if (warming.Count > 0)
             {
                 waiting = BeginTriggerWait(warming);
-                PreemptForTrigger(warming); // 같은 디스크의 다른 게임의 배경 읽기는 이 트리거가 먼저: 멈추고 그 게임은 이어 읽기·재시도에 맡김 (런처만 떴을 때는 다른 프로그램을 양보시키지 않음: 배경 양보는 게임 실행 파일이 뜰 때 Worker 가 시작)
+                PreemptForTrigger(warming); // 같은 디스크의 다른 게임의 배경 읽기는 이 트리거가 먼저: 멈추고 그 게임은 이어 읽기·재시도에 맡김 (런처만 시작됐을 때는 다른 프로그램의 우선순위를 낮추지 않음: 배경 프로그램 우선순위 낮추기는 게임 실행 파일이 시작될 때 Worker 가 시작)
             }
 
             string why = $"trigger {start.ExeName}";
             results = chosen.Count > 0 && warming.Count == 0
                 ? SkipTriggerNow(chosen, skips, why) // 읽을 게임이 없으면 다른 예열이 락을 놓기를 기다리지 않고 바로 건너뜀을 남김
-                : RunBatch(chosen, why, pin: !LauncherExes.Is(start.ExeName), ct: ct, trigger: true, sampled: sampled); // 런처가 뜰 때는 고정하지 않음 (런처 업데이트가 파일을 고칠 수 있게)
+                : RunBatch(chosen, why, pin: !LauncherExes.Is(start.ExeName), ct: ct, trigger: true, sampled: sampled); // 런처가 시작될 때는 고정하지 않음 (런처 업데이트가 파일을 고칠 수 있게)
         }
         finally
         {
@@ -71,7 +71,7 @@ public sealed partial class Prewarmer
     }
 
     // 모두 건너뛸 트리거: Run 이 락 안에서 남기는 것과 같은 건너뜀 줄·기록을 락 없이 남김 (읽지 않으므로 락이 필요 없고, 다른 예열이 몇 분 읽는 동안 스레드 풀 스레드를 붙잡지 않음).
-    // 같은 디스크에서 게임이 실행 중인 건너뜀은 호출자의 WaitForBlockingGames 가 기존 재시도 경로에 올림.
+    // 같은 디스크에서 게임이 실행 중인 건너뜀은 호출자의 WaitForBlockingGames 가 기존 재시도 경로에 넘김.
     private IReadOnlyList<PrewarmResult> SkipTriggerNow(IReadOnlyList<GameSettings> games, IReadOnlyList<string?> skips, string why)
     {
         List<PrewarmResult> results = [];
@@ -129,7 +129,7 @@ public sealed partial class Prewarmer
         }
     }
 
-    /// 종료 유예에 들어간 (프로세스가 사라진 것을 처음 본) 게임 이름들 (Worker 가 틱마다 부름): 그 게임 때문에 거절됐고 트리거 프로세스가 아직 살아 있는 예열의 재시도를 지금으로 당깁니다.
+    /// 종료 유예에 들어간 (프로세스가 사라진 것을 처음 본) 게임 이름들 (Worker 가 주기마다 부름): 그 게임 때문에 거절됐고 트리거 프로세스가 아직 살아 있는 예열의 재시도를 지금으로 당깁니다.
     public void NoteGamesGone(IReadOnlySet<string> gone)
     {
         foreach ((string game, string exe) in _triggerRetries.NoteGone(gone, BlockerActive, _env.ProcessRunning, _now()))
@@ -144,11 +144,11 @@ public sealed partial class Prewarmer
         }
     }
 
-    // 막던 게임이 아직 실행 중이거나 양보 등록돼 있는가 (설정에서 빠진 게임은 아님).
+    // 막던 게임이 아직 실행 중이거나 양보 등록돼 있는가 (설정에서 제외된 게임은 아님).
     private bool BlockerActive(string name) =>
         _games.FirstOrDefault(g => string.Equals(g.Name, name, StringComparison.OrdinalIgnoreCase)) is { } game && (_env.GameRunning(game) || _coordinator?.IsRegistered(name) == true);
 
-    // 당겨진 트리거 재시도를 트리거 경로와 같은 조건 (유휴·종료 유예 게이트 없음) 으로 한 번 돌립니다. 다른 예열이 돌고 있으면 표시를 남겨 다음 틱으로 미룸.
+    // 당겨진 트리거 재시도를 트리거 경로와 같은 조건 (유휴·종료 유예 게이트 없음) 으로 한 번 돌립니다. 다른 예열이 돌고 있으면 표시를 남겨 다음 주기로 미룸.
     private bool TryRunTriggerRetry(GameSettings game, CancellationToken ct)
     {
         if (!TryEnterRunIdle())
@@ -173,7 +173,7 @@ public sealed partial class Prewarmer
         }
     }
 
-    // 당겨진 트리거 재시도를 한 번만 꺼냅니다 (표시를 지우므로 다시 거절돼도 되풀이하지 않음).
+    // 당겨진 트리거 재시도를 한 번만 꺼냅니다 (표시를 지우므로 다시 거절돼도 반복하지 않음).
     private string? TakeTriggerRetry(string game)
     {
         lock (_gate)

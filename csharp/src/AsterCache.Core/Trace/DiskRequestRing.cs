@@ -5,7 +5,7 @@ namespace AsterCache.Core.Trace;
 
 /// 긴 프레임 하나가 걸쳐 있던 게임 디스크 요청의 요약. 시각은 모두 QPC (Stopwatch) 틱이고 없으면 0 입니다.
 /// 걸쳐 있음 = 요청의 시작이 프레임 끝보다 앞이고 요청의 끝이 프레임 시작보다 뒤입니다 (맞닿기만 한 요청은 아님).
-/// Partial: 고리가 덮어쓴 요청 가운데 이 프레임 구간에 걸치거나 시작 직전 구간에 끝났을 수 있는 것이 있음 (그 요청은 세지 못했음).
+/// Partial: 링 버퍼가 덮어쓴 요청 가운데 이 프레임 구간에 걸치거나 시작 직전 구간에 끝났을 수 있는 것이 있음 (그 요청은 세지 못했음).
 public readonly record struct LongFrameDisk(
     int Reads, long ReadBytes, int Writes, long WriteBytes,
     long ReadLongestStart, long ReadLongestEnd, long ReadLongestBytes,
@@ -13,10 +13,10 @@ public readonly record struct LongFrameDisk(
     int PriorWrites, long PriorWriteLongestTicks,
     bool Partial);
 
-/// 게임 프로세스의 디스크 요청 (이미 받고 있는 디스크 완료 이벤트) 의 최근 것을 고정 크기 고리에 담아 둡니다. 긴 프레임이 확정되고 일정 시간이 지나면 그 구간에 걸친 요청을 한 번 훑어 셉니다.
+/// 게임 프로세스의 디스크 요청 (이미 받고 있는 디스크 완료 이벤트) 의 최근 것을 고정 크기 링 버퍼에 담아 둡니다. 긴 프레임이 확정되고 일정 시간이 지나면 그 구간에 걸친 요청을 한 번 훑어 셉니다.
 /// 요청마다 객체를 만들지 않고 (구조체 칸에 쓰기만) 긴 프레임이 없으면 훑지 않으므로, 긴 프레임이 없을 때의 비용은 이벤트당 잠금 한 번과 칸 하나 쓰기입니다.
 /// 칸 배열은 첫 요청 때 한 번 만듭니다 (관찰을 켜지 않은 게임은 배열을 만들지 않음).
-/// 시계: 요청의 끝 시각은 이벤트 머리의 QPC 틱을 그대로, 걸린 시간은 전체 주파수의 틱으로 (반올림한 마이크로초가 아니라) 담습니다. 프레임 이벤트도 같은 QPC 틱이라 변환이 없습니다.
+/// 시계: 요청의 끝 시각은 이벤트 헤더의 QPC 틱을 그대로, 걸린 시간은 전체 주파수의 틱으로 (반올림한 마이크로초가 아니라) 담습니다. 프레임 이벤트도 같은 QPC 틱이라 변환이 없습니다.
 /// ClockErrorMs 는 이벤트 시각이 받은 순간의 Stopwatch 틱과 같은 시계인지 (미래이거나 60초 넘게 뒤지는지) 만 가립니다. 틱 변환 오차나 두 세션이 시각을 찍는 지점의 차이는 잡지 못합니다.
 /// 도착 순서: 완료 이벤트는 끝 시각 순서로 오지 않을 수 있습니다. 훑기는 지금까지 본 가장 큰 어긋남 (_maxDisorder) 만큼 여유를 두고 멈추므로 늦게 온 오래된 이벤트 하나가 앞선 요청을 가리지 않습니다.
 public sealed class DiskRequestRing
@@ -94,7 +94,7 @@ public sealed class DiskRequestRing
         }
     }
 
-    /// 닫은 시각이 이 틱보다 앞인가 (앞 플레이의 낡은 고리를 가려내는 데 씀). 아직 닫지 않았으면 거짓.
+    /// 닫은 시각이 이 틱보다 앞인가 (앞 플레이의 낡은 링 버퍼를 가려내는 데 씀). 아직 닫지 않았으면 거짓.
     public bool ClosedBefore(long tick)
     {
         lock (_gate)
@@ -162,7 +162,7 @@ public sealed class DiskRequestRing
         }
     }
 
-    /// 받은 요청 수 (고리에 남은 수가 아님).
+    /// 받은 요청 수 (링 버퍼에 남은 수가 아님).
     public long Total
     {
         get
@@ -273,12 +273,12 @@ public sealed class DiskRequestRing
     }
 }
 
-/// 플레이 식별자별 요청 고리. 디스크 요청을 받는 쪽 (트레이스 세션) 이 열고 세션이 끝나면 닫고 뺍니다. 긴 프레임 기록은 플레이 식별자로 고리를 찾습니다.
+/// 플레이 식별자별 요청 링 버퍼. 디스크 요청을 받는 쪽 (추적 세션) 이 열고 세션이 끝나면 닫고 뺍니다. 긴 프레임 기록은 플레이 식별자로 링 버퍼를 찾습니다.
 public sealed class DiskRequestRegistry
 {
     private readonly ConcurrentDictionary<string, DiskRequestRing> _rings = new(StringComparer.OrdinalIgnoreCase);
 
-    /// 새 고리를 만들어 같은 게임의 앞 고리를 대신합니다 (트레이스 세션이 열릴 때).
+    /// 새 링 버퍼를 만들어 같은 게임의 앞 링 버퍼를 대신합니다 (추적 세션이 열릴 때).
     public DiskRequestRing Open(string playId, bool diskReadLogOnly = false)
     {
         var ring = new DiskRequestRing { DiskReadLogOnly = diskReadLogOnly };
@@ -288,7 +288,7 @@ public sealed class DiskRequestRegistry
 
     public DiskRequestRing? TryGet(string playId) => _rings.TryGetValue(playId, out DiskRequestRing? ring) ? ring : null;
 
-    /// 같은 고리일 때만 닫고 뺍니다 (그 사이 새 세션이 연 고리를 지우지 않게). 관찰이 끝난 시각으로 닫습니다.
+    /// 같은 링 버퍼일 때만 닫고 뺍니다 (그 사이 새 세션이 연 링 버퍼를 지우지 않게). 관찰이 끝난 시각으로 닫습니다.
     public void Release(string playId, DiskRequestRing ring)
     {
         ring.Close(Stopwatch.GetTimestamp());

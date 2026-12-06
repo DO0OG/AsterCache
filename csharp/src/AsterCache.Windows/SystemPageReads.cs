@@ -3,7 +3,7 @@ using AsterCache.Windows.Native;
 namespace AsterCache.Windows;
 
 /// 시스템 전체가 디스크에서 읽어 들인 쪽 수의 누계 (NtQuerySystemInformation SystemPerformanceInformation 의 PageReadCount): 프로세스를 열지 않는 시스템 통계이고 권한이 필요 없습니다.
-/// 만진 범위가 디스크에서 읽혔는지를 CPU 부하와 무관하게 알려 줍니다. ULONG 이라 넘칠 수 있으니 차이는 부호 없는 뺄셈으로 구하세요.
+/// 접근한 범위가 디스크에서 읽혔는지를 CPU 부하와 무관하게 알려 줍니다. ULONG 이라 넘칠 수 있으니 차이는 부호 없는 뺄셈으로 구하세요.
 public static unsafe class SystemPageReads
 {
     private const int SystemPerformanceInformation = 2;

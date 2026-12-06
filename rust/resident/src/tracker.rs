@@ -23,13 +23,13 @@ impl ProcSample {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// 등록 게임이 떴다. `started_ms` 는 그 플레이의 첫 프로세스가 뜬 때를 단조 시계로 어림한 값.
+    /// 등록 게임이 실행됐다. `started_ms` 는 그 플레이의 첫 프로세스가 실행된 때를 단조 시계로 어림한 값.
     PlayStarted { game: String, started_ms: u64, ambiguous: bool },
     /// 게임이 끝났다 (실행 파일이 20초 넘게 없음). `ran_ms`: 첫 프로세스부터 마지막으로 본 때까지.
     PlayEnded { game: String, ran_ms: u64, fast_exit: bool },
-    /// 그 게임의 런처가 새로 떴다 (올리기를 고르는 계기).
+    /// 그 게임의 런처가 새로 실행됐다 (예열을 고르는 계기).
     LauncherStarted { game: String },
-    /// 플레이 중인 그 게임의 업데이트 프로세스가 새로 떴다 (R-9): 쥔 뷰를 놓는 계기일 뿐, 올리기·빠짐 확인을 쉬게 하지 않음.
+    /// 플레이 중인 그 게임의 업데이트 프로세스가 새로 실행됐다 (R-9): 유지 중인 뷰를 해제하는 계기일 뿐, 예열·캐시 점검을 일시 중지하게 하지 않음.
     UpdateProcessStarted { game: String },
 }
 
@@ -45,7 +45,7 @@ pub struct Play {
 #[derive(Debug, Default)]
 pub struct Observation {
     pub events: Vec<Event>,
-    /// 이번 표본 사이에 게임 프로세스들의 읽기 누계가 늘어난 양 (새 프로세스는 뜬 뒤 읽은 전체).
+    /// 이번 표본 사이에 게임 프로세스들의 읽기 누계가 늘어난 양 (새 프로세스는 실행된 뒤 읽은 전체).
     pub game_read_delta: u64,
     /// 직전 표본과의 간격 (처음이면 0).
     pub elapsed_ms: u64,
@@ -54,12 +54,12 @@ pub struct Observation {
 #[derive(Debug, Default)]
 pub struct Tracker {
     first_observed: bool,
-    /// 시작했을 때 이미 떠 있던 게임들이 모두 끝날 때까지는 아무것도 하지 않음 (R-8).
+    /// 시작했을 때 이미 실행 중이던 게임들이 모두 끝날 때까지는 아무것도 하지 않음 (R-8).
     waiting_for_clear: bool,
     known: HashSet<Key>,
     play: Option<Play>,
     overlap: bool,
-    /// 진행 중인 플레이의 게임 프로세스가 가장 최근의 완전한 표본에 하나라도 있었는가 (20초 유예와 별개로, 만지기를 바로 멈추는 데 씀).
+    /// 진행 중인 플레이의 게임 프로세스가 가장 최근의 완전한 표본에 하나라도 있었는가 (20초 유예와 별개로, 게임 시작 시 접근을 바로 멈추는 데 씀).
     present_now: bool,
     /// 완전한 프로세스 표본에 업데이트 프로세스가 현재 있는 게임.
     update_present: HashSet<String>,
@@ -82,12 +82,12 @@ impl Tracker {
         self.play.is_some() && self.present_now
     }
 
-    /// 시작 전부터 떠 있던 것을 포함해, 현재 표본에 게임 업데이트 프로세스가 있는가.
+    /// 시작 전부터 실행 중이던 것을 포함해, 현재 표본에 게임 업데이트 프로세스가 있는가.
     pub fn has_update_process(&self, game: &str) -> bool {
         self.update_present.contains(game)
     }
 
-    /// 지금 등록 게임이 하나라도 떠 있는가 (진행 중인 플레이, 시작 때 이미 떠 있던 게임, 끝난 뒤 남은 게임).
+    /// 지금 등록 게임이 하나라도 실행 중인가 (진행 중인 플레이, 시작 때 이미 실행 중이던 게임, 끝난 뒤 남은 게임).
     pub fn game_active(&self) -> bool {
         self.play.is_some() || self.waiting_for_clear
     }
@@ -126,7 +126,7 @@ impl Tracker {
         }
 
         self.update_play(now_ms, now_filetime, procs, &running, &mut out);
-        // 플레이 사건 뒤에 둡니다: 같은 표본에서 시작한 플레이가 대기 중인 이 사건을 보고 시작 만지기를 하지 않게
+        // 플레이 사건 뒤에 둡니다: 같은 표본에서 시작한 플레이가 대기 중인 이 사건을 보고 게임 시작 시 접근을 하지 않게
         if let Some(play) = &self.play {
             out.events.extend(new_updates.into_iter().filter(|g| *g == play.game).map(|game| Event::UpdateProcessStarted { game }));
         }
@@ -144,8 +144,8 @@ impl Tracker {
         }
     }
 
-    /// 새로 뜬 업데이트 프로세스마다 그 이름을 목록에 둔 게임 (프로세스가 여럿이면 되풀이됨). 업데이트 프로세스 이름은 모든 게임에 같은 런처 목록이므로,
-    /// 사건은 플레이 중인 게임에만 냅니다 (게임이 없을 때는 쓸 곳이 없음).
+    /// 새로 실행된 업데이트 프로세스마다 그 이름을 목록에 둔 게임 (프로세스가 여럿이면 반복됨). 업데이트 프로세스 이름은 모든 게임에 같은 런처 목록이므로,
+    /// 사건은 플레이 중인 게임에만 냅니다 (게임이 실행 중이 아닐 때는 쓸 곳이 없음).
     fn new_update_games(&self, plan: &Plan, procs: &[ProcSample]) -> Vec<String> {
         let new = procs.iter().filter(|p| !self.known.contains(&p.key()));
         new.flat_map(|p| plan.games.iter().filter(|g| g.update_process_names.contains(&p.name)).map(|g| g.name.clone())).collect()
@@ -153,7 +153,7 @@ impl Tracker {
 
     fn update_play(&mut self, now_ms: u64, now_filetime: u64, procs: &[ProcSample], running: &[RunningGame<'_>], out: &mut Observation) {
         if self.play.is_none() {
-            // 먼저 뜬 것만 다룹니다: 동시에 보이면 프로세스 생성 시각이 가장 이른 게임.
+            // 먼저 실행된 것만 다룹니다: 동시에 보이면 프로세스 생성 시각이 가장 이른 게임.
             let Some(first) = running.iter().min_by_key(|r| r.oldest_create_time) else {
                 self.overlap = false;
                 return;
@@ -306,7 +306,7 @@ mod tests {
     fn r6_start_is_estimated_from_the_process_creation_time() {
         let mut t = Tracker::default();
         let _ = obs(&mut t, 0, &idle());
-        let created = NOW_FT - 4_000 * 10_000; // 4초 전에 뜬 프로세스
+        let created = NOW_FT - 4_000 * 10_000; // 4초 전에 실행된 프로세스
         let e = obs(&mut t, 10 * SEC, &with(vec![p(500, "cod.exe", created, 0)]));
         assert_eq!(e.events, [Event::PlayStarted { game: "Call of Duty".into(), started_ms: 6 * SEC, ambiguous: false }]);
     }
@@ -320,7 +320,7 @@ mod tests {
         let e = obs(&mut t, 5 * SEC, &with(vec![p(500, "cod.exe", NOW_FT, 0), p(600, "VALORANT-Win64-Shipping.exe", NOW_FT + 1, 0)]));
         assert!(e.events.is_empty());
         assert!(t.overlapping());
-        // 먼저 뜬 게임이 끝나도 남은 게임은 시작을 놓쳤으므로 다루지 않음
+        // 먼저 실행된 게임이 끝나도 남은 게임은 시작을 놓쳤으므로 다루지 않음
         let _ = obs(&mut t, 6 * SEC, &with(vec![p(600, "VALORANT-Win64-Shipping.exe", NOW_FT + 1, 0)]));
         let after = obs(&mut t, 40 * SEC, &with(vec![p(600, "VALORANT-Win64-Shipping.exe", NOW_FT + 1, 0)]));
         assert!(matches!(after.events[..], [Event::PlayEnded { .. }]));
@@ -378,10 +378,10 @@ mod tests {
     #[test]
     fn launcher_processes_are_reported_once_when_they_are_new_and_update_processes_only_while_the_game_plays() {
         let mut t = Tracker::default();
-        // 처음 표본에 이미 떠 있던 것은 새로 뜬 것이 아님
+        // 처음 표본에 이미 실행 중이던 것은 새로 실행된 것이 아님
         let _ = obs(&mut t, 0, &with(vec![p(10, "steam.exe", 7, 0)]));
         assert!(obs(&mut t, SEC, &with(vec![p(10, "steam.exe", 7, 0)])).events.is_empty());
-        // 게임이 없을 때의 업데이트 프로세스는 알리지 않음 (올리기를 쉬게 하지 않음)
+        // 게임이 실행 중이 아닐 때의 업데이트 프로세스는 알리지 않음 (예열을 일시 중지하게 하지 않음)
         assert!(obs(&mut t, 2 * SEC, &with(vec![p(10, "steam.exe", 7, 0), p(11, "Battle.net.exe", 8, 0)])).events.is_empty());
         // 번호가 재사용되어도 생성 시각이 다르면 새 프로세스
         let e = obs(&mut t, 4 * SEC, &with(vec![p(10, "steam.exe", 999, 0)]));
@@ -396,7 +396,7 @@ mod tests {
         let _ = obs(&mut t, SEC, &with(vec![p(500, "cod.exe", NOW_FT, 0)]));
         let e = obs(&mut t, 2 * SEC, &with(vec![p(500, "cod.exe", NOW_FT, 0), p(11, "Battle.net.exe", 8, 0)]));
         assert_eq!(e.events, [Event::UpdateProcessStarted { game: "Call of Duty".into() }]);
-        // 같은 표본에서 게임이 처음 보여도 알림: 시작 사건 뒤에 나와, 그 플레이가 시작 만지기를 하지 않게 함
+        // 같은 표본에서 게임이 처음 보여도 알림: 시작 사건 뒤에 나와, 그 플레이가 게임 시작 시 접근을 하지 않게 함
         let mut t = Tracker::default();
         let _ = obs(&mut t, 0, &idle());
         let e = obs(&mut t, SEC, &with(vec![p(500, "cod.exe", NOW_FT, 0), p(11, "Battle.net.exe", 8, 0)]));
@@ -408,7 +408,7 @@ mod tests {
         let mut t = Tracker::default();
         let _ = obs(&mut t, 0, &idle());
         let first = obs(&mut t, SEC, &with(vec![p(500, "cod.exe", NOW_FT, 10 * MIB)]));
-        assert_eq!(first.game_read_delta, 10 * MIB); // 새 프로세스는 뜬 뒤 읽은 전체
+        assert_eq!(first.game_read_delta, 10 * MIB); // 새 프로세스는 실행된 뒤 읽은 전체
         let second = obs(&mut t, 2 * SEC, &with(vec![p(500, "cod.exe", NOW_FT, 30 * MIB)]));
         assert_eq!((second.game_read_delta, second.elapsed_ms), (20 * MIB, SEC));
         let swapped = obs(&mut t, 3 * SEC, &with(vec![p(501, "sp26-cod.exe", NOW_FT + 9, 5 * MIB)]));
@@ -454,7 +454,7 @@ mod tests {
         assert!(t.observed() && !t.game_present_now());
         let _ = obs(&mut t, 2 * SEC, &with(vec![p(500, "cod.exe", NOW_FT, 0)]));
         assert!(t.game_present_now());
-        // 20초 유예 안이라 플레이는 이어지지만 지금 프로세스는 없음: 만지기를 바로 멈추는 데 씀
+        // 20초 유예 안이라 플레이는 이어지지만 지금 프로세스는 없음: 게임 시작 시 접근을 바로 멈추는 데 씀
         let _ = obs(&mut t, 3 * SEC, &idle());
         assert!(t.play().is_some() && !t.game_present_now());
         let _ = obs(&mut t, 4 * SEC, &with(vec![p(501, "sp26-cod.exe", NOW_FT + 9, 0)]));

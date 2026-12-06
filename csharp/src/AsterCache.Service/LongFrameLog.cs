@@ -7,13 +7,13 @@ using AsterCache.Core.Trace;
 namespace AsterCache.Service;
 
 /// 긴 프레임 (Present 간격 100 ms 이상, 상한 없음: 1 초 이상의 멈춤도 포함) 마다 그 구간에 걸쳐 있던 게임의 디스크 요청을 한 줄씩 모아 플레이 기록 폴더의 `<게임 키>_<시작 시각>.longframes.csv` 로 남깁니다.
-/// 디스크 요청은 트레이스 세션이 이미 받는 완료 이벤트에서 (DiskRequestRing), 프레임은 프레임 세션이 이미 받는 Present 이벤트에서 옵니다. 새 세션·공급자·프로세스 접근은 없습니다.
+/// 디스크 요청은 추적 세션이 이미 받는 완료 이벤트에서 (DiskRequestRing), 프레임은 프레임 세션이 이미 받는 Present 이벤트에서 옵니다. 새 세션·공급자·프로세스 접근은 없습니다.
 /// 대조를 미룹니다: 디스크 쪽에는 완료 이벤트만 오므로 프레임이 확정되는 순간에는 아직 끝나지 않은 요청을 모릅니다. 그래서 긴 프레임은 끝난 뒤 DeferSeconds 가 지나서야 (또는 플레이가 끝날 때) 대조해 줄로 만듭니다.
-/// 줄이 확실하다고 말하려면 그 프레임 끝에서 DeferSeconds 동안 관찰이 이어졌고 (닫히지 않았고) 그 사이 디스크 이벤트가 전달되고 있었어야 합니다. 아니면 obs 를 incomplete 로 표시하고 요약의 "둘 다 없음" 에서 뺍니다. 고리가 덮어쓴 요청이 해당할 수 있으면 partial 로 같이 뺍니다.
+/// 줄이 확실하다고 말하려면 그 프레임 끝에서 DeferSeconds 동안 관찰이 이어졌고 (닫히지 않았고) 그 사이 디스크 이벤트가 전달되고 있었어야 합니다. 아니면 obs 를 incomplete 로 표시하고 요약의 "둘 다 없음" 에서 뺍니다. 링 버퍼가 덮어쓴 요청이 해당할 수 있으면 partial 로 같이 뺍니다.
 /// 시계: 두 이벤트의 시각은 같은 QPC 틱이라 변환이 없습니다 (프레임은 FrameBuckets 가, 디스크 요청은 KernelCollector 가 이벤트 머리의 틱을 그대로 씀). 그래서 맞춤 오차는 0 으로 두고,
 /// 디스크 쪽 틱이 받은 순간의 Stopwatch 틱과 같은 시계가 아니면 (DiskRequestRing.ClockErrorMs) 그 어긋남을 `align_err_ms` 에 적고 줄의 obs 를 clock_off 로 표시합니다. 이 확인은 시계의 종류가 같은지만 가리며, 틱 변환 오차나 두 세션이 시각을 찍는 지점의 몇 ms 이하 차이는 잡지 못합니다.
 /// 한계: 이 기록은 게임이 낸 디스크 요청이 프레임 구간과 겹쳤는지만 보입니다. 게임 스레드가 그 요청을 기다렸는지는 알 수 없습니다. 게임이 설치된 물리 디스크의 요청만 셉니다. 요청이 어떤 파일의 것인지, 파일 끝에 덧붙이는 쓰기인지는 지금 세션이 디스크 완료 이벤트를 파일에 잇지 않아 담지 않습니다.
-/// 디스크 기록이 없는 게임 (고리를 못 찾음) 은 줄도 로그도 만들지 않습니다. 플레이가 끝날 때 한 번 저장하고 한 줄 요약을 로그에 남깁니다.
+/// 디스크 기록이 없는 게임 (링 버퍼를 못 찾음) 은 줄도 로그도 만들지 않습니다. 플레이가 끝날 때 한 번 저장하고 한 줄 요약을 로그에 남깁니다.
 internal sealed class LongFrameLog(string directory, string gameName, DateTimeOffset startedAt, long originTick, DiskRequestRegistry registry, ILog log,
     Func<long>? clock = null, bool enabled = true, string? playId = null)
 {

@@ -9,7 +9,7 @@ using Microsoft.Win32.SafeHandles;
 namespace AsterCache.Service;
 
 /// 부팅 뒤 콜드 비용 진단: 서비스가 부팅 뒤 첫 시작이면 (가동 시간 10 분 미만), 가장 최근에 한 게임의 선읽기 목록 앞쪽 파일 MaxFiles 개를 메타데이터만 열었다 닫아 파일당 평균 열기 시간을 재서 남깁니다.
-/// 서비스 시작 예열이 파일을 올리기 직전에 부르므로 아직 아무것도 데워지지 않은 상태의 비용입니다. 데이터는 읽지 않고 (FILE_READ_ATTRIBUTES, 공유 읽기·쓰기·삭제) 잠금도 쓰기도 없습니다.
+/// 서비스 시작 예열이 파일을 예열하기 직전에 부르므로 아직 아무것도 파일 캐시에 없는 상태의 비용입니다. 데이터는 읽지 않고 (FILE_READ_ATTRIBUTES, 공유 읽기·쓰기·삭제) 잠금도 쓰기도 없습니다.
 public static partial class BootProbe
 {
     public const int MaxFiles = 200;
@@ -21,7 +21,7 @@ public static partial class BootProbe
     private const uint BackupSemantics = 0x02000000; // 디렉터리·읽기 접근 없는 열기
 
     /// 진단을 하고 결과를 auto_status 에 남깁니다. 하지 않았거나 열린 파일이 없으면 null (실패한 열기는 개수에 넣지 않고 시간도 평균에 넣지 않음).
-    /// driveBusy: 그 게임의 드라이브에서 게임이 도는 중이면 true (그러면 새 읽기를 내지 않고 건너뜀). uptimeMs: 시스템 가동 시간 (ms). files: 게임의 선읽기 목록 (파일을 열지 않고 경로만). open: 파일 하나를 열었다 닫음 (열었으면 true). elapsed: 단조 증가 시계.
+    /// driveBusy: 그 게임의 드라이브에서 게임이 실행 중이면 true (그러면 새 읽기를 내지 않고 건너뜀). uptimeMs: 시스템 가동 시간 (ms). files: 게임의 선읽기 목록 (파일을 열지 않고 경로만). open: 파일 하나를 열었다 닫음 (열었으면 true). elapsed: 단조 증가 시계.
     public static AutoBootProbe? Run(
         AsterSettings settings, AutoStatus status, ILog log, DateTimeOffset now, long uptimeMs, Func<GameSettings, IReadOnlyList<string>> files, Func<string, bool> open, Func<TimeSpan> elapsed, Func<GameSettings, bool>? driveBusy = null, CancellationToken ct = default)
     {
@@ -38,7 +38,7 @@ public static partial class BootProbe
         {
             if (ct.IsCancellationRequested || GameRunning(driveBusy, game))
             {
-                break; // 게임이 떠서 예열이 취소되면 (또는 파일 사이에 같은 디스크 게임이 떴으면) 지금까지 연 것만으로 마무리
+                break; // 게임이 실행돼서 예열이 취소되면 (또는 파일 사이에 같은 디스크 게임이 실행됐으면) 지금까지 연 것만으로 마무리
             }
 
             TimeSpan t0 = elapsed();
@@ -74,7 +74,7 @@ public static partial class BootProbe
         }
     }
 
-    /// 선읽기 목록 (game.Trace) 의 경로를 나온 순서대로, 중복 없이 MaxFiles 개까지. 파일 크기를 재거나 경로를 풀지 않습니다 (재면 그 파일이 먼저 데워짐). 기록이 없거나 읽을 수 없으면 빈 목록.
+    /// 선읽기 목록 (game.Trace) 의 경로를 나온 순서대로, 중복 없이 MaxFiles 개까지. 파일 크기를 재거나 경로를 해석하지 않습니다 (재면 그 파일이 먼저 파일 캐시에 올라감). 기록이 없거나 읽을 수 없으면 빈 목록.
     public static IReadOnlyList<string> TracePaths(GameSettings game)
     {
         try
@@ -95,7 +95,7 @@ public static partial class BootProbe
     }
 
     /// 실제 환경으로 한 번: 시계는 Stopwatch, 가동 시간은 Environment.TickCount64.
-    /// coordinator 가 있으면 디스크 양보 중에는 열지 않고 (대여를 못 얻거나 파일 사이에 무효가 되면 거기서 마무리), 시작 이벤트를 놓친 게임 디스크를 건드리지 않습니다.
+    /// coordinator 가 있으면 다른 읽기가 먼저인 동안에는 열지 않고 (대여를 못 얻거나 파일 사이에 무효가 되면 거기서 마무리), 시작 이벤트를 놓친 게임 디스크를 건드리지 않습니다.
     public static AutoBootProbe? RunReal(AsterSettings settings, AutoStatus status, ILog log, CancellationToken ct = default, DiskReadCoordinator? coordinator = null)
     {
         var sw = Stopwatch.StartNew();
@@ -123,7 +123,7 @@ public static partial class BootProbe
         }
     }
 
-    /// 디스크 양보 판정: 코디네이터가 있는데 대여를 못 얻었거나 가진 대여가 무효면 true (양보 중). 얻은 대여는 볼륨 루트별로 leases 에 남겨 파일 사이 점검에도 씀 (호출자가 소유하고 끝에 Dispose).
+    /// 다른 읽기가 먼저인지 판정: 코디네이터가 있는데 대여를 못 얻었거나 가진 대여가 무효면 true (다른 읽기가 먼저인 상태). 얻은 대여는 볼륨 루트별로 leases 에 남겨 파일 사이 점검에도 씀 (호출자가 소유하고 끝에 Dispose).
     internal static bool Yielded(DiskReadCoordinator? coordinator, string path, CancellationToken ct, Dictionary<string, DiskReadCoordinator.Lease?> leases)
     {
         if (coordinator is null)

@@ -3,10 +3,10 @@ using Microsoft.Win32.SafeHandles;
 
 namespace AsterCache.Prefetch;
 
-/// 선행 읽기가 파일에 닿는 곳. 시험은 가짜로 바꿉니다. 실패는 IOException·UnauthorizedAccessException 으로 알립니다.
+/// 선행 읽기가 파일에 닿는 곳. 테스트는 가짜로 바꿉니다. 실패는 IOException·UnauthorizedAccessException 으로 알립니다.
 public interface IReadAheadIo : IDisposable
 {
-    /// [offset, offset + count) 를 읽어 (파일 캐시에 올려) 실제로 읽은 바이트 수를 돌려줍니다. 파일 끝이면 count 보다 작습니다.
+    /// [offset, offset + count) 를 읽어 (파일 캐시에 미리 읽어) 실제로 읽은 바이트 수를 돌려줍니다. 파일 끝이면 count 보다 작습니다.
     int Read(string path, long offset, int count);
 
     /// 낮은 I/O 우선순위 힌트를 붙이지 못한 핸들 수 (힌트는 실패해도 읽기는 계속함).
@@ -64,7 +64,7 @@ public sealed class FileReadAheadIo : IReadAheadIo
 }
 
 /// 선행 읽기 설정. Roots 밖 파일은 무시, WindowBytes 는 게임이 읽은 곳부터 앞으로 읽을 길이, MaxTotalBytes 는 선행 읽기 총량 상한.
-/// 가용 RAM (MiB) − 이번 요청 이 MinFreeRamMib 아래로 내려가면 RAM 이 돌아올 때까지 쉽니다. NowMs: 단조 증가 시계 (ms, 시험이 주입, 기본 Environment.TickCount64).
+/// 가용 RAM (MiB) − 이번 요청 이 MinFreeRamMib 아래로 내려가면 RAM 이 돌아올 때까지 일시 중지합니다. NowMs: 단조 증가 시계 (ms, 테스트가 주입, 기본 Environment.TickCount64).
 /// GapMs: (틈 모드) 게임의 마지막 읽기 알림 뒤 이만큼 조용해야 선행 읽기를 합니다 (0 이면 틈 규칙 없음). SeqRuns: 순차로 판정하는 데 필요한 연속 증가 읽기 횟수.
 /// Stream: true (기본) 면 순차 판정된 파일은 틈을 기다리지 않고 StreamChunkBytes 단위로 앞쪽을 바로 읽으며 게임 읽기가 와도 멈추지 않음 (GapMs 무시). false 면 틈 전용.
 /// Bounded: Stream 과 함께 켜면 (bounded 모드) 총량 상한이 게임 읽기 x 1.0 + 32 MiB 로 줄고, 게임 읽기 알림 뒤 BoundedQuietMs 동안은 새 요청을 내지 않음 (진행 중인 요청은 끝냄).
@@ -77,7 +77,7 @@ public sealed record ReadAheadOptions(
 /// 선행 읽기 통계. HitBytes: 게임이 읽은 바이트 중 우리가 그보다 먼저 선읽기를 끝낸 구간에 든 바이트 (적중 추정).
 /// ResolvedReads: 읽는 순간 이름이 풀려 전달된 읽기, LateReads: 이름이 나중에 와서 늦게 전달된 읽기 (GameReadBytes·HitBytes 에는 넣지 않음).
 /// SequentialFiles: 순차로 판정된 적이 있는 파일 수. GapCount: 선행 읽기를 낸 틈의 수, YieldedRequests: 틈 도중 게임 읽기가 와서 멈춘 횟수,
-/// ReadAheadWhileIdleBytes: 게임 읽기 알림이 하나도 끼지 않은 요청으로 읽은 바이트 (ReadAheadBytes 와의 차이는 요청 도중 게임 읽기가 겹친 몫).
+/// ReadAheadWhileIdleBytes: 게임 읽기 알림이 하나도 끼지 않은 요청으로 읽은 바이트 (ReadAheadBytes 와의 차이는 요청 도중 게임 읽기가 겹친 양).
 /// SaturatedMs: (adaptive) 포화 때문에 할 일이 있는데도 쉰 누적 ms, PausedRequests: (adaptive) 요청 지연이 급증해 쉰 횟수.
 public readonly record struct ReadAheadStats(
     long ReadAheadBytes, long GameReadBytes, long HitBytes, long Events, int FailedFiles, long ResolvedReads, long LateReads, int SequentialFiles, int LowPriorityFailures,
@@ -88,8 +88,8 @@ public readonly record struct ReadAheadStats(
 
 /// 실시간 선행 읽기: 게임이 (파일, 오프셋, 길이) 를 읽었다는 알림을 받아, 그 뒤쪽 창을 미리 읽어 파일 캐시에 올립니다.
 /// 규칙: 같은 파일에서 오프셋이 늘어나는 읽기가 연달아 SeqRuns 번 (직전 읽기 끝과의 간격 ≤ SequentialGapBytes) 이고 그 파일의 게임 읽기 누적이 SequentialMinBytes 이상이면 순차로 보고,
-/// 읽기 알림마다 [offset, offset + 창) 중 아직 맡지 않은 부분을 큐에 넣습니다 (게임이 읽은 구간 자체는 읽지 않음). 역행·큰 간격 읽기가 오면 큐를 비우고, 연달아 2 번이면 순차 판정이 풀립니다
-/// (풀린 뒤에는 처음부터 다시 판정). 열기 알림은 세기만 합니다 (파일을 통째로 읽지 않음).
+/// 읽기 알림마다 [offset, offset + 창) 중 아직 맡지 않은 부분을 큐에 넣습니다 (게임이 읽은 구간 자체는 읽지 않음). 역행·큰 간격 읽기가 오면 큐를 비우고, 연달아 2 번이면 순차 판정이 해제됩니다
+/// (해제된 뒤에는 처음부터 다시 판정). 열기 알림은 세기만 합니다 (파일을 통째로 읽지 않음).
 /// 스트림 모드 (기본): 순차 파일의 [게임이 읽은 곳, + 창) 를 틈 없이 바로 읽고 게임 읽기가 와도 멈추지 않습니다.
 /// 틈 모드: 게임의 마지막 읽기 알림 (대상 루트 밖 포함) 뒤 GapMs 이상 조용할 때만 요청을 내고, 알림이 오면 진행 중인 요청 하나만 끝낸 채 멈춥니다.
 /// bounded 모드: 스트림처럼 순차 파일만 StreamChunkBytes 단위로 읽되, 게임의 마지막 읽기 알림 뒤 BoundedQuietMs 동안은 새 요청을 내지 않고 (진행 중 요청은 끝냄)
@@ -97,7 +97,7 @@ public readonly record struct ReadAheadStats(
 /// 스트림·틈 모드의 선행 읽기 총량은 min(MaxTotalBytes, 게임 읽기량 × 1.5 + CapSlackBytes) 를 넘지 않습니다.
 /// 가장 최근 알림이 온 파일의 요청이 앞서고, 한 파일 안에서는 오프셋 오름차순입니다. 늦게 온 이름의 읽기 (OnLateRead) 는 판단에는 쓰되 적중 계산에는 넣지 않습니다.
 /// 작업자 스레드 하나가 ChunkBytes (스트림은 StreamChunkBytes) 단위 동기 읽기를 하나씩 합니다 (큐 깊이 1). 열기·읽기 실패는 그 파일을 실패로 두고 다시 시도하지 않습니다.
-/// 알림 메서드는 ETW 처리 스레드에서 부르므로 짧게 끝나고 던지지 않습니다. 시험은 Start 대신 Step 을 직접 부를 수 있습니다.
+/// 알림 메서드는 ETW 처리 스레드에서 부르므로 짧게 끝나고 던지지 않습니다. 테스트는 Start 대신 Step 을 직접 부를 수 있습니다.
 public sealed class ReadAhead : IDisposable
 {
     public const int ChunkBytes = 1 << 20;
@@ -120,7 +120,7 @@ public sealed class ReadAhead : IDisposable
     public const long SaturationWindowMs = 500;
     public const int DefaultSaturationMbps = 80;
 
-    /// adaptive 모드: 우리 요청 지연이 직전 창 평균의 2 배 이상이면 200 ms 쉼.
+    /// adaptive 모드: 우리 요청 지연이 직전 창 평균의 2 배 이상이면 200 ms 일시 중지함.
     public const long ContentionPauseMs = 200;
     private const long ContentionFactor = 2;
 
@@ -352,7 +352,7 @@ public sealed class ReadAhead : IDisposable
         }
     }
 
-    // 잠금 안에서. 가장 최근 파일부터 가장 앞 오프셋 한 요청. 틈 모드에서는 게임 읽기가 GapMs 안에 있었으면 쉼.
+    // 잠금 안에서. 가장 최근 파일부터 가장 앞 오프셋 한 요청. 틈 모드에서는 게임 읽기가 GapMs 안에 있었으면 일시 중지함.
     private (FileState File, long Offset, int Count)? Next()
     {
         _throttled = false;
@@ -393,7 +393,7 @@ public sealed class ReadAhead : IDisposable
 
             if ((!stream && _now() - _lastReadMs < _options.GapMs) || (bounded && _now() - _lastReadMs < BoundedQuietMs))
             {
-                _throttled = true; // 게임이 방금 읽음: 틈이 날 때까지 쉼
+                _throttled = true; // 게임이 방금 읽음: 틈이 날 때까지 일시 중지함
                 return null;
             }
 
@@ -427,7 +427,7 @@ public sealed class ReadAhead : IDisposable
         return _sampleBytes * 1000 >= (long)_options.SaturationMbps * (1L << 20) * SaturationWindowMs;
     }
 
-    // 잠금 안에서. 이번 요청 지연이 직전 창 (요청 끝 기준 500 ms) 평균의 2 배 이상이면 쉼. 시계가 거칠어 평균이 0 이면 판단하지 않음.
+    // 잠금 안에서. 이번 요청 지연이 직전 창 (요청 끝 기준 500 ms) 평균의 2 배 이상이면 일시 중지함. 시계가 거칠어 평균이 0 이면 판단하지 않음.
     private void CheckContention(long endMs, long ms)
     {
         while (_latencies.TryPeek(out (long At, long Ms) l) && l.At <= endMs - SaturationWindowMs)

@@ -6,7 +6,7 @@ using AsterCache.Core.Trace;
 
 namespace AsterCache.Service;
 
-/// AutoRelocator 의 존 확장과 가변 파일·프로필 보충 재계획, 존 크기와 예산 계산.
+/// AutoRelocator 의 재배치 영역 확장과 가변 파일·프로필 보충 재계획, 재배치 영역 크기와 예산 계산.
 public sealed partial class AutoRelocator
 {
     private const string WriteLimitDetail = "write limit reached, will continue";
@@ -14,7 +14,7 @@ public sealed partial class AutoRelocator
     // 확장 중인가: 확장 재계획이 이전 계획을 .extend 로 치운 뒤 끝나거나 막히기 전까지 (파일이라 서비스를 다시 시작해도 이어짐).
     private bool IsExtending(GameSettings g) => _env.FileExists(g.Plan + ExtendSuffix);
 
-    // 프로필 보충 재계획인가: 이전 계획 (.extend) 에 표지가 있음. 보충은 이미 옮긴 존을 지키려는 것이라 뒤 공간이 쓰이면 새 존으로 가지 않고 보류합니다.
+    // 프로필 보충 재계획인가: 이전 계획 (.extend) 에 표지가 있음. 보충은 이미 옮긴 재배치 영역을 지키려는 것이라 뒤 공간이 쓰이면 새 재배치 영역으로 가지 않고 보류합니다.
     private bool IsSupplementExtension(GameSettings g)
     {
         try
@@ -27,9 +27,9 @@ public sealed partial class AutoRelocator
         }
     }
 
-    // 존 확장 재계획: 배치까지 끝낸 게임의 병합 트레이스 (플레이를 더 모아 합집합이 된 trace.json) 가 계획보다 새롭고, 핫 집합이 TraceMergeMinMib 이상 커졌으면
-    // 이전 계획을 .extend 로 치우고 처음 단계로 되돌립니다. 이후는 일반 흐름 (계획 → 재배치): 같은 존 시작에 맞춰 계획하므로 이미 존에 있는 블록은 제자리이고 새 블록만 존 뒤에 붙으며,
-    // 유휴·일일 상한·바이트 예산·회복·전원·같은 디스크 게임 같은 안전장치를 그대로 지납니다. 존 뒤가 비어 있지 않은 등 확장할 수 없으면 BlockExtension 이 이전 계획을 되살립니다.
+    // 재배치 영역 확장 재계획: 배치까지 끝낸 게임의 병합 추적 기록 (플레이를 더 모아 합집합이 된 trace.json) 이 계획보다 새롭고, 핫 범위 목록이 TraceMergeMinMib 이상 커졌으면
+    // 이전 계획을 .extend 로 치우고 처음 단계로 되돌립니다. 이후는 일반 흐름 (계획 → 재배치): 같은 재배치 영역 시작에 맞춰 계획하므로 이미 재배치 영역에 있는 블록은 제자리이고 새 블록만 재배치 영역 뒤에 붙으며,
+    // 유휴·일일 상한·바이트 예산·회복·전원·같은 디스크 게임 같은 안전장치를 그대로 지납니다. 재배치 영역 뒤가 비어 있지 않은 등 확장할 수 없으면 BlockExtension 이 이전 계획을 되살립니다.
     private void ReplanExtended(AsterSettings s)
     {
         foreach (GameSettings g in s.Games)
@@ -49,10 +49,10 @@ public sealed partial class AutoRelocator
 
             if (_warmRestorePending.Contains(g.Name))
             {
-                RetryWarmRestore(g); // 계획이 트레이스보다 새로워져 아래 점검이 조기 종료해도 목록 복원은 다시 시도
+                RetryWarmRestore(g); // 계획이 추적 기록보다 새로워져 아래 점검이 조기 종료해도 목록 복원은 다시 시도
             }
 
-            // 새 트레이스: 계획보다 새롭고 아직 따져 보지 않았고 두 번째 이후 플레이가 병합된 것. 존 상한 설정이 바뀌었거나 처음 보는 게임도 한 번 따져 봄 (상한을 올려도 트레이스는 안 바뀌므로).
+            // 새 추적 기록: 계획보다 새롭고 아직 따져 보지 않았고 두 번째 이후 플레이가 병합된 것. 재배치 영역 상한 설정이 바뀌었거나 처음 보는 게임도 한 번 따져 봄 (상한을 높여도 추적 기록은 안 바뀌므로).
             bool newTrace = traced > planned && !(_extTried.TryGetValue(g.Name, out DateTimeOffset seen) && seen >= traced) && AutoTracer.RunCount(g, _env.FileExists) >= 2;
             (bool, int) limitKey = (s.MaxZoneAuto, s.MaxZoneMib);
             bool limitDue = !_limitSeen.TryGetValue(g.Name, out (bool, int) seenKey) || seenKey != limitKey;
@@ -72,7 +72,7 @@ public sealed partial class AutoRelocator
                 PlanFile plan = _env.LoadPlan(g.Plan);
                 if (plan.Zone.StartLcn is null || IsBootPlan(plan) || !plan.Stats.TryGetValue("hot_blocks", out object? hb) || hb is not long hotBlocks || !_env.DirectoryExists(plan.OriginRoot))
                 {
-                    continue; // boot 계획은 첫 기록 재계획 (ReplanChanged) 의 몫
+                    continue; // boot 계획은 첫 기록 재계획 (ReplanChanged) 이 담당
                 }
 
                 long limit = MaxZoneMib(s, g);
@@ -93,11 +93,11 @@ public sealed partial class AutoRelocator
                 long merged = Math.Min(DistinctBlocks(stableTrace) * HotSet.Block, cap);
                 long grew = merged - hotBlocks * HotSet.Block;
                 bool volatileHistory = excluded.Count > 0 || plan.Stats.ContainsKey(VolatileFiles.StatsKey);
-                bool full = hotBlocks * HotSet.Block >= cap; // 존 상한까지 찬 계획: 새 트레이스는 순서만 바꿀 뿐 더 담지 못하고, 확장하면 이미 옮긴 배치를 깨뜨림 (예열 목록은 아래 refreshWarm 이 계속 갱신)
+                bool full = hotBlocks * HotSet.Block >= cap; // 재배치 영역 상한까지 찬 계획: 새 추적 기록은 순서만 바꿀 뿐 더 담지 못하고, 확장하면 이미 옮긴 배치를 깨뜨림 (예열 목록은 아래 refreshWarm 이 계속 갱신)
                 bool reordered = newTrace && !full && (volatileHistory && storedStable is not null
                     ? fingerprint != storedStable // 가변 파일은 안정 지문 비교에서 제외
                     : stored is not null && rawFingerprint is not null && rawFingerprint != stored); // 안정 지문이 없는 옛 계획은 원시 지문으로 비교한 뒤 새 지문을 기록
-                bool shrink = hotBlocks * HotSet.Block > cap; // 상한을 낮춰 계획의 핫셋이 새 상한을 넘음: 메타만 적지 않고 같은 존 시작으로 줄여 다시 계획
+                bool shrink = hotBlocks * HotSet.Block > cap; // 상한을 낮춰 계획의 핫셋이 새 상한을 넘음: 메타만 적지 않고 같은 재배치 영역 시작으로 줄여 다시 계획
                 bool replan = grew >= (long)s.Auto.TraceMergeMinMib << 20 || reordered || shrink;
                 bool stamp = !metaSame || stored is null && rawFingerprint is not null || relocated && storedStable is null;
                 bool refreshWarm = relocated && newTrace && !replan;
@@ -120,7 +120,7 @@ public sealed partial class AutoRelocator
                 using IDisposable? gate = replan || stamp || refreshWarm ? _env.Lock(g) : null; // 계획을 치우거나 다시 쓰는 구간
                 if ((replan || stamp || refreshWarm) && (gate is null || !PlanUnchanged(g, plan)))
                 {
-                    _ = _extTried.Remove(g.Name); // 못 잡았거나 기다리는 동안 계획이 바뀜: 아무것도 바꾸지 않고 다음 틱에 다시 따짐
+                    _ = _extTried.Remove(g.Name); // 못 잡았거나 기다리는 동안 계획이 바뀜: 아무것도 바꾸지 않고 다음 주기에 다시 따짐
                     _ = _limitSeen.Remove(g.Name);
                     continue;
                 }
@@ -168,7 +168,7 @@ public sealed partial class AutoRelocator
                     }
                     catch (Exception e) when (IsTransient(e))
                     {
-                        // 이 트레이스는 이미 따져 본 것으로 기록됐으므로, 복원 대기에 넣어 다음 틱부터 같은 병합 트레이스로 다시 씀
+                        // 이 추적 기록은 이미 따져 본 것으로 기록됐으므로, 복원 대기에 넣어 다음 주기부터 같은 병합 추적 기록으로 다시 씀
                         _ = _warmRestorePending.Add(g.Name);
                         _log.Warn($"{g.Name}: prewarm trace not refreshed ({e.GetType().Name}), will retry");
                     }
@@ -187,7 +187,7 @@ public sealed partial class AutoRelocator
         }
     }
 
-    // 존이 상한까지 찬 계획은 새 블록을 담지 못하므로, 존 밖 블록을 예열 전용 목록에 더함 (목록 전체가 캐시 예산 안일 때만, 재배치·계획 파일은 그대로).
+    // 재배치 영역이 상한까지 찬 계획은 새 블록을 담지 못하므로, 재배치 영역 밖 블록을 예열 전용 목록에 더함 (목록 전체가 캐시 예산 안일 때만, 재배치·계획 파일은 그대로).
     private IReadOnlyList<TraceEvent> WithZoneOverflow(GameSettings g, IReadOnlyList<TraceEvent> hot, IReadOnlyList<TraceEvent> stable, IReadOnlyList<TraceEvent> warmOnly)
     {
         long capMib = Prewarmer.CacheCapMib(_env.PhysicalRamBytes(), _settings().Games);
@@ -206,9 +206,9 @@ public sealed partial class AutoRelocator
     private static bool HoldsVolatile(PlanFile plan) =>
         !(plan.Stats.TryGetValue(VolatileFiles.RuleKey, out object? v) && v is long version && version >= VolatileFiles.RuleVersion) && plan.Order.Any(o => VolatileFiles.Ignored(o.Path));
 
-    // 트레이스가 가변으로 표시한 파일 (가변 표시 목록, DropVolatile 과 같은 출처) 이 계획의 핫 순서나 지문에 든 수와 사유. 표시가 계획을 만들 때 반영한 수 (stats volatile_marks) 보다 늘었을 때만 따짐:
-    // 그 표시로 이미 만든 계획은 (표시된 파일이 계획에 없어서) 같은 이유로 되풀이 다시 계획되지 않음. 읽지 못해 보류로 남은 파일 (held_files) 은 다시 계획해도 남으므로 세지 않음. 이름 규칙 파일은 HoldsVolatile 이 따로 봄.
-    // 반영 수는 개수로 비교함: 표시는 늘기만 한다는 전제 (목록이 통째로 바뀌는 경로는 보관본 복원뿐이고 그때는 개수가 같고 내용이 다를 수 있음).
+    // 추적 기록이 가변으로 표시한 파일 (가변 표시 목록, DropVolatile 과 같은 출처) 이 계획의 핫 순서나 지문에 든 수와 사유. 표시가 계획을 만들 때 반영한 수 (stats volatile_marks) 보다 늘었을 때만 따짐:
+    // 그 표시로 이미 만든 계획은 (표시된 파일이 계획에 없어서) 같은 이유로 반복해서 다시 계획되지 않음. 읽지 못해 보류로 남은 파일 (held_files) 은 다시 계획해도 남으므로 세지 않음. 이름 규칙 파일은 HoldsVolatile 이 따로 봄.
+    // 반영 수는 개수로 비교함: 표시는 늘기만 한다는 전제 (목록 전체가 바뀌는 경로는 보관본 복원뿐이고 그때는 개수가 같고 내용이 다를 수 있음).
     private (int Count, string Reasons) HoldsMarked(GameSettings g, PlanFile plan)
     {
         IReadOnlyDictionary<string, string> marked = _env.LoadVolatile(AutoTracer.VolatilePath(g));
@@ -223,7 +223,7 @@ public sealed partial class AutoRelocator
         return (held.Length, string.Join(", ", held.Select(p => marked[p]).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)));
     }
 
-    // 가변 표시 목록을 보는 시점: 서비스 실행당 한 번에 더해, 목록 파일의 수정 시각이 달라졌을 때 (플레이 뒤 새 표시가 생김) 다시. 시각 확인은 stat 한 번이라 틱마다 해도 계획을 읽지 않음.
+    // 가변 표시 목록을 보는 시점: 서비스 실행당 한 번에 더해, 목록 파일의 수정 시각이 달라졌을 때 (플레이 뒤 새 표시가 생김) 다시. 시각 확인은 stat 한 번이라 주기마다 해도 계획을 읽지 않음.
     private bool VolatileCheckDue(GameSettings g)
     {
         DateTimeOffset? stamp = _env.FileWriteTime(AutoTracer.VolatilePath(g));
@@ -233,8 +233,8 @@ public sealed partial class AutoRelocator
         return first || changed;
     }
 
-    // 가변 파일을 빼기 전에 만든 옛 계획 (규칙 버전 표지가 없고 핫 순서에 가변 파일이 듦): 게임이 그 파일을 다시 써서 존이 흐트러져 보이므로
-    // 서비스 실행당 한 번 가변 파일을 뺀 계획으로 다시 만듭니다. 확장 재계획과 같은 길 (.extend): 같은 존 시작에 맞추고, 유휴·일일 상한·바이트 예산 같은 재배치 게이트를 그대로 지납니다.
+    // 가변 파일을 빼기 전에 만든 옛 계획 (규칙 버전 표지가 없고 핫 순서에 가변 파일이 듦): 게임이 그 파일을 다시 써서 재배치 영역이 흐트러져 보이므로
+    // 서비스 실행당 한 번 가변 파일을 뺀 계획으로 다시 만듭니다. 확장 재계획과 같은 경로 (.extend): 같은 재배치 영역 시작에 맞추고, 유휴·일일 상한·바이트 예산 같은 재배치 게이트를 그대로 지납니다.
     private void ReplanLegacyVolatile(AsterSettings s)
     {
         if (!(s.Auto.Relocate && s.Auto.MaxRelocationsPerDay > 0))
@@ -262,7 +262,7 @@ public sealed partial class AutoRelocator
                 using IDisposable? gate = _env.Lock(g);
                 if (gate is null || !PlanUnchanged(g, plan))
                 {
-                    _ = _volatileChecked.Remove(g.Name); // 못 잡았거나 기다리는 동안 계획이 바뀜: 아무것도 바꾸지 않고 다음 틱에 다시
+                    _ = _volatileChecked.Remove(g.Name); // 못 잡았거나 기다리는 동안 계획이 바뀜: 아무것도 바꾸지 않고 다음 주기에 다시
                     continue;
                 }
 
@@ -281,9 +281,9 @@ public sealed partial class AutoRelocator
         }
     }
 
-    // 트레이스 금지 게임은 트레이스를 다시 만들 수 없어, 프로필 보충 (Plan) 이 들어가기 전에 만든 계획은 스스로 다시 계획될 계기가 없습니다. 서비스 실행당 한 번 따져,
-    // 계획에 보충 표지가 없고 트레이스가 덮지 못한 프로필 구간이 trace_merge_min_mib 이상이면 존 확장과 같은 길 (.extend) 로 다시 계획합니다: 같은 존 시작에 맞추고 이미 옮긴 블록은 제자리,
-    // 유휴·일일 상한·바이트 예산 같은 재배치 게이트를 그대로 지납니다. 더 작으면 계획에 표지만 남깁니다. 표지는 재계획 직전에 이전 계획에도 적어, 확장이 막혀 되살려도 되풀이하지 않습니다.
+    // 추적 금지 게임은 추적 기록을 다시 만들 수 없어, 프로필 보충 (Plan) 이 들어가기 전에 만든 계획은 스스로 다시 계획될 계기가 없습니다. 서비스 실행당 한 번 따져,
+    // 계획에 보충 표지가 없고 추적 기록이 포함하지 못한 프로필 구간이 trace_merge_min_mib 이상이면 재배치 영역 확장과 같은 경로 (.extend) 로 다시 계획합니다: 같은 재배치 영역 시작에 맞추고 이미 옮긴 블록은 제자리,
+    // 유휴·일일 상한·바이트 예산 같은 재배치 게이트를 그대로 지납니다. 더 작으면 계획에 표지만 남깁니다. 표지는 재계획 직전에 이전 계획에도 적어, 확장이 막혀 되살려도 반복하지 않습니다.
     private void ReplanProfileSupplement(AsterSettings s)
     {
         if (!(s.Auto.Relocate && s.Auto.MaxRelocationsPerDay > 0))
@@ -315,7 +315,7 @@ public sealed partial class AutoRelocator
                 using IDisposable? gate = _env.Lock(g); // 표지를 쓰거나 계획을 치우는 구간 (아래 plan 을 수정하기 전에 확인)
                 if (gate is null || !PlanUnchanged(g, plan))
                 {
-                    _ = _supplementChecked.Remove(g.Name); // 못 잡았거나 기다리는 동안 계획이 바뀜: 아무것도 바꾸지 않고 다음 틱에 다시
+                    _ = _supplementChecked.Remove(g.Name); // 못 잡았거나 기다리는 동안 계획이 바뀜: 아무것도 바꾸지 않고 다음 주기에 다시
                     continue;
                 }
 
@@ -366,7 +366,7 @@ public sealed partial class AutoRelocator
 
     private long MaxZoneMib(AsterSettings s, GameSettings g) => EffectiveZoneMib(s, g, _env);
 
-    /// 유효 존 상한 (MiB): max_zone_mib 가 auto 면 RAM·디스크 종류에 맞춘 값, 아니면 설정값. 트레이스 읽기 캡의 기본값도 이 값을 따릅니다.
+    /// 유효 재배치 영역 상한 (MiB): max_zone_mib 가 auto 면 RAM·디스크 종류에 맞춘 값, 아니면 설정값. 추적 읽기 캡의 기본값도 이 값을 따릅니다.
     public static long EffectiveZoneMib(AsterSettings s, GameSettings g, AutoEnv env) => s.MaxZoneAuto ? ZoneSize.AutoMaxMib(env.PhysicalRamBytes(), SlowBus(g, env)) : s.MaxZoneMib;
 
     private static bool SlowBus(GameSettings g, AutoEnv env)
@@ -375,7 +375,7 @@ public sealed partial class AutoRelocator
         catch (Exception) { return true; } // 질의 실패는 종류 미확인으로 본다
     }
 
-    // 트레이스의 고유 (경로, 64 KiB 블록) 수.
+    // 추적 기록의 고유 (경로, 64 KiB 블록) 수.
     private static long DistinctBlocks(IEnumerable<TraceEvent> events)
     {
         var seen = new HashSet<(string, long)>();
@@ -390,19 +390,19 @@ public sealed partial class AutoRelocator
         return seen.Count;
     }
 
-    // 확장할 수 없음 (존 뒤가 비어 있지 않음, 기존 존이 제자리가 아님, 계획 실패 등): 전체 재배치로 떨어지지 않고 이전 계획을 되살려 끝난 상태로 둡니다.
-    // 같은 트레이스로는 다시 시도하지 않음 (_extTried). 저널은 확장을 시작할 때 이미 옆으로 보관됐으므로 되살린 계획은 새 저널로 이어집니다.
+    // 확장할 수 없음 (재배치 영역 뒤가 비어 있지 않음, 기존 재배치 영역이 제자리가 아님, 계획 실패 등): 전체 재배치로 떨어지지 않고 이전 계획을 되살려 끝난 상태로 둡니다.
+    // 같은 추적 기록으로는 다시 시도하지 않음 (_extTried). 저널은 확장을 시작할 때 이미 옆으로 보관됐으므로 되살린 계획은 새 저널로 이어집니다.
     private void BlockExtension(GameSettings g, string reason)
     {
         _env.MoveAside(g.Plan + ExtendSuffix, g.Plan); // 새 계획이 이미 만들어졌으면 덮어씀
         NoteBlocked(g);
-        _env.Touch(g.Plan); // 옛 수정 시각이면 재시작마다 트레이스가 계획보다 새롭다고 보고 확장을 되풀이함
+        _env.Touch(g.Plan); // 옛 수정 시각이면 재시작마다 추적 기록이 계획보다 새롭다고 보고 확장을 반복함
         _ = _seeded.Remove(g.Name);
         _status.Complete(g.Name, g.Source, _env.Now(), counted: false, null);
         _log.Info($"{g.Name}: zone extension blocked: {reason}");
     }
 
-    // 막힌 확장이 서비스를 다시 시작할 때마다 되풀이되지 않게, 되살린 계획에 지금의 존 상한·병합 정책을 적어 둡니다 (새 트레이스가 쌓이면 다시 따져 봄). 적지 못해도 막힘 처리는 그대로.
+    // 막힌 확장이 서비스를 다시 시작할 때마다 반복되지 않게, 되살린 계획에 지금의 재배치 영역 상한·병합 정책을 적어 둡니다 (새 추적 기록이 쌓이면 다시 따져 봄). 적지 못해도 막힘 처리는 그대로.
     private void NoteBlocked(GameSettings g)
     {
         try

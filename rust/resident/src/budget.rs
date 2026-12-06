@@ -8,12 +8,12 @@ use std::collections::BTreeMap;
 /// 하루 읽기 예산은 물리 디스크마다 센다 (옛 `state.json` 의 게임별 `read_bytes_today` 는 읽을 때 버림: 이 구조체에 그 키가 없어 serde 가 무시).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskLedger {
-    /// 오늘 올리기와 빠짐 확인과 만지기에서 센 캐시 미스 읽기 바이트.
+    /// 오늘 예열과 캐시 점검과 게임 시작 시 접근에서 센 캐시 미스 읽기 바이트.
     #[serde(default)]
     pub read_bytes_today: u64,
 }
 
-/// 게임별 하루 몫의 입력: 디스크마다 집합을 가진 게임 수, 게임마다 올리기 집합 바이트. 새 세대 때 한 번 셉니다.
+/// 게임별 하루 할당량의 입력: 디스크마다 범위 목록을 가진 게임 수, 게임마다 예열 범위 목록 바이트. 새 세대 때 한 번 셉니다.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GameShares {
     pub games_per_disk: BTreeMap<String, usize>,
@@ -28,7 +28,7 @@ pub struct GameLedger {
     /// 이어진 빠른 종료 횟수. 정상 플레이가 끝나면 0.
     #[serde(default)]
     pub fast_exit_streak: u32,
-    /// 게임별 누적 쥐지 않은 플레이 수.
+    /// 게임별 누적 매핑을 유지하지 않은 플레이 수.
     #[serde(default)]
     pub no_hold_plays: u32,
 }
@@ -73,14 +73,14 @@ impl Ledger {
         d.read_bytes_today = d.read_bytes_today.saturating_add(bytes);
     }
 
-    /// 게임이 걸친 물리 디스크 모두에서 더 읽어도 되는 양: 그중 가장 적은 몫입니다 (하나라도 예산이 없으면 0). 디스크를 모르는 게임(빈 목록)은 0.
+    /// 게임이 걸친 물리 디스크 모두에서 더 읽어도 되는 양: 그중 가장 적은 할당량입니다 (하나라도 예산이 없으면 0). 디스크를 모르는 게임(빈 목록)은 0.
     pub fn read_room_of(&self, disks: &[String]) -> u64 {
         disks.iter().map(|d| self.read_room(d)).min().unwrap_or(0)
     }
 
-    /// 이 게임이 오늘 더 읽어도 되는 양과, 그 양이 다 차면 기록할 멈춘 까닭입니다.
-    /// 디스크마다 `max(하루 예산 ÷ 그 디스크에 집합을 가진 게임 수, 그 게임의 올리기 집합 바이트)` 에서 그 게임이 오늘 읽은 양을 빼고,
-    /// 디스크 전체의 남은 예산보다 크지 않게 하며, 걸친 디스크 가운데 가장 적은 값을 씁니다. 게임별 몫이 먼저 제한하면 까닭이 `GameBudgetExhausted` 입니다.
+    /// 이 게임이 오늘 더 읽어도 되는 양과, 그 양이 다 차면 기록할 멈춘 사유입니다.
+    /// 디스크마다 `max(하루 예산 ÷ 그 디스크에 범위 목록을 가진 게임 수, 그 게임의 예열 범위 목록 바이트)` 에서 그 게임이 오늘 읽은 양을 빼고,
+    /// 디스크 전체의 남은 예산보다 크지 않게 하며, 걸친 디스크 가운데 가장 적은 값을 씁니다. 게임별 할당량이 먼저 제한하면 사유가 `GameBudgetExhausted` 입니다.
     pub fn game_room(&self, game: &str, disks: &[String], shares: &GameShares) -> (u64, StopReason) {
         let set_bytes = shares.set_bytes.get(game).copied().unwrap_or(0);
         let room = disks
@@ -117,7 +117,7 @@ impl Ledger {
         }
     }
 
-    /// 플레이가 끝났을 때: 빠른 종료 연속 수와 누적 쥐지 않은 팔 횟수를 기록합니다.
+    /// 플레이가 끝났을 때: 빠른 종료 연속 수와 누적 매핑을 유지하지 않은 플레이 횟수를 기록합니다.
     pub fn note_play_end(&mut self, game: &str, fast_exit: bool, no_hold: bool) {
         let g = self.games.entry(game.to_string()).or_default();
         g.fast_exit_streak = if fast_exit { g.fast_exit_streak.saturating_add(1) } else { 0 };
@@ -130,7 +130,7 @@ impl Ledger {
         self.games.get(game).map_or(0, |g| g.no_hold_plays)
     }
 
-    /// 빠른 종료가 두 번 이어졌으면 다음 정상 플레이까지 그 게임의 만지기·쥐기를 쉽니다 (R-7).
+    /// 빠른 종료가 두 번 이어졌으면 다음 정상 플레이까지 그 게임의 게임 시작 시 접근·매핑 유지를 일시 중지합니다 (R-7).
     pub fn actions_paused(&self, game: &str) -> bool {
         self.games.get(game).is_some_and(|g| g.fast_exit_streak >= FAST_EXIT_LIMIT)
     }
@@ -160,7 +160,7 @@ mod tests {
         let mut l = Ledger::default();
         l.add_read_to(&both, 20 * 1024 * MIB);
         assert_eq!((l.read_room("disk 0"), l.read_room("disk 1")), (12 * 1024 * MIB, 12 * 1024 * MIB));
-        // 같은 물리 디스크는 어떤 게임에서 불러도 한 몫: `disk 1` 만 쓰는 게임이 32 GiB 를 더 얻지 않음
+        // 같은 물리 디스크는 어떤 게임에서 불러도 같은 할당량: `disk 1` 만 쓰는 게임이 32 GiB 를 더 얻지 않음
         l.add_read_to(&one, 11 * 1024 * MIB);
         assert_eq!((l.read_room_of(&one), l.read_room_of(&both), l.read_room("disk 0")), (MIB * 1024, MIB * 1024, 12 * 1024 * MIB));
         l.add_read_to(&one, 11 * 1024 * MIB);
@@ -172,7 +172,7 @@ mod tests {
     fn r2_two_games_on_one_disk_share_the_room_and_do_not_cut_each_others_share_by_set_size() {
         let mut l = Ledger::default();
         l.add_read("disk 1", 3 * 1024 * MIB); // 한 게임이 읽은 양
-        assert_eq!(l.read_room("disk 1"), 29 * 1024 * MIB); // 다른 게임도 같은 몫에서 씀
+        assert_eq!(l.read_room("disk 1"), 29 * 1024 * MIB); // 다른 게임도 같은 할당량에서 씀
     }
 
     fn shares(games: usize, set_bytes: &[(&str, u64)]) -> GameShares {
@@ -200,12 +200,12 @@ mod tests {
     fn a_game_whose_set_is_larger_than_its_share_can_still_lift_it_once() {
         let mut l = Ledger::default();
         let disks = ["disk 1".to_string()];
-        let shares = shares(4, &[("big", 9 * 1024 * MIB)]); // 하루 예산 ÷ 4 = 8 GiB 보다 큰 집합
+        let shares = shares(4, &[("big", 9 * 1024 * MIB)]); // 하루 예산 ÷ 4 = 8 GiB 보다 큰 범위 목록
         assert_eq!(l.game_room("big", &disks, &shares).0, 9 * 1024 * MIB);
         l.add_game_read_to("big", &disks, 9 * 1024 * MIB);
         assert_eq!(l.game_room("big", &disks, &shares), (0, StopReason::GameBudgetExhausted));
 
-        // 집합 크기가 디스크 전체의 남은 예산을 넘게 하지는 못하고, 그때는 디스크 예산이 까닭입니다.
+        // 범위 목록 크기가 디스크 전체의 남은 예산을 넘게 하지는 못하고, 그때는 디스크 예산이 사유입니다.
         let mut tight = Ledger::default();
         tight.add_read("disk 1", DAILY_DISK_READ_BYTES - 2 * 1024 * MIB);
         assert_eq!(tight.game_room("big", &disks, &shares), (2 * 1024 * MIB, StopReason::BudgetExhausted));

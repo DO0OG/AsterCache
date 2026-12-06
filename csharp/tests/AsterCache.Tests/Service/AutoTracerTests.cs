@@ -1,6 +1,7 @@
 using AsterCache.Core.Apply;
 using AsterCache.Core.Discovery;
 using AsterCache.Core.Json;
+using AsterCache.Core.Prefetch;
 using AsterCache.Core.Plan;
 using AsterCache.Core.Settings;
 using AsterCache.Core.Trace;
@@ -12,6 +13,7 @@ using Xunit;
 namespace AsterCache.Tests.Service;
 
 /// 자동 트레이스: 시작 조건, 종료 조건 (게임 종료·시간·읽기량), 결과 기록. ETW 세션은 가짜입니다.
+[Collection("LoadPhaseStatics")] // 서비스가 만들 때마다 정하는 행 캐시 확인 함수(정적)를 집합 계획 시험과 겹쳐 쓰지 않게 함
 public sealed class AutoTracerTests : IDisposable
 {
     private readonly AutoRig _rig = new();
@@ -885,7 +887,8 @@ public sealed class AutoTracerTests : IDisposable
     private void WritePhaseSets(GameSettings game, IReadOnlyList<(string Path, long Block, double Score, double TauS)>? resident)
     {
         string path = LoadPhasePlans.PathOf(game);
-        LoadPhaseSetStore.Write(path, new LoadPhaseSetFile(_rig.World.Now, new Dictionary<string, LoadRefillFileStat>(), [new LoadPhaseKeySet("1:foo.exe", [], [], 3, ResidentBlocks: resident)], 3));
+        LoadPhaseSetStore.Write(path, new LoadPhaseSetFile(_rig.World.Now, new Dictionary<string, LoadRefillFileStat>(), [new LoadPhaseKeySet("1:foo.exe", [], [], 3, ResidentBlocks: resident)], 3, MatchBlocks: []));
+        LoadPhasePlans.Forget(game);
     }
 
     private int PhaseSetRebuilds => _rig.Log.Lines.Count(l => l.Contains("load phase sets", StringComparison.Ordinal) && l.Contains("(service start)", StringComparison.Ordinal));
@@ -897,7 +900,7 @@ public sealed class AutoTracerTests : IDisposable
     }
 
     [Fact]
-    public void ServiceStartRebuildsPhaseSetsWithoutResidentBlocksOnceAndLeavesOnesThatHaveThem()
+    public void ServiceStartDoesNotMarkAnUnwrittenPhaseRebuildComplete()
     {
         AutoTracer tracer = PhaseTracer(_game);
         WritePhaseSets(_game, null);
@@ -905,13 +908,64 @@ public sealed class AutoTracerTests : IDisposable
         tracer.RebuildStaleLoadRefills(default);
         Assert.Equal(1, PhaseSetRebuilds);
 
-        WritePhaseSets(_game, null); // 다시 만든 뒤에도 없다고 가정: 이 서비스 실행에서는 되풀이하지 않음
+        WritePhaseSets(_game, null); // 저장하지 못했으므로 다음 시작 점검에서 다시 시도
         tracer.RebuildStaleLoadRefills(default);
-        Assert.Equal(1, PhaseSetRebuilds);
+        Assert.Equal(2, PhaseSetRebuilds);
 
         AutoTracer other = PhaseTracer(_game);
         WritePhaseSets(_game, []); // 지시 파일 전용 블록이 있는 파일
         other.RebuildStaleLoadRefills(default);
+        Assert.Equal(2, PhaseSetRebuilds);
+    }
+
+    [Fact]
+    public void ServiceStartAddsAnEmptyMatchListAndPreservesFirstLoadData()
+    {
+        AutoTracer tracer = PhaseTracer(_game);
+        string filePath = @"D:\Games\Foo\a.bin";
+        var files = new Dictionary<string, LoadRefillFileStat>(StringComparer.OrdinalIgnoreCase)
+        {
+            [filePath] = new LoadRefillFileStat(4096, 1234),
+        };
+        var references = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase) { [filePath] = 17 };
+        var firstLoad = new LoadPhaseSetFile(_rig.World.Now, files,
+            [new LoadPhaseKeySet("1:foo.exe", [(filePath, 0, 1d, 0.1d)], [], 3, ResidentBlocks: [])], 3,
+            FileReferences: references);
+        LoadPhaseSetStore.Write(LoadPhasePlans.PathOf(_game), firstLoad);
+        LoadPhasePlans.Forget(_game);
+        _rig.World.FileTimes[AutoTracer.RawTracePath(_game)] = _rig.World.Now.AddHours(1);
+
+        tracer.RebuildStaleLoadRefills(default);
+
+        LoadPhaseSetFile rebuilt = Assert.IsType<LoadPhaseSetFile>(LoadPhaseSetStore.Read(LoadPhasePlans.PathOf(_game)));
+        Assert.Equal(firstLoad.Keys.Select(key => key.Key), rebuilt.Keys.Select(key => key.Key));
+        Assert.Equal(firstLoad.Keys[0].Blocks, rebuilt.Keys[0].Blocks);
+        Assert.Equal(firstLoad.Files[filePath], rebuilt.Files[filePath]);
+        Assert.Equal(firstLoad.FileReferences![filePath], rebuilt.FileReferences![filePath]);
+        Assert.Empty(rebuilt.MatchBlocks!);
+        Assert.Equal(1, PhaseSetRebuilds);
+    }
+
+    [Fact]
+    public void FailedPhaseSetSaveDoesNotCompleteTheStartupRebuild()
+    {
+        AutoTracer tracer = PhaseTracer(_game);
+        string path = LoadPhasePlans.PathOf(_game);
+        var firstLoad = new LoadPhaseSetFile(_rig.World.Now, new Dictionary<string, LoadRefillFileStat>(),
+            [new LoadPhaseKeySet("1:foo.exe", [], [], 3, ResidentBlocks: [])], 3);
+        LoadPhaseSetStore.Write(path, firstLoad);
+        LoadPhasePlans.Forget(_game);
+
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            tracer.RebuildStaleLoadRefills(default);
+            Assert.Null(LoadPhaseSetStore.Read(path)!.MatchBlocks);
+            Assert.Contains(_rig.Log.Lines, line => line.Contains("load phase sets not saved (UnauthorizedAccessException)", StringComparison.Ordinal));
+        }
+
+        tracer.RebuildStaleLoadRefills(default);
+
+        Assert.Empty(LoadPhaseSetStore.Read(path)!.MatchBlocks!);
         Assert.Equal(1, PhaseSetRebuilds);
     }
 
@@ -1594,11 +1648,13 @@ public sealed class AutoTracerTests : IDisposable
         _trace.PerReadDiskReads = PerReadSnapshot();
         var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _rig.World.StagePerReadDiskLog = (path, reads, session, origin, roots, layout, cancellationToken) =>
+        _rig.World.StagePerReadDiskLog = (path, reads, session, origin, roots, layout, eventsLost, isServiceRead, cancellationToken) =>
         {
             entered.TrySetResult(true);
             release.Task.Wait(cancellationToken);
-            return PerReadDiskReadLogStore.StageForPlay(path, reads, session, origin, roots, layout, cancellationToken);
+            return eventsLost is { } lost
+                ? PerReadDiskReadLogStore.StageForPlay(path, reads, session, origin, roots, layout, lost, isServiceRead, cancellationToken)
+                : PerReadDiskReadLogStore.StageForPlay(path, reads, session, origin, roots, layout, cancellationToken);
         };
         var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0 };
         Assert.True(tracer.StartDiskReadLog(_game, out _));
@@ -1641,7 +1697,7 @@ public sealed class AutoTracerTests : IDisposable
         var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseStage = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _rig.World.StagePerReadDiskLog = (path, reads, session, origin, roots, layout, cancellationToken) =>
+        _rig.World.StagePerReadDiskLog = (path, reads, session, origin, roots, layout, eventsLost, isServiceRead, cancellationToken) =>
         {
             entered.TrySetResult(true);
             try
@@ -1654,7 +1710,9 @@ public sealed class AutoTracerTests : IDisposable
                 throw;
             }
 
-            return PerReadDiskReadLogStore.StageForPlay(path, reads, session, origin, roots, layout, cancellationToken);
+            return eventsLost is { } lost
+                ? PerReadDiskReadLogStore.StageForPlay(path, reads, session, origin, roots, layout, lost, isServiceRead, cancellationToken)
+                : PerReadDiskReadLogStore.StageForPlay(path, reads, session, origin, roots, layout, cancellationToken);
         };
         var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0 };
         Assert.True(tracer.StartDiskReadLog(_game, out _));
@@ -1689,9 +1747,11 @@ public sealed class AutoTracerTests : IDisposable
         _trace.IoRequests = IoRequests() with { DiskIo = new DiskIoSeriesSnapshot(_rig.World.Now, true, false, 0, []) };
         _trace.PerReadDiskReads = PerReadSnapshot();
         var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0 };
-        _rig.World.StagePerReadDiskLog = (path, reads, session, origin, roots, layout, cancellationToken) =>
+        _rig.World.StagePerReadDiskLog = (path, reads, session, origin, roots, layout, eventsLost, isServiceRead, cancellationToken) =>
         {
-            bool staged = PerReadDiskReadLogStore.StageForPlay(path, reads, session, origin, roots, layout, cancellationToken);
+            bool staged = eventsLost is { } lost
+                ? PerReadDiskReadLogStore.StageForPlay(path, reads, session, origin, roots, layout, lost, isServiceRead, cancellationToken)
+                : PerReadDiskReadLogStore.StageForPlay(path, reads, session, origin, roots, layout, cancellationToken);
             _rig.Settings = _rig.Settings with { Games = [_game with { AntiCheat = "vanguard" }] };
             tracer.SettingsReloaded([]);
             return staged;
@@ -2176,7 +2236,7 @@ public sealed class AutoTracerTests : IDisposable
         EndAfterExitGrace();
 
         IReadOnlyDictionary<string, string> marks = AutoTracer.ReadVolatile(AutoTracer.VolatilePath(_game));
-        Assert.Equal(["opened for write", "changed between runs"], [marks[@"D:\Games\Foo\b.bin"], marks[@"D:\Games\Foo\c.bin"]]);
+        Assert.Equal([VolatileFiles.DirectWriteReason, VolatileFiles.ChangedAloneReason], [marks[@"D:\Games\Foo\b.bin"], marks[@"D:\Games\Foo\c.bin"]]);
         Assert.False(marks.ContainsKey(@"D:\Games\Foo\a.bin"));
     }
 
@@ -3380,6 +3440,52 @@ public sealed class AutoTracerTests : IDisposable
         Assert.Equal(playStartedAt, log.PlayStartedAtUtc);
         Assert.Equal([@"D:\Games\Foo\a.bin"], log.Files);
         Assert.Equal((6_000_000L, 1u), (Assert.Single(log.Records).CompletionUs, log.Records[0].FileNumber));
+    }
+
+    // 읽기만 기록하는 플레이를 진단 게시 경로로 돌려 게시된 읽기별 기록을 읽음 (학습 메타데이터는 이 경로에만 붙음)
+    private PerReadDiskReadLog PublishDiagnosticLog(IoRequestSnapshot requests)
+    {
+        EnableIoSummary();
+        string directory = Path.Combine(_rig.Dir, "play_series");
+        _rig.World.SeriesDirectory = directory;
+        DateTimeOffset playStartedAt = _rig.World.Now.AddSeconds(-5);
+        const long playTick = 7_000_000_000;
+        _rig.World.PlayOriginOf = _ => new PlayOrigin(playStartedAt, playTick);
+        _trace.IoRequests = requests with { DiskIo = new DiskIoSeriesSnapshot(_rig.World.Now, true, false, 0, []) };
+        _trace.PerReadDiskReads = PerReadSnapshot(originTick: playTick, us: 6_000_000);
+        _rig.World.BuildIoSummaryWithLayout = (snapshot, _, _) => new IoLayoutScan.DetailedResult(
+            new IoBlockMapper(snapshot).Build(1, 0, 0, 0, 1, false),
+            new IoReadLayout([new IoSummaryFile(@"D:\Games\Foo\a.bin")], [new IoReadLayoutRange(1, 0, 0, 65536, 0)]));
+        var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0 };
+
+        Assert.True(tracer.StartDiskReadLog(_game, out _));
+        PlayIdentity identity = _rig.World.PlayIdentities[^1];
+        tracer.EndDiskReadLogForPlay(_game, identity with { EndedAtTick = identity.Origin.StartedTick + 60 * System.Diagnostics.Stopwatch.Frequency }, _rig.World.Now.AddSeconds(1));
+        EndAfterExitGrace(tracer);
+        WaitForPerReadLogs(tracer);
+
+        return PerReadDiskReadLogStore.Read(Path.Combine(directory, identity.FileStem + ".reads.bin"));
+    }
+
+    [Fact]
+    public void TheDiagnosticLogCarriesLearningMetadataAndMarksTheServiceReads()
+    {
+        // 6 초 지점에 끝난 읽기와 겹치는 서비스 자신의 읽기 (플레이 시작 + 6 초 = 지금 + 1 초)
+        PerReadDiskReadLog log = PublishDiagnosticLog(IoRequests() with
+        {
+            SelfReadBatches = [new SelfReadBatch(_rig.World.Now.AddSeconds(0), _rig.World.Now.AddSeconds(2), [new ReadOp(@"D:\Games\Foo\a.bin", 0, 4096)])],
+        });
+
+        Assert.Equal(1L, log.Learning?.EventsLost);
+        Assert.True((Assert.Single(log.Records).Flags & PerReadDiskReadLogStore.ServiceReadFlag) != 0);
+    }
+
+    [Fact]
+    public void DroppedSelfReadMetadataKeepsTheDiagnosticLogAtVersionOne()
+    {
+        PerReadDiskReadLog log = PublishDiagnosticLog(IoRequests() with { SelfReadDroppedOps = 1 });
+
+        Assert.Null(log.Learning);
     }
 
     [Fact]
@@ -4646,7 +4752,7 @@ public sealed class AutoTracerTests : IDisposable
         var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseStage = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _rig.World.StagePerReadDiskLog = (path, reads, session, origin, roots, layout, cancellationToken) =>
+        _rig.World.StagePerReadDiskLog = (path, reads, session, origin, roots, layout, eventsLost, isServiceRead, cancellationToken) =>
         {
             entered.TrySetResult(true);
             try
@@ -4659,7 +4765,9 @@ public sealed class AutoTracerTests : IDisposable
                 throw;
             }
 
-            return PerReadDiskReadLogStore.StageForPlay(path, reads, session, origin, roots, layout, cancellationToken);
+            return eventsLost is { } lost
+                ? PerReadDiskReadLogStore.StageForPlay(path, reads, session, origin, roots, layout, lost, isServiceRead, cancellationToken)
+                : PerReadDiskReadLogStore.StageForPlay(path, reads, session, origin, roots, layout, cancellationToken);
         };
         var tracer = new AutoTracer(_rig.World.Env(), _rig.Status, _rig.Log, () => _rig.Settings) { MinRunBytes = 0 };
         Assert.True(tracer.StartDiskReadLog(_game, out _));

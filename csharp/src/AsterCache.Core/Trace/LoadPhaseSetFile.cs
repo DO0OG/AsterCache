@@ -110,6 +110,36 @@ public sealed record LoadPhaseSetFile(
         return candidates;
     }
 
+    /// 경기 범위만 갱신한 결과를 합치며 첫 로딩 열쇠와 기존 파일 세대 표시는 그대로 둡니다.
+    public LoadPhaseSetFile WithMatchRangesFrom(LoadPhaseSetFile update)
+    {
+        var files = Files.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
+        var references = FileReferences is null
+            ? new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase)
+            : FileReferences.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
+        foreach (LoadPhaseMatchBlock block in update.MatchBlocks ?? [])
+        {
+            if (files.ContainsKey(block.Path) || !update.Files.TryGetValue(block.Path, out LoadRefillFileStat stat))
+            {
+                continue;
+            }
+
+            files[block.Path] = stat;
+            if (update.SavedFileReference(block.Path) is { } reference)
+            {
+                references[block.Path] = reference;
+            }
+        }
+
+        return this with
+        {
+            Files = files,
+            MatchPlays = update.MatchPlays,
+            MatchBlocks = update.MatchBlocks ?? [],
+            FileReferences = references.Count == 0 ? null : references,
+        };
+    }
+
     /// 실행 파일이 뜬 구간의 열쇠: 정확히 같은 (순서, 실행 파일) 이 있으면 그것, 없으면 같은 순서에서 실행 파일을 모르는 ("?") 구간.
     public LoadPhaseKeySet? ForKey(int order, string exe) =>
         Keys.FirstOrDefault(k => k.Order == order && string.Equals(k.Exe, exe, StringComparison.OrdinalIgnoreCase)) ?? Keys.FirstOrDefault(k => k.Order == order && k.Exe == "?");
@@ -389,9 +419,10 @@ public static class LoadPhaseSetBuilder
     /// 추적 당시 파일 세대 (ID·크기·수정 시각) 를 남긴 플레이는 읽기 목록·지시 파일 전용 블록·경기 블록 모두 순위를 세기 전에 지금 파일과 대조해 세대가 다른 파일의 블록을 그 플레이에서 뺍니다
     /// (fileReference 는 지금 파일 ID 조회: ID 를 남긴 플레이의 파일은 조회하지 못하면 뺌). 표지가 없는 옛 플레이는 읽기 목록은 지금 그대로, 지시 파일 전용·경기 블록은 수정 시각만 봅니다.
     /// 채택한 파일의 지금 ID 는 집합 파일에 남겨 (FileReferences) 쓸 때·내보낼 때 다시 대조하게 합니다. diskLogPlays 는 디스크 읽기 기록에서 만든 경기 구간 전용 기록으로, 경기 블록에만 쓰고 읽기 목록·플레이 수에는 넣지 않습니다.
+    /// matchBase 가 있으면 그 집합의 파일과 겹치는 경기 범위는 현재 크기·수정 시각이 같고, 저장한 ID 가 있으면 현재 ID 도 같은 경우에만 채택합니다.
     public static LoadPhaseSetFile Build(IReadOnlyList<LoadPhasePlayRecord> plays, LoadPhasePaths table, Func<string, LoadRefillFileStat?> stat, Func<string, bool> excluded, long capBlocks, LoadPhaseSetRule rule, DateTimeOffset now,
         LoadPhaseSetRule? residentRule = null, long residentCapBlocks = 0, Func<string, bool>? residentExcluded = null, Func<string, ulong?>? fileReference = null,
-        IReadOnlyList<LoadPhasePlayRecord>? diskLogPlays = null)
+        IReadOnlyList<LoadPhasePlayRecord>? diskLogPlays = null, LoadPhaseSetFile? matchBase = null)
     {
         Func<string, ulong?>? reference = LoadPhaseSet.Memoized(fileReference);
         var files = new Dictionary<string, LoadRefillFileStat>(StringComparer.OrdinalIgnoreCase);
@@ -534,7 +565,22 @@ public static class LoadPhaseSetBuilder
                 if (!matchFiles.ContainsKey(path))
                 {
                     bool excludedForMatch = residentExcluded?.Invoke(path) ?? excluded(path);
-                    matchFiles[path] = excludedForMatch ? null : stat(path);
+                    LoadRefillFileStat? current = excludedForMatch ? null : stat(path);
+                    if (current is { } currentStat && matchBase is { } firstLoad && firstLoad.Files.TryGetValue(path, out LoadRefillFileStat saved))
+                    {
+                        bool sameGeneration = currentStat == saved;
+                        if (sameGeneration && firstLoad.SavedFileReference(path) is { } savedReference)
+                        {
+                            sameGeneration = reference?.Invoke(path) == savedReference;
+                        }
+
+                        if (!sameGeneration)
+                        {
+                            current = null;
+                        }
+                    }
+
+                    matchFiles[path] = current;
                 }
             }
         }

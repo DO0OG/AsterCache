@@ -69,6 +69,7 @@ public sealed class AutoTracer
         _settings = settings;
         _learn = learn ?? LearnEnv.Real;
         _shadow = shadow ?? new OrbitShadow(status, log, env.Now);
+        LoadPhasePlans.SetRowCacheRunningProbe(game => _env.AnyRunning(game.ExeNames));
     }
 
     public bool Active
@@ -2606,8 +2607,10 @@ public sealed class AutoTracer
             string framesStage = LongFrameLog.StagePath(directory, run.PlaySession);
             staged = [readsStage, diskIoStage, framesStage];
             GameSettings latest = _settings().Games.FirstOrDefault(game => string.Equals(game.Name, run.Game.Name, StringComparison.OrdinalIgnoreCase)) ?? run.Game;
+            long? eventsLost = run.IoRequests is { SelfReadDroppedOps: 0 } ? run.EventsLost : null;
+            Func<string, long, long, long, bool>? isServiceRead = run.IoRequests?.SelfReads is { } selfReads ? selfReads.IsSelf : null;
             if (!_env.StagePerReadDiskLog(readsStage, reads, run.PlaySession, run.PlayOrigin,
-                latest.AllowedRoots, run.IoReadLayout, cancellationToken))
+                latest.AllowedRoots, run.IoReadLayout, eventsLost, isServiceRead, cancellationToken))
             {
                 result = "not saved (per-read snapshot could not be staged)";
                 return;
@@ -2751,9 +2754,14 @@ public sealed class AutoTracer
             }
         }
 
+        SelfReadFilter? selfReads = snapshot.SelfReadDroppedOps == 0
+            ? new SelfReadFilter(run.PlayOrigin.StartedAtUtc, snapshot.SelfReadBatches ?? [],
+                run.Records.Where(record => record.Kind == RecordKind.Read)
+                    .Select(record => new GameRead(record.Path, new DateTimeOffset(record.Time), record.Offset, record.Length)), cancellationToken)
+            : null;
         var values = requests.Select(item => new IoRequest(item.Key.Disk, item.Key.Offset, item.Key.Length, item.Value.Count,
             item.Value.Latency, item.Value.MaxLatency, item.Value.FirstUs, 0)).ToArray();
-        return snapshot with { Requests = values, SelfReads = null, SelfReadBatches = null, SelfReadDroppedOps = 0 };
+        return snapshot with { Requests = values, SelfReads = selfReads, SelfReadBatches = null };
     }
 
     private void PublishStagedFiles(IReadOnlyList<string> staged, IReadOnlyList<string> finals, Run run, CancellationToken cancellationToken)
@@ -2954,7 +2962,7 @@ public sealed class AutoTracer
         {
             cancellationToken.ThrowIfCancellationRequested();
             string before = LayoutStamp(game);
-            IoRequestSnapshot filtered = requests with { SelfReads = OwnReadFilter(requests, run.Records, cancellationToken) };
+            IoRequestSnapshot filtered = requests with { SelfReads = requests.SelfReads ?? OwnReadFilter(requests, run.Records, cancellationToken) };
             if (_env.BuildIoSummaryWithLayout is { } buildDetailed)
             {
                 IoLayoutScan.DetailedResult? detailed = null;
@@ -3154,7 +3162,8 @@ public sealed class AutoTracer
                 return;
             }
 
-            if (RebuildLoadPhases(game, logSuffix, sessionId: summary.SessionId) != LoadPhaseOutcome.Cancelled)
+            LoadPhaseOutcome phaseOutcome = RebuildLoadPhases(game, logSuffix, sessionId: summary.SessionId);
+            if (phaseOutcome is not (LoadPhaseOutcome.Cancelled or LoadPhaseOutcome.Failed))
             {
                 run.LoadPhasesRebuilt = true;
                 complete = true;
@@ -4047,8 +4056,8 @@ public sealed class AutoTracer
             bool rankedStale = LoadRefillPlans.RankedIsStale(g, _env.FileWriteTime);
             bool phaseStale = (_recordOnly || _settings().Auto.LoadPhasePrewarmEnabled) && LoadRefillPlans.IsStale(g, _env.FileWriteTime, LoadPhasePlans.PathOf(g));
             bool running = _env.AnyRunning(g.ExeNames); // 실행 중이면 집합 파일도 안티치트 판정도 보지 않음
-            bool phaseOld = !running && !phaseStale && PhaseSetsLackResidentBlocks(g);
-            if (running || !(refillStale || unbufferedStale || rankedStale || phaseStale || phaseOld))
+            bool phaseUpgrade = !running && PhaseSetsNeedStartupRebuild(g);
+            if (running || !(refillStale || unbufferedStale || rankedStale || phaseStale || phaseUpgrade))
             {
                 continue;
             }
@@ -4077,13 +4086,12 @@ public sealed class AutoTracer
                         RebuildRanked(g, " (service start)");
                     }
 
-                    if (phaseStale)
+                    if (phaseUpgrade && PhaseSetsNeedStartupRebuild(g)) // 잠금을 기다리는 사이 바뀌었을 수 있어 한 번 더 확인
                     {
-                        _ = RebuildLoadPhases(g, " (service start)");
-                    }
-                    else if (phaseOld && PhaseSetsLackResidentBlocks(g)) // 잠금을 기다리는 사이 바뀌었을 수 있어 한 번 더 확인
-                    {
-                        if (RebuildLoadPhases(g, " (service start)", upgrade: true) == LoadPhaseOutcome.Built)
+                        LoadPhaseSetFile? current = LoadPhasePlans.Load(g);
+                        bool matchOnly = current is { Keys.Count: > 0, MatchBlocks: null }
+                            && current.Keys.All(key => key.ResidentBlocks is not null);
+                        if (RebuildLoadPhases(g, " (service start)", upgrade: true, matchOnly: matchOnly) == LoadPhaseOutcome.Built)
                         {
                             lock (_lock)
                             {
@@ -4091,13 +4099,17 @@ public sealed class AutoTracer
                             }
                         }
                     }
+                    else if (phaseStale)
+                    {
+                        _ = RebuildLoadPhases(g, " (service start)");
+                    }
                 }
             });
         }
     }
 
-    // 이전 판이 만든 구간별 집합 파일: 파일이 있는데 어느 구간에도 지시 파일 전용 블록 (ResidentBlocks) 이 없음. 게임이 끝난 뒤의 학습이 만들기 전까지 옛 블록 목록으로 지시 파일이 나가므로 서비스 시작 때 한 번 다시 만듦.
-    private bool PhaseSetsLackResidentBlocks(GameSettings g)
+    // 이전 판이 만든 구간별 집합 파일: 첫 로딩 열쇠가 있는데 지시 파일 전용 블록이나 경기 블록이 없으면 서비스 시작 때 다시 만듦.
+    private bool PhaseSetsNeedStartupRebuild(GameSettings g)
     {
         GameSettings latest = _settings().Games.FirstOrDefault(x => string.Equals(x.Name, g.Name, StringComparison.OrdinalIgnoreCase)) ?? g;
         if (!(_recordOnly || _settings().Auto.LoadPhasePrewarmEnabled) || !GamePolicy.AllowsTracking(latest) || _env.AutoTraceBlocker(g) is not null) // 추적을 끄거나 멈춘 게임은 들어가지 않음
@@ -4113,7 +4125,8 @@ public sealed class AutoTracer
             }
         }
 
-        return LoadPhasePlans.Load(g) is { Keys.Count: > 0 } file && file.Keys.All(k => k.ResidentBlocks is null);
+        return LoadPhasePlans.Load(g) is { Keys.Count: > 0 } file
+            && (file.MatchBlocks is null || file.Keys.All(k => k.ResidentBlocks is null));
     }
 
     // 집계가 바뀔 때마다 다음 로드에 다시 채울 블록 목록을 새로 만듦 (게임이 끝난 뒤 낮은 우선순위 스레드, 폴더 잠금 안). 부가 정보라 실패해도 기록 저장은 계속.
@@ -4131,8 +4144,8 @@ public sealed class AutoTracer
 
     // 구간별 집합 파일 (기록 전용 서비스는 늘, 일반 경로는 auto.load_phase_prewarm_enabled 가 켜졌을 때만): 같은 때 새로 만들고, 마지막 구간마다 그 플레이의 제때 비율 한 줄을 남김. 실패해도 기록 저장은 계속.
     // upgrade: 이전 판의 집합을 서비스 시작 때 다시 만드는 경우. 그 게임 자신이 떠도 물러나고, 만들 구간이 하나도 없으면 기존 파일을 지우지 않음.
-    // 반환: 시도했으면 Built, 설정·안티치트 때문에 할 일이 없어 건너뛰었으면 Skipped, 게임이 시작돼 물러났으면 Cancelled (이어서 해야 함).
-    private LoadPhaseOutcome RebuildLoadPhases(GameSettings g, string logSuffix = "", string? sessionId = null, bool upgrade = false)
+    // 반환: 저장했으면 Built, 설정·안티치트 또는 저장할 결과가 없어 건너뛰었으면 Skipped, 게임이 시작돼 물러났으면 Cancelled, 저장 실패는 Failed.
+    private LoadPhaseOutcome RebuildLoadPhases(GameSettings g, string logSuffix = "", string? sessionId = null, bool upgrade = false, bool matchOnly = false)
     {
         if (!(_recordOnly || _settings().Auto.LoadPhasePrewarmEnabled) || _env.AutoTraceBlocker(g) is not null) // 자동 트레이스를 막는 게임은 집합을 만들지 않음 (쓰는 쪽도 같은 게이트)
         {
@@ -4150,9 +4163,16 @@ public sealed class AutoTracer
                 return LoadPhaseOutcome.Cancelled;
             }
 
-            foreach (string line in LoadPhasePlans.Rebuild(g, _env.SeriesDirectory ?? string.Empty, _env.Now(), sessionId, Cancelled, keepIfEmpty: upgrade, knownGameNames: [.. _settings().Games.Select(x => x.Name)]))
+            List<string> lines = LoadPhasePlans.Rebuild(g, _env.SeriesDirectory ?? string.Empty, _env.Now(), out bool saved,
+                sessionId, Cancelled, keepIfEmpty: upgrade, knownGameNames: [.. _settings().Games.Select(x => x.Name)], matchOnly: matchOnly);
+            foreach (string line in lines)
             {
                 _log.Info($"{g.Name}: {line}{logSuffix}");
+            }
+
+            if (!saved)
+            {
+                return LoadPhaseOutcome.Skipped;
             }
 
             LoadPhaseRebuilt?.Invoke(g);
@@ -4165,6 +4185,7 @@ public sealed class AutoTracer
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             _log.Warn($"{g.Name}: load phase sets not saved ({e.GetType().Name})");
+            return LoadPhaseOutcome.Failed;
         }
 
         return LoadPhaseOutcome.Built;
@@ -4302,39 +4323,81 @@ public sealed class AutoTracer
     private Dictionary<string, string> VolatileOfRun(Run run, IReadOnlyList<TraceRecord> records, List<TraceEvent> canonical)
     {
         GameSettings g = run.Game;
-        var marks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         HashSet<string> written = TraceBuilder.WrittenPaths(records, g.ExeNames, g.OriginRoot);
-        var replaced = new HashSet<string>(VolatileFiles.TempReplaced(written, new HashSet<string>(canonical.Select(e => e.Path), StringComparer.OrdinalIgnoreCase)), StringComparer.OrdinalIgnoreCase); // 임시 이름으로 써서 바꿔 넣은 파일 (읽은 파일의 이름에 짧은 접미사가 붙은 쓰기)
         string raw = RawTracePath(g);
         DateTimeOffset? since = run.Number > 1 ? _env.FileWriteTime(TraceWriter.RunPath(raw, run.Number - 1)) ?? _env.FileWriteTime(raw) : null;
-        foreach (string path in canonical.Select(e => e.Path).Distinct(StringComparer.Ordinal))
+        IoSummary? previousSummary = run.Number > 1 ? IoSummaryStore.ReadForRun(TraceWriter.RunPath(raw, run.Number - 1)) : null;
+        var previousFiles = previousSummary?.Files.GroupBy(file => file.Path, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase)
+            ?? new Dictionary<string, IoSummaryFile>(StringComparer.OrdinalIgnoreCase);
+        var currentFiles = run.IoSummary?.Files.GroupBy(file => file.Path, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase)
+            ?? new Dictionary<string, IoSummaryFile>(StringComparer.OrdinalIgnoreCase);
+        var changes = new List<VolatileFiles.FileChange>();
+        foreach (string path in canonical.Select(eventRow => eventRow.Path).Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            if (written.Contains(path))
+            bool modified = false;
+            bool idChanged = false;
+            long mtimeTicks = 0;
+            previousFiles.TryGetValue(path, out IoSummaryFile? before);
+            currentFiles.TryGetValue(path, out IoSummaryFile? after);
+            bool comparedMetadata = false;
+            if (before is not null && after is not null)
             {
-                marks[path] = "opened for write";
+                idChanged = before.FileReference != 0 && after.FileReference != 0 && before.FileReference != after.FileReference;
+                if (before.Size >= 0 && after.Size >= 0 && before.MTimeTicks >= 0 && after.MTimeTicks >= 0)
+                {
+                    modified = before.Size != after.Size || before.MTimeTicks != after.MTimeTicks;
+                    mtimeTicks = after.MTimeTicks;
+                    comparedMetadata = true;
+                }
             }
-            else if (replaced.Contains(path))
+
+            if (!comparedMetadata && since is { } at && CurrentMTimeTicks(path) is { } currentWriteTicks)
             {
-                marks[path] = VolatileFiles.TempReplacedReason;
+                modified = currentWriteTicks > at.UtcDateTime.Ticks;
+                mtimeTicks = currentWriteTicks;
             }
-            else if (since is { } at && ModifiedAfter(path, at))
+
+            ulong? currentReference = after is { FileReference: > 0 }
+                ? after.FileReference
+                : before is { FileReference: > 0 } ? _env.FileReference(path) : null;
+            idChanged |= before is { FileReference: > 0 } && currentReference is { } reference && before.FileReference != reference;
+            if (modified || idChanged)
             {
-                marks[path] = "changed between runs";
+                changes.Add(new VolatileFiles.FileChange(path, mtimeTicks, modified, idChanged));
             }
         }
 
-        return marks;
+        bool? NeighborExists(string path)
+        {
+            try
+            {
+                return _env.FileExists(path);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                return null;
+            }
+        }
+
+        return VolatileFiles.ClassifyChanges(written, canonical.Select(eventRow => eventRow.Path), NeighborExists, changes);
     }
 
-    private bool ModifiedAfter(string path, DateTimeOffset at)
+    private long? CurrentMTimeTicks(string path)
     {
         try
         {
-            return new DateTimeOffset(Fingerprint.UnixEpochTicks + _env.Stat(path).MtimeNs / 100, TimeSpan.Zero) > at;
+            if (_env.FileWriteTime(path) is { } writeTime)
+            {
+                return writeTime.UtcDateTime.Ticks;
+            }
+
+            return Fingerprint.UnixEpochTicks + _env.Stat(path).MtimeNs / 100;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
-            return false;
+            return null;
         }
     }
 
@@ -4794,7 +4857,7 @@ public sealed class AutoTracer
         _log.Info($"{run.Game.Name}: learn ended, {AutoLearn.Summary(learn.Stats)}");
     }
 
-    private enum LoadPhaseOutcome { Skipped, Cancelled, Built }
+    private enum LoadPhaseOutcome { Skipped, Cancelled, Failed, Built }
 
     private sealed record WrittenSizeWork(GameSettings Game, string Session, bool Traced);
 

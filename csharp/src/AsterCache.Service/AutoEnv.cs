@@ -312,7 +312,10 @@ public sealed class AutoEnv
     public PerReadLogWriter WritePerReadDiskLog { get; init; } = PerReadDiskReadLogStore.WriteForRun;
 
     /// 진단 회차의 읽기 로그 임시 파일 작성기. 최종 이동과 보존 정리는 AutoTracer 가 함께 처리합니다.
-    public PerReadStageWriter StagePerReadDiskLog { get; init; } = PerReadDiskReadLogStore.StageForPlay;
+    public PerReadStageWriter StagePerReadDiskLog { get; init; } = (path, reads, sessionId, origin, roots, layout, eventsLost, isServiceRead, cancellationToken) =>
+        eventsLost is { } lost
+            ? PerReadDiskReadLogStore.StageForPlay(path, reads, sessionId, origin, roots, layout, lost, isServiceRead, cancellationToken)
+            : PerReadDiskReadLogStore.StageForPlay(path, reads, sessionId, origin, roots, layout, cancellationToken);
 
     /// 그 게임의 지금 플레이 기록 세션 시작 (UTC 와 틱). 플레이 기록이 연결하며, 없거나 세션이 없으면 null (추적을 연 시각을 원점으로 씀).
     public Func<string, PlayOrigin?>? PlayOriginOf { get; set; }
@@ -325,7 +328,8 @@ public sealed class AutoEnv
         IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, Func<bool> mayPublish);
 
     public delegate bool PerReadStageWriter(string path, PerReadDiskReadSnapshot reads, string sessionId, PlayOrigin origin,
-        IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, CancellationToken cancellationToken);
+        IReadOnlyCollection<string> allowedRoots, IoReadLayout? layout, long? eventsLost,
+        Func<string, long, long, long, bool>? isServiceRead, CancellationToken cancellationToken);
 
     /// 원시 트레이스의 병합 결과 지문 (블록 집합·순서 해시), 읽을 수 없으면 null. 시험 기본값은 null.
     public Func<string, string?> TraceFingerprint { get; init; } = _ => null;

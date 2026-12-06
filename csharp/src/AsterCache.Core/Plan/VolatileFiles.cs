@@ -52,6 +52,10 @@ public static class VolatileFiles
     /// 게임이 임시 파일에 쓴 뒤 원래 이름으로 바꿔 넣은 파일의 표시 사유 (예: 셰이더 캐시 .psolib 를 .psolib.tmp 로 쓰고 교체). 플레이 중 쓰기 기록에는 임시 이름만 남아 읽은 파일에 귀속되지 않던 것을 잡습니다.
     public const string TempReplacedReason = "replaced through a temporary file";
 
+    public const string ConfirmedReplacementReason = "file identity changed between plays";
+
+    public const string DirectWriteReason = "opened for write";
+
     /// 런처의 업데이트가 아닌데 플레이 사이에 크기나 수정 시각이 바뀐 파일의 표시 사유.
     public const string ChangedAloneReason = "changed between plays outside a bulk update";
 
@@ -62,25 +66,122 @@ public static class VolatileFiles
     public const int BulkChangedFiles = 4;
     public static readonly TimeSpan BulkChangedWindow = TimeSpan.FromSeconds(60);
 
+    public readonly record struct FileChange(string Path, long MTimeTicks, bool Modified, bool FileReferenceChanged = false);
+
+    /// 쓰기·세대 교체·단독 변경을 우선순위에 따라 합쳐 가변 파일과 사유를 돌려줍니다.
+    public static Dictionary<string, string> ClassifyChanges(IEnumerable<string> written, IEnumerable<string> known,
+        Func<string, bool?> neighborExists, IReadOnlyCollection<FileChange> changes)
+    {
+        var knownPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string path in known)
+        {
+            knownPaths.TryAdd(NormalizePath(path), path);
+        }
+
+        var direct = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var inferred = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string path in written)
+        {
+            string normalized = NormalizePath(path);
+            if (knownPaths.ContainsKey(normalized))
+            {
+                direct.Add(normalized);
+                continue;
+            }
+
+            if (TryInferredTarget(path, normalized, knownPaths, neighborExists, suppressExistingNeighbor: true, out string target))
+            {
+                inferred.Add(NormalizePath(target));
+            }
+        }
+
+        var confirmed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (FileChange change in changes.Where(change => change.FileReferenceChanged))
+        {
+            string path = NormalizePath(change.Path);
+            if (knownPaths.ContainsKey(path))
+            {
+                confirmed.Add(path);
+            }
+        }
+
+        var changedAlone = changes.Where(change => change.Modified || change.FileReferenceChanged)
+            .Select(change => (Path: NormalizePath(change.Path), change.MTimeTicks))
+            .Where(change => knownPaths.ContainsKey(change.Path))
+            .ToArray();
+        var changedAlonePaths = new HashSet<string>(ChangedAlone(changedAlone).Select(NormalizePath), StringComparer.OrdinalIgnoreCase);
+        var marks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach ((string normalized, string path) in knownPaths)
+        {
+            if (direct.Contains(normalized))
+            {
+                marks[path] = DirectWriteReason;
+            }
+            else if (confirmed.Contains(normalized))
+            {
+                marks[path] = ConfirmedReplacementReason;
+            }
+            else if (inferred.Contains(normalized))
+            {
+                marks[path] = TempReplacedReason;
+            }
+            else if (changedAlonePaths.Contains(normalized))
+            {
+                marks[path] = ChangedAloneReason;
+            }
+        }
+
+        return marks;
+    }
+
     /// 쓰기가 잡힌 경로 가운데 알려진 파일 (known) 의 전체 경로에 짧은 접미사가 붙은 꼴이면 그 알려진 파일의 경로 (known 에 저장된 표기) 를 돌려줍니다. 이름·확장자·폴더에는 기대지 않습니다.
     public static IEnumerable<string> TempReplaced(IEnumerable<string> written, HashSet<string> known)
     {
+        var knownPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string path in known)
+        {
+            knownPaths.TryAdd(NormalizePath(path), path);
+        }
+
         foreach (string path in written)
         {
-            for (int suffix = 1; suffix <= MaxTempSuffixChars && suffix < path.Length; suffix++)
+            if (TryInferredTarget(path, NormalizePath(path), knownPaths, _ => null, suppressExistingNeighbor: false, out string target))
             {
-                if (path.AsSpan(path.Length - suffix).IndexOfAny('\\', '/') >= 0)
-                {
-                    break; // 폴더 경계를 넘어 자르지 않음
-                }
-
-                if (known.TryGetValue(path[..^suffix], out string? actual))
-                {
-                    yield return actual;
-                    break;
-                }
+                yield return target;
             }
         }
+    }
+
+    private static string NormalizePath(string path) => path.Replace('/', '\\');
+
+    private static bool TryInferredTarget(string path, string normalized, IReadOnlyDictionary<string, string> knownPaths,
+        Func<string, bool?> neighborExists, bool suppressExistingNeighbor, out string target)
+    {
+        for (int suffix = 1; suffix <= MaxTempSuffixChars && suffix < normalized.Length; suffix++)
+        {
+            if (normalized.AsSpan(normalized.Length - suffix).IndexOf('\\') >= 0)
+            {
+                break;
+            }
+
+            if (!knownPaths.TryGetValue(normalized[..^suffix], out string? known))
+            {
+                continue;
+            }
+
+            target = known;
+
+            if (suppressExistingNeighbor && (knownPaths.ContainsKey(normalized) || neighborExists(path) == true))
+            {
+                target = string.Empty;
+                return false;
+            }
+
+            return true;
+        }
+
+        target = string.Empty;
+        return false;
     }
 
     /// 크기나 수정 시각이 바뀐 파일 (경로, 새 수정 시각 틱) 가운데 업데이트로 한꺼번에 바뀐 것을 뺀 경로: BulkChangedWindow 안에 BulkChangedFiles 개 이상이 모여 있으면 그 파일들은 업데이트로 봅니다.

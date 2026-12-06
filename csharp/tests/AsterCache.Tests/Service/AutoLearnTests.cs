@@ -7,6 +7,7 @@ using Xunit;
 namespace AsterCache.Tests.Service;
 
 /// 첫 실행 학습: 자동 트레이스 세션의 알림이 선행 읽기 엔진으로 가고, 상태가 learning 으로 보이며, 끝나면 트레이스가 저장됩니다. ETW 세션과 파일 읽기는 가짜입니다.
+[Collection("LoadPhaseStatics")] // 서비스가 만들 때마다 정하는 행 캐시 확인 함수(정적)를 집합 계획 시험과 겹쳐 쓰지 않게 함
 public sealed class AutoLearnTests : IDisposable
 {
     private const long Mib = 1L << 20;

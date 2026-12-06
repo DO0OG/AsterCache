@@ -1,4 +1,5 @@
 using AsterCache.Core.Plan;
+using System.Text.Json;
 using Xunit;
 
 namespace AsterCache.Tests.Core;
@@ -53,5 +54,102 @@ public sealed class VolatileFilesTests
 
         Assert.Equal(["a", "b", "c"], alone);
         Assert.Empty(VolatileFiles.ChangedAlone([]));
+    }
+
+    [Fact]
+    public void DirectWriteOutranksConfirmedReplacementAndConfirmedReplacementOutranksInference()
+    {
+        const string path = @"D:\game\asset.bin";
+        string[] known = [path];
+        VolatileFiles.FileChange[] changes = [new(path, 10, true, true)];
+
+        Dictionary<string, string> inferredAndConfirmed = VolatileFiles.ClassifyChanges([path + ".tmp"], known, _ => false, changes);
+        Dictionary<string, string> directAndConfirmed = VolatileFiles.ClassifyChanges([path + ".tmp", path], known, _ => false, changes);
+
+        Assert.Equal(VolatileFiles.ConfirmedReplacementReason, inferredAndConfirmed[path]);
+        Assert.Equal(VolatileFiles.DirectWriteReason, directAndConfirmed[path]);
+    }
+
+    [Fact]
+    public void CSharpVolatileRuleMatchesAllSharedCSharpCases()
+    {
+        string root = FindRepositoryRoot();
+        using JsonDocument document = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "testdata", "volatile_file_cases.json")));
+        JsonElement[] cases = [.. document.RootElement.EnumerateArray().Where(item => item.GetProperty("target").GetString() == "csharp")];
+
+        foreach (JsonElement item in cases)
+        {
+            string id = item.GetProperty("id").GetString()!;
+            JsonElement input = item.GetProperty("input");
+            JsonElement expected = item.GetProperty("expect");
+            string target = input.GetProperty("path").GetString()!;
+            string[] written = input.GetProperty("written").EnumerateArray().Select(path => path.GetString()!).ToArray();
+            string[] known = item.TryGetProperty("known", out JsonElement knownElement)
+                ? knownElement.EnumerateArray().Select(path => path.GetString()!).ToArray()
+                : [target];
+            var neighborValues = new Dictionary<string, bool?>(StringComparer.OrdinalIgnoreCase);
+            if (input.TryGetProperty("neighbor_exists", out JsonElement neighbors))
+            {
+                foreach (JsonProperty neighbor in neighbors.EnumerateObject())
+                {
+                    neighborValues[neighbor.Name] = neighbor.Value.ValueKind switch
+                    {
+                        JsonValueKind.True => true,
+                        JsonValueKind.False => false,
+                        _ => null,
+                    };
+                }
+            }
+
+            bool originalChanged = input.TryGetProperty("original_changed", out JsonElement original)
+                && original.ValueKind == JsonValueKind.True;
+            bool idChanged = input.TryGetProperty("file_id_changed", out JsonElement fileIdChanged) && fileIdChanged.GetBoolean();
+            long[] changedAt = input.TryGetProperty("changed_mtime_seconds", out JsonElement times)
+                ? [.. times.EnumerateArray().Select(value => value.GetInt64())]
+                : originalChanged ? [0] : [];
+            var changes = new List<VolatileFiles.FileChange>();
+            for (int index = 0; index < changedAt.Length; index++)
+            {
+                string path = index == 0 ? target : $"{target}#bulk-{index}";
+                if (index > 0)
+                {
+                    known = [.. known, path];
+                }
+
+                changes.Add(new VolatileFiles.FileChange(path, changedAt[index] * TimeSpan.TicksPerSecond,
+                    index > 0 || originalChanged, index == 0 && idChanged));
+            }
+
+            Dictionary<string, string> marks = VolatileFiles.ClassifyChanges(written, known,
+                path => neighborValues.TryGetValue(path, out bool? exists) ? exists : false, changes);
+            bool volatileFile = marks.TryGetValue(target, out string? reason);
+            Assert.Equal(expected.GetProperty("csharp_volatile").GetBoolean(), volatileFile);
+            if (volatileFile)
+            {
+                string kind = expected.GetProperty("kind").GetString()!;
+                Assert.True(kind switch
+                {
+                    "direct_write" => reason == VolatileFiles.DirectWriteReason,
+                    "confirmed_replacement" => reason == VolatileFiles.ConfirmedReplacementReason,
+                    "inferred" => reason is VolatileFiles.TempReplacedReason or VolatileFiles.ChangedAloneReason,
+                    _ => false,
+                }, id);
+            }
+        }
+
+        Assert.Equal(16, cases.Length);
+    }
+
+    private static string FindRepositoryRoot()
+    {
+        for (DirectoryInfo? directory = new(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
+        {
+            if (File.Exists(Path.Combine(directory.FullName, "testdata", "volatile_file_cases.json")))
+            {
+                return directory.FullName;
+            }
+        }
+
+        throw new DirectoryNotFoundException("testdata/volatile_file_cases.json was not found");
     }
 }

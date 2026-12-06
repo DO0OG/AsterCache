@@ -535,8 +535,12 @@ internal sealed class FakeWorld
             PlayIdentities.Add(identity);
             return identity;
         },
-        StagePerReadDiskLog = (path, reads, session, origin, roots, layout, cancellationToken) =>
-            (StagePerReadDiskLog ?? PerReadDiskReadLogStore.StageForPlay)(path, reads, session, origin, roots, layout, cancellationToken),
+        StagePerReadDiskLog = (path, reads, session, origin, roots, layout, eventsLost, isServiceRead, cancellationToken) =>
+            StagePerReadDiskLog is { } writer
+                ? writer(path, reads, session, origin, roots, layout, eventsLost, isServiceRead, cancellationToken)
+                : eventsLost is { } lost
+                    ? PerReadDiskReadLogStore.StageForPlay(path, reads, session, origin, roots, layout, lost, isServiceRead, cancellationToken)
+                    : PerReadDiskReadLogStore.StageForPlay(path, reads, session, origin, roots, layout, cancellationToken),
         TraceFingerprint = p => TraceFingerprint(p),
         GameProcesses = _ =>
         {

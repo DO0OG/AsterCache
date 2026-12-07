@@ -28,6 +28,7 @@ features = [
   "Win32_System_Ioctl",
   "Win32_System_Memory",
   "Win32_System_Performance",
+  "Win32_System_Power",
   "Win32_System_ProcessStatus",
   "Win32_System_Services",
   "Win32_System_SystemInformation",

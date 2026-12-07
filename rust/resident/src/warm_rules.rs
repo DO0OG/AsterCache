@@ -260,6 +260,15 @@ pub fn disk_state(before: &[DiskCounters], after: &[DiskCounters]) -> DiskState 
     }
 }
 
+/// 읽기를 멈추고 기다리지 않고, 엔진 주기마다 읽은 디스크 누계의 앞뒤 표본으로 구간의 디스크 상태를 판정합니다 (게임이 실행 중이 아닐 때의 캐시 유지가 씀).
+/// 앞 표본이 없거나 `max_gap_ms` 보다 오래됐거나 조회에 실패했으면 모름입니다.
+pub fn sampled_disk_state(previous: Option<(u64, &[DiskCounters])>, now_ms: u64, current: Option<&[DiskCounters]>, max_gap_ms: u64) -> DiskState {
+    match (previous, current) {
+        (Some((at_ms, before)), Some(after)) if now_ms.saturating_sub(at_ms) <= max_gap_ms => disk_state(before, after),
+        _ => DiskState::Unknown,
+    }
+}
+
 /// 읽는 도중 마지막 관측 뒤 10초가 지났는가 (그때 읽기를 멈추고 다시 잼).
 pub fn observe_due(now_ms: u64, last_observed_ms: u64) -> bool {
     now_ms.saturating_sub(last_observed_ms) >= DISK_OBSERVE_EVERY_MS

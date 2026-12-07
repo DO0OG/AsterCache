@@ -149,6 +149,26 @@ pub const PROBE_BYTES: u64 = 4 * KIB;
 /// 캐시에 없던 4 KiB 표본 하나는 미리 읽기까지 합쳐 이만큼의 디스크 읽기로 예산에 답니다 (W262: 캐시에 없는 읽기 하나가 주변 64 KiB 까지 예열함).
 pub const PROBE_MISS_COST_BYTES: u64 = GUARDED_READ_BYTES;
 
+// ---- 게임이 실행 중이 아닐 때의 캐시 유지 (예열한 범위를 캐시에서만 다시 읽어 대기 목록에서 늦게 재사용되게 함) ----
+/// 대상으로 삼는 범위의 합 상한: 가장 최근에 플레이한 게임부터 겹치는 범위를 뺀 합계가 이 값에 닿을 때까지 고릅니다. 넘는 게임은 대상에서 빠지고 10분 캐시 점검을 받습니다.
+pub const IDLE_KEEP_TARGET_CAP_BYTES: u64 = 5 * 1024 * MIB;
+/// 게임이 실행 중이 아닐 때의 시간 기준 발행 간격: 재사용이 없으면 페이지가 밀려나지 않으므로 게임 중(30초)보다 훨씬 길게 둡니다.
+pub const IDLE_KEEP_MAX_IDLE_MS: u64 = 300_000;
+/// 대기 목록·디스크 표본을 수집하는 최소 간격(회차 최소 간격과 같음): 엔진 주기마다 성능 카운터를 읽지 않으려는 값입니다.
+pub const IDLE_KEEP_SAMPLE_EVERY_MS: u64 = REREAD_MIN_ROUND_GAP_MS;
+/// 디스크 표본 둘 사이가 이 시간을 넘으면 구간을 믿지 않고 모름으로 둡니다 (표본을 수집하지 않은 사이의 부하를 놓치지 않으려는 것).
+pub const IDLE_KEEP_DISK_SAMPLE_MAX_GAP_MS: u64 = 3 * IDLE_KEEP_SAMPLE_EVERY_MS;
+/// 게임이 실행 중이 아닐 때 물리 디스크마다 최근 `REREAD_MISS_WINDOW_MS` 동안 디스크로 갈 수 있는 캐시 미스 요청 길이의 합.
+pub const IDLE_KEEP_MISS_CAP_BYTES: u64 = MIB;
+/// 한 바퀴에서 판정한 바이트 가운데 미스가 이 비율(%) 이상이면 재예열을 요청합니다. 판정한 양이 대상의 절반 이상일 때만 봅니다.
+pub const IDLE_KEEP_REWARM_MISS_PERCENT: u64 = 25;
+/// 같은 게임에 자동 재예열을 요청하는 최소 간격.
+pub const IDLE_KEEP_REWARM_MIN_INTERVAL_MS: u64 = 60 * 60_000;
+/// 정상 회차를 게임마다 묶어 로그로 남기는 간격.
+pub const IDLE_KEEP_SUMMARY_EVERY_MS: u64 = 10 * 60_000;
+/// 대상 게임 목록을 다시 계산하는 최소 간격(바뀐 일이 있으면 바로 다시 계산).
+pub const IDLE_KEEP_TARGET_REFRESH_MS: u64 = 10_000;
+
 // ---- 디스크 유휴 상태 (Prewarm.DiskGate.cs, SystemProbes.cs DiskActivity 에서 옮김) ----
 /// 이보다 많이 읽고 쓰는 중이면 바쁨 (바이트/초).
 pub const DISK_BUSY_BYTES_PER_SEC: f64 = 4.0 * MIB as f64;

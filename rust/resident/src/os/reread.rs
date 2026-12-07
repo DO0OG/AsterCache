@@ -42,6 +42,8 @@ struct RereadJob {
     round_gate: Arc<PublishGate>,
     daily_disk_budget: u64,
     miss_bytes_used: u64,
+    /// 최근 구간에 적중으로 확인되지 않은 요청 길이의 합이 넘으면 안 되는 상한: 게임 중에는 16 MiB, 게임이 실행 중이 아닐 때는 1 MiB 입니다.
+    miss_cap_bytes: u64,
     open_failures_used: u32,
 }
 
@@ -229,6 +231,23 @@ impl RereadWorker {
         open_failures_used: u32,
         publish_gate: Arc<PublishGate>,
     ) -> Option<RereadTicket> {
+        self.start_round_capped(roots, files, ranges, search_candidates, daily_disk_budget, miss_bytes_used, REREAD_PLAY_REQUEST_CAP_BYTES, open_failures_used, publish_gate)
+    }
+
+    /// `start_round` 와 같고, 최근 구간의 캐시 미스 요청 상한(`miss_cap_bytes`)을 따로 정합니다 (게임이 실행 중이 아닐 때는 더 작은 값).
+    #[allow(clippy::too_many_arguments)] // 회차 입력을 한 구조체로 묶는 것은 이 변경 범위 밖
+    pub fn start_round_capped(
+        &mut self,
+        roots: Vec<String>,
+        files: Vec<(usize, SetFile)>,
+        ranges: Vec<Range>,
+        search_candidates: Vec<Range>,
+        daily_disk_budget: u64,
+        miss_bytes_used: u64,
+        miss_cap_bytes: u64,
+        open_failures_used: u32,
+        publish_gate: Arc<PublishGate>,
+    ) -> Option<RereadTicket> {
         if self.cancelled.is_some() || publish_gate.is_blocked() {
             return None;
         }
@@ -252,6 +271,7 @@ impl RereadWorker {
             round_gate: Arc::clone(&round_gate),
             daily_disk_budget,
             miss_bytes_used,
+            miss_cap_bytes,
             open_failures_used,
         };
         match self.commands.try_send(Command::Run(job)) {
@@ -451,7 +471,7 @@ fn read_range(ctx: &mut RoundCtx, outcome: &mut RereadOutcome, reader: &mut dyn 
         }
         let sampling = !sampled;
         let length = if sampling { REREAD_SAMPLE_BYTES } else { GUARDED_READ_BYTES.min(end - offset).min(ctx.round_remaining) };
-        if ctx.miss_bytes_used.saturating_add(length) > REREAD_PLAY_REQUEST_CAP_BYTES {
+        if ctx.miss_bytes_used.saturating_add(length) > job.miss_cap_bytes {
             outcome.stopped_reason = Some("play_miss_budget");
             outcome.stop_play = true;
             break;
@@ -625,7 +645,7 @@ fn run_round_with(mut job: RereadJob, open: &mut OpenSource) -> RereadOutcome {
         }
         // 이 파일의 첫 요청 길이: 4 KiB 보다 긴 범위는 4 KiB 표본부터, 그보다 짧은 범위는 범위 전체를 한 번에 읽습니다 (`read_range` 와 같은 계산).
         let next_request = ranges.first().map_or(0, |range| if range.length > REREAD_SAMPLE_BYTES { REREAD_SAMPLE_BYTES } else { range.length.min(GUARDED_READ_BYTES) });
-        if miss_bytes_used.saturating_add(next_request) > REREAD_PLAY_REQUEST_CAP_BYTES {
+        if miss_bytes_used.saturating_add(next_request) > job.miss_cap_bytes {
             outcome.stopped_reason = Some("play_miss_budget");
             outcome.stop_play = true;
             break;
@@ -1185,6 +1205,7 @@ mod tests {
             round_gate: Arc::new(PublishGate::new()),
             daily_disk_budget: u64::MAX,
             miss_bytes_used: 0,
+            miss_cap_bytes: REREAD_PLAY_REQUEST_CAP_BYTES,
             open_failures_used: 0,
         }
     }
@@ -1300,6 +1321,24 @@ mod tests {
         let (outcome, _) = run_range(range, &mut source, REREAD_PLAY_REQUEST_CAP_BYTES - 4096);
         assert_eq!((source.calls.len(), outcome.rechecks, outcome.stopped_reason), (1, 0, Some("play_miss_budget")));
         assert_eq!(outcome.excluded_ranges, [range]);
+    }
+
+    #[test]
+    fn idle_the_miss_cap_of_a_round_comes_from_its_job_and_one_mib_blocks_at_the_boundary() {
+        let range = Range { file: 0, offset: 0, length: MIB, grade: 1 };
+        let cap = crate::constants::IDLE_KEEP_MISS_CAP_BYTES;
+        let run = |used: u64| {
+            let mut source = script(vec![observation(true, 0.0)], None);
+            let mut job = test_job(&source.cancelled);
+            job.miss_cap_bytes = cap;
+            let mut ctx = RoundCtx { job: &job, cpu_start: thread_cpu_100ns().unwrap(), daily_remaining: u64::MAX, round_remaining: REREAD_ROUND_CAP_BYTES, miss_bytes_used: used };
+            let mut outcome = RereadOutcome::default();
+            read_range(&mut ctx, &mut outcome, &mut source, 0, range);
+            (source.calls.len(), outcome.stopped_reason)
+        };
+        assert_eq!(run(cap - 4095), (0, Some("play_miss_budget")), "게임이 실행 중이 아닐 때는 1 MiB 에서 첫 표본부터 막힘");
+        assert_ne!(run(cap - 4096).0, 0, "남은 양이 표본 하나와 같으면 표본은 냄");
+        assert_eq!(REREAD_PLAY_REQUEST_CAP_BYTES, 16 * MIB, "게임 중 상한은 그대로 16 MiB");
     }
 
     #[test]

@@ -927,10 +927,9 @@ public sealed class LoadPhasePlansTests : IDisposable
         Assert.False(LoadPhasePlans.WaitRankNeeded(_game, null, series, null)); // 읽기 기록이 없음
         File.WriteAllBytes(Path.Combine(series, "Foo_20261201-010000.reads.bin"), [1, 2, 3]); // 읽을 수 없는 기록
         Assert.True(LoadPhasePlans.WaitRankNeeded(_game, null, series, null));
-        Assert.False(LoadPhasePlans.WaitRankNeeded(_game, new LoadPhaseSetFile(Origin, new Dictionary<string, LoadRefillFileStat>(), [], 0,
-            WaitRanked: [new LoadPhaseCandidate(Path.Combine(_root, "a.bin"), 0, 1)]) { WaitRuleVersion = LoadPhaseWaitRank.RuleVersion }, series, null)); // 지금 규칙으로 고른 순위 목록이 이미 있음
-        Assert.True(LoadPhasePlans.WaitRankNeeded(_game, new LoadPhaseSetFile(Origin, new Dictionary<string, LoadRefillFileStat>(), [], 0,
-            WaitRanked: [new LoadPhaseCandidate(Path.Combine(_root, "a.bin"), 0, 1)]) { WaitRuleVersion = LoadPhaseWaitRank.RuleVersion - 1 }, series, null)); // 낮은 버전의 순위 목록은 다시 만듦
+        var ranked = new LoadPhaseSetFile(Origin, new Dictionary<string, LoadRefillFileStat>(), [], 0, WaitRanked: [new LoadPhaseCandidate(Path.Combine(_root, "a.bin"), 0, 1)]);
+        Assert.False(LoadPhasePlans.WaitRankNeeded(_game, ranked with { WaitRuleVersion = LoadPhaseWaitRank.RuleVersion }, series, null)); // 지금 규칙으로 고른 순위 목록이 이미 있음
+        Assert.True(LoadPhasePlans.WaitRankNeeded(_game, ranked with { WaitRuleVersion = LoadPhaseWaitRank.RuleVersion - 1 }, series, null)); // 낮은 버전의 순위 목록은 다시 만듦
 
         _ = LoadPhasePlans.Rebuild(_game, series, Origin); // 후보가 나오지 않으면 같은 기록 목록의 지문을 적어 둠
 

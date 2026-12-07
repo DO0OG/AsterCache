@@ -902,8 +902,8 @@ public sealed class ResidentPlanBuilderTests
     {
         // image.pak (예열 전용) 의 범위는 점수가 가장 낮아도 남고, 매핑을 유지하는 data.pak 의 범위가 점수 순으로 빠짐
         LoadPhaseCandidate[] lifted = [.. Enumerable.Range(0, 100).Select(i => new LoadPhaseCandidate(Image, 2L * i, 1))];
-        ResidentPlanGameInput game = Game(SparseWaitSet(lifted), new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { [Data] = null, [Image] = null }, SparseCount * BlockBytes)
-            with { TotalCapBytes = 4L << 30, LiftOnlyPaths = new HashSet<string>([Image], StringComparer.OrdinalIgnoreCase) };
+        ResidentPlanGameInput plain = Game(SparseWaitSet(lifted), new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { [Data] = null, [Image] = null }, SparseCount * BlockBytes);
+        ResidentPlanGameInput game = plain with { TotalCapBytes = 4L << 30, LiftOnlyPaths = new HashSet<string>([Image], StringComparer.OrdinalIgnoreCase) };
 
         JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, path == Data ? SparseLength : 32 * Mib), _ => [0, 0], _ => Layout(1)));
 
@@ -968,8 +968,8 @@ public sealed class ResidentPlanBuilderTests
             ChangeTimes: withChangeTime ? new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase) { [Data] = ticks } : null);
         bool Kept(LoadPhaseSetFile source, long currentChangeTime, bool stale = true)
         {
-            ResidentPlanGameInput game = Game(source, new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { [Data] = null }, 8 * BlockBytes)
-                with { StaleMarkedPaths = stale ? new HashSet<string>([Data], StringComparer.OrdinalIgnoreCase) : null };
+            ResidentPlanGameInput plain = Game(source, new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { [Data] = null }, 8 * BlockBytes);
+            ResidentPlanGameInput game = plain with { StaleMarkedPaths = stale ? new HashSet<string>([Data], StringComparer.OrdinalIgnoreCase) : null };
             JObject game0 = Assert.IsType<JObject>(Assert.IsType<List<object?>>(ResidentPlanBuilder.Build(Input(game), path => WithChangeTime(path, currentChangeTime), _ => [0, 0], _ => Layout(1))["games"])[0]);
             return game0["set"] is not null;
         }

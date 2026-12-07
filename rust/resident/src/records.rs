@@ -117,6 +117,12 @@ pub struct PlayRecord {
     /// 회차를 건너뛰거나 취소한 사유별 횟수 (메모리 부족 알림, 페이지 파일 쓰기, 대기 목록 표본 없음·낡음).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reread_skipped_reasons: BTreeMap<String, u32>,
+    /// 다시 읽기가 켜져 있던 동안 회차 판단 결과별 횟수(기준 표본 다시 잡음, 압박으로 건너뜀, 고를 범위 없음, 최소 간격 대기, 문턱 미달 대기, 발행, 시간 기준 발행).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reread_decisions: BTreeMap<String, u32>,
+    /// 고를 범위가 없어 건너뛴 마지막 판단 때의 후보 수.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_no_range_candidates_last: Option<u64>,
 }
 
 impl PlayRecord {
@@ -212,6 +218,8 @@ mod tests {
             reread_requested_bytes: Some(64 * 1024),
             reread_active_seconds: Some(12.5),
             reread_skipped_reasons: BTreeMap::from([("pagefile_write".to_string(), 3)]),
+            reread_decisions: BTreeMap::from([("threshold_wait".to_string(), 7)]),
+            reread_no_range_candidates_last: Some(0),
             ..PlayRecord::default()
         };
         let value: serde_json::Value = serde_json::from_str(&record.to_line()).unwrap();
@@ -228,6 +236,9 @@ mod tests {
         assert_eq!(value["reread_requested_bytes"], 64 * 1024);
         assert_eq!(value["reread_active_seconds"], 12.5);
         assert_eq!(value["reread_skipped_reasons"]["pagefile_write"], 3);
+        assert_eq!(value["reread_decisions"]["threshold_wait"], 7);
+        assert_eq!(value["reread_no_range_candidates_last"], 0);
+        assert!(old_value.get("reread_decisions").is_none() && old_value.get("reread_no_range_candidates_last").is_none());
         assert!(!PlayRecord::default().to_line().contains("reread_skipped_reasons"), "비어 있으면 줄에 넣지 않음");
     }
 

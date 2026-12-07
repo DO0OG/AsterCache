@@ -46,6 +46,9 @@ internal static class LoadPhasePlans
     /// 읽기 기록에서 대기 시간 순위의 후보가 나오지 않았던 입력 (읽기 기록 파일 목록의 지문) 을 적어 두는 파일: 서비스를 시작할 때마다 같은 기록을 다시 읽지 않게 합니다.
     private static string WaitMarkPath(GameSettings g) => PathOf(g) + ".waitrank";
 
+    /// 후보가 나오지 않았다고 적는 값: 입력의 지문에 선택 규칙의 버전을 붙여, 규칙이 바뀌면 같은 입력도 다시 시도하게 합니다.
+    private static string WaitMarkValue(string fingerprint) => $"{fingerprint}|rule{LoadPhaseWaitRank.RuleVersion}";
+
     /// 후보가 나오지 않은 입력의 지문을 적습니다. 빈 문자열이면 (후보가 있거나 읽기 기록이 없음) 파일을 지웁니다. 쓰지 못해도 범위 목록 저장은 막지 않습니다.
     private static void SetWaitMark(GameSettings g, string fingerprint)
     {
@@ -57,7 +60,7 @@ internal static class LoadPhasePlans
             }
             else
             {
-                File.WriteAllText(WaitMarkPath(g), fingerprint);
+                File.WriteAllText(WaitMarkPath(g), WaitMarkValue(fingerprint));
             }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -69,9 +72,9 @@ internal static class LoadPhasePlans
     /// 서비스를 시작할 때 범위 목록을 다시 만들어야 하는가: 쓸 수 있는 읽기 기록이 있는데 범위 목록 파일에 대기 시간 순위 (wait_ranked) 가 없고, 같은 기록 목록으로 이미 후보가 없다고 확인하지 않았을 때.
     internal static bool WaitRankNeeded(GameSettings g, LoadPhaseSetFile? file, string seriesDirectory, IReadOnlyCollection<string>? knownGameNames)
     {
-        if (file?.WaitRanked is { Count: > 0 })
+        if (file?.WaitRanked is { Count: > 0 } && file.WaitRuleVersion >= LoadPhaseWaitRank.RuleVersion)
         {
-            return false;
+            return false; // 지금 규칙으로 고른 순위 목록이 이미 있음 (낮은 버전의 목록은 다시 만듦)
         }
 
         string fingerprint = LoadPhaseReader.DiskLogFingerprint(seriesDirectory, g.Name, knownGameNames);
@@ -82,7 +85,7 @@ internal static class LoadPhasePlans
 
         try
         {
-            return !File.Exists(WaitMarkPath(g)) || File.ReadAllText(WaitMarkPath(g)) != fingerprint;
+            return !File.Exists(WaitMarkPath(g)) || File.ReadAllText(WaitMarkPath(g)) != WaitMarkValue(fingerprint);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -314,12 +317,13 @@ internal static class LoadPhasePlans
     /// (가) 플레이 기록에서 게임이 쓴 경로가 읽은 파일의 전체 경로에 짧은 접미사가 붙은 꼴이면 (임시 파일에 써서 바꿔 넣음) 그 읽은 파일.
     /// (나) 지난 범위 목록을 만든 뒤 파일 ID·ChangeTime 이 달라졌거나 크기·수정 시각이 바뀐 범위 목록 파일.
     /// 업데이트인지는 같은 때에 몇 개가 바뀌었는지로만 봅니다 (VolatileFiles.BulkChangedFiles 개 이상이 BulkChangedWindow 안): 적은 수만 바뀐 작은 패치는 게임이 쓴 것으로 잘못 볼 수 있습니다.
-    private static string? MarkVolatile(GameSettings g, IReadOnlyList<LoadPhasePlayRecord> plays, IReadOnlyCollection<string> rawPaths, Action checkCancelled)
+    /// writesOnly 이면 (경기 범위만 다시 만드는 경우) (나) 는 보지 않고 (가) 만 표시합니다: 이전 범위 목록과 파일 세대를 비교해 한 파일의 변경을 가변 파일로 굳히지 않으면서, 플레이에서 관측한 쓰기는 낡은 표시에 가리지 않게 합니다.
+    private static string? MarkVolatile(GameSettings g, IReadOnlyList<LoadPhasePlayRecord> plays, IReadOnlyCollection<string> rawPaths, Action checkCancelled, bool writesOnly = false)
     {
         checkCancelled();
         IReadOnlyDictionary<string, string> existing = AutoTracer.ReadVolatile(AutoTracer.VolatilePath(g));
         var changes = new List<VolatileFiles.FileChange>();
-        if (LoadPhaseSetStore.Read(PathOf(g)) is { } previous)
+        if (!writesOnly && LoadPhaseSetStore.Read(PathOf(g)) is { } previous)
         {
             foreach ((string path, LoadRefillFileStat saved) in previous.Files)
             {
@@ -386,9 +390,9 @@ internal static class LoadPhasePlans
             }, changes);
         checkCancelled();
 
-        foreach (string path in marks.Keys.Where(existing.ContainsKey).ToArray())
+        foreach (string path in marks.Keys.Where(path => existing.TryGetValue(path, out string? old) && old != VolatileFiles.LegacyChangedReason).ToArray())
         {
-            _ = marks.Remove(path); // 이미 표시한 파일
+            _ = marks.Remove(path); // 이미 표시한 파일. 낡은 변경 표시만 새로 관측한 사유가 대신함 (낡은 표시가 새 쓰기·교체 관측을 가리지 않게)
         }
 
         if (marks.Count == 0)
@@ -406,6 +410,11 @@ internal static class LoadPhasePlans
             return $"volatile file marks not saved ({e.GetType().Name})";
         }
     }
+
+    /// 대기 시간 순위에서 점수를 뺀 읽기를 사유별로, 전체 대기 점수 (점수 대상 읽기 전부) 에서 차지한 비율로 적은 한 줄 (뺀 읽기가 없으면 null).
+    internal static string? WaitLeftOutLine(LoadPhaseWaitSummary summary) => summary.LeftOut is { Count: > 0 } leftOut && summary.TotalScoreUs > 0
+        ? "wait-ranked ranges: left out of the total wait score: " + string.Join(", ", leftOut.Select(item => string.Create(CultureInfo.InvariantCulture, $"{item.ScoreUs / summary.TotalScoreUs * 100:0.0}% {item.Reason}")))
+        : null;
 
     /// 플레이 기록으로 범위 목록 파일을 다시 만들어 저장하고 (구간을 가진 키가 없으면 낡은 파일을 지움) 로그 줄들을 돌려줍니다.
     /// sessionId 가 있으면 그 세션 (방금 끝난 플레이) 의 구간마다 처음 읽을 때 메모리에 있던 비율 (prewarm-eval 과 같은 계산, 같은 입력 필터) 한 줄도 냅니다.
@@ -445,7 +454,7 @@ internal static class LoadPhasePlans
         List<LoadPhasePlayRecord> waitPlays = wait.Plays;
         var waitSkipped = wait.Skipped;
         CheckCancelled();
-        string? volatileLine = matchOnly ? null : MarkVolatile(g, plays, rawPaths, CheckCancelled); // 범위 목록을 만들기 전에 표시해야 표시한 파일이 이번 범위 목록에서 제외됨
+        string? volatileLine = MarkVolatile(g, plays, rawPaths, CheckCancelled, writesOnly: matchOnly); // 범위 목록을 만들기 전에 표시해야 표시한 파일이 이번 범위 목록에서 제외됨
         CheckCancelled();
         HashSet<string> unbuffered = UnbufferedFiles.Excluded(g);
         CheckCancelled();
@@ -467,6 +476,16 @@ internal static class LoadPhasePlans
         {
             CheckCancelled();
             LoadRefillFileStat? current = currentStat(path);
+            CheckCancelled();
+            return current;
+        }
+
+        // 플레이 전체 기록의 대기 시간 순위만 낡은 변경 표시를 가변 파일로 보지 않고, 파일 세대 대조로 바뀐 파일을 거릅니다.
+        Func<string, LoadRefillFileStat?> currentWaitStat = LoadRefillPlans.StatOf(g, waitRanked: true);
+        LoadRefillFileStat? WaitStat(string path)
+        {
+            CheckCancelled();
+            LoadRefillFileStat? current = currentWaitStat(path);
             CheckCancelled();
             return current;
         }
@@ -497,7 +516,7 @@ internal static class LoadPhasePlans
         IReadOnlyDictionary<string, string> marksNow = idleLift ? AutoTracer.ReadVolatile(AutoTracer.VolatilePath(g)) : new Dictionary<string, string>(); // 이번에 새로 표시한 가변 파일까지 반영
         LoadPhaseSetFile file = LoadPhaseSetBuilder.Build(plays, table, Stat, p => unbuffered.Contains(p) || IsSparse(p), LoadPhaseRules.CapBlocks(ramMib), LoadPhaseSetRule.Default, now,
             LoadPhaseSetRule.FillByFrequency, LoadPhaseRules.TotalCapBlocks(ramMib), unbuffered.Contains, FileReference, diskLogPlays, matchBase, ChangeTime, cancelled,
-            idleLift ? path => !unbuffered.Contains(path) && VolatileFiles.IdleLiftExclusion(path, marksNow) is null : null, waitPlays, LoadPhaseRules.TotalCapBlocks(ramMib) * LoadPhaseWaitRank.StoreFactor);
+            idleLift ? path => !unbuffered.Contains(path) && VolatileFiles.IdleLiftExclusion(path, marksNow) is null : null, waitPlays, LoadPhaseRules.TotalCapBlocks(ramMib) * LoadPhaseWaitRank.StoreFactor, WaitStat, LoadRefillPlans.WaitNoteOf(g));
         if (matchOnly && matchBase is { } firstLoad)
         {
             file = firstLoad.WithMatchRangesFrom(file, cancelled);
@@ -550,6 +569,10 @@ internal static class LoadPhasePlans
             lines.Add(string.Create(CultureInfo.InvariantCulture,
                 $"wait-ranked ranges: {waitPlays.Count} disk read logs used, {waitSkipped.Count} left out{string.Concat(waitSkipped.Take(3).Select(left => $" [{left.Id}: {left.Reason}]"))}, {summary.CandidateBlocks} candidate blocks, "
                 + $"{summary.SelectedBlocks} blocks/{summary.SelectedBlocks * LoadBoundaries.Block / (double)(1 << 20):0.0} MiB stored for the plan (checked again when the plan is built), {(summary.TotalScoreUs > 0 ? summary.SelectedScoreUs / summary.TotalScoreUs * 100 : 0):0.0}% of the total wait score"));
+            if (WaitLeftOutLine(summary) is { } leftOutLine)
+            {
+                lines.Add(leftOutLine);
+            }
         }
 
         if (volatileLine is not null)

@@ -31,7 +31,9 @@ public sealed record ResidentPlanGameInput(
     string? PriorProblem = null,
     IReadOnlySet<string>? LiftOnlyPaths = null,
     IReadOnlyDictionary<string, string?>? IdleLiftExclusions = null,
-    Action<LoadPhaseWaitFinal>? OnWaitFinal = null);
+    Action<LoadPhaseWaitFinal>? OnWaitFinal = null,
+    IReadOnlyDictionary<string, string?>? WaitRankedExclusions = null,
+    IReadOnlySet<string>? StaleMarkedPaths = null);
 
 public sealed record ResidentPlanInput(
     long Generation,
@@ -46,6 +48,8 @@ public sealed record ResidentPlanInput(
 /// <summary>resident_plan.json의 순수 계산. 파일 정보와 앞 2바이트, 물리 배치는 호출자가 제공한다.
 /// HoldExclusions 는 경로 → 뺄 사유 (null 이면 뺄 사유 없음, 목록에 없으면 뺌), LiftOnlyPaths 는 빼지 않고 예열 전용 (hold: false) 으로만 넣을 경로 (매핑 유지 판정을 만들 수 없거나 매핑을 유지하면 손해인 파일)입니다.
 /// CapBytes 는 매핑을 유지하는 부분 (hold: true 파일의 범위) 의 상한, TotalCapBytes 는 예열 전용 부분까지 합친 전체 상한입니다.
+/// WaitRankedExclusions 는 대기 시간 순위 후보에만 쓰는 HoldExclusions 입니다 (같은 모양, 없으면 HoldExclusions 를 그대로 씀): 낡은 변경 표시만으로는 후보를 제외하지 않습니다.
+/// StaleMarkedPaths 는 낡은 변경 표시만 있어 이 예외로 후보가 된 경로입니다: 범위 목록 파일에 저장된 파일 ID 와 ChangeTime 이 둘 다 있고 지금 파일에서 새로 조회한 값과 같아야 쓰며, 하나라도 없거나 다르면 뺍니다.
 /// IdleLiftExclusions 는 게임이 실행 중이 아닐 때만 예열하는 범위 (게임이 쓰는 파일을 게임이 실행 중이 아닐 때만 예열함, 계획 파일 set.idle_only) 에 넣을 수 있는 경로 → 뺄 사유 (null 이면 넣을 수 있음, 목록에 없으면 뺌) 이고, null 이면 그 범위를 만들지 않습니다.</summary>
 public static class ResidentPlanBuilder
 {
@@ -241,11 +245,12 @@ public static class ResidentPlanBuilder
             FileVerdict? verdict = null;
             if (IsAllowed(game, path, fileAllowed)
                 && source.Files.TryGetValue(path, out LoadRefillFileStat saved)
-                && game.HoldExclusions.TryGetValue(path, out string? excluded) && excluded is null
+                && (waitRanked && game.WaitRankedExclusions is { } waitExclusions ? waitExclusions : game.HoldExclusions).TryGetValue(path, out string? excluded) && excluded is null
                 && !AntiCheat.IsProcessName(Path.GetFileName(path))
                 && fileInfo(path) is { FileReference: not 0 } info
                 && info.Length == saved.Size && info.MTimeTicks == saved.MTimeTicks
                 && (source.SavedFileReference(path) is not { } savedReference || savedReference == info.FileReference) // 범위 목록이 채택한 파일 세대의 ID 와 같은 파일만
+                && (!(waitRanked && game.StaleMarkedPaths?.Contains(path) == true) || SameSavedGeneration(source, path, info)) // 낡은 표시만 있는 파일은 ID 와 ChangeTime 이 모두 저장돼 있고 같아야 함
                 && !FileHoldRules.IsCompressed(info.Attributes)
                 && IsAllowed(game, path, fileAllowed))
             {
@@ -344,27 +349,36 @@ public static class ResidentPlanBuilder
             before += selected[i].Length;
         }
 
+        // 대기 시간 순위의 후보는 범위 수가 상한을 넘을 때 등급 단위 키우기 대신, 이어진 블록을 범위로 묶고 틈이 작은 이웃부터 틈을 메워 합칩니다 (WaitRankedRangeFit).
+        // 틈의 블록도 읽을 범위라서 합친 뒤 바이트 상한이나 매핑 유지 상한을 넘으면 점수가 낮은 범위부터 빼고, 남은 범위에 등급을 다시 매깁니다. 상한 안이면 아무것도 바꾸지 않습니다.
         List<(ReadRange Range, int Grade, double Score)> graded = [];
-        for (int unit = 1; unit <= MaxGradeUnitBlocks; unit *= 2)
+        if (waitRanked)
         {
-            graded = GradedRanges(selected, grades, unit);
-            if (graded.Count <= MaxGradedRanges)
+            ThrowIfCancelled(cancelled);
+            graded = GradedRanges(selected, grades, 1);
+            ThrowIfCancelled(cancelled);
+            if (graded.Count > MaxGradedRanges)
             {
-                break;
+                graded = WaitRankedRangeFit.Merge(selected, MaxGradedRanges, WaitRankedRangeFit.MaxGapBytes, cancelled);
+                graded = DropLowestRanges(graded, MaxGradedRanges, totalCap, holdCap, path => holdOf.GetValueOrDefault(path), cancelled);
+                graded = WaitRankedRangeFit.Regrade(graded, cancelled);
             }
         }
-
-        if (graded.Count > MaxGradedRanges)
+        else
         {
-            HashSet<int> removed = [.. graded.Select((range, index) => (range.Grade, range.Score, Index: index))
-                .OrderBy(item => item.Score)
-                .ThenBy(item => item.Grade)
-                .ThenByDescending(item => item.Index)
-                .Take(graded.Count - MaxGradedRanges)
-                .Select(item => item.Index)];
-            graded = [.. graded.Where((_, index) => !removed.Contains(index))];
-            bytes = graded.Sum(range => range.Range.Length);
+            for (int unit = 1; unit <= MaxGradeUnitBlocks; unit *= 2)
+            {
+                graded = GradedRanges(selected, grades, unit);
+                if (graded.Count <= MaxGradedRanges)
+                {
+                    break;
+                }
+            }
+
+            graded = DropLowestRanges(graded, MaxGradedRanges, long.MaxValue, long.MaxValue, _ => false, cancelled);
         }
+
+        bytes = graded.Sum(range => range.Range.Length);
 
         List<ReadRange> ranges = [.. graded.Select(g => g.Range)];
         if (ranges.Count == 0)
@@ -374,7 +388,9 @@ public static class ResidentPlanBuilder
 
         if (waitRanked)
         {
-            game.OnWaitFinal?.Invoke(new LoadPhaseWaitFinal(source.WaitRanked!.Count, selected.Count, bytes, selected.Sum(block => block.Score), source.WaitSummary?.TotalScoreUs ?? 0, false));
+            // 범위를 합치거나 뺀 뒤의 최종 목록에 실제로 남은 후보 블록의 수·점수와 메운 틈의 바이트를 다시 셈
+            (long keptBlocks, _, double keptScore, long filledGapBytes) = WaitRankedRangeFit.Covered(selected, graded, cancelled);
+            game.OnWaitFinal?.Invoke(new LoadPhaseWaitFinal(source.WaitRanked!.Count, keptBlocks, bytes, keptScore, source.WaitSummary?.TotalScoreUs ?? 0, false, filledGapBytes));
         }
 
         Dictionary<string, List<ReadRange>> rangesByPath = ranges.GroupBy(range => range.Path, StringComparer.OrdinalIgnoreCase)
@@ -435,9 +451,12 @@ public static class ResidentPlanBuilder
         matchRanges = MergeMatchRanges(matchRanges);
         (List<ReadOp> physical, _) = Scheduler.Schedule(ranges, "physical", gapBytes: 0, layoutFn: path => layouts.GetValueOrDefault(path), fullFileRatio: 2);
         HashSet<string> holdPaths = new(graded.Select(g => g.Range.Path).Where(path => holdOf[path]), StringComparer.OrdinalIgnoreCase);
+        // idle_only 의 중복 판정은 최종 일반·경기 범위에 남은 파일만 씀: 합친 뒤 빠진 파일이 검사 때 등록한 정보 때문에 제외되지 않게
+        var finalPaths = new HashSet<string>(graded.Select(g => g.Range.Path).Concat(matchRanges.Select(range => range.Path)), StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, ResidentPlanFileInfo> keptMetadata = metadata.Where(item => finalPaths.Contains(item.Key)).ToDictionary(item => item.Key, item => item.Value, StringComparer.OrdinalIgnoreCase);
         // 게임이 실행 중이 아닐 때만 예열하는 범위: 첫 로딩·경기 중 로딩 구간 범위를 채우고 남는 양 안에서만 (범위 목록 전체 상한과 범위 수 상한을 같이 지킴). 기존 범위 목록의 파일과 겹치는 파일은 넣지 않음.
         JObject? idleOnly = BuildIdleOnly(game, source, Math.Min(LoadPhaseRules.IdleCapBytes, Math.Max(0, totalCap - bytes - matchBytes)), Math.Max(0, MaxGradedRanges - graded.Count - matchRanges.Count),
-            metadata, fileInfo, layout, fileAllowed, cancelled);
+            keptMetadata, fileInfo, layout, fileAllowed, cancelled);
         return (BuildSetDocument("load_phases", source.BuiltAtUtc.UtcDateTime.ToFileTimeUtc(), (long)source.Plays, totalCap, bytes,
             InPhysicalOrder(ranges, physical, [.. graded.Select(g => g.Grade)]), metadata, holdPaths, matchRanges, idleOnly), null);
     }
@@ -643,6 +662,70 @@ public static class ResidentPlanBuilder
 
         return merged;
     }
+
+    /// 범위 수가 maxCount 를, 전체 바이트가 maxBytes 를, 매핑을 유지하는 파일 (holdable) 의 바이트가 maxHoldBytes 를 넘는 동안 점수가 낮은 범위부터 뺍니다 (점수가 같으면 등급이 낮은 것, 그다음 뒤에 있는 것).
+    /// 넘은 제한을 줄이지 못하는 범위 (매핑 유지 바이트만 넘었는데 매핑을 유지하지 않는 파일의 범위) 는 빼지 않습니다. 모두 안에 들면 그대로 돌려줍니다.
+    private static List<(ReadRange Range, int Grade, double Score)> DropLowestRanges(List<(ReadRange Range, int Grade, double Score)> graded, int maxCount,
+        long maxBytes, long maxHoldBytes, Func<string, bool> holdable, Func<bool>? cancelled)
+    {
+        long bytes = graded.Sum(range => range.Range.Length);
+        long holdBytes = graded.Where(range => holdable(range.Range.Path)).Sum(range => range.Range.Length);
+        int count = graded.Count;
+        if (count <= maxCount && bytes <= maxBytes && holdBytes <= maxHoldBytes)
+        {
+            return graded;
+        }
+
+        ThrowIfCancelled(cancelled);
+
+        var removed = new HashSet<int>();
+        int checkedRanges = 0;
+        foreach (int index in Enumerable.Range(0, graded.Count).OrderBy(i => graded[i].Score).ThenBy(i => graded[i].Grade).ThenByDescending(i => i))
+        {
+            if (++checkedRanges % CancelCheckRows == 0)
+            {
+                ThrowIfCancelled(cancelled);
+            }
+
+            (ReadRange range, _, _) = graded[index];
+            bool hold = holdable(range.Path);
+            bool helps = count > maxCount || bytes > maxBytes || (holdBytes > maxHoldBytes && hold);
+            if (!helps)
+            {
+                if (count <= maxCount && bytes <= maxBytes && holdBytes <= maxHoldBytes)
+                {
+                    break;
+                }
+
+                continue;
+            }
+
+            removed.Add(index);
+            count--;
+            bytes -= range.Length;
+            holdBytes -= hold ? range.Length : 0;
+        }
+
+        ThrowIfCancelled(cancelled);
+        return [.. graded.Where((_, index) => !removed.Contains(index))];
+    }
+
+    // FILETIME 으로 바꿀 수 있는 가장 이른 시각 (1601-01-01) 의 DateTime 틱
+    private static readonly long FileTimeEpochTicks = DateTime.FromFileTimeUtc(0).Ticks;
+
+    private static void ThrowIfCancelled(Func<bool>? cancelled)
+    {
+        if (cancelled?.Invoke() == true)
+        {
+            throw new OperationCanceledException();
+        }
+    }
+
+    /// 범위 목록 파일에 저장된 파일 ID 와 ChangeTime 이 둘 다 있고 지금 파일에서 새로 조회한 값과 같은가 (ChangeTime 은 저장은 UTC 틱, 조회는 FILETIME).
+    private static bool SameSavedGeneration(LoadPhaseSetFile source, string path, ResidentPlanFileInfo info) =>
+        source.SavedFileReference(path) is { } savedReference && savedReference == info.FileReference
+        && source.SavedChangeTime(path) is { } savedTicks && savedTicks >= FileTimeEpochTicks && savedTicks <= DateTime.MaxValue.Ticks
+        && info.ChangeTimeFileTime is { } current && new DateTime(savedTicks, DateTimeKind.Utc).ToFileTimeUtc() == current;
 
     /// 앞에서 before 바이트를 채운 뒤 들어가는 블록의 등급: 전체 total 바이트를 8등분해 앞 8분의 1 이 7, 마지막 8분의 1 이 0 입니다.
     private static int GradeOf(long before, long total) =>

@@ -1,5 +1,6 @@
 using AsterCache.Core.Json;
 using AsterCache.Core.Model;
+using AsterCache.Core.Plan;
 using AsterCache.Core.Prefetch;
 using AsterCache.Core.Trace;
 using Xunit;
@@ -873,6 +874,144 @@ public sealed class ResidentPlanBuilderTests
         LoadPhaseWaitFinal final = Assert.Single(finals);
         Assert.Equal((6L, 2L, 2 * BlockBytes, 90d, 4000d, false), (final.StoredBlocks, final.Blocks, final.Bytes, final.ScoreUs, final.TotalScoreUs, final.FellBack));
         AssertTheResidentServiceAccepts(set);
+    }
+
+    // 한 칸씩 띄운 블록 (0, 2, 4, ...) 을 count 개 고른 대기 시간 순위: 이웃 블록이 없어 블록마다 범위 하나가 되고 틈은 모두 블록 하나
+    private static List<List<long>> WaitRangesOfSparseBlocks(int count, long capBytes)
+    {
+        const long length = 3L << 30;
+        var files = new Dictionary<string, LoadRefillFileStat>(StringComparer.OrdinalIgnoreCase) { [Data] = new(length, 123) };
+        var source = new LoadPhaseSetFile(BuiltAt, files, [], 3, WaitRanked: [.. Enumerable.Range(0, count).Select(i => new LoadPhaseCandidate(Data, 2L * i, count - i))]);
+        ResidentPlanGameInput game = Game(source, new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { [Data] = null }, capBytes);
+
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, length), _ => [0, 0], _ => Layout(1)));
+
+        AssertTheResidentServiceAccepts(set);
+        return [.. Assert.IsType<List<object?>>(set["ranges"]).Select(row => Assert.IsType<List<object?>>(row).Select(cell => (long)cell!).ToList())];
+    }
+
+    private const long SparseLength = 3L << 30;
+    private const int SparseCount = 16500;
+
+    private static LoadPhaseSetFile SparseWaitSet(params LoadPhaseCandidate[] extra) => new(BuiltAt,
+        new Dictionary<string, LoadRefillFileStat>(StringComparer.OrdinalIgnoreCase) { [Data] = new(SparseLength, 123), [Image] = new(32 * Mib, 123) }, [], 3,
+        WaitRanked: [.. Enumerable.Range(0, SparseCount).Select(i => new LoadPhaseCandidate(Data, 2L * i, SparseCount - i + 10)), .. extra]);
+
+    [Fact]
+    public void WhenOnlyTheKeepMappedCapIsPassedOnlyRangesOfFilesThatKeepTheMappingAreDropped()
+    {
+        // image.pak (예열 전용) 의 범위는 점수가 가장 낮아도 남고, 매핑을 유지하는 data.pak 의 범위가 점수 순으로 빠짐
+        LoadPhaseCandidate[] lifted = [.. Enumerable.Range(0, 100).Select(i => new LoadPhaseCandidate(Image, 2L * i, 1))];
+        ResidentPlanGameInput plain = Game(SparseWaitSet(lifted), new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { [Data] = null, [Image] = null }, SparseCount * BlockBytes);
+        ResidentPlanGameInput game = plain with { TotalCapBytes = 4L << 30, LiftOnlyPaths = new HashSet<string>([Image], StringComparer.OrdinalIgnoreCase) };
+
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, path == Data ? SparseLength : 32 * Mib), _ => [0, 0], _ => Layout(1)));
+
+        AssertTheResidentServiceAccepts(set);
+        List<JObject> files = [.. Assert.IsType<List<object?>>(set["files"]).Select(row => Assert.IsType<JObject>(row))];
+        long dataFile = files.FindIndex(file => file["path"] is Data);
+        long imageFile = files.FindIndex(file => file["path"] is Image);
+        List<List<long>> ranges = [.. Assert.IsType<List<object?>>(set["ranges"]).Select(row => Assert.IsType<List<object?>>(row).Select(cell => (long)cell!).ToList())];
+        Assert.Equal(100, ranges.Count(range => range[0] == imageFile));
+        Assert.True(ranges.Count <= 16384 && ranges.Where(range => range[0] == dataFile).Sum(range => range[2]) <= SparseCount * BlockBytes);
+    }
+
+    [Fact]
+    public void TheFinalLogNumbersCountOnlyTheBlocksLeftInTheFinalRangesAndShowTheFilledGapBytesSeparately()
+    {
+        var finals = new List<LoadPhaseWaitFinal>();
+        ResidentPlanGameInput game = Game(SparseWaitSet(), new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { [Data] = null }, SparseCount * BlockBytes) with { OnWaitFinal = finals.Add };
+
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, SparseLength), _ => [0, 0], _ => Layout(1)));
+
+        LoadPhaseWaitFinal final = Assert.Single(finals);
+        Assert.True(final.Blocks < SparseCount); // 틈을 메워 바이트 상한을 넘어서 점수가 낮은 범위가 빠짐
+        Assert.Equal(final.Bytes, final.Blocks * BlockBytes + final.FilledGapBytes); // 최종 바이트는 남은 블록과 메운 틈의 합
+        Assert.Equal(set["bytes"], final.Bytes);
+        Assert.True(final.FilledGapBytes > 0 && final.Bytes <= SparseCount * BlockBytes);
+    }
+
+    [Fact]
+    public void AFileThatLostAllItsRangesToTheTrimmingStaysAvailableToIdleOnly()
+    {
+        // data.pak 를 합치면 매핑을 유지하는 상한을 넘어 점수가 가장 낮은 image.pak 의 한 블록이 먼저 빠짐: 그 파일은 idle_only 에 들 수 있어야 함
+        LoadPhaseSetFile source = SparseWaitSet(new LoadPhaseCandidate(Image, 0, 1)) with
+        {
+            IdleBlocks = [new LoadPhaseIdleBlock(Image, 3, 2, 100)],
+            IdleFileReferences = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase) { [Image] = ReferenceOf(Image) },
+        };
+        ResidentPlanGameInput game = Game(source, new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { [Data] = null, [Image] = null }, (SparseCount + 1) * BlockBytes)
+            with
+        {
+            TotalCapBytes = 4L << 30,
+            IdleLiftExclusions = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { [Image] = null },
+        };
+
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, path == Data ? SparseLength : 32 * Mib), _ => [0, 0], _ => Layout(1)));
+
+        List<string> files = [.. Assert.IsType<List<object?>>(set["files"]).Select(row => (string)Assert.IsType<JObject>(row)["path"]!)];
+        Assert.DoesNotContain(Image, files); // 일반 범위에서는 빠짐
+        JObject idle = Assert.IsType<JObject>(set["idle_only"]);
+        Assert.Equal(Image, Assert.IsType<JObject>(Assert.Single(Assert.IsType<List<object?>>(idle["files"])))["path"]);
+    }
+
+    private static ResidentPlanFileInfo WithChangeTime(string path, long changeTimeFileTime) => Info(path, 32 * Mib) with { ChangeTimeFileTime = changeTimeFileTime };
+
+    [Fact]
+    public void AFileKeptDespiteAStaleMarkNeedsTheSavedIdAndChangeTimeBothAndEqualToTheValuesJustRead()
+    {
+        const long fileTime = 134090208000000555;
+        long ticks = DateTime.FromFileTimeUtc(fileTime).Ticks;
+        LoadPhaseSetFile Source(bool withId, bool withChangeTime) => new LoadPhaseSetFile(BuiltAt,
+            new Dictionary<string, LoadRefillFileStat>(StringComparer.OrdinalIgnoreCase) { [Data] = new(32 * Mib, 123) }, [], 3, WaitRanked: [new LoadPhaseCandidate(Data, 1, 900)],
+            FileReferences: withId ? new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase) { [Data] = ReferenceOf(Data) } : null,
+            ChangeTimes: withChangeTime ? new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase) { [Data] = ticks } : null);
+        bool Kept(LoadPhaseSetFile source, long currentChangeTime, bool stale = true)
+        {
+            ResidentPlanGameInput plain = Game(source, new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { [Data] = null }, 8 * BlockBytes);
+            ResidentPlanGameInput game = plain with { StaleMarkedPaths = stale ? new HashSet<string>([Data], StringComparer.OrdinalIgnoreCase) : null };
+            JObject game0 = Assert.IsType<JObject>(Assert.IsType<List<object?>>(ResidentPlanBuilder.Build(Input(game), path => WithChangeTime(path, currentChangeTime), _ => [0, 0], _ => Layout(1))["games"])[0]);
+            return game0["set"] is not null;
+        }
+
+        Assert.True(Kept(Source(true, true), fileTime));
+        Assert.False(Kept(Source(true, true), fileTime + 1)); // 같은 크기·수정 시각으로 덮어써 ChangeTime 만 바뀜
+        Assert.False(Kept(Source(true, false), fileTime)); // 저장한 ChangeTime 이 없는 옛 목록
+        Assert.False(Kept(Source(false, true), fileTime)); // 저장한 파일 ID 가 없는 옛 목록
+        Assert.True(Kept(Source(false, false), fileTime + 1, stale: false)); // 낡은 표시와 상관없는 파일은 지금까지와 같음
+    }
+
+    [Fact]
+    public void OverTheRangeLimitTheSmallGapsAreFilledWithinTheByteCapAndInsideTheLimitNothingChanges()
+    {
+        const int count = 16500;
+
+        List<List<long>> inside = WaitRangesOfSparseBlocks(100, 2L << 30);
+        List<List<long>> filled = WaitRangesOfSparseBlocks(count, 2L << 30);
+        List<List<long>> trimmed = WaitRangesOfSparseBlocks(count, count * BlockBytes);
+
+        Assert.Equal(100, inside.Count); // 상한 안: 틈을 메우지 않음
+        Assert.All(inside, range => Assert.Equal((BlockBytes, (long)LoadPhaseWaitRank.TopGrade), (range[2], range[3])));
+        Assert.Equal(16384, filled.Count);
+        Assert.Equal(count + (count - 16384), filled.Sum(range => range[2]) / BlockBytes); // 합친 쌍마다 틈의 블록 하나가 더해짐
+        Assert.All(Enumerable.Range(0, count), i => Assert.Contains(filled, range => range[1] <= 2L * i * BlockBytes && 2L * i * BlockBytes < range[1] + range[2])); // 고른 블록은 모두 범위 안에 있음
+        Assert.True(trimmed.Count <= 16384 && trimmed.Sum(range => range[2]) <= count * BlockBytes); // 틈을 메워 바이트 상한을 넘으면 점수가 낮은 범위부터 뺌
+        Assert.True(trimmed.Sum(range => range[2]) > 0.99 * count * BlockBytes);
+    }
+
+    [Fact]
+    public void WaitRankedCandidatesUseTheirOwnExclusionsAndWithoutThemTheOriginalExclusionsApply()
+    {
+        var original = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { [Image] = null, [Data] = VolatileFiles.LegacyChangedReason };
+        var waitOnly = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { [Image] = null, [Data] = null }; // 낡은 변경 표시만 있는 파일은 대기 시간 순위에서만 빼지 않음
+        ResidentPlanGameInput game = Game(WaitSet(), original, 4 * BlockBytes);
+        JObject Build(ResidentPlanGameInput input) => ResidentPlanBuilder.Build(Input(input), path => Info(path, 32 * Mib), path => path == Image ? [(byte)'M', (byte)'Z'] : [0, 0], _ => Layout(1));
+
+        JObject with = ExportedSet(Build(game with { WaitRankedExclusions = waitOnly }));
+        JObject without = Assert.IsType<JObject>(Assert.IsType<List<object?>>(Build(game)["games"])[0]);
+
+        Assert.Equal([(Data, 2 * BlockBytes)], Spans(with).Select(span => (span.Path, span.Bytes)));
+        Assert.Null(without["set"]); // 따로 주지 않으면 원래 제외 사유가 그대로 적용됨
     }
 
     [Fact]

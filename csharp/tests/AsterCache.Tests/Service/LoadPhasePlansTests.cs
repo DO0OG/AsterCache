@@ -406,12 +406,12 @@ public sealed class LoadPhasePlansTests : IDisposable
     }
 
     // 디스크 읽기 기록 한 플레이: 경기 창 (60 초 ~ 360 초) 안에 match.bin 의 앞 1 MiB 를 캐시를 거쳐 읽음. 파일 세대는 지금 파일의 것.
-    private void WriteDiskLogPlay(string series, int hour)
+    private void WriteDiskLogPlay(string series, int hour, string name = "match.bin")
     {
         DateTimeOffset start = Origin.AddHours(hour);
         string stem = $"Foo_{start.ToLocalTime():yyyyMMdd-HHmmss}";
         File.WriteAllLines(Path.Combine(series, stem + ".csv"), ["t_s,load_phase", .. Enumerable.Range(0, 401).Select(t => $"{t},{(t < 60 ? "loading" : "not_loading")}")]);
-        string matchPath = Path.Combine(_root, "match.bin");
+        string matchPath = Path.Combine(_root, name);
         const long tick0 = 5_000_000_000;
         var layout = new IoReadLayout([Marked(matchPath)], [new IoReadLayoutRange(1, 1_000_000, 0, 4 << 20, 0)]);
         var snapshot = new PerReadDiskReadSnapshot(start, start.AddSeconds(400),
@@ -447,6 +447,132 @@ public sealed class LoadPhasePlansTests : IDisposable
         Assert.Equal(keysBefore, KeysText(file)); // 첫 로딩 목록·지시 파일 전용 블록은 디스크 기록이 있어도 없어도 같음
         Assert.Equal(2, file.Plays);
         Assert.False(File.Exists(AutoTracer.VolatilePath(_game)));
+    }
+
+    // match.bin 의 앞 1 MiB (블록 16 개) 를 읽은 디스크 읽기 기록 한 플레이로 대기 시간 순위를 만들고, match.bin 에 주어진 가변 표시 사유를 붙여 둠 (null 이면 표시 없음).
+    private List<string> RebuildWaitRankedWithMark(string? markReason)
+    {
+        string matchPath = Path.Combine(_root, "match.bin");
+        File.SetLastWriteTimeUtc(matchPath, Origin.AddDays(-1).UtcDateTime); // 플레이가 관찰을 시작하기 전에 쓰인 파일
+        string series = _dir.Combine("play_series");
+        Directory.CreateDirectory(series);
+        if (Directory.GetFiles(series, "*.reads.bin").Length == 0)
+        {
+            WriteDiskLogPlay(series, 10);
+        }
+
+        if (markReason is not null)
+        {
+            File.WriteAllText(AutoTracer.VolatilePath(_game), $"{{\"{Escape(matchPath)}\":\"{markReason}\"}}");
+        }
+
+        return LoadPhasePlans.Rebuild(_game, series, DateTimeOffset.UnixEpoch);
+    }
+
+    [Fact]
+    public void AStaleChangeMarkDoesNotKeepAnUnchangedFileOutOfTheWaitRankedListButAWriteMarkStillDoes()
+    {
+        string matchPath = Path.Combine(_root, "match.bin");
+
+        _ = RebuildWaitRankedWithMark(VolatileFiles.LegacyChangedReason);
+        LoadPhaseSetFile stale = LoadPhasePlans.Load(_game)!;
+
+        Assert.Equal(16, stale.WaitRanked!.Count);
+        Assert.All(stale.WaitRanked, candidate => Assert.Equal(matchPath, candidate.Path, ignoreCase: true));
+        Assert.Equal(100d, stale.WaitSummary!.Value.TotalScoreUs, 3); // 읽기 하나의 지연 (100 마이크로초) 이 블록 16 개에 나뉨
+
+        List<string> lines = RebuildWaitRankedWithMark(VolatileFiles.DirectWriteReason);
+
+        Assert.Null(LoadPhasePlans.Load(_game)?.WaitRanked); // 그 플레이에서 쓰인 파일은 그대로 뺌 (후보가 없으면 범위 목록 파일이 지워짐)
+        Assert.Contains(lines, line => line.EndsWith("0.0% of the total wait score", StringComparison.Ordinal));
+        Assert.Contains("wait-ranked ranges: left out of the total wait score: 100.0% opened for write", lines);
+    }
+
+    [Fact]
+    public void ANewWriteObservedForAFileWithAStaleMarkReplacesTheStaleMarkAndTakesTheFileOutOfTheWaitRankedList()
+    {
+        string matchPath = Path.Combine(_root, "a.bin"); // 첫 로딩에서 읽힌 파일이라 쓰기 관측이 이 파일에 귀속됨
+        File.SetLastWriteTimeUtc(matchPath, Origin.AddDays(-1).UtcDateTime);
+        File.WriteAllText(AutoTracer.VolatilePath(_game), $"{{\"{Escape(matchPath)}\":\"{VolatileFiles.LegacyChangedReason}\"}}");
+        string series = _dir.Combine("play_series");
+        Directory.CreateDirectory(series);
+        WriteDiskLogPlay(series, 10, "a.bin");
+        WriteSeries(1);
+        WriteSeries(2);
+        _ = WritePlay(1, written: ["a.bin.tmp"]); // 게임이 임시 파일에 써서 a.bin 으로 바꿔 넣음
+        _ = WritePlay(2, written: ["a.bin.tmp"]);
+
+        List<string> lines = LoadPhasePlans.Rebuild(_game, series, DateTimeOffset.UnixEpoch);
+
+        Assert.Equal(VolatileFiles.TempReplacedReason, AutoTracer.ReadVolatile(AutoTracer.VolatilePath(_game))[matchPath]); // 낡은 표시를 새 사유가 대신함
+        Assert.Contains(lines, line => line.StartsWith("wait-ranked ranges: left out of the total wait score: 100.0% replaced through a temporary file", StringComparison.Ordinal));
+        Assert.Null(LoadPhasePlans.Load(_game)?.WaitRanked);
+    }
+
+    [Fact]
+    public void AFileOverwrittenWithTheSameSizeAndTimeAfterTheListWasSavedIsLeftOutOfTheExportedPlan()
+    {
+        _ = RebuildWaitRankedWithMark(VolatileFiles.LegacyChangedReason);
+        string matchPath = Path.Combine(_root, "match.bin");
+        Assert.NotNull(ExportedGame(_game)["set"]); // 바뀌지 않았으면 들어감
+        DateTime written = File.GetLastWriteTimeUtc(matchPath);
+
+        Thread.Sleep(50);
+        File.WriteAllBytes(matchPath, new byte[4 << 20]); // 같은 크기로 제자리에 덮어쓰면 파일 ID 는 같고 ChangeTime 만 바뀜
+        File.SetLastWriteTimeUtc(matchPath, written);
+
+        Assert.Null(ExportedGame(_game)["set"]);
+    }
+
+    [Fact]
+    public void TheFileQueriesReadTheChangeTimeAgainWhenOnlyItChanged()
+    {
+        string path = Path.Combine(_root, "c.bin");
+        var queries = new ResidentFileQueries();
+        DateTime written = File.GetLastWriteTimeUtc(path);
+        long? before = queries.Info(path)!.ChangeTimeFileTime;
+
+        Thread.Sleep(50);
+        File.WriteAllBytes(path, new byte[4 << 20]);
+        File.SetLastWriteTimeUtc(path, written);
+
+        Assert.NotEqual(before, queries.Info(path)!.ChangeTimeFileTime);
+    }
+
+    [Fact]
+    public void AnUnchangedFileWithAStaleChangeMarkIsExportedAsLiftOnlyAndTheOldRangesStillLeaveItOut()
+    {
+        _ = RebuildWaitRankedWithMark(VolatileFiles.LegacyChangedReason);
+
+        JObject set = Assert.IsType<JObject>(ExportedGame(_game)["set"]);
+
+        JObject file = Assert.IsType<JObject>(Assert.Single(Assert.IsType<List<object?>>(set["files"])));
+        Assert.Equal((Path.Combine(_root, "match.bin"), false, 1L << 20), (file["path"], file["hold"], set["bytes"])); // 매핑은 유지하지 않고 예열만 함
+
+        _ = RebuildWaitRankedWithMark(VolatileFiles.DirectWriteReason);
+
+        Assert.Null(ExportedGame(_game)["set"]);
+    }
+
+    [Fact]
+    public void TheFileStatOfTheWaitRankingIgnoresOnlyTheStaleChangeMark()
+    {
+        string a = Path.Combine(_root, "a.bin");
+        string b = Path.Combine(_root, "b.bin");
+        string c = Path.Combine(_root, "c.bin");
+        File.WriteAllText(AutoTracer.VolatilePath(_game), $"{{\"{Escape(a)}\":\"{VolatileFiles.LegacyChangedReason}\",\"{Escape(b)}\":\"{VolatileFiles.DirectWriteReason}\"}}");
+
+        Func<string, LoadRefillFileStat?> earlier = LoadRefillPlans.StatOf(_game);
+        Func<string, LoadRefillFileStat?> waitRanked = LoadRefillPlans.StatOf(_game, waitRanked: true);
+        Func<string, LoadPhaseWaitNote> note = LoadRefillPlans.WaitNoteOf(_game);
+
+        Assert.Null(earlier(a)); // 기존 방식은 표시가 있으면 지금처럼 뺌
+        Assert.NotNull(waitRanked(a));
+        Assert.Null(waitRanked(b));
+        Assert.NotNull(waitRanked(c));
+        Assert.Equal(new LoadPhaseWaitNote(null, RequireFullGeneration: true), note(a));
+        Assert.Equal(new LoadPhaseWaitNote(VolatileFiles.DirectWriteReason), note(b));
+        Assert.Equal(default, note(c));
     }
 
     [Fact]
@@ -801,12 +927,18 @@ public sealed class LoadPhasePlansTests : IDisposable
         Assert.False(LoadPhasePlans.WaitRankNeeded(_game, null, series, null)); // 읽기 기록이 없음
         File.WriteAllBytes(Path.Combine(series, "Foo_20261201-010000.reads.bin"), [1, 2, 3]); // 읽을 수 없는 기록
         Assert.True(LoadPhasePlans.WaitRankNeeded(_game, null, series, null));
-        Assert.False(LoadPhasePlans.WaitRankNeeded(_game, new LoadPhaseSetFile(Origin, new Dictionary<string, LoadRefillFileStat>(), [], 0,
-            WaitRanked: [new LoadPhaseCandidate(Path.Combine(_root, "a.bin"), 0, 1)]), series, null)); // 이미 순위 목록이 있음
+        var ranked = new LoadPhaseSetFile(Origin, new Dictionary<string, LoadRefillFileStat>(), [], 0, WaitRanked: [new LoadPhaseCandidate(Path.Combine(_root, "a.bin"), 0, 1)]);
+        Assert.False(LoadPhasePlans.WaitRankNeeded(_game, ranked with { WaitRuleVersion = LoadPhaseWaitRank.RuleVersion }, series, null)); // 지금 규칙으로 고른 순위 목록이 이미 있음
+        Assert.True(LoadPhasePlans.WaitRankNeeded(_game, ranked with { WaitRuleVersion = LoadPhaseWaitRank.RuleVersion - 1 }, series, null)); // 낮은 버전의 순위 목록은 다시 만듦
 
         _ = LoadPhasePlans.Rebuild(_game, series, Origin); // 후보가 나오지 않으면 같은 기록 목록의 지문을 적어 둠
 
         Assert.False(LoadPhasePlans.WaitRankNeeded(_game, null, series, null));
+        string markPath = LoadPhasePlans.PathOf(_game) + ".waitrank";
+        Assert.EndsWith($"|rule{LoadPhaseWaitRank.RuleVersion}", File.ReadAllText(markPath), StringComparison.Ordinal);
+        File.WriteAllText(markPath, File.ReadAllText(markPath).Split('|')[0]); // 규칙 버전을 붙이기 전에 적은 지문
+        Assert.True(LoadPhasePlans.WaitRankNeeded(_game, null, series, null)); // 선택 규칙이 바뀌었으니 같은 기록도 다시 시도
+        _ = LoadPhasePlans.Rebuild(_game, series, Origin);
         File.WriteAllBytes(Path.Combine(series, "Foo_20261202-010000.reads.bin"), [1, 2, 3]); // 새 기록이 생김
         Assert.True(LoadPhasePlans.WaitRankNeeded(_game, null, series, null));
     }

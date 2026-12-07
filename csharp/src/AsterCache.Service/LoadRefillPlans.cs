@@ -16,7 +16,8 @@ internal static class LoadRefillPlans
 
     /// 지금 있고 허용 루트 안이며 가변 파일이 아닌 파일의 크기·수정 시각 (아니면 null). includeWritten 이면 게임이 플레이 중에 스스로 쓰는 파일 (추적 기록이 가변으로 표시한 것, VolatileFiles.IsGameWritten) 도 돌려줍니다:
     /// 순위 목록이 그 파일의 블록도 담을 때 쓰며, 저장한 크기·수정 시각과 지금 값이 다르면 (게임이 다시 썼으면) 그 파일의 블록은 읽을 때 빠집니다.
-    public static Func<string, LoadRefillFileStat?> StatOf(GameSettings g, bool includeWritten = false)
+    /// waitRanked 이면 플레이 전체 읽기 기록의 대기 시간으로 범위를 고르는 경로의 판정입니다: 낡은 변경 표시만 있는 파일은 가변 파일로 보지 않습니다 (VolatileFiles.WaitRankedReason).
+    public static Func<string, LoadRefillFileStat?> StatOf(GameSettings g, bool includeWritten = false, bool waitRanked = false)
     {
         IReadOnlyDictionary<string, string> marked = AutoTracer.ReadVolatile(AutoTracer.VolatilePath(g));
         return path =>
@@ -24,7 +25,7 @@ internal static class LoadRefillPlans
             try
             {
                 var info = new FileInfo(path);
-                return info.Exists && (VolatileFiles.Reason(path, marked) is null || (includeWritten && VolatileFiles.IsGameWritten(path, marked))) && PlanGuards.Inside(path, g.AllowedRoots, RealPaths.Real)
+                return info.Exists && ((waitRanked ? VolatileFiles.WaitRankedReason(path, marked) : VolatileFiles.Reason(path, marked)) is null || (includeWritten && VolatileFiles.IsGameWritten(path, marked))) && PlanGuards.Inside(path, g.AllowedRoots, RealPaths.Real)
                     ? new LoadRefillFileStat(info.Length, info.LastWriteTimeUtc.Ticks)
                     : null;
             }
@@ -33,6 +34,15 @@ internal static class LoadRefillPlans
                 return null;
             }
         };
+    }
+
+    /// 대기 시간 기준 선택이 파일마다 묻는 부가 판정 (StatOf 의 waitRanked 판정과 짝): stat 이 null 인 파일의 점수를 센 사유와, 낡은 변경 표시 때문에 빼지 않은 파일인지 (그러면 파일 ID·ChangeTime 대조가 꼭 필요함).
+    public static Func<string, LoadPhaseWaitNote> WaitNoteOf(GameSettings g)
+    {
+        IReadOnlyDictionary<string, string> marked = AutoTracer.ReadVolatile(AutoTracer.VolatilePath(g));
+        return path => VolatileFiles.WaitRankedReason(path, marked) is { } reason
+            ? new LoadPhaseWaitNote(reason)
+            : new LoadPhaseWaitNote(null, VolatileFiles.Reason(path, marked) is not null);
     }
 
     /// 원시 추적 기록 옆에 남은 플레이 집계 (직접·단독·회차별, 지문이 맞는 것만, 같은 세션은 한 번)와 각 집계의 실행 파일 시작 시각.

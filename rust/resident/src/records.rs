@@ -125,6 +125,13 @@ pub struct PlayRecord {
     pub reread_last_pause_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_paused_seconds: Option<f64>,
+    /// 밀려난 경계 찾기 횟수, 그것으로 제외한 범위의 바이트 합, 경계 찾기가 디스크로 요청한 바이트. 옛 기록에는 없습니다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_search_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_search_excluded_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_search_disk_bytes: Option<u64>,
     /// 발행한 요청 바이트의 합: 캐시에서 끝난 것과 디스크로 간 것(`reread_miss_request_bytes`)을 함께 셉니다. 하루 디스크 읽기 예산에는 디스크로 간 것만 청구합니다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_requested_bytes: Option<u64>,
@@ -244,6 +251,9 @@ mod tests {
             reread_resume_count: Some(1),
             reread_last_pause_reason: Some("cancel_completion_over_100ms".into()),
             reread_paused_seconds: Some(180.0),
+            reread_search_count: Some(2),
+            reread_search_excluded_bytes: Some(3 << 20),
+            reread_search_disk_bytes: Some(8192),
             ..PlayRecord::default()
         };
         let value: serde_json::Value = serde_json::from_str(&record.to_line()).unwrap();
@@ -266,6 +276,8 @@ mod tests {
         assert_eq!(value["reread_no_range_candidates_last"], 0);
         assert_eq!((value["reread_pause_count"].clone(), value["reread_resume_count"].clone(), value["reread_paused_seconds"].clone()), (2.into(), 1.into(), 180.0.into()));
         assert_eq!(value["reread_last_pause_reason"], "cancel_completion_over_100ms");
+        assert_eq!((value["reread_search_count"].clone(), value["reread_search_excluded_bytes"].clone(), value["reread_search_disk_bytes"].clone()), (2.into(), (3u64 << 20).into(), 8192.into()));
+        assert!(old_value.get("reread_search_count").is_none() && old_value.get("reread_search_disk_bytes").is_none());
         assert!(old_value.get("reread_pause_count").is_none() && old_value.get("reread_paused_seconds").is_none());
         assert!(old_value.get("reread_decisions").is_none() && old_value.get("reread_no_range_candidates_last").is_none());
         assert!(!PlayRecord::default().to_line().contains("reread_skipped_reasons"), "비어 있으면 줄에 넣지 않음");

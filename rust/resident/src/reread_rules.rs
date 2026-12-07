@@ -1,12 +1,12 @@
 //! R4 회차 판정과 후보 범위 고르기. 운영체제 호출은 `os::reread` 에 둡니다.
 
 use crate::constants::{
-    REREAD_ALPHA, REREAD_BETA_DENOMINATOR, REREAD_BETA_NUMERATOR, REREAD_CANCEL_MAX_MS, REREAD_MAX_IDLE_MS, REREAD_MIN_ROUND_GAP_MS, REREAD_MISS_WINDOW_MS, REREAD_PAUSE_INITIAL_MS,
-    REREAD_PAUSE_MAX_MS, REREAD_ROUND_CAP_BYTES, REREAD_ROUND_MAX_OPENS,
+    REREAD_ALPHA, REREAD_BETA_DENOMINATOR, REREAD_BETA_NUMERATOR, REREAD_BOUNDARY_MAX_STEPS, REREAD_CANCEL_MAX_MS, REREAD_MAX_IDLE_MS, REREAD_MIN_ROUND_GAP_MS, REREAD_MISS_WINDOW_MS,
+    REREAD_PAUSE_INITIAL_MS, REREAD_PAUSE_MAX_MS, REREAD_ROUND_CAP_BYTES, REREAD_ROUND_MAX_OPENS, REREAD_SURGE_MISS_RANGES,
 };
 use crate::os::reread::RereadOutcome;
 use crate::plan::Range;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// 하루 읽기 상한으로 멈췄다고 알리는 값: 어느 상한인지는 엔진의 `reread_stop_reason` 이 정합니다.
 pub const REREAD_DAILY_BUDGET_REASON: &str = "daily_read_budget_exhausted";
@@ -20,11 +20,13 @@ pub enum OutcomeVerdict {
     Pause(&'static str),
     /// 일시 중지로 풀 수 없는 사유라 그 플레이 전체에서 끝냅니다.
     Stop(&'static str),
+    /// 한 회차에서 캐시 미스가 연속으로 나와 회차를 멈췄으므로, 대기 목록에서 밀려난 경계를 찾습니다.
+    SearchBoundary,
 }
 
 /// 회차 결과에서 플레이를 끝낼 사유를 먼저 판정하고, 없으면 일시 중지할 사유를 판정합니다.
 /// 입출력 완료 미확인과 CPU 시간 조회 실패는 버퍼를 어디까지 믿을 수 있는지 모르는 상태이고, 디스크 전체 하루 상한은 일시 중지로 풀리지 않으므로 일시 중지 사유보다 앞섭니다.
-pub fn judge_outcome(outcome: &RereadOutcome, consecutive_miss_rounds: u32) -> OutcomeVerdict {
+pub fn judge_outcome(outcome: &RereadOutcome) -> OutcomeVerdict {
     const PAUSE_WORKER_REASONS: [&str; 3] = ["play_miss_budget", "play_open_failure_limit", "cancel_completion_over_100ms"];
     if let Some(reason @ ("unconfirmed_io_completion" | "thread_cpu_time_unavailable")) = outcome.stopped_reason {
         return OutcomeVerdict::Stop(reason);
@@ -43,11 +45,17 @@ pub fn judge_outcome(outcome: &RereadOutcome, consecutive_miss_rounds: u32) -> O
         OutcomeVerdict::Pause("miss_request_budget_16_mib")
     } else if outcome.stopped_reason == Some("play_open_failure_limit") {
         OutcomeVerdict::Pause("play_open_failure_limit")
-    } else if consecutive_miss_rounds >= 2 {
-        OutcomeVerdict::Pause("two_consecutive_missed_rounds")
+    } else if outcome.surge {
+        OutcomeVerdict::SearchBoundary
     } else {
         OutcomeVerdict::Continue
     }
+}
+
+/// 연속으로 캐시 미스가 난 범위의 수를 갱신하고, 회차를 멈추고 경계를 찾을 만큼(`REREAD_SURGE_MISS_RANGES` 개) 쌓였는지 함께 돌려줍니다. 미스가 아닌 범위가 나오면 처음부터 다시 셉니다.
+pub fn update_miss_streak(streak: u32, missed: bool) -> (u32, bool) {
+    let streak = if missed { streak.saturating_add(1) } else { 0 };
+    (streak, streak >= REREAD_SURGE_MISS_RANGES)
 }
 
 /// 연속으로 `consecutive_pauses` 번 일시 중지한 뒤 다음 일시 중지의 대기 시간(ms): 60초에서 시작해 두 배씩, 최대 600초.
@@ -102,9 +110,34 @@ pub enum RoundDecision {
         deferred: Vec<Range>,
         s0_bytes: u64,
         reused_bytes: u64,
-        /// 재사용 문턱이 아니라 마지막 발행 뒤 경과 시간으로 발행했는가.
-        by_time: bool,
+        /// 어떤 조건으로 발행했는가.
+        trigger: IssueTrigger,
     },
+}
+
+/// 회차를 발행한 조건.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueTrigger {
+    /// 페이지 재사용량이 문턱에 닿았습니다.
+    Reuse,
+    /// 마지막 발행 뒤 `REREAD_MAX_IDLE_MS` 가 지났습니다.
+    Time,
+    /// 플레이를 시작하거나 일시 중지에서 재개한 뒤의 첫 회차라서 문턱을 기다리지 않았습니다.
+    FirstRound,
+    /// 직전 회차가 상한 때문에 다음으로 넘긴 범위가 있어 문턱을 기다리지 않았습니다.
+    ResumedRanges,
+}
+
+impl IssueTrigger {
+    /// 판정 집계에 쓰는 이름.
+    pub fn decision_name(self) -> &'static str {
+        match self {
+            Self::Reuse => "issue",
+            Self::Time => "issue_by_time",
+            Self::FirstRound => "issue_first_round",
+            Self::ResumedRanges => "issue_resumed_ranges",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +147,15 @@ pub struct RangeSelection {
     pub deferred: Vec<Range>,
 }
 
-pub fn decide_round(previous: Option<StandbySample>, current: Option<StandbySample>, candidates: &[RereadCandidate], first_long_load_ended: bool, pressure: bool, last_issue_ms: u64) -> RoundDecision {
+pub fn decide_round(
+    previous: Option<StandbySample>,
+    current: Option<StandbySample>,
+    candidates: &[RereadCandidate],
+    first_long_load_ended: bool,
+    pressure: bool,
+    last_issue_ms: u64,
+    first_round: bool,
+) -> RoundDecision {
     let Some(current) = current else { return RoundDecision::Reset(None) };
     let Some(previous) = previous else { return RoundDecision::Reset(Some(current)) };
     if current.repurposed_pages < previous.repurposed_pages || current.standby_pages == 0 {
@@ -137,12 +178,100 @@ pub fn decide_round(previous: Option<StandbySample>, current: Option<StandbySamp
 
     let required_bytes = s0_bytes.saturating_sub(keep_bytes);
     let reused_bytes = current.repurposed_pages.saturating_sub(previous.repurposed_pages).saturating_mul(4096);
-    if reused_bytes as f64 >= REREAD_ALPHA * required_bytes as f64 {
-        RoundDecision::Issue { ranges, deferred, s0_bytes, reused_bytes, by_time: false }
+    // 첫 회차와 넘긴 범위를 잇는 회차는 재사용량 문턱을 기다리지 않습니다: 메모리가 급증하는 동안 오래된 예열 범위부터 밀려나기 때문입니다.
+    let trigger = if first_round {
+        Some(IssueTrigger::FirstRound)
+    } else if candidates.iter().any(|candidate| candidate.resume) {
+        Some(IssueTrigger::ResumedRanges)
+    } else if reused_bytes as f64 >= REREAD_ALPHA * required_bytes as f64 {
+        Some(IssueTrigger::Reuse)
     } else if current.at_ms.saturating_sub(last_issue_ms) >= REREAD_MAX_IDLE_MS {
-        RoundDecision::Issue { ranges, deferred, s0_bytes, reused_bytes, by_time: true }
+        Some(IssueTrigger::Time)
     } else {
-        RoundDecision::WaitThreshold
+        None
+    };
+    match trigger {
+        Some(trigger) => RoundDecision::Issue { ranges, deferred, s0_bytes, reused_bytes, trigger },
+        None => RoundDecision::WaitThreshold,
+    }
+}
+
+/// 범위가 마지막으로 캐시에 있다고 확인된 순번: 파일 번호별로 구간마다 순번을 둡니다. 순번이 작을수록 대기 목록에서 오래된 페이지입니다.
+/// 예열은 읽은 순서대로 작은 순번을 받고, 게임 중 회차에서 적중이 확인돼 읽힌 범위는 그때마다 늘어나는 더 큰 순번을 받습니다.
+#[derive(Debug, Default)]
+pub struct SeqMap {
+    /// 파일 번호 -> (구간 시작 -> (구간 끝, 순번)). 구간은 서로 겹치지 않습니다.
+    files: HashMap<usize, BTreeMap<u64, (u64, u64)>>,
+    last: u64,
+}
+
+impl SeqMap {
+    /// `[offset, offset + length)` 에 지금까지 준 것보다 큰 순번을 주고 그 순번을 돌려줍니다.
+    pub fn assign_next(&mut self, file: usize, offset: u64, length: u64) -> u64 {
+        self.last += 1;
+        let (start, end) = (offset, offset.saturating_add(length));
+        if start < end {
+            let spans = self.files.entry(file).or_default();
+            // 새 구간과 겹치는 기존 구간을 떼어 내고, 새 구간 밖에 남는 앞뒤 조각은 원래 순번으로 되돌립니다.
+            let mut overlapping: Vec<u64> = spans.range(..start).next_back().filter(|(_, (span_end, _))| *span_end > start).map(|(span_start, _)| *span_start).into_iter().collect();
+            overlapping.extend(spans.range(start..end).map(|(span_start, _)| *span_start));
+            for span_start in overlapping {
+                let Some((span_end, seq)) = spans.remove(&span_start) else { continue };
+                if span_start < start {
+                    spans.insert(span_start, (start, seq));
+                }
+                if span_end > end {
+                    spans.insert(end, (span_end, seq));
+                }
+            }
+            spans.insert(start, (end, self.last));
+        }
+        self.last
+    }
+
+    /// `offset` 가 속한 구간의 순번. 순번을 준 적이 없으면 0(가장 오래됨)입니다.
+    pub fn seq_at(&self, file: usize, offset: u64) -> u64 {
+        self.files.get(&file).and_then(|spans| spans.range(..=offset).next_back()).filter(|(_, (end, _))| *end > offset).map_or(0, |(_, (_, seq))| *seq)
+    }
+}
+
+/// 밀려난 경계를 찾는 이분 탐색의 단계 결정. 후보는 순번 오름차순이고, 대기 목록에서는 순번이 작은 것부터 재사용되므로
+/// 앞쪽 후보는 이미 밀려났고 뒤쪽 후보는 아직 남아 있다고 봅니다(경계 앞은 미스, 경계부터는 적중).
+#[derive(Debug, Clone, Copy)]
+pub struct BoundarySearch {
+    low: usize,
+    high: usize,
+    steps: u32,
+}
+
+impl BoundarySearch {
+    pub fn new(candidates: usize) -> Self {
+        Self { low: 0, high: candidates, steps: 0 }
+    }
+
+    /// 다음에 표본을 읽을 후보의 위치. 경계가 정해졌거나 최대 단계(`REREAD_BOUNDARY_MAX_STEPS`)에 닿았으면 None.
+    pub fn next_probe(&self) -> Option<usize> {
+        (self.low < self.high && self.steps < REREAD_BOUNDARY_MAX_STEPS).then(|| (self.low + self.high) / 2)
+    }
+
+    /// 방금 읽은 위치의 표본 결과를 반영합니다: 적중이면 경계는 그 위치나 더 오래된 쪽, 미스이면 더 최근 쪽입니다.
+    pub fn record(&mut self, hit: bool) {
+        let probe = (self.low + self.high) / 2;
+        if hit {
+            self.high = probe;
+        } else {
+            self.low = probe + 1;
+        }
+        self.steps += 1;
+    }
+
+    /// 지금까지 미스로 확인된 앞쪽 후보의 수: 이 위치보다 앞의 후보가 제외 대상입니다. 최대 단계에 닿아 경계가 덜 좁혀졌으면 확인된 만큼만 제외합니다.
+    pub fn boundary(&self) -> usize {
+        self.low
+    }
+
+    pub fn steps(&self) -> u32 {
+        self.steps
     }
 }
 
@@ -207,8 +336,8 @@ mod tests {
     fn reread_threshold_is_checked_at_the_exact_boundary() {
         let ranges = [candidate(0, 0, MIB, 7, CandidateCohort::FirstLoad)];
         // S0=3 MiB, K=1 MiB, so alpha*(S0-K)=0.5 MiB at alpha=0.25.
-        let before = decide_round(Some(sample(0, 768, 0)), Some(sample(2000, 768, 127)), &ranges, false, false, 0);
-        let at = decide_round(Some(sample(0, 768, 0)), Some(sample(2000, 768, 128)), &ranges, false, false, 0);
+        let before = decide_round(Some(sample(0, 768, 0)), Some(sample(2000, 768, 127)), &ranges, false, false, 0, false);
+        let at = decide_round(Some(sample(0, 768, 0)), Some(sample(2000, 768, 128)), &ranges, false, false, 0, false);
         assert_eq!(before, RoundDecision::WaitThreshold);
         assert!(matches!(at, RoundDecision::Issue { .. }));
         assert_eq!(REREAD_SAMPLE_EVERY_MS, 500);
@@ -219,8 +348,8 @@ mod tests {
     #[test]
     fn a_round_does_not_issue_before_the_two_second_minimum_gap() {
         let ranges = [candidate(0, 0, MIB, 7, CandidateCohort::FirstLoad)];
-        assert_eq!(decide_round(Some(sample(0, 768, 0)), Some(sample(1999, 768, 128)), &ranges, false, false, 0), RoundDecision::WaitMinGap);
-        assert!(matches!(decide_round(Some(sample(0, 768, 0)), Some(sample(2000, 768, 128)), &ranges, false, false, 0), RoundDecision::Issue { .. }));
+        assert_eq!(decide_round(Some(sample(0, 768, 0)), Some(sample(1999, 768, 128)), &ranges, false, false, 0, false), RoundDecision::WaitMinGap);
+        assert!(matches!(decide_round(Some(sample(0, 768, 0)), Some(sample(2000, 768, 128)), &ranges, false, false, 0, false), RoundDecision::Issue { .. }));
     }
 
     #[test]
@@ -228,29 +357,29 @@ mod tests {
         let ranges = [candidate(0, 0, MIB, 7, CandidateCohort::FirstLoad)];
         let baseline = sample(0, 768, 0);
         // 재사용량이 0 이어도 마지막 발행 뒤 30초가 지나면 발행함
-        assert!(matches!(decide_round(Some(baseline), Some(sample(30_000, 768, 0)), &ranges, false, false, 0), RoundDecision::Issue { by_time: true, .. }));
+        assert!(matches!(decide_round(Some(baseline), Some(sample(30_000, 768, 0)), &ranges, false, false, 0, false), RoundDecision::Issue { trigger: IssueTrigger::Time, .. }));
         // 30초 전에는 문턱 미달이면 기다림
-        assert_eq!(decide_round(Some(baseline), Some(sample(29_999, 768, 0)), &ranges, false, false, 0), RoundDecision::WaitThreshold);
+        assert_eq!(decide_round(Some(baseline), Some(sample(29_999, 768, 0)), &ranges, false, false, 0, false), RoundDecision::WaitThreshold);
         // 기준은 마지막 발행 시각임
-        assert_eq!(decide_round(Some(baseline), Some(sample(40_000, 768, 0)), &ranges, false, false, 20_000), RoundDecision::WaitThreshold);
+        assert_eq!(decide_round(Some(baseline), Some(sample(40_000, 768, 0)), &ranges, false, false, 20_000, false), RoundDecision::WaitThreshold);
         // 압박이면 30초가 지나도 건너뜀
-        assert_eq!(decide_round(Some(baseline), Some(sample(60_000, 768, 0)), &ranges, false, true, 0), RoundDecision::SkipPressure(sample(60_000, 768, 0)));
+        assert_eq!(decide_round(Some(baseline), Some(sample(60_000, 768, 0)), &ranges, false, true, 0, false), RoundDecision::SkipPressure(sample(60_000, 768, 0)));
     }
 
     #[test]
     fn counter_reverse_and_query_failure_reset_the_sample_baseline() {
         let ranges = [candidate(0, 0, MIB, 7, CandidateCohort::FirstLoad)];
-        assert_eq!(decide_round(Some(sample(0, 768, 100)), Some(sample(1000, 768, 99)), &ranges, false, false, 0), RoundDecision::Reset(Some(sample(1000, 768, 99))));
-        assert_eq!(decide_round(Some(sample(0, 768, 100)), None, &ranges, false, false, 0), RoundDecision::Reset(None));
+        assert_eq!(decide_round(Some(sample(0, 768, 100)), Some(sample(1000, 768, 99)), &ranges, false, false, 0, false), RoundDecision::Reset(Some(sample(1000, 768, 99))));
+        assert_eq!(decide_round(Some(sample(0, 768, 100)), None, &ranges, false, false, 0, false), RoundDecision::Reset(None));
     }
 
     #[test]
     fn zero_candidates_pressure_and_zero_standby_never_issue() {
         let baseline = sample(0, 768, 0);
-        assert_eq!(decide_round(Some(baseline), Some(sample(2000, 768, 500)), &[], false, false, 0), RoundDecision::SkipNoRange(sample(2000, 768, 500)));
+        assert_eq!(decide_round(Some(baseline), Some(sample(2000, 768, 500)), &[], false, false, 0, false), RoundDecision::SkipNoRange(sample(2000, 768, 500)));
         let ranges = [candidate(0, 0, MIB, 7, CandidateCohort::FirstLoad)];
-        assert_eq!(decide_round(Some(baseline), Some(sample(2000, 768, 500)), &ranges, false, true, 0), RoundDecision::SkipPressure(sample(2000, 768, 500)));
-        assert_eq!(decide_round(Some(baseline), Some(sample(2000, 0, 500)), &ranges, false, false, 0), RoundDecision::Reset(Some(sample(2000, 0, 500))));
+        assert_eq!(decide_round(Some(baseline), Some(sample(2000, 768, 500)), &ranges, false, true, 0, false), RoundDecision::SkipPressure(sample(2000, 768, 500)));
+        assert_eq!(decide_round(Some(baseline), Some(sample(2000, 0, 500)), &ranges, false, false, 0, false), RoundDecision::Reset(Some(sample(2000, 0, 500))));
         assert_eq!(REREAD_PLAY_REQUEST_CAP_BYTES, 16 * MIB);
     }
 
@@ -281,7 +410,7 @@ mod tests {
     #[test]
     fn decision_uses_s0_for_reuse_threshold_and_current_standby_for_beta() {
         let ranges = [candidate(0, 0, MIB, 7, CandidateCohort::FirstLoad)];
-        let decision = decide_round(Some(sample(0, 768, 0)), Some(sample(2000, 48, 190)), &ranges, false, false, 0);
+        let decision = decide_round(Some(sample(0, 768, 0)), Some(sample(2000, 48, 190)), &ranges, false, false, 0, false);
         let RoundDecision::Issue { ranges, s0_bytes, reused_bytes, .. } = decision else { panic!("the reuse threshold should be reached") };
         assert_eq!(s0_bytes, 3 * MIB);
         assert_eq!(reused_bytes, 760 * 1024);
@@ -304,21 +433,20 @@ mod tests {
     fn transient_reasons_pause_and_the_other_reasons_stop_the_play() {
         let mut o = outcome();
         o.cancel_wait_max_ms = 101.0;
-        assert_eq!(judge_outcome(&o, 0), OutcomeVerdict::Pause("cancel_completion_over_100ms"));
-        assert_eq!(judge_outcome(&outcome(), 2), OutcomeVerdict::Pause("two_consecutive_missed_rounds"));
+        assert_eq!(judge_outcome(&o), OutcomeVerdict::Pause("cancel_completion_over_100ms"));
         let mut o = outcome();
         (o.opened_files, o.oplock_rejected) = (4, 3);
-        assert_eq!(judge_outcome(&o, 0), OutcomeVerdict::Pause("oplock_not_granted_for_most_files"));
+        assert_eq!(judge_outcome(&o), OutcomeVerdict::Pause("oplock_not_granted_for_most_files"));
         let mut o = outcome();
         (o.stopped_reason, o.stop_play) = (Some("play_open_failure_limit"), true);
-        assert_eq!(judge_outcome(&o, 0), OutcomeVerdict::Pause("play_open_failure_limit"));
+        assert_eq!(judge_outcome(&o), OutcomeVerdict::Pause("play_open_failure_limit"));
         let mut o = outcome();
         (o.stopped_reason, o.stop_play) = (Some("play_miss_budget"), true);
-        assert_eq!(judge_outcome(&o, 0), OutcomeVerdict::Pause("miss_request_budget_16_mib"));
-        assert_eq!(judge_outcome(&outcome(), 1), OutcomeVerdict::Continue);
+        assert_eq!(judge_outcome(&o), OutcomeVerdict::Pause("miss_request_budget_16_mib"));
+        assert_eq!(judge_outcome(&outcome()), OutcomeVerdict::Continue);
         let mut o = outcome();
         o.stop_play = true;
-        assert_eq!(judge_outcome(&o, 0), OutcomeVerdict::Stop("reread_worker_stopped"));
+        assert_eq!(judge_outcome(&o), OutcomeVerdict::Stop("reread_worker_stopped"));
     }
 
     #[test]
@@ -327,11 +455,11 @@ mod tests {
             let mut o = outcome();
             (o.stopped_reason, o.stop_play, o.cancel_wait_max_ms) = (Some(reason), true, 500.0);
             (o.opened_files, o.oplock_rejected) = (2, 2);
-            assert_eq!(judge_outcome(&o, 5), OutcomeVerdict::Stop(reason));
+            assert_eq!(judge_outcome(&o), OutcomeVerdict::Stop(reason));
         }
         let mut o = outcome();
         (o.budget_exhausted, o.cancel_wait_max_ms, o.stopped_reason, o.stop_play) = (true, 500.0, Some("cancel_completion_over_100ms"), true);
-        assert_eq!(judge_outcome(&o, 2), OutcomeVerdict::Stop(REREAD_DAILY_BUDGET_REASON));
+        assert_eq!(judge_outcome(&o), OutcomeVerdict::Stop(REREAD_DAILY_BUDGET_REASON));
     }
 
     #[test]
@@ -346,5 +474,111 @@ mod tests {
         assert_eq!(miss_bytes_in_window(&mut window, 600_999), 15, "599.999초 지난 항목은 아직 셈");
         assert_eq!(miss_bytes_in_window(&mut window, 601_000), 5, "600초가 되면 빠짐");
         assert_eq!(miss_bytes_in_window(&mut window, 1_000_000), 0);
+    }
+
+    #[test]
+    fn the_first_round_is_issued_after_the_minimum_gap_without_waiting_for_the_reuse_threshold() {
+        let ranges = [candidate(0, 0, MIB, 7, CandidateCohort::FirstLoad)];
+        let baseline = sample(0, 768, 0);
+        assert_eq!(decide_round(Some(baseline), Some(sample(1999, 768, 0)), &ranges, false, false, 0, true), RoundDecision::WaitMinGap);
+        let decision = decide_round(Some(baseline), Some(sample(2000, 768, 0)), &ranges, false, false, 0, true);
+        assert!(matches!(decision, RoundDecision::Issue { trigger: IssueTrigger::FirstRound, .. }), "재사용량 0 이어도 발행함");
+        assert_eq!(IssueTrigger::FirstRound.decision_name(), "issue_first_round");
+        // 첫 회차가 아니면 같은 조건에서 문턱을 기다림
+        assert_eq!(decide_round(Some(baseline), Some(sample(2000, 768, 0)), &ranges, false, false, 0, false), RoundDecision::WaitThreshold);
+        // 압박이면 첫 회차도 발행하지 않음
+        assert_eq!(decide_round(Some(baseline), Some(sample(2000, 768, 0)), &ranges, false, true, 0, true), RoundDecision::SkipPressure(sample(2000, 768, 0)));
+    }
+
+    #[test]
+    fn ranges_left_by_a_round_cap_are_issued_after_the_minimum_gap_and_only_while_they_remain() {
+        let resumed = RereadCandidate { resume: true, ..candidate(0, 0, MIB, 7, CandidateCohort::FirstLoad) };
+        let baseline = sample(0, 768, 0);
+        assert_eq!(decide_round(Some(baseline), Some(sample(1999, 768, 0)), &[resumed], false, false, 0, false), RoundDecision::WaitMinGap);
+        let decision = decide_round(Some(baseline), Some(sample(2000, 768, 0)), &[resumed], false, false, 0, false);
+        assert!(matches!(decision, RoundDecision::Issue { trigger: IssueTrigger::ResumedRanges, .. }));
+        // 넘긴 범위가 없으면 다시 재사용량 문턱과 시간 기준을 따름
+        let plain = [candidate(0, 0, MIB, 7, CandidateCohort::FirstLoad)];
+        assert_eq!(decide_round(Some(baseline), Some(sample(2000, 768, 0)), &plain, false, false, 0, false), RoundDecision::WaitThreshold);
+        assert!(matches!(decide_round(Some(baseline), Some(sample(30_000, 768, 0)), &plain, false, false, 0, false), RoundDecision::Issue { trigger: IssueTrigger::Time, .. }));
+    }
+
+    #[test]
+    fn a_surge_stop_asks_for_a_boundary_search_unless_a_pause_or_stop_reason_comes_first() {
+        let mut o = outcome();
+        o.surge = true;
+        assert_eq!(judge_outcome(&o), OutcomeVerdict::SearchBoundary);
+        o.cancel_wait_max_ms = 101.0;
+        assert_eq!(judge_outcome(&o), OutcomeVerdict::Pause("cancel_completion_over_100ms"));
+        o.stopped_reason = Some("unconfirmed_io_completion");
+        assert_eq!(judge_outcome(&o), OutcomeVerdict::Stop("unconfirmed_io_completion"));
+    }
+
+    /// 경계 `evicted` 앞의 후보는 미스, 그 뒤는 적중이라고 보고 이분 탐색을 끝까지 돌려 (경계, 읽은 표본 수)를 돌려줍니다.
+    fn run_search(candidates: usize, evicted: usize) -> (usize, u32) {
+        let mut search = BoundarySearch::new(candidates);
+        while let Some(index) = search.next_probe() {
+            search.record(index >= evicted);
+        }
+        (search.boundary(), search.steps())
+    }
+
+    #[test]
+    fn the_boundary_search_finds_the_exact_boundary_for_every_split_of_a_small_list() {
+        for candidates in 0..40 {
+            for evicted in 0..=candidates {
+                assert_eq!(run_search(candidates, evicted).0, evicted, "{candidates} 후보 중 앞 {evicted} 개가 밀려남");
+            }
+        }
+    }
+
+    #[test]
+    fn the_boundary_search_handles_all_evicted_all_cached_and_a_single_candidate() {
+        assert_eq!(run_search(1, 1), (1, 1));
+        assert_eq!(run_search(1, 0), (0, 1));
+        assert_eq!(run_search(0, 0), (0, 0), "후보가 없으면 읽지 않음");
+        assert_eq!(run_search(1000, 1000).0, 1000);
+        assert_eq!(run_search(1000, 0).0, 0);
+    }
+
+    #[test]
+    fn the_boundary_search_reads_at_most_16_samples_and_keeps_only_the_proven_prefix() {
+        assert_eq!(run_search(65_535, 40_000), (40_000, 16));
+        // 후보가 17 단계로도 모자라게 많으면 16 단계에서 멈추고, 미스로 확인된 앞부분만 경계로 삼음
+        let (boundary, steps) = run_search(1 << 20, 1 << 19);
+        assert_eq!(steps, REREAD_BOUNDARY_MAX_STEPS);
+        assert!(boundary <= 1 << 19, "확인되지 않은 후보는 제외하지 않음");
+    }
+
+    #[test]
+    fn seqs_follow_the_assignment_order_and_a_newer_assignment_overrides_only_its_own_span() {
+        let mut seqs = SeqMap::default();
+        let (a, b, c) = (seqs.assign_next(0, 0, 3 * MIB), seqs.assign_next(1, 0, MIB), seqs.assign_next(0, 3 * MIB, MIB));
+        assert!(a < b && b < c);
+        assert_eq!((seqs.seq_at(0, 0), seqs.seq_at(0, 3 * MIB - 1), seqs.seq_at(0, 3 * MIB), seqs.seq_at(1, 0)), (a, a, c, b));
+        assert_eq!(seqs.seq_at(0, 4 * MIB), 0, "순번을 준 적 없는 곳은 0");
+        // 가운데 1 MiB 에 새 순번을 주면 앞뒤 조각은 원래 순번을 유지함
+        let d = seqs.assign_next(0, MIB, MIB);
+        assert_eq!((seqs.seq_at(0, MIB - 1), seqs.seq_at(0, MIB), seqs.seq_at(0, 2 * MIB - 1), seqs.seq_at(0, 2 * MIB)), (a, d, d, a));
+        // 여러 구간에 걸친 새 순번은 걸친 구간을 모두 덮음
+        let e = seqs.assign_next(0, 512 * 1024, 3 * MIB);
+        assert_eq!((seqs.seq_at(0, 0), seqs.seq_at(0, 512 * 1024), seqs.seq_at(0, 3 * MIB + 512 * 1024 - 1), seqs.seq_at(0, 3 * MIB + 512 * 1024)), (a, e, e, c));
+    }
+
+    #[test]
+    fn four_missed_ranges_in_a_row_reach_the_surge_and_any_other_range_resets_the_count() {
+        let mut streak = 0;
+        let reached: Vec<bool> = [true, true, true, true]
+            .iter()
+            .map(|&missed| {
+                let (next, reached) = update_miss_streak(streak, missed);
+                streak = next;
+                reached
+            })
+            .collect();
+        assert_eq!(reached, [false, false, false, true]);
+        let (streak, reached) = update_miss_streak(3, false);
+        assert_eq!((streak, reached), (0, false), "중간에 적중이나 판정 보류가 나오면 다시 셈");
+        assert_eq!(update_miss_streak(2, true), (3, false));
     }
 }

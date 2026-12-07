@@ -31,7 +31,8 @@ public sealed record ResidentPlanGameInput(
     string? PriorProblem = null,
     IReadOnlySet<string>? LiftOnlyPaths = null,
     IReadOnlyDictionary<string, string?>? IdleLiftExclusions = null,
-    Action<LoadPhaseWaitFinal>? OnWaitFinal = null);
+    Action<LoadPhaseWaitFinal>? OnWaitFinal = null,
+    IReadOnlyDictionary<string, string?>? WaitRankedExclusions = null);
 
 public sealed record ResidentPlanInput(
     long Generation,
@@ -46,6 +47,7 @@ public sealed record ResidentPlanInput(
 /// <summary>resident_plan.json의 순수 계산. 파일 정보와 앞 2바이트, 물리 배치는 호출자가 제공한다.
 /// HoldExclusions 는 경로 → 뺄 사유 (null 이면 뺄 사유 없음, 목록에 없으면 뺌), LiftOnlyPaths 는 빼지 않고 예열 전용 (hold: false) 으로만 넣을 경로 (매핑 유지 판정을 만들 수 없거나 매핑을 유지하면 손해인 파일)입니다.
 /// CapBytes 는 매핑을 유지하는 부분 (hold: true 파일의 범위) 의 상한, TotalCapBytes 는 예열 전용 부분까지 합친 전체 상한입니다.
+/// WaitRankedExclusions 는 대기 시간 순위 후보에만 쓰는 HoldExclusions (같은 모양, 없으면 HoldExclusions 를 그대로 씀): 낡은 변경 표시만 있는 파일을 뺀 사유에서 빼기 위한 것입니다.
 /// IdleLiftExclusions 는 게임이 실행 중이 아닐 때만 예열하는 범위 (게임이 쓰는 파일을 게임이 실행 중이 아닐 때만 예열함, 계획 파일 set.idle_only) 에 넣을 수 있는 경로 → 뺄 사유 (null 이면 넣을 수 있음, 목록에 없으면 뺌) 이고, null 이면 그 범위를 만들지 않습니다.</summary>
 public static class ResidentPlanBuilder
 {
@@ -241,7 +243,7 @@ public static class ResidentPlanBuilder
             FileVerdict? verdict = null;
             if (IsAllowed(game, path, fileAllowed)
                 && source.Files.TryGetValue(path, out LoadRefillFileStat saved)
-                && game.HoldExclusions.TryGetValue(path, out string? excluded) && excluded is null
+                && (waitRanked && game.WaitRankedExclusions is { } waitExclusions ? waitExclusions : game.HoldExclusions).TryGetValue(path, out string? excluded) && excluded is null
                 && !AntiCheat.IsProcessName(Path.GetFileName(path))
                 && fileInfo(path) is { FileReference: not 0 } info
                 && info.Length == saved.Size && info.MTimeTicks == saved.MTimeTicks

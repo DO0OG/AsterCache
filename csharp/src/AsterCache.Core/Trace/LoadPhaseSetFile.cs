@@ -713,10 +713,12 @@ public static class LoadPhaseSetBuilder
     /// 채택한 파일의 지금 ID 와 ChangeTime 은 범위 목록 파일에 남깁니다. diskLogPlays 는 디스크 읽기 기록에서 만든 경기 중 로딩 구간 전용 기록으로, 경기 블록에만 쓰고 읽기 목록·플레이 수에는 넣지 않습니다.
     /// matchBase 가 있으면 첫 로딩 키가 실제로 참조하는 파일과 겹치는 경기 범위는 크기·수정 시각·ID·ChangeTime 이 모두 같은 경우에만 채택합니다.
     /// waitPlays (LoadPhaseReader.ReadWaitLogs 의 플레이 전체 기록) 가 있으면 그 디스크 대기 시간으로 고른 블록 waitCapBlocks 개까지를 WaitRanked 로 더합니다 (LoadPhaseWaitRank).
+    /// 이 선택만 파일 판정을 따로 하려면 waitStat (없으면 stat) 과 waitNote (LoadPhaseWaitRank.Select 의 note) 를 줍니다.
     public static LoadPhaseSetFile Build(IReadOnlyList<LoadPhasePlayRecord> plays, LoadPhasePaths table, Func<string, LoadRefillFileStat?> stat, Func<string, bool> excluded, long capBlocks, LoadPhaseSetRule rule, DateTimeOffset now,
         LoadPhaseSetRule? residentRule = null, long residentCapBlocks = 0, Func<string, bool>? residentExcluded = null, Func<string, ulong?>? fileReference = null,
         IReadOnlyList<LoadPhasePlayRecord>? diskLogPlays = null, LoadPhaseSetFile? matchBase = null, Func<string, long?>? currentChangeTime = null, Func<bool>? cancelled = null,
-        Func<string, bool>? idleEligible = null, IReadOnlyList<LoadPhasePlayRecord>? waitPlays = null, long waitCapBlocks = 0)
+        Func<string, bool>? idleEligible = null, IReadOnlyList<LoadPhasePlayRecord>? waitPlays = null, long waitCapBlocks = 0,
+        Func<string, LoadRefillFileStat?>? waitStat = null, Func<string, LoadPhaseWaitNote>? waitNote = null)
     {
         void CheckCancelled()
         {
@@ -948,8 +950,8 @@ public static class LoadPhaseSetBuilder
             LoadPhaseWaitSelection selection = LoadPhaseWaitRank.Select(waitPlays, table, path =>
             {
                 CheckCancelled();
-                return stat(path);
-            }, waitCapBlocks, CurrentReference, CurrentChangeTime, cancelled);
+                return (waitStat ?? stat)(path);
+            }, waitCapBlocks, CurrentReference, CurrentChangeTime, cancelled, waitNote);
             waitSummary = selection.Summary;
             waitRanked = selection.Ranked.Count > 0 ? selection.Ranked : null;
             foreach ((string path, LoadRefillFileStat saved) in selection.Files)

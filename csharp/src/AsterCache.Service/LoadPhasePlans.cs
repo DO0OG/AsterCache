@@ -407,6 +407,11 @@ internal static class LoadPhasePlans
         }
     }
 
+    /// 대기 시간 순위에서 점수를 뺀 읽기를 사유별로, 전체 대기 점수 (점수 대상 읽기 전부) 에서 차지한 비율로 적은 한 줄 (뺀 읽기가 없으면 null).
+    internal static string? WaitLeftOutLine(LoadPhaseWaitSummary summary) => summary.LeftOut is { Count: > 0 } leftOut && summary.TotalScoreUs > 0
+        ? "wait-ranked ranges: left out of the total wait score: " + string.Join(", ", leftOut.Select(item => string.Create(CultureInfo.InvariantCulture, $"{item.ScoreUs / summary.TotalScoreUs * 100:0.0}% {item.Reason}")))
+        : null;
+
     /// 플레이 기록으로 범위 목록 파일을 다시 만들어 저장하고 (구간을 가진 키가 없으면 낡은 파일을 지움) 로그 줄들을 돌려줍니다.
     /// sessionId 가 있으면 그 세션 (방금 끝난 플레이) 의 구간마다 처음 읽을 때 메모리에 있던 비율 (prewarm-eval 과 같은 계산, 같은 입력 필터) 한 줄도 냅니다.
     /// keepIfEmpty 가 참이면 (이전 버전의 범위 목록을 읽어 온 직후 다시 만드는 경우) 구간을 하나도 만들지 못해도 기존 파일을 지우지 않습니다.
@@ -471,6 +476,16 @@ internal static class LoadPhasePlans
             return current;
         }
 
+        // 플레이 전체 기록의 대기 시간 순위만 낡은 변경 표시를 가변 파일로 보지 않고, 파일 세대 대조로 바뀐 파일을 거릅니다.
+        Func<string, LoadRefillFileStat?> currentWaitStat = LoadRefillPlans.StatOf(g, waitRanked: true);
+        LoadRefillFileStat? WaitStat(string path)
+        {
+            CheckCancelled();
+            LoadRefillFileStat? current = currentWaitStat(path);
+            CheckCancelled();
+            return current;
+        }
+
         var generations = new Dictionary<string, (ulong? FileReference, long? ChangeTime)>(StringComparer.OrdinalIgnoreCase);
         (ulong? FileReference, long? ChangeTime) Generation(string path)
         {
@@ -497,7 +512,7 @@ internal static class LoadPhasePlans
         IReadOnlyDictionary<string, string> marksNow = idleLift ? AutoTracer.ReadVolatile(AutoTracer.VolatilePath(g)) : new Dictionary<string, string>(); // 이번에 새로 표시한 가변 파일까지 반영
         LoadPhaseSetFile file = LoadPhaseSetBuilder.Build(plays, table, Stat, p => unbuffered.Contains(p) || IsSparse(p), LoadPhaseRules.CapBlocks(ramMib), LoadPhaseSetRule.Default, now,
             LoadPhaseSetRule.FillByFrequency, LoadPhaseRules.TotalCapBlocks(ramMib), unbuffered.Contains, FileReference, diskLogPlays, matchBase, ChangeTime, cancelled,
-            idleLift ? path => !unbuffered.Contains(path) && VolatileFiles.IdleLiftExclusion(path, marksNow) is null : null, waitPlays, LoadPhaseRules.TotalCapBlocks(ramMib) * LoadPhaseWaitRank.StoreFactor);
+            idleLift ? path => !unbuffered.Contains(path) && VolatileFiles.IdleLiftExclusion(path, marksNow) is null : null, waitPlays, LoadPhaseRules.TotalCapBlocks(ramMib) * LoadPhaseWaitRank.StoreFactor, WaitStat, LoadRefillPlans.WaitNoteOf(g));
         if (matchOnly && matchBase is { } firstLoad)
         {
             file = firstLoad.WithMatchRangesFrom(file, cancelled);
@@ -550,6 +565,10 @@ internal static class LoadPhasePlans
             lines.Add(string.Create(CultureInfo.InvariantCulture,
                 $"wait-ranked ranges: {waitPlays.Count} disk read logs used, {waitSkipped.Count} left out{string.Concat(waitSkipped.Take(3).Select(left => $" [{left.Id}: {left.Reason}]"))}, {summary.CandidateBlocks} candidate blocks, "
                 + $"{summary.SelectedBlocks} blocks/{summary.SelectedBlocks * LoadBoundaries.Block / (double)(1 << 20):0.0} MiB stored for the plan (checked again when the plan is built), {(summary.TotalScoreUs > 0 ? summary.SelectedScoreUs / summary.TotalScoreUs * 100 : 0):0.0}% of the total wait score"));
+            if (WaitLeftOutLine(summary) is { } leftOutLine)
+            {
+                lines.Add(leftOutLine);
+            }
         }
 
         if (volatileLine is not null)

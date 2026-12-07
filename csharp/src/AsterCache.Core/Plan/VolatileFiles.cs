@@ -236,4 +236,11 @@ public static class VolatileFiles
 
     /// 이름 규칙 또는 추적 기록의 가변 표시 (경로 → 사유) 에 걸리면 사유, 아니면 null: 계획 입력에서 빼는 판정과 업데이트 판정이 같은 기준을 쓰게 하는 하나의 함수.
     public static string? Reason(string path, IReadOnlyDictionary<string, string> marked) => NameReason(path) ?? (marked.TryGetValue(path, out string? why) ? why : null);
+
+    /// 옛 추적 기록이 "어느 플레이 사이에 바뀐 적이 있다" 고 남긴 표시의 사유. 지금 코드는 이 사유를 새로 만들지 않고, 표시를 지우는 곳도 없어 파일이 바뀌지 않아도 계속 남습니다.
+    public const string LegacyChangedReason = "changed between runs";
+
+    /// 플레이 전체 읽기 기록의 대기 시간으로 예열 범위를 고르는 경로에서 파일을 뺄 사유, 빼지 않으면 null: Reason 과 같되 낡은 변경 표시 (LegacyChangedReason) 만 있는 파일은 빼지 않습니다.
+    /// 그 경로는 기록 당시의 파일 세대 (ID·크기·수정 시각·ChangeTime) 를 지금 파일과 대조해 바뀐 파일을 스스로 거르기 때문입니다. 이름 규칙과 쓰기·교체 표시는 그대로 뺍니다.
+    public static string? WaitRankedReason(string path, IReadOnlyDictionary<string, string> marked) => Reason(path, marked) is { } reason && reason != LegacyChangedReason ? reason : null;
 }

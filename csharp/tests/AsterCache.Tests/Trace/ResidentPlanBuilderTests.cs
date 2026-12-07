@@ -1,5 +1,6 @@
 using AsterCache.Core.Json;
 using AsterCache.Core.Model;
+using AsterCache.Core.Plan;
 using AsterCache.Core.Prefetch;
 using AsterCache.Core.Trace;
 using Xunit;
@@ -873,6 +874,21 @@ public sealed class ResidentPlanBuilderTests
         LoadPhaseWaitFinal final = Assert.Single(finals);
         Assert.Equal((6L, 2L, 2 * BlockBytes, 90d, 4000d, false), (final.StoredBlocks, final.Blocks, final.Bytes, final.ScoreUs, final.TotalScoreUs, final.FellBack));
         AssertTheResidentServiceAccepts(set);
+    }
+
+    [Fact]
+    public void WaitRankedCandidatesUseTheirOwnExclusionsAndWithoutThemTheOriginalExclusionsApply()
+    {
+        var original = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { [Image] = null, [Data] = VolatileFiles.LegacyChangedReason };
+        var waitOnly = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { [Image] = null, [Data] = null }; // 낡은 변경 표시만 있는 파일은 대기 시간 순위에서만 빼지 않음
+        ResidentPlanGameInput game = Game(WaitSet(), original, 4 * BlockBytes);
+        JObject Build(ResidentPlanGameInput input) => ResidentPlanBuilder.Build(Input(input), path => Info(path, 32 * Mib), path => path == Image ? [(byte)'M', (byte)'Z'] : [0, 0], _ => Layout(1));
+
+        JObject with = ExportedSet(Build(game with { WaitRankedExclusions = waitOnly }));
+        JObject without = Assert.IsType<JObject>(Assert.IsType<List<object?>>(Build(game)["games"])[0]);
+
+        Assert.Equal([(Data, 2 * BlockBytes)], Spans(with).Select(span => (span.Path, span.Bytes)));
+        Assert.Null(without["set"]); // 따로 주지 않으면 원래 제외 사유가 그대로 적용됨
     }
 
     [Fact]

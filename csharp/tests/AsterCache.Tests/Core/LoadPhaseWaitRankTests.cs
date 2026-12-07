@@ -186,6 +186,48 @@ public sealed class LoadPhaseWaitRankTests : IDisposable
         Assert.Empty(LoadPhaseWaitRank.Select(plays, table, path => path == GamePath ? new LoadRefillFileStat(100 * Block, DateTimeOffset.UnixEpoch.AddDays(1).UtcTicks) : null, 10).Ranked); // 플레이 뒤에 수정됨, 없는 파일
     }
 
+    private static LoadPhasePlayRecord PlayWithGeneration(int run, ulong fileReference, long changeTime, params (int File, long Block, float WaitUs)[] waits) => Play(run, waits) with
+    {
+        TraceFiles = new Dictionary<string, IoSummaryFile> { [GamePath] = new(GamePath, false, fileReference, 100 * Block, 1, changeTime) },
+    };
+
+    [Fact]
+    public void AFileKeptDespiteAStaleMarkIsUsedOnlyWhenItsFileIdAndChangeTimeWereRecordedAndStillMatch()
+    {
+        LoadPhasePaths table = Table(GamePath);
+        Func<string, LoadPhaseWaitNote> note = _ => new LoadPhaseWaitNote(null, RequireFullGeneration: true);
+
+        LoadPhaseWaitSelection same = LoadPhaseWaitRank.Select([PlayWithGeneration(1, 9, 888, (0, 1, 100f))], table, AnyFile, 8, _ => 9UL, _ => 888L, note: note);
+        LoadPhaseWaitSelection noId = LoadPhaseWaitRank.Select([PlayWithGeneration(1, 0, 888, (0, 1, 100f))], table, AnyFile, 8, _ => 9UL, _ => 888L, note: note);
+        LoadPhaseWaitSelection noChangeTime = LoadPhaseWaitRank.Select([PlayWithGeneration(1, 9, -1, (0, 1, 100f))], table, AnyFile, 8, _ => 9UL, _ => 888L, note: note);
+        LoadPhaseWaitSelection otherId = LoadPhaseWaitRank.Select([PlayWithGeneration(1, 9, 888, (0, 1, 100f))], table, AnyFile, 8, _ => 10UL, _ => 888L, note: note);
+        LoadPhaseWaitSelection noNote = LoadPhaseWaitRank.Select([PlayWithGeneration(1, 0, -1, (0, 1, 100f))], table, AnyFile, 8); // 표시와 상관없는 기존 호출은 값이 없어도 전과 같이 씀
+
+        Assert.Single(same.Ranked);
+        Assert.Empty(noId.Ranked);
+        Assert.Equal(LoadPhaseWaitRank.GenerationNotRecordedReason, Assert.Single(noId.Summary.LeftOut!).Reason);
+        Assert.Empty(noChangeTime.Ranked);
+        Assert.Empty(otherId.Ranked);
+        Assert.Equal(LoadPhaseWaitRank.ChangedSinceReadReason, Assert.Single(otherId.Summary.LeftOut!).Reason);
+        Assert.Single(noNote.Ranked);
+    }
+
+    [Fact]
+    public void TheTotalScoreCountsEveryScoredReadAndTheLeftOutScoreIsSplitByReason()
+    {
+        LoadPhasePaths table = Table(GamePath, @"D:\Games\b.bin", @"D:\Games\c.bin");
+        LoadPhasePlayRecord play = Play(1, (0, 1, 300f), (1, 0, 500f), (2, 0, 100f), (0, 200, 40f), (0, 2, 0f)); // 파일 0 의 블록 200 은 파일 끝 밖, 점수 0 은 셈하지 않음
+        LoadRefillFileStat? Stat(string path) => path.EndsWith("b.bin", StringComparison.Ordinal) ? null : new LoadRefillFileStat(100 * Block, 1);
+        LoadPhaseWaitNote Note(string path) => path.EndsWith("b.bin", StringComparison.Ordinal) ? new LoadPhaseWaitNote("opened for write") : default;
+
+        LoadPhaseWaitSelection selection = LoadPhaseWaitRank.Select([play], table, Stat, 10, note: Note);
+
+        LoadPhaseWaitSummary summary = selection.Summary;
+        Assert.Equal(400, summary.SelectedScoreUs, 3); // 파일 0 의 블록 1 (300) 과 파일 2 (100)
+        Assert.Equal(940, summary.TotalScoreUs, 3); // 점수 대상 읽기 전부: 400 + 500 (파일 b, 표시로 뺌) + 40 (파일 끝 밖)
+        Assert.Equal([("opened for write", 500d), (LoadPhaseWaitRank.PastEndReason, 40d)], summary.LeftOut!.Select(item => (item.Reason, Math.Round(item.ScoreUs, 3))));
+    }
+
     [Fact]
     public void ABlockThatOnlyTheCachedReadsTouchedIsChosenEvenWhenTheSameFileHasUncachedReads()
     {

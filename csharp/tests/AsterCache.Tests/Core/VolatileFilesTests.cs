@@ -10,6 +10,26 @@ public sealed class VolatileFilesTests
     private static HashSet<string> Known(params string[] paths) => new(paths, StringComparer.OrdinalIgnoreCase);
 
     [Fact]
+    public void TheWaitRankedReasonLetsOnlyTheStaleChangeMarkThroughAndKeepsEveryOtherReason()
+    {
+        var marked = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [@"D:\game\old.xsub"] = VolatileFiles.LegacyChangedReason,
+            [@"D:\game\written.xsub"] = VolatileFiles.DirectWriteReason,
+            [@"D:\game\swapped.xsub"] = VolatileFiles.TempReplacedReason,
+            [@"D:\game\settings_old.xsub"] = VolatileFiles.LegacyChangedReason, // 이름 규칙에도 걸림
+        };
+
+        Assert.Null(VolatileFiles.WaitRankedReason(@"D:\game\old.xsub", marked));
+        Assert.Equal(VolatileFiles.LegacyChangedReason, VolatileFiles.Reason(@"D:\game\old.xsub", marked)); // 기존 방식의 판정은 그대로
+        Assert.Equal(VolatileFiles.DirectWriteReason, VolatileFiles.WaitRankedReason(@"D:\game\written.xsub", marked));
+        Assert.Equal(VolatileFiles.TempReplacedReason, VolatileFiles.WaitRankedReason(@"D:\game\swapped.xsub", marked));
+        Assert.Equal(VolatileFiles.NameRule, VolatileFiles.WaitRankedReason(@"D:\game\settings_old.xsub", marked));
+        Assert.Equal(VolatileFiles.NameRule, VolatileFiles.WaitRankedReason(@"D:\game\cache_1_2.xpakdata", marked));
+        Assert.Null(VolatileFiles.WaitRankedReason(@"D:\game\plain.xsub", marked));
+    }
+
+    [Fact]
     public void AWriteToAKnownFilesPathPlusAShortSuffixPointsAtTheKnownFile()
     {
         HashSet<string> known = Known(@"D:\game\cod26\shadercache\code_post_gfx.psolib", @"D:\game\data.bin");

@@ -197,6 +197,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                 : setFile is null || setFile.Keys.Count == 0 ? LoadPriorRanges(game, queries, gameStarted) // 첫 로딩 키가 없는 범위 목록은 대기 시간 순위의 후보가 모두 검사에서 빠질 때 기존 예열 범위로 내려갈 수 있어야 함
                 : (null, null, null);
             var exclusions = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+            var waitExclusions = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase); // 대기 시간 순위 후보에 쓰는 제외 사유: 낡은 변경 표시만 있는 파일을 예열 전용으로 둠
             var liftOnly = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             string[] rangePaths = setFile is null ? [] : [.. setFile.Candidates().Select(candidate => candidate.Path)
                 .Concat(setFile.Candidates(preferWaitRanked: false).Select(candidate => candidate.Path)) // 대기 시간 순위의 후보가 모두 빠지면 이전 방식의 후보를 쓰므로 그 파일도 함께 판정
@@ -217,22 +218,31 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                     try
                     {
                         // 가변 파일은 어느 경우에도 뺍니다. 매핑 유지 판정을 만들 수 없는 (원시 추적이 없는) 게임의 파일과 매핑을 유지하면 손해인 (캐시 없는 읽기가 느려지는) 파일은 빼지 않고 예열 전용으로 둡니다.
+                        // 대기 시간 순위 후보만 예외입니다: 낡은 변경 표시 (VolatileFiles.LegacyChangedReason) 뿐인 파일은 빼지 않고 예열 전용으로 둡니다.
                         string? reason = rules?.Reason(path);
+                        string? waitReason = reason;
                         if (VolatileFiles.Reason(path, marked) is { } volatileWhy)
                         {
                             reason = volatileWhy;
+                            waitReason = VolatileFiles.WaitRankedReason(path, marked);
+                            if (waitReason is null)
+                            {
+                                liftOnly.Add(path); // 낡은 변경 표시만 있음: 파일 세대 대조는 범위 목록을 만들 때와 계획을 만들 때 이미 했으므로 매핑은 유지하지 않고 예열만 함
+                            }
                         }
                         else if (rules is null || reason == Prewarmer.HoldNoCacheRead)
                         {
                             liftOnly.Add(path);
                             reason = null;
+                            waitReason = null;
                         }
 
                         exclusions[path] = reason;
+                        waitExclusions[path] = waitReason;
                     }
                     catch (Exception e) when (e is IOException or UnauthorizedAccessException or Win32Exception)
                     {
-                        exclusions[path] = "hold rules unavailable";
+                        exclusions[path] = waitExclusions[path] = "hold rules unavailable";
                     }
                 }
             }
@@ -296,7 +306,8 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                 priorProblem,
                 liftOnly,
                 idleLiftExclusions,
-                final => info?.Invoke($"{game.Name}: {WaitFinalLine(final)}")));
+                final => info?.Invoke($"{game.Name}: {WaitFinalLine(final)}"),
+                waitExclusions));
         }
 
         source.Retain(cachedPaths);

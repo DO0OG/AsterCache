@@ -218,7 +218,7 @@ mod tests {
             reread_requested_bytes: Some(64 * 1024),
             reread_active_seconds: Some(12.5),
             reread_skipped_reasons: BTreeMap::from([("pagefile_write".to_string(), 3)]),
-            reread_decisions: BTreeMap::from([("wait_threshold".to_string(), 7)]),
+            reread_decisions: BTreeMap::from([("threshold_wait".to_string(), 7)]),
             reread_no_range_candidates_last: Some(0),
             ..PlayRecord::default()
         };
@@ -236,7 +236,7 @@ mod tests {
         assert_eq!(value["reread_requested_bytes"], 64 * 1024);
         assert_eq!(value["reread_active_seconds"], 12.5);
         assert_eq!(value["reread_skipped_reasons"]["pagefile_write"], 3);
-        assert_eq!(value["reread_decisions"]["wait_threshold"], 7);
+        assert_eq!(value["reread_decisions"]["threshold_wait"], 7);
         assert_eq!(value["reread_no_range_candidates_last"], 0);
         assert!(old_value.get("reread_decisions").is_none() && old_value.get("reread_no_range_candidates_last").is_none());
         assert!(!PlayRecord::default().to_line().contains("reread_skipped_reasons"), "비어 있으면 줄에 넣지 않음");

@@ -876,19 +876,36 @@ impl<'a> Engine<'a> {
     /// 시작 때 큰 읽기 때문에 미룬 다시 읽기를, 읽기 속도가 내려간 뒤 시작합니다. 다른 사유가 생기면 그 사유로 포기합니다.
     fn retry_deferred_reread_start(&mut self, plan: &Plan, play: &mut PlayState) {
         let ambiguous = self.world.tracker.play().is_some_and(|p| p.ambiguous);
-        match self.start_blocker_for(plan, &play.game, play, ambiguous) {
+        let blocker = self.start_blocker_for(plan, &play.game, play, ambiguous);
+        if blocker == Some("game_read_rate_already_high") {
+            return;
+        }
+        let Some(game) = plan.game_index(&play.game).map(|i| &plan.games[i]) else {
+            play.start_retry_after_load = false;
+            play.record.no_action_reason = Some("game_not_in_plan".to_string());
+            return;
+        };
+        // 시작한 뒤 첫 회차에서 바로 멈출 사유(처리된 업데이트, 파일 변경, 계획 변경 등)가 이미 있으면 시작하지 않고 그 사유로 포기합니다.
+        // 범위 목록 지문은 `start_reread` 가 정하므로 같은 판정(`reread_stop_gate`)을 쓰려고 먼저 맞춥니다.
+        play.set_fingerprint = game.set.as_ref().map(|set| set.fingerprint);
+        let now_ms = self.now_ms();
+        let why = blocker.or_else(|| match self.reread_stop_gate(play, plan, now_ms) {
+            // 프로세스 표본이 잠깐 없거나 낡은 것은 곧 회복되므로 포기하지 않고 다음 주기에 다시 봅니다.
+            Some("process_sample_unavailable_or_stale") => Some("game_read_rate_already_high"),
+            other => other,
+        });
+        match why {
             Some("game_read_rate_already_high") => {}
             None => {
                 play.start_retry_after_load = false;
                 play.record.no_action_reason = None;
-                if let Some(game) = plan.game_index(&play.game).map(|i| &plan.games[i]) {
-                    self.log(&format!("{}: game read rate dropped; re-reading the prewarmed ranges from the file cache only", play.game));
-                    self.start_reread(game, play);
-                }
+                self.log(&format!("{}: game read rate dropped; re-reading the prewarmed ranges from the file cache only", play.game));
+                self.start_reread(game, play);
             }
             why => {
                 play.start_retry_after_load = false;
                 play.record.no_action_reason = why.map(String::from);
+                self.log(&format!("{}: re-reading not started after the game read rate dropped ({})", play.game, why.unwrap_or("?")));
             }
         }
     }
@@ -1049,7 +1066,8 @@ impl<'a> Engine<'a> {
             }
             RoundDecision::WaitMinGap => play.reread.note_decision("min_gap_wait"),
             RoundDecision::WaitThreshold => play.reread.note_decision("threshold_wait"),
-            RoundDecision::Issue { by_time, .. } => play.reread.note_decision(if *by_time { "issue_by_time" } else { "issue" }),
+            // 발행은 작업 요청이 수락된 뒤에 셉니다. 발행하지 못한 경우는 `reread_skipped_reasons` 나 멈춘 사유에 남습니다.
+            RoundDecision::Issue { .. } => {}
         }
         match decision {
             RoundDecision::Reset(sample) => play.reread.previous = sample,
@@ -1062,7 +1080,7 @@ impl<'a> Engine<'a> {
             }
             RoundDecision::SkipNoRange(sample) => play.reread.previous = Some(sample),
             RoundDecision::WaitMinGap | RoundDecision::WaitThreshold => {}
-            RoundDecision::Issue { ranges, deferred, s0_bytes, reused_bytes, .. } => {
+            RoundDecision::Issue { ranges, deferred, s0_bytes, reused_bytes, by_time } => {
                 'publish: {
                     if let Some(reason) = self.reread_stop_gate(&play, plan, now_ms) {
                         self.stop_reread(&mut play, reason);
@@ -1108,6 +1126,7 @@ impl<'a> Engine<'a> {
                         play.reread.s0_bytes_last = s0_bytes;
                         play.reread.reused_bytes_last = reused_bytes;
                         play.reread.rounds = play.reread.rounds.saturating_add(1);
+                        play.reread.note_decision(if by_time { "issue_by_time" } else { "issue" });
                         play.reread.last_issue_ms = Some(current.at_ms);
                         // 기준은 회차가 끝난 뒤 새 표본으로 다시 잡습니다.
                         play.reread.previous = None;
@@ -2481,29 +2500,54 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn r4_a_start_deferred_by_a_big_game_read_is_retried_once_the_read_rate_falls() {
-        let dir = temp_dir("deferred_start");
-        std::fs::create_dir_all(&dir).unwrap();
+    /// 미룬 시작을 시험하는 준비: 시작 판정과 중지 판정을 모두 통과하는 엔진과 계획 (게임 프로세스는 이미 보임).
+    fn deferred_start_setup<'a>(dir: &std::path::Path, stop: &'a StopSignal) -> (Engine<'a>, Plan, PlayState) {
+        std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("config.json"), b"{}").unwrap();
-        let stop = StopSignal::new();
-        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let mut engine = Engine::new(dir.to_path_buf(), false, stop).unwrap();
         let mut plan = crate::plan::parse(EXAMPLE).unwrap();
-        plan.config_stamp = config_stamp(&dir).unwrap();
+        plan.config_stamp = config_stamp(dir).unwrap();
         engine.plan_active = true;
         engine.world.sample = SampleState::Fresh;
+        engine.world.last_poll_ms = engine.now_ms();
+        engine.reread_gates.insert("Call of Duty".into(), Arc::new(PublishGate::new()));
+        let proc = |pid: u32, name: &str| crate::tracker::ProcSample { pid, create_time: 1, name: name.to_lowercase(), read_bytes: 0 };
+        let base = vec![proc(4, "system"), proc(100, "explorer.exe")];
+        let _ = engine.world.tracker.observe(0, 0, &plan, &base);
+        let _ = engine.world.tracker.observe(500, 0, &plan, &[base, vec![proc(20, "cod.exe")]].concat());
         let mut play = bare_play("Call of Duty");
         play.record.plan_generation = plan.generation;
         play.plan_config_stamp = Some(plan.config_stamp);
         play.start_retry_after_load = true;
-        // 시작 직후 5초 동안 80 MiB 를 넘게 읽는 중: 계속 미룸
+        // 시작 직후 5초 동안 80 MiB 를 넘게 읽는 중
         play.load.record(1_000, 100 * MIB, 1_000);
+        (engine, plan, play)
+    }
+
+    #[test]
+    fn r4_a_start_deferred_by_a_big_game_read_is_retried_once_the_read_rate_falls() {
+        let dir = temp_dir("deferred_start");
+        let stop = StopSignal::new();
+        let (mut engine, plan, mut play) = deferred_start_setup(&dir, &stop);
         engine.retry_deferred_reread_start(&plan, &mut play);
-        assert!(!play.reread.started && play.start_retry_after_load);
+        assert!(!play.reread.started && play.start_retry_after_load, "읽기가 많은 동안은 계속 미룸");
         // 읽기가 가라앉아 창에서 빠지면 다시 읽기를 시작함
         play.load.record(7_000, 0, 6_000);
         engine.retry_deferred_reread_start(&plan, &mut play);
         assert!(play.reread.started && !play.start_retry_after_load && play.record.no_action_reason.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r4_a_deferred_start_is_dropped_when_an_update_process_started_while_waiting() {
+        let dir = temp_dir("deferred_update");
+        let stop = StopSignal::new();
+        let (mut engine, plan, mut play) = deferred_start_setup(&dir, &stop);
+        play.update_started = true; // 미뤄진 동안 업데이트 프로세스가 시작돼 처리됨
+        play.load.record(7_000, 0, 6_000);
+        engine.retry_deferred_reread_start(&plan, &mut play);
+        assert!(!play.reread.started && !play.start_retry_after_load);
+        assert_eq!(play.record.no_action_reason.as_deref(), Some("update_process_started"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

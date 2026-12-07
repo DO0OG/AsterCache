@@ -208,7 +208,7 @@ mod tests {
         l.add_read_to(&disks, 12 * GIB, BeforePlay);
         assert_eq!(l.disks["disk 1"].read_bytes_today, DAILY_DISK_READ_BYTES);
         assert_eq!(l.read_room_and_stop(&disks, BeforePlay), (0, StopReason::BudgetExhausted));
-        // 배경 상한보다 디스크 전체 상한의 남은 양이 먼저 바닥나면 사유는 디스크 전체 상한
+        // 배경 상한보다 디스크 전체 상한의 남은 양이 먼저 다 쓰이면 사유는 디스크 전체 상한
         let mut full = Ledger::default();
         full.add_read_to(&disks, 60 * GIB, BeforePlay);
         assert_eq!(full.read_room_and_stop(&disks, Background), (4 * GIB, StopReason::BudgetExhausted));

@@ -10,8 +10,11 @@ use std::collections::BTreeMap;
 pub enum ReadKind {
     /// 런처 실행이나 서비스 제어 코드 128("게임 준비")로 요청한 예열.
     BeforePlay,
-    /// 그 밖의 모든 디스크 읽기: 서비스 시작 뒤의 예열, 캐시 점검과 그 결과의 재예열, 게임 실행 중 다시 읽기.
+    /// 그 밖의 모든 디스크 읽기: 서비스 시작 뒤의 예열, 캐시 점검과 그 결과의 재예열.
     Background,
+    /// 게임 실행 중 다시 읽기(캐시 유지). 디스크 하루 상한 전체에만 청구하고 배경 상한에는 청구하지 않습니다:
+    /// 배경 읽기가 그날 상한을 다 써도 게임 중 캐시 유지는 계속 동작해야 하기 때문입니다.
+    InPlay,
 }
 
 /// 하루 읽기 예산은 물리 디스크마다 센다 (옛 `state.json` 의 게임별 `read_bytes_today` 는 읽을 때 버림: 이 구조체에 그 키가 없어 serde 가 무시).
@@ -73,7 +76,7 @@ impl Ledger {
         let used = self.disks.get(disk).cloned().unwrap_or_default();
         let total = DAILY_DISK_READ_BYTES.saturating_sub(used.read_bytes_today);
         match kind {
-            ReadKind::BeforePlay => total,
+            ReadKind::BeforePlay | ReadKind::InPlay => total,
             ReadKind::Background => total.min(BACKGROUND_DAILY_DISK_READ_BYTES.saturating_sub(used.background_bytes_today)),
         }
     }

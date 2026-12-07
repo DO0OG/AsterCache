@@ -1,8 +1,67 @@
 //! R4 회차 판정과 후보 범위 고르기. 운영체제 호출은 `os::reread` 에 둡니다.
 
-use crate::constants::{REREAD_ALPHA, REREAD_BETA_DENOMINATOR, REREAD_BETA_NUMERATOR, REREAD_MAX_IDLE_MS, REREAD_MIN_ROUND_GAP_MS, REREAD_ROUND_CAP_BYTES, REREAD_ROUND_MAX_OPENS};
+use crate::constants::{
+    REREAD_ALPHA, REREAD_BETA_DENOMINATOR, REREAD_BETA_NUMERATOR, REREAD_CANCEL_MAX_MS, REREAD_MAX_IDLE_MS, REREAD_MIN_ROUND_GAP_MS, REREAD_MISS_WINDOW_MS, REREAD_PAUSE_INITIAL_MS,
+    REREAD_PAUSE_MAX_MS, REREAD_ROUND_CAP_BYTES, REREAD_ROUND_MAX_OPENS,
+};
+use crate::os::reread::RereadOutcome;
 use crate::plan::Range;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+
+/// 하루 읽기 상한으로 멈췄다고 알리는 값: 어느 상한인지는 엔진의 `reread_stop_reason` 이 정합니다.
+pub const REREAD_DAILY_BUDGET_REASON: &str = "daily_read_budget_exhausted";
+
+/// 회차 결과가 정하는 플레이의 다음 상태.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeVerdict {
+    /// 계속 진행합니다.
+    Continue,
+    /// 일시적인 조건이라 그 플레이를 끝내지 않고 일시 중지한 뒤 재개합니다.
+    Pause(&'static str),
+    /// 일시 중지로 풀 수 없는 사유라 그 플레이 전체에서 끝냅니다.
+    Stop(&'static str),
+}
+
+/// 회차 결과에서 플레이를 끝낼 사유를 먼저 판정하고, 없으면 일시 중지할 사유를 판정합니다.
+/// 입출력 완료 미확인과 CPU 시간 조회 실패는 버퍼를 어디까지 믿을 수 있는지 모르는 상태이고, 디스크 전체 하루 상한은 일시 중지로 풀리지 않으므로 일시 중지 사유보다 앞섭니다.
+pub fn judge_outcome(outcome: &RereadOutcome, consecutive_miss_rounds: u32) -> OutcomeVerdict {
+    const PAUSE_WORKER_REASONS: [&str; 3] = ["play_miss_budget", "play_open_failure_limit", "cancel_completion_over_100ms"];
+    if let Some(reason @ ("unconfirmed_io_completion" | "thread_cpu_time_unavailable")) = outcome.stopped_reason {
+        return OutcomeVerdict::Stop(reason);
+    }
+    if outcome.budget_exhausted {
+        return OutcomeVerdict::Stop(REREAD_DAILY_BUDGET_REASON);
+    }
+    if outcome.stop_play && !outcome.stopped_reason.is_some_and(|reason| PAUSE_WORKER_REASONS.contains(&reason)) {
+        return OutcomeVerdict::Stop(outcome.stopped_reason.unwrap_or("reread_worker_stopped"));
+    }
+    if outcome.cancel_wait_max_ms > REREAD_CANCEL_MAX_MS as f64 {
+        OutcomeVerdict::Pause("cancel_completion_over_100ms")
+    } else if outcome.opened_files > 0 && u64::from(outcome.oplock_rejected) * 2 > u64::from(outcome.opened_files) {
+        OutcomeVerdict::Pause("oplock_not_granted_for_most_files")
+    } else if outcome.stopped_reason == Some("play_miss_budget") {
+        OutcomeVerdict::Pause("miss_request_budget_16_mib")
+    } else if outcome.stopped_reason == Some("play_open_failure_limit") {
+        OutcomeVerdict::Pause("play_open_failure_limit")
+    } else if consecutive_miss_rounds >= 2 {
+        OutcomeVerdict::Pause("two_consecutive_missed_rounds")
+    } else {
+        OutcomeVerdict::Continue
+    }
+}
+
+/// 연속으로 `consecutive_pauses` 번 일시 중지한 뒤 다음 일시 중지의 대기 시간(ms): 60초에서 시작해 두 배씩, 최대 600초.
+pub fn pause_wait_ms(consecutive_pauses: u32) -> u64 {
+    REREAD_PAUSE_INITIAL_MS.saturating_mul(1u64 << consecutive_pauses.min(16)).min(REREAD_PAUSE_MAX_MS)
+}
+
+/// 최근 600초 동안 적중으로 확인되지 않은 요청 길이의 합. 구간을 벗어난 항목은 지웁니다(항목은 (회차가 끝난 시각 ms, 요청 길이)).
+pub fn miss_bytes_in_window(window: &mut VecDeque<(u64, u64)>, now_ms: u64) -> u64 {
+    while window.front().is_some_and(|(at, _)| now_ms.saturating_sub(*at) >= REREAD_MISS_WINDOW_MS) {
+        window.pop_front();
+    }
+    window.iter().map(|(_, bytes)| *bytes).sum()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StandbySample {
@@ -235,5 +294,57 @@ mod tests {
         let selection = choose_ranges_with_deferred(&candidates, 60 * MIB, false, REREAD_ROUND_CAP_BYTES, REREAD_ROUND_MAX_OPENS);
         assert_eq!(selection.ranges.len(), REREAD_ROUND_MAX_OPENS);
         assert_eq!(selection.deferred.iter().map(|range| range.file).collect::<Vec<_>>(), [REREAD_ROUND_MAX_OPENS, REREAD_ROUND_MAX_OPENS + 1]);
+    }
+
+    fn outcome() -> RereadOutcome {
+        RereadOutcome::default()
+    }
+
+    #[test]
+    fn transient_reasons_pause_and_the_other_reasons_stop_the_play() {
+        let mut o = outcome();
+        o.cancel_wait_max_ms = 101.0;
+        assert_eq!(judge_outcome(&o, 0), OutcomeVerdict::Pause("cancel_completion_over_100ms"));
+        assert_eq!(judge_outcome(&outcome(), 2), OutcomeVerdict::Pause("two_consecutive_missed_rounds"));
+        let mut o = outcome();
+        (o.opened_files, o.oplock_rejected) = (4, 3);
+        assert_eq!(judge_outcome(&o, 0), OutcomeVerdict::Pause("oplock_not_granted_for_most_files"));
+        let mut o = outcome();
+        (o.stopped_reason, o.stop_play) = (Some("play_open_failure_limit"), true);
+        assert_eq!(judge_outcome(&o, 0), OutcomeVerdict::Pause("play_open_failure_limit"));
+        let mut o = outcome();
+        (o.stopped_reason, o.stop_play) = (Some("play_miss_budget"), true);
+        assert_eq!(judge_outcome(&o, 0), OutcomeVerdict::Pause("miss_request_budget_16_mib"));
+        assert_eq!(judge_outcome(&outcome(), 1), OutcomeVerdict::Continue);
+        let mut o = outcome();
+        o.stop_play = true;
+        assert_eq!(judge_outcome(&o, 0), OutcomeVerdict::Stop("reread_worker_stopped"));
+    }
+
+    #[test]
+    fn unconfirmed_completion_cpu_failure_and_the_daily_budget_win_over_every_pause_reason() {
+        for reason in ["unconfirmed_io_completion", "thread_cpu_time_unavailable"] {
+            let mut o = outcome();
+            (o.stopped_reason, o.stop_play, o.cancel_wait_max_ms) = (Some(reason), true, 500.0);
+            (o.opened_files, o.oplock_rejected) = (2, 2);
+            assert_eq!(judge_outcome(&o, 5), OutcomeVerdict::Stop(reason));
+        }
+        let mut o = outcome();
+        (o.budget_exhausted, o.cancel_wait_max_ms, o.stopped_reason, o.stop_play) = (true, 500.0, Some("cancel_completion_over_100ms"), true);
+        assert_eq!(judge_outcome(&o, 2), OutcomeVerdict::Stop(REREAD_DAILY_BUDGET_REASON));
+    }
+
+    #[test]
+    fn the_pause_wait_doubles_from_60_s_up_to_600_s() {
+        assert_eq!((0..6).map(pause_wait_ms).collect::<Vec<_>>(), [60_000, 120_000, 240_000, 480_000, 600_000, 600_000]);
+        assert_eq!(pause_wait_ms(u32::MAX), REREAD_PAUSE_MAX_MS);
+    }
+
+    #[test]
+    fn the_miss_window_drops_an_entry_exactly_600_s_after_it_was_added() {
+        let mut window = VecDeque::from([(1_000, 10), (400_000, 5)]);
+        assert_eq!(miss_bytes_in_window(&mut window, 600_999), 15, "599.999초 지난 항목은 아직 셈");
+        assert_eq!(miss_bytes_in_window(&mut window, 601_000), 5, "600초가 되면 빠짐");
+        assert_eq!(miss_bytes_in_window(&mut window, 1_000_000), 0);
     }
 }

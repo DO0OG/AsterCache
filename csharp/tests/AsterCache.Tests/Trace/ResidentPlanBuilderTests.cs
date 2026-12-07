@@ -876,6 +876,38 @@ public sealed class ResidentPlanBuilderTests
         AssertTheResidentServiceAccepts(set);
     }
 
+    // 한 칸씩 띄운 블록 (0, 2, 4, ...) 을 count 개 고른 대기 시간 순위: 이웃 블록이 없어 블록마다 범위 하나가 되고 틈은 모두 블록 하나
+    private static List<List<long>> WaitRangesOfSparseBlocks(int count, long capBytes)
+    {
+        const long length = 3L << 30;
+        var files = new Dictionary<string, LoadRefillFileStat>(StringComparer.OrdinalIgnoreCase) { [Data] = new(length, 123) };
+        var source = new LoadPhaseSetFile(BuiltAt, files, [], 3, WaitRanked: [.. Enumerable.Range(0, count).Select(i => new LoadPhaseCandidate(Data, 2L * i, count - i))]);
+        ResidentPlanGameInput game = Game(source, new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { [Data] = null }, capBytes);
+
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, length), _ => [0, 0], _ => Layout(1)));
+
+        AssertTheResidentServiceAccepts(set);
+        return [.. Assert.IsType<List<object?>>(set["ranges"]).Select(row => Assert.IsType<List<object?>>(row).Select(cell => (long)cell!).ToList())];
+    }
+
+    [Fact]
+    public void OverTheRangeLimitTheSmallGapsAreFilledWithinTheByteCapAndInsideTheLimitNothingChanges()
+    {
+        const int count = 16500;
+
+        List<List<long>> inside = WaitRangesOfSparseBlocks(100, 2L << 30);
+        List<List<long>> filled = WaitRangesOfSparseBlocks(count, 2L << 30);
+        List<List<long>> trimmed = WaitRangesOfSparseBlocks(count, count * BlockBytes);
+
+        Assert.Equal(100, inside.Count); // 상한 안: 틈을 메우지 않음
+        Assert.All(inside, range => Assert.Equal((BlockBytes, (long)LoadPhaseWaitRank.TopGrade), (range[2], range[3])));
+        Assert.Equal(16384, filled.Count);
+        Assert.Equal(count + (count - 16384), filled.Sum(range => range[2]) / BlockBytes); // 합친 쌍마다 틈의 블록 하나가 더해짐
+        Assert.All(Enumerable.Range(0, count), i => Assert.Contains(filled, range => range[1] <= 2L * i * BlockBytes && 2L * i * BlockBytes < range[1] + range[2])); // 고른 블록은 모두 범위 안에 있음
+        Assert.True(trimmed.Count <= 16384 && trimmed.Sum(range => range[2]) <= count * BlockBytes); // 틈을 메워 바이트 상한을 넘으면 점수가 낮은 범위부터 뺌
+        Assert.True(trimmed.Sum(range => range[2]) > 0.99 * count * BlockBytes);
+    }
+
     [Fact]
     public void WaitRankedCandidatesUseTheirOwnExclusionsAndWithoutThemTheOriginalExclusionsApply()
     {

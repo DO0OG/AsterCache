@@ -346,27 +346,33 @@ public static class ResidentPlanBuilder
             before += selected[i].Length;
         }
 
+        // 대기 시간 순위의 후보는 범위 수가 상한을 넘을 때 등급 단위 키우기 대신, 이어진 블록을 범위로 묶고 틈이 작은 이웃부터 틈을 메워 합칩니다 (WaitRankedRangeFit).
+        // 틈의 블록도 읽을 범위라서 합친 뒤 바이트 상한이나 매핑 유지 상한을 넘으면 점수가 낮은 범위부터 빼고, 남은 범위에 등급을 다시 매깁니다. 상한 안이면 아무것도 바꾸지 않습니다.
         List<(ReadRange Range, int Grade, double Score)> graded = [];
-        for (int unit = 1; unit <= MaxGradeUnitBlocks; unit *= 2)
+        if (waitRanked)
         {
-            graded = GradedRanges(selected, grades, unit);
-            if (graded.Count <= MaxGradedRanges)
+            graded = GradedRanges(selected, grades, 1);
+            if (graded.Count > MaxGradedRanges)
             {
-                break;
+                graded = WaitRankedRangeFit.Merge(selected, MaxGradedRanges, WaitRankedRangeFit.MaxGapBytes);
+                graded = WaitRankedRangeFit.Regrade(DropLowestRanges(graded, MaxGradedRanges, totalCap, holdCap, path => holdOf.GetValueOrDefault(path)));
             }
         }
-
-        if (graded.Count > MaxGradedRanges)
+        else
         {
-            HashSet<int> removed = [.. graded.Select((range, index) => (range.Grade, range.Score, Index: index))
-                .OrderBy(item => item.Score)
-                .ThenBy(item => item.Grade)
-                .ThenByDescending(item => item.Index)
-                .Take(graded.Count - MaxGradedRanges)
-                .Select(item => item.Index)];
-            graded = [.. graded.Where((_, index) => !removed.Contains(index))];
-            bytes = graded.Sum(range => range.Range.Length);
+            for (int unit = 1; unit <= MaxGradeUnitBlocks; unit *= 2)
+            {
+                graded = GradedRanges(selected, grades, unit);
+                if (graded.Count <= MaxGradedRanges)
+                {
+                    break;
+                }
+            }
+
+            graded = DropLowestRanges(graded, MaxGradedRanges, long.MaxValue, long.MaxValue, _ => false);
         }
+
+        bytes = graded.Sum(range => range.Range.Length);
 
         List<ReadRange> ranges = [.. graded.Select(g => g.Range)];
         if (ranges.Count == 0)
@@ -644,6 +650,44 @@ public static class ResidentPlanBuilder
         }
 
         return merged;
+    }
+
+    /// 범위 수가 maxCount 를, 전체 바이트가 maxBytes 를, 매핑을 유지하는 파일 (holdable) 의 바이트가 maxHoldBytes 를 넘는 동안 점수가 낮은 범위부터 뺍니다 (점수가 같으면 등급이 낮은 것, 그다음 뒤에 있는 것).
+    /// 넘은 제한을 줄이지 못하는 범위 (매핑 유지 바이트만 넘었는데 매핑을 유지하지 않는 파일의 범위) 는 빼지 않습니다. 모두 안에 들면 그대로 돌려줍니다.
+    private static List<(ReadRange Range, int Grade, double Score)> DropLowestRanges(List<(ReadRange Range, int Grade, double Score)> graded, int maxCount,
+        long maxBytes, long maxHoldBytes, Func<string, bool> holdable)
+    {
+        long bytes = graded.Sum(range => range.Range.Length);
+        long holdBytes = graded.Where(range => holdable(range.Range.Path)).Sum(range => range.Range.Length);
+        int count = graded.Count;
+        if (count <= maxCount && bytes <= maxBytes && holdBytes <= maxHoldBytes)
+        {
+            return graded;
+        }
+
+        var removed = new HashSet<int>();
+        foreach (int index in Enumerable.Range(0, graded.Count).OrderBy(i => graded[i].Score).ThenBy(i => graded[i].Grade).ThenByDescending(i => i))
+        {
+            (ReadRange range, _, _) = graded[index];
+            bool hold = holdable(range.Path);
+            bool helps = count > maxCount || bytes > maxBytes || (holdBytes > maxHoldBytes && hold);
+            if (!helps)
+            {
+                if (count <= maxCount && bytes <= maxBytes && holdBytes <= maxHoldBytes)
+                {
+                    break;
+                }
+
+                continue;
+            }
+
+            removed.Add(index);
+            count--;
+            bytes -= range.Length;
+            holdBytes -= hold ? range.Length : 0;
+        }
+
+        return [.. graded.Where((_, index) => !removed.Contains(index))];
     }
 
     /// 앞에서 before 바이트를 채운 뒤 들어가는 블록의 등급: 전체 total 바이트를 8등분해 앞 8분의 1 이 7, 마지막 8분의 1 이 0 입니다.

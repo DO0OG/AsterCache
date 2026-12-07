@@ -49,7 +49,7 @@ impl DiskProbe {
     }
 }
 
-/// 게임이 쓰는 물리 디스크 번호의 정렬된 목록: 디스크 표본기를 나누는 열쇠입니다 (같은 디스크의 게임이 한 표본기를 씀).
+/// 게임이 쓰는 물리 디스크 번호의 정렬된 목록: 디스크 표본기를 나누는 키입니다 (같은 디스크의 게임이 한 표본기를 씀).
 fn disk_set(numbers: &[u32]) -> Vec<u32> {
     let mut set = numbers.to_vec();
     set.sort_unstable();
@@ -197,7 +197,7 @@ impl IdleKeep {
     }
 }
 
-/// 게임마다 대상 후보의 범위(파일 열쇠, 시작, 끝)가 주어지면, 앞 게임부터 겹치는 바이트를 한 번만 세어 합계가 `cap` 을 넘지 않는 게임을 고릅니다.
+/// 게임마다 대상 후보의 범위(파일 키, 시작, 끝)가 주어지면, 앞 게임부터 겹치는 바이트를 한 번만 세어 합계가 `cap` 을 넘지 않는 게임을 고릅니다.
 /// 합계를 넘기는 게임은 빠지고 뒤의 더 작은 게임이 들어갈 수 있습니다.
 fn select_within_cap(ranges_per_game: &[FileSpans], cap: u64) -> Vec<bool> {
     let mut seen: HashMap<FileKey, BTreeMap<u64, u64>> = HashMap::new();
@@ -231,10 +231,10 @@ fn evaluate_lap(state: &mut IdleGame, name: &str) -> Option<String> {
     })
 }
 
-/// 파일을 가리키는 열쇠: (볼륨 번호, 파일 ID). 파일 ID 는 볼륨 안에서만 유일하므로 볼륨을 함께 비교합니다.
+/// 파일을 가리키는 키: (볼륨 번호, 파일 ID). 파일 ID 는 볼륨 안에서만 유일하므로 볼륨을 함께 비교합니다.
 type FileKey = (u32, u64);
 
-/// 한 게임의 대상 범위: (파일 열쇠, 시작, 끝) 목록.
+/// 한 게임의 대상 범위: (파일 키, 시작, 끝) 목록.
 type FileSpans = Vec<(FileKey, u64, u64)>;
 
 /// 한 번의 엔진 주기에 모은, 운영체제에서 읽은 입력: 테스트가 값을 직접 넣을 수 있게 판단과 분리합니다.
@@ -1019,7 +1019,7 @@ mod tests {
         let plan = Arc::new(two_prewarmed_games(&dir, GIB));
         let mut engine = idle_engine(&dir, &stop, &plan);
         engine.warm_requests.clear();
-        engine.idle_keep.not_before_ms = u64::MAX; // 이 시험은 회차를 내지 않고 점검 대상만 봄
+        engine.idle_keep.not_before_ms = u64::MAX; // 이 테스트는 회차를 내지 않고 점검 대상만 봄
         engine.idle_keep.dirty = true;
         engine.refresh_idle_targets(&plan, 0);
         engine.idle_keep.targets = vec![COD.to_string()];

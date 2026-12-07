@@ -179,6 +179,11 @@ struct RereadPlayState {
     active_seconds: Option<f64>,
     /// 회차를 건너뛰거나 취소한 사유별 횟수.
     skipped_reasons: BTreeMap<String, u32>,
+    /// 회차 판단 결과별 횟수와, 고를 범위가 없던 마지막 판단 때의 후보 수.
+    decisions: BTreeMap<String, u32>,
+    no_range_candidates_last: Option<u64>,
+    /// 마지막 발행 시각(없으면 첫 표본 시각): 시간 기준 발행의 기준.
+    last_issue_ms: Option<u64>,
     consecutive_miss_rounds: u32,
     candidate_r4a1_bytes: u64,
     candidate_r4a2_bytes: u64,
@@ -213,6 +218,10 @@ impl RereadPlayState {
             self.cancelled_ticket = generation;
             self.note_skip(&format!("{reason}_during_round"));
         }
+    }
+
+    fn note_decision(&mut self, name: &str) {
+        *self.decisions.entry(name.to_string()).or_default() += 1;
     }
 
     fn note_skip(&mut self, reason: &str) {
@@ -1029,17 +1038,31 @@ impl<'a> Engine<'a> {
             return;
         }
 
-        match decide_round(play.reread.previous, Some(current), &candidates, play.load.first_long_load_ended(), pressure.is_some()) {
+        let last_issue_ms = *play.reread.last_issue_ms.get_or_insert(current.at_ms);
+        let decision = decide_round(play.reread.previous, Some(current), &candidates, play.load.first_long_load_ended(), pressure.is_some(), last_issue_ms);
+        match &decision {
+            RoundDecision::Reset(_) => play.reread.note_decision("baseline_reset"),
+            RoundDecision::SkipPressure(_) => play.reread.note_decision("pressure_skip"),
+            RoundDecision::SkipNoRange(_) => {
+                play.reread.note_decision("no_range");
+                play.reread.no_range_candidates_last = Some(candidates.len() as u64);
+            }
+            RoundDecision::WaitMinGap => play.reread.note_decision("min_gap_wait"),
+            RoundDecision::WaitThreshold => play.reread.note_decision("threshold_wait"),
+            RoundDecision::Issue { by_time, .. } => play.reread.note_decision(if *by_time { "issue_by_time" } else { "issue" }),
+        }
+        match decision {
             RoundDecision::Reset(sample) => play.reread.previous = sample,
-            RoundDecision::Skip(sample) => {
-                // 압박 판정은 후보 고르기보다 앞이라, 압박이 있을 때의 Skip 은 압박 때문입니다.
+            RoundDecision::SkipPressure(sample) => {
+                // 압박 판정은 후보 고르기보다 앞이라, 압박이 있을 때의 건너뜀은 압박 때문입니다.
                 if let Some(reason) = pressure {
                     play.reread.note_skip(reason);
                 }
                 play.reread.previous = Some(sample);
             }
-            RoundDecision::Wait => {}
-            RoundDecision::Issue { ranges, deferred, s0_bytes, reused_bytes } => {
+            RoundDecision::SkipNoRange(sample) => play.reread.previous = Some(sample),
+            RoundDecision::WaitMinGap | RoundDecision::WaitThreshold => {}
+            RoundDecision::Issue { ranges, deferred, s0_bytes, reused_bytes, .. } => {
                 'publish: {
                     if let Some(reason) = self.reread_stop_gate(&play, plan, now_ms) {
                         self.stop_reread(&mut play, reason);
@@ -1085,6 +1108,7 @@ impl<'a> Engine<'a> {
                         play.reread.s0_bytes_last = s0_bytes;
                         play.reread.reused_bytes_last = reused_bytes;
                         play.reread.rounds = play.reread.rounds.saturating_add(1);
+                        play.reread.last_issue_ms = Some(current.at_ms);
                         // 기준은 회차가 끝난 뒤 새 표본으로 다시 잡습니다.
                         play.reread.previous = None;
                         sync_reread_record(&mut play);
@@ -2149,7 +2173,8 @@ fn bill_reread_requests(play: &mut PlayState, ledger: &mut Ledger) -> bool {
 fn reread_summary(state: &RereadPlayState) -> String {
     let active = state.active_seconds.or_else(|| state.started_at.map(|at| at.elapsed().as_secs_f64())).unwrap_or(0.0);
     let skipped = if state.skipped_reasons.is_empty() { "none".to_string() } else { state.skipped_reasons.iter().map(|(reason, n)| format!("{reason}={n}")).collect::<Vec<_>>().join(",") };
-    format!("active {active:.0} s, {} rounds, cache {} MiB, disk {} KiB, skipped {skipped}", state.rounds, state.cache_hit_bytes >> 20, state.miss_request_bytes >> 10)
+    let decisions = if state.decisions.is_empty() { "none".to_string() } else { state.decisions.iter().map(|(name, n)| format!("{name}={n}")).collect::<Vec<_>>().join(",") };
+    format!("active {active:.0} s, {} rounds, cache {} MiB, disk {} KiB, skipped {skipped}, decisions {decisions}", state.rounds, state.cache_hit_bytes >> 20, state.miss_request_bytes >> 10)
 }
 
 fn sync_reread_record(play: &mut PlayState) {
@@ -2188,6 +2213,8 @@ fn sync_reread_record(play: &mut PlayState) {
     record.reread_requested_bytes = Some(play.reread.requested_done.saturating_add(in_flight));
     record.reread_active_seconds = play.reread.active_seconds.or_else(|| play.reread.started_at.map(|at| at.elapsed().as_secs_f64()));
     record.reread_skipped_reasons = play.reread.skipped_reasons.clone();
+    record.reread_decisions = play.reread.decisions.clone();
+    record.reread_no_range_candidates_last = play.reread.no_range_candidates_last;
 }
 
 fn absorb_reread_outcome(play: &mut PlayState, outcome: &RereadOutcome, _now_ms: u64) -> Option<&'static str> {

@@ -64,6 +64,10 @@ pub const REREAD_ALPHA: f64 = 0.25;
 pub const REREAD_SAMPLE_EVERY_MS: u64 = 500;
 pub const REREAD_PROCESS_SAMPLE_MAX_AGE_MS: u64 = 3_000;
 pub const REREAD_MIN_ROUND_GAP_MS: u64 = 2000;
+/// 마지막 발행(없으면 다시 읽기 시작) 뒤 이 시간이 지나면 재사용 문턱에 닿지 않아도 회차를 냅니다.
+/// 근거는 W278 실험입니다: 메모리 압박에서 5~45초 간격으로 캐시를 거쳐 다시 읽은 범위는 남았고, 120초 간격이면 거의 다 대기 목록에서 밀려났습니다.
+/// 30초는 그 안에서 45초 한도보다 짧게 잡은 값입니다.
+pub const REREAD_MAX_IDLE_MS: u64 = 30_000;
 /// 지킬 양이 현재 대기 목록의 1/3 을 넘지 않게 합니다.
 pub const REREAD_BETA_NUMERATOR: u64 = 1;
 pub const REREAD_BETA_DENOMINATOR: u64 = 3;

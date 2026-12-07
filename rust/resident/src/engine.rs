@@ -207,7 +207,7 @@ struct RereadPlayState {
     unconfirmed: u32,
     /// 판정 보류 표본 수와, 범위(파일 번호, 시작 오프셋)별 연속 보류 횟수.
     undecided_samples: u32,
-    /// 미확인 뒤 다른 위치에서 표본을 다시 읽은 횟수와, 그중 적중이 확인돼 살아난 횟수.
+    /// 미확인 뒤 다른 위치에서 표본을 다시 읽은 횟수와, 그중 둘째 표본이 적중이어서 범위를 계속 읽은 횟수(재확인에서 적중한 횟수).
     rechecks: u32,
     rechecks_survived: u32,
     undecided_streak: HashMap<(usize, u64), u32>,
@@ -2200,11 +2200,13 @@ fn reread_summary(state: &RereadPlayState) -> String {
     let skipped = if state.skipped_reasons.is_empty() { "none".to_string() } else { state.skipped_reasons.iter().map(|(reason, n)| format!("{reason}={n}")).collect::<Vec<_>>().join(",") };
     let decisions = if state.decisions.is_empty() { "none".to_string() } else { state.decisions.iter().map(|(name, n)| format!("{name}={n}")).collect::<Vec<_>>().join(",") };
     format!(
-        "active {active:.0} s, {} rounds, cache {} MiB, disk {} KiB, undecided {}, skipped {skipped}, decisions {decisions}",
+        "active {active:.0} s, {} rounds, cache {} MiB, disk {} KiB, undecided {}, rechecked {}/{}, skipped {skipped}, decisions {decisions}",
         state.rounds,
         state.cache_hit_bytes >> 20,
         state.miss_request_bytes >> 10,
-        state.undecided_samples
+        state.undecided_samples,
+        state.rechecks_survived,
+        state.rechecks
     )
 }
 

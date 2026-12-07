@@ -19,6 +19,8 @@ pub struct ReadObservation {
     pub undecided: bool,
     /// R4 전용: 캐시 적중도 판정 보류도 아니지만 분류 시점에 읽기가 이미 완료돼 있었는가(스레드가 밀려 늦었을 수 있음). 같은 범위의 다른 위치에서 표본을 한 번 더 읽어 확인합니다.
     pub recheckable: bool,
+    /// 분류에 쓴 값: 호출 직전부터 완료 여부를 다시 읽은 직후까지의 시간(실측용). `elapsed_ms` 는 완료를 기다린 뒤 갱신됩니다.
+    pub checked_ms: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -37,7 +39,7 @@ pub trait GuardedReadBackend {
 
 /// 게임이 실행 중이 아닐 때의 읽기는 분류 시점에 완료됐고 호출부터 그 시점까지 짧으면 캐시 적중입니다.
 /// R4 는 분류 시점에 완료돼 있어야 하고, 반환 때 대기 중이 아니었으면 호출이 짧아야(`max_ms`), 대기 중이었으면 분류 시점까지 `REREAD_PENDING_HIT_MAX_MS` 미만이어야 합니다.
-/// 겹친 핸들의 캐시 읽기는 반환 때 대기 중으로 보이는데, 실측에서 수 마이크로초 안에 끝났고 캐시에 없는 읽기는 100 마이크로초 이상 걸렸습니다.
+/// 비동기 핸들의 캐시 읽기는 반환 때 대기 중으로 보이는데, 실측에서 수 마이크로초 안에 끝났고 캐시에 없는 읽기는 100 마이크로초 이상 걸렸습니다.
 pub fn is_cache_hit(pending_at_return: bool, completed_at_check: bool, issue_ms: f64, elapsed_ms: f64, max_ms: f64, reread: bool) -> bool {
     if reread {
         completed_at_check && if pending_at_return { elapsed_ms < REREAD_PENDING_HIT_MAX_MS } else { issue_ms < max_ms }
@@ -628,6 +630,7 @@ mod tests {
                 cancel_wait_ms: 0.0,
                 undecided: false,
                 recheckable: false,
+                checked_ms: 0.0,
             })
         }
     }

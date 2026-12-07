@@ -430,7 +430,7 @@ impl GuardedFile {
 
         // 호출 직후 완료돼 있어도 호출이 오래 걸렸으면 디스크 읽기입니다 (읽는 스레드가 밀린 사이에 끝났을 수 있음).
         let pending_at_return = error == ERROR_IO_PENDING || status_at_return == STATUS_PENDING;
-        // 캐시에서 완료되는 겹친 읽기는 ReadFile 가 대기 중으로 돌아온 직후에 끝날 수 있습니다.
+        // 캐시에서 완료되는 비동기 읽기는 ReadFile 가 대기 중으로 돌아온 직후에 끝날 수 있습니다.
         // R4 는 반환 당시 판정을 그대로 쓰므로 여기서는 상태만 다시 관측합니다.
         let status_at_check = unsafe { std::ptr::read_volatile(std::ptr::addr_of!((*overlapped).internal)) };
         let completed_at_check = status_at_check != STATUS_PENDING;
@@ -447,6 +447,7 @@ impl GuardedFile {
             cancel_wait_ms: 0.0,
             undecided,
             recheckable: shared.reread && !cache_hit && !undecided && completed_at_check,
+            checked_ms,
         };
         if !cache_hit {
             stop.on_disk_read(u64::from(length)); // 취소 완료를 기다리다 서비스가 끝나도 이 요청은 청구되게 먼저 알립니다.

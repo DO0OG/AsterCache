@@ -1,6 +1,7 @@
 //! 실측용 예제(제품 명령이 아님, CI 에서 돌지 않음): 게임 중 다시 읽기의 표본 읽기(4 KiB)가 파일 캐시에 있는 페이지에서도
 //! "캐시 적중으로 확인됨"으로 분류되는지 조건별로 잽니다. 다시 읽기 경로의 실제 함수(`GuardedFile::open_reread`, `read_at_reread`)를 부릅니다.
 //!
+//! `--hdd <큰 읽기 전용 파일>` 은 그 파일 전체에 고르게 흩은 4 KiB 표본 200개를 두 번 읽어 판정에 쓰인 시간(`issue_ms`, `checked_ms`)과 세 구간 건수를 찍습니다(다른 조건은 실행하지 않음).
 //! 사용: `reread_class_lab --dir <임시 폴더> [--mib <크기>] [--samples <N>] [--cold <파일 캐시에 없을 큰 읽기 전용 파일>] [--busy]`
 //! `--busy` 는 코어 수만큼 계산 스레드를 돌려 CPU 를 모두 바쁘게 한 상태에서 표본 200개를 잽니다(약 수 초).
 //! `--cold` 파일은 읽기만 하며(시스템 설치 캐시 같은 게임 파일이 아닌 것), 캐시에 없는 읽기의 시간 분포를 얻는 데 씁니다.
@@ -102,9 +103,59 @@ fn run_with_stride(condition: &str, path: &Path, roots: &[String], samples: u64,
     guarded.close();
 }
 
+/// 하드디스크의 큰 파일에서 파일 전체에 고르게 흩은 4 KiB 표본 200개를 두 번 읽어(둘째는 파일 캐시에 있음) 판정에 쓰인 시간과 세 구간 건수를 찍습니다.
+/// 읽기 전용이고 내용은 버립니다(해석하지 않음). 읽은 양은 200 × 4 KiB 입니다.
+fn run_hdd(path: &Path) {
+    let roots = vec![normalize_path(&path.parent().unwrap().to_string_lossy())];
+    let length = std::fs::metadata(path).unwrap().len();
+    let mut guarded = match GuardedFile::open_reread(&expected(path), &roots) {
+        Ok(file) => file,
+        Err(reason) => return say(json!({"hdd_open_error": format!("{reason:?}")})),
+    };
+    let samples = 200u64;
+    for pass in ["first_read", "second_read_cached"] {
+        let (mut hit, mut undecided, mut unconfirmed_done, mut unconfirmed_pending) = (0, 0, 0, 0);
+        let (mut issue, mut checked, mut elapsed) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..samples {
+            let offset = (i * (length / samples)) / 4096 * 4096;
+            let result = guarded.read_at_reread(offset, 4096, 0, &mut Never);
+            let observation = match &result {
+                ReadResult::Completed(o) => Some(*o),
+                ReadResult::Failed { observation, .. } | ReadResult::Stopped { observation, .. } => *observation,
+            };
+            let Some(o) = observation else { continue };
+            if o.cache_hit {
+                hit += 1;
+            } else if o.undecided {
+                undecided += 1;
+            } else if o.recheckable {
+                unconfirmed_done += 1;
+            } else {
+                unconfirmed_pending += 1;
+            }
+            issue.push(o.issue_ms);
+            checked.push(o.checked_ms);
+            elapsed.push(o.elapsed_ms);
+        }
+        let dist = |mut values: Vec<f64>| {
+            values.sort_by(|a, b| a.total_cmp(b));
+            let at = |p: f64| values.get(((values.len() as f64 - 1.0) * p) as usize).copied().unwrap_or(0.0);
+            json!({"min": at(0.0), "p50": at(0.5), "p99": at(0.99), "max": at(1.0)})
+        };
+        say(
+            json!({"hdd_pass": pass, "samples": samples, "hit": hit, "undecided": undecided, "unconfirmed_completed_at_check": unconfirmed_done, "unconfirmed_not_completed_at_check": unconfirmed_pending,
+            "issue_ms": dist(issue), "checked_ms": dist(checked), "completion_elapsed_ms": dist(elapsed)}),
+        );
+    }
+    guarded.close();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let value = |key: &str| args.iter().position(|a| a == key).and_then(|i| args.get(i + 1)).cloned();
+    if let Some(hdd) = value("--hdd") {
+        return run_hdd(Path::new(&hdd));
+    }
     let dir = std::path::PathBuf::from(value("--dir").expect("--dir"));
     let mib: u64 = value("--mib").map_or(64, |v| v.parse().unwrap());
     let samples: u64 = value("--samples").map_or(50, |v| v.parse().unwrap());

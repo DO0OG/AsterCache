@@ -63,8 +63,6 @@ pub struct Tracker {
     present_now: bool,
     read_last: HashMap<Key, u64>,
     last_sample_ms: Option<u64>,
-    /// 가장 최근의 완전한 표본에 업데이트 프로세스가 실행 중이던 게임.
-    update_running: HashSet<String>,
 }
 
 impl Tracker {
@@ -87,11 +85,6 @@ impl Tracker {
         self.play.is_some() || self.waiting_for_clear
     }
 
-    /// 가장 최근의 완전한 표본에서 그 게임의 등록된 업데이트 프로세스가 실행 중이었는가 (새로 실행됐는지와 무관하게 실행 중이면 참).
-    pub fn update_process_running(&self, game: &str) -> bool {
-        self.update_running.contains(game)
-    }
-
     /// 등록 게임 둘이 겹쳐 있는가: 새 읽기를 하지 않습니다 (R-8).
     pub fn overlapping(&self) -> bool {
         self.overlap
@@ -106,7 +99,6 @@ impl Tracker {
 
         out.elapsed_ms = self.last_sample_ms.map_or(0, |t| now_ms.saturating_sub(t));
         self.last_sample_ms = Some(now_ms);
-        self.update_running = plan.games.iter().filter(|g| procs.iter().any(|p| g.update_process_names.contains(&p.name))).map(|g| g.name.clone()).collect();
         let running = running_games(plan, procs);
 
         let mut new_updates = Vec::new();

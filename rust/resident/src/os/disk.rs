@@ -12,6 +12,9 @@ use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_DELETE, FI
 use windows_sys::Win32::System::Ioctl::{DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE_OFF};
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
+/// 성공한 조회가 이만큼 쌓이면 하나만 남기고 `IOCTL_DISK_PERFORMANCE_OFF` 로 맞춥니다.
+const PERFORMANCE_REFS_MAX: u32 = 32;
+
 pub struct DiskMonitor {
     /// 디스크 번호, 장치 핸들, 성공한 조회 수(= 닫을 때 맞출 참조 수).
     devices: Vec<(u32, HANDLE, AtomicU32)>,
@@ -83,8 +86,14 @@ fn query(number: u32, handle: HANDLE, calls: &AtomicU32) -> Option<DiskCounters>
     let ok = unsafe {
         DeviceIoControl(handle, IOCTL_DISK_PERFORMANCE, std::ptr::null(), 0, std::ptr::from_mut(&mut perf).cast(), size_of::<DISK_PERFORMANCE>() as u32, &mut returned, std::ptr::null_mut())
     } != 0;
-    if ok {
-        calls.fetch_add(1, Ordering::Relaxed);
+    if ok && calls.fetch_add(1, Ordering::Relaxed) + 1 >= PERFORMANCE_REFS_MAX {
+        // 켠 횟수만큼 끄는 호출이 쌓이지 않게(오래 열어 두는 감시에서 닫을 때 한꺼번에 끄느라 멈추지 않도록), 하나만 남기고 나머지를 지금 끕니다: 참조가 하나 남아 누계는 계속 셉니다.
+        let extra = calls.swap(1, Ordering::Relaxed).saturating_sub(1);
+        let mut returned = 0u32;
+        for _ in 0..extra {
+            // SAFETY: 성공한 조회마다 한 번씩 끔(드라이버 참조 수를 원래대로).
+            unsafe { DeviceIoControl(handle, IOCTL_DISK_PERFORMANCE_OFF, std::ptr::null(), 0, std::ptr::null_mut(), 0, &mut returned, std::ptr::null_mut()) };
+        }
     }
 
     (ok && perf.BytesRead >= 0 && perf.BytesWritten >= 0 && perf.IdleTime >= 0 && perf.QueryTime >= 0).then_some(DiskCounters {

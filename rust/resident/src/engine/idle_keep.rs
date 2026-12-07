@@ -34,6 +34,10 @@ impl DiskProbe {
 
     /// 디스크 누계를 한 번 읽고, 직전 표본과의 차이로 상태를 정합니다. 디스크를 열지 못하거나 조회에 실패하면 모름입니다.
     fn observe(&mut self, numbers: &[u32], now_ms: u64) {
+        // 같은 디스크를 쓰는 게임이 표본기를 함께 쓰므로 같은 주기에 두 번 읽지 않습니다.
+        if self.previous.as_ref().is_some_and(|(at_ms, _)| *at_ms == now_ms) {
+            return;
+        }
         if self.numbers != numbers || self.monitor.is_none() {
             self.numbers = numbers.to_vec();
             self.monitor = DiskMonitor::open(numbers);
@@ -45,6 +49,14 @@ impl DiskProbe {
     }
 }
 
+/// 게임이 쓰는 물리 디스크 번호의 정렬된 목록: 디스크 표본기를 나누는 열쇠입니다 (같은 디스크의 게임이 한 표본기를 씀).
+fn disk_set(numbers: &[u32]) -> Vec<u32> {
+    let mut set = numbers.to_vec();
+    set.sort_unstable();
+    set.dedup();
+    set
+}
+
 /// 게임 하나의 유지 상태. 다시 읽기의 공통 상태(`RereadPlayState`)에 한 바퀴 단위의 재예열 판정과 요약용 값을 더한 것입니다.
 pub(super) struct IdleGame {
     reread: RereadPlayState,
@@ -54,10 +66,11 @@ pub(super) struct IdleGame {
     stale: bool,
     cancel_logged: bool,
     started_logged: bool,
-    /// 지금 한 바퀴의 대상 바이트와, 그동안 판정한 바이트(캐시 적중으로 읽은 범위, 미스로 확인한 범위).
+    /// 진행 중인 회차를 발행한 시각(ms).
+    round_started_ms: u64,
+    /// 지금 한 바퀴의 대상 바이트와, 그동안 판정한 범위: (파일 번호, 시작) → (길이, 미스인가). 같은 범위를 여러 회차가 다시 처리해도 한 번만 셉니다.
     lap_target_bytes: Option<u64>,
-    lap_hit_bytes: u64,
-    lap_miss_bytes: u64,
+    lap_judged: HashMap<(usize, u64), (u64, bool)>,
     /// 한 바퀴의 판정이 재예열 조건에 닿았지만 아직 요청하지 못함 (한 시간에 한 번 제한).
     rewarm_wanted: bool,
     excluded_bytes: u64,
@@ -88,7 +101,11 @@ pub(super) struct IdleKeep {
     /// 이 시각 전에는 회차를 내지 않습니다: 게임이 끝난 뒤 정산과 종료 뒤 처리가 끝날 시간.
     not_before_ms: u64,
     last_sample_ms: Option<u64>,
-    probes: HashMap<String, DiskProbe>,
+    probes: HashMap<Vec<u32>, DiskProbe>,
+    /// 게임마다 마지막으로 유지 회차가 정상 종료한 시각 (대상이 된 시각에서 시작): 오래되면 10분 캐시 점검을 다시 허용합니다.
+    last_normal_ms: HashMap<String, u64>,
+    /// 유지가 대기열에 넣은 재예열 요청의 게임: 실행 직전에 전원 상태를 다시 확인합니다.
+    rewarm_pending: HashSet<String>,
     /// 물리 디스크별 최근 600초의 캐시 미스 요청 길이: 게임을 바꾸거나 계획이 바뀌어도 비우지 않습니다.
     miss_windows: HashMap<String, VecDeque<(u64, u64)>>,
     last_rewarm_ms: HashMap<String, u64>,
@@ -99,8 +116,35 @@ pub(super) struct IdleKeep {
 }
 
 impl IdleKeep {
-    pub(super) fn is_target(&self, game: &str) -> bool {
-        self.targets.iter().any(|target| target == game)
+    /// 이 게임이 유지 대상이라 10분 캐시 점검을 받지 않는가. 마지막 정상 회차 뒤 20분이 지났으면 대상이어도 점검을 다시 허용합니다.
+    pub(super) fn is_target(&self, game: &str, now_ms: u64) -> bool {
+        self.targets.iter().any(|target| target == game) && self.last_normal_ms.get(game).map_or(true, |at| now_ms.saturating_sub(*at) < IDLE_KEEP_PROBE_FALLBACK_MS)
+    }
+
+    /// 같은 게임에 자동 재예열을 요청해도 되는가 (유지와 10분 캐시 점검이 같은 시각을 씀: 게임마다 한 시간에 한 번).
+    pub(super) fn rewarm_allowed_for(&self, game: &str, now_ms: u64) -> bool {
+        rewarm_allowed(self.last_rewarm_ms.get(game).copied(), now_ms)
+    }
+
+    /// 자동 재예열 요청을 대기열에 실제로 넣었을 때 시각을 기록합니다.
+    pub(super) fn note_rewarm(&mut self, game: &str, now_ms: u64) {
+        self.last_rewarm_ms.insert(game.to_string(), now_ms);
+    }
+
+    /// 유지가 넣은 재예열 요청을 실행하려는데 배터리 전원이거나 전원 상태를 모르면 true (실행 직전에 전원을 다시 확인함). 대기열에서 사라진 요청의 표시는 지웁니다.
+    pub(super) fn rewarm_blocked_by_power(&mut self, queued_games: &[&str], request_game: Option<&str>) -> bool {
+        self.rewarm_pending.retain(|game| queued_games.contains(&game.as_str()));
+        request_game.is_some_and(|game| self.rewarm_pending.contains(game)) && power_hold_reason(on_ac_power()).is_some()
+    }
+
+    /// 진행 중인 유지 회차를 발행한 뒤 지난 시간 (회차가 없으면 None).
+    fn round_age_ms(&self, now_ms: u64) -> Option<u64> {
+        self.games.values().find(|game| game.reread.ticket.is_some()).map(|game| now_ms.saturating_sub(game.round_started_ms))
+    }
+
+    /// 그 게임에서 진행 중인 회차가 있고 같은 범위 목록 위에서 만든 상태인가 (게임 시작과 겹친 회차의 순번을 기다릴지 정함).
+    pub(super) fn round_pending_for(&self, game: &str, fingerprint: u64) -> bool {
+        self.games.get(game).is_some_and(|state| state.fingerprint == fingerprint && state.reread.ticket.is_some())
     }
 
     /// 작업 스레드에 진행 중인 유지 회차가 있는가 (취소했지만 결과를 아직 받지 못한 회차도 포함).
@@ -129,6 +173,7 @@ impl IdleKeep {
         self.probes.clear();
         self.low_memory = None;
         self.last_sample_ms = None;
+        self.last_normal_ms.clear();
     }
 
     /// 진행 중인 회차의 티켓에 있는 디스크 요청 가운데 아직 청구하지 않은 만큼을 배경 읽기로 청구합니다 (결과가 도착한 뒤에도 한 번만 청구됨).
@@ -152,10 +197,10 @@ impl IdleKeep {
     }
 }
 
-/// 게임마다 대상 후보의 범위(파일 번호 대신 파일 ID, 시작, 끝)가 주어지면, 앞 게임부터 겹치는 바이트를 한 번만 세어 합계가 `cap` 을 넘지 않는 게임을 고릅니다.
+/// 게임마다 대상 후보의 범위(파일 열쇠, 시작, 끝)가 주어지면, 앞 게임부터 겹치는 바이트를 한 번만 세어 합계가 `cap` 을 넘지 않는 게임을 고릅니다.
 /// 합계를 넘기는 게임은 빠지고 뒤의 더 작은 게임이 들어갈 수 있습니다.
 fn select_within_cap(ranges_per_game: &[FileSpans], cap: u64) -> Vec<bool> {
-    let mut seen: HashMap<u64, BTreeMap<u64, u64>> = HashMap::new();
+    let mut seen: HashMap<FileKey, BTreeMap<u64, u64>> = HashMap::new();
     let mut total = 0u64;
     ranges_per_game
         .iter()
@@ -174,8 +219,23 @@ fn select_within_cap(ranges_per_game: &[FileSpans], cap: u64) -> Vec<bool> {
         .collect()
 }
 
-/// 한 게임의 대상 범위: (파일 ID, 시작, 끝) 목록.
-type FileSpans = Vec<(u64, u64, u64)>;
+/// 한 바퀴의 판정(범위마다 한 번)을 모아 재예열이 필요한지 정합니다. 필요하면 요청 표시를 켜고 로그 줄을 돌려줍니다. 대상 바이트가 없으면(이미 판정함) 아무것도 하지 않습니다.
+fn evaluate_lap(state: &mut IdleGame, name: &str) -> Option<String> {
+    let target = state.lap_target_bytes.take()?;
+    let judged = std::mem::take(&mut state.lap_judged);
+    let miss: u64 = judged.values().filter(|(_, missed)| *missed).map(|(length, _)| *length).sum();
+    let hit: u64 = judged.values().filter(|(_, missed)| !*missed).map(|(length, _)| *length).sum();
+    rewarm_needed(target, hit + miss, miss).then(|| {
+        state.rewarm_wanted = true;
+        format!("{name}: idle keep finished a lap: {} MiB judged of {} MiB, {} MiB were not in the file cache", (hit + miss) >> 20, target >> 20, miss >> 20)
+    })
+}
+
+/// 파일을 가리키는 열쇠: (볼륨 번호, 파일 ID). 파일 ID 는 볼륨 안에서만 유일하므로 볼륨을 함께 비교합니다.
+type FileKey = (u32, u64);
+
+/// 한 게임의 대상 범위: (파일 열쇠, 시작, 끝) 목록.
+type FileSpans = Vec<(FileKey, u64, u64)>;
 
 /// 한 번의 엔진 주기에 모은, 운영체제에서 읽은 입력: 테스트가 값을 직접 넣을 수 있게 판단과 분리합니다.
 #[derive(Clone, Copy)]
@@ -199,6 +259,8 @@ impl Engine<'_> {
         self.idle_keep.last_refresh_ms = Some(now_ms);
 
         let mut eligible: Vec<(usize, FileSpans)> = Vec::new();
+        // 볼륨 이름(`D:` 등)마다 번호를 줍니다. 볼륨을 알 수 없으면 게임마다 따로 번호를 주어 다른 게임과 겹친 것으로 세지 않습니다.
+        let mut volumes: HashMap<String, u32> = HashMap::new();
         for (index, game) in plan.games.iter().enumerate() {
             if self.reread_worker.is_none() || !self.idle_keep_may_use(plan, game, now_ms) {
                 continue;
@@ -206,9 +268,16 @@ impl Engine<'_> {
             let (Some(full_set), Some(prewarmed)) = (game.warm_set(), self.prewarmed.get(&game.name).filter(|done| !done.is_empty())) else { continue };
             let live = self.live_set(&game.name, full_set, now_ms);
             let probe = RereadPlayState { prewarmed: prewarmed.clone(), ..RereadPlayState::default() };
+            let volume = match game.volume.trim().to_ascii_lowercase() {
+                name if name.is_empty() => 1_000_000 + index as u32,
+                name => {
+                    let next = volumes.len() as u32;
+                    *volumes.entry(name).or_insert(next)
+                }
+            };
             let pieces = reread_candidates_of(&probe, &live)
                 .iter()
-                .filter_map(|candidate| live.files.get(candidate.range.file).map(|file| (file.file_ref, candidate.range.offset, candidate.range.offset + candidate.range.length)))
+                .filter_map(|candidate| live.files.get(candidate.range.file).map(|file| ((volume, file.file_ref), candidate.range.offset, candidate.range.offset + candidate.range.length)))
                 .collect();
             eligible.push((index, pieces));
         }
@@ -224,20 +293,25 @@ impl Engine<'_> {
         if targets.is_empty() {
             self.idle_keep.release_resources();
         }
+        for name in &targets {
+            self.idle_keep.last_normal_ms.entry(name.clone()).or_insert(now_ms);
+        }
+        self.idle_keep.last_normal_ms.retain(|name, _| targets.contains(name));
         self.idle_keep.targets = targets;
         self.idle_keep.dirty = false; // 위에서 빠진 게임을 비우며 켠 표시는 이 계산으로 반영됨
     }
 
-    /// 이 게임에 유지를 쓸 수 있는가: 예열을 이번 실행에서 같은 계획 위에서 끝냈고, 파일 변경 감시가 서 있고, 업데이트 프로세스가 실행 중이 아니고, 디스크 번호를 앎.
+    /// 이 게임에 유지를 쓸 수 있는가: 예열을 이번 실행에서 같은 계획 위에서 끝냈고, 파일 변경 감시가 서 있고, 디스크 번호를 앎. 업데이트 중의 안전은 파일 변경 감시와 열린 파일의 식별 정보 대조, oplock 해제 때의 취소가 맡습니다.
     fn idle_keep_may_use(&self, plan: &Plan, game: &Game, now_ms: u64) -> bool {
         let Some(set) = game.warm_set() else { return false };
         let basis = PrewarmBasis { fingerprint: set.fingerprint, config_stamp: plan.config_stamp, roots: game.allowed_roots.clone() };
-        self.usable(game, now_ms) && !game.disk_numbers.is_empty() && !self.world.tracker.update_process_running(&game.name) && self.idle_keep.basis.get(&game.name) == Some(&basis)
+        self.usable(game, now_ms) && !game.disk_numbers.is_empty() && self.idle_keep.basis.get(&game.name) == Some(&basis)
     }
 
     /// 예열이 끝났을 때: 그 예열이 어느 계획 위에서 끝났는지 적고, 그 게임의 유지 상태(제외 목록과 순번)를 새 예열 결과로 다시 잡게 비웁니다.
     pub(super) fn idle_note_prewarmed(&mut self, game: &str, fingerprint: u64, config_stamp: ConfigStamp, roots: Vec<String>) {
         self.idle_keep.basis.insert(game.to_string(), PrewarmBasis { fingerprint, config_stamp, roots });
+        self.idle_keep.rewarm_pending.remove(game);
         self.idle_forget_game(game, "prewarm_finished");
     }
 
@@ -256,7 +330,6 @@ impl Engine<'_> {
             self.idle_keep.drop_game(&name);
         }
         self.idle_keep.targets.clear();
-        self.idle_keep.release_resources();
         self.idle_keep.dirty = true;
     }
 
@@ -267,30 +340,92 @@ impl Engine<'_> {
         self.idle_forget_all("game_exit");
     }
 
-    /// 한 엔진 주기마다: 진행 중인 유지 회차를 계속해도 되는지 봅니다. 등록 게임이 실행되었거나 계획·파일·표본 상태가 바뀌었으면 취소합니다.
+    /// 계획 파일과 설정 파일이 유지 회차를 내거나 계속하기에 맞는지 봅니다: 게임 중 캐시 유지(`reread_stop_gate`)와 같은 검사로, 60초 주기의 계획 확인을 기다리지 않고 지금 파일을 봅니다.
+    fn idle_plan_gate(&mut self, plan: &Plan) -> Option<&'static str> {
+        self.world.recheck_plan_stamp(&mut self.plan_file, plan, PLAN_START_REREAD_MAX_BYTES);
+        if !self.plan_active || self.world.plan_dirty {
+            return Some("plan_inactive_or_changed");
+        }
+        if config_stamp(&self.data_dir) != Some(plan.config_stamp) {
+            return Some("config_stamp_changed");
+        }
+        None
+    }
+
+    /// 한 엔진 주기마다: 진행 중인 유지 회차를 계속해도 되는지 봅니다. 등록 게임이 실행되었거나 계획·설정·파일·표본·메모리·디스크·전원 상태가 바뀌었으면 취소하고,
+    /// 대기 중인 예열 요청이 있는데 회차가 5초를 넘게 진행 중이어도 취소를 요청합니다.
     pub(super) fn guard_idle_round(&mut self) {
+        let now_ms = self.now_ms();
+        self.guard_idle_round_at(now_ms);
+    }
+
+    fn guard_idle_round_at(&mut self, now_ms: u64) {
         let Some(name) = self.idle_keep.games.iter().find(|(_, state)| state.reread.ticket.is_some()).map(|(name, _)| name.clone()) else { return };
-        let world = &self.world;
-        let reason = if world.tracker.game_active() || self.play.is_some() {
-            Some("game_detected")
-        } else if self.stop.is_stopped() {
-            Some("service_stopping")
-        } else if !self.plan_active || world.plan_dirty {
-            Some("plan_inactive_or_changed")
-        } else if world.sample != SampleState::Fresh {
-            Some("process_sample_unavailable")
-        } else if world.tracker.update_process_running(&name) {
-            Some("update_process_running")
-        } else if world.changed.contains_key(&name) || world.unwatched.contains(&name) {
-            Some("set_file_changed_or_unwatched")
-        } else if self.reread_gates.get(&name).map_or(true, |gate| gate.is_blocked()) {
-            Some("file_watch_publish_blocked")
-        } else {
-            None
+        let mut reason = {
+            let world = &self.world;
+            if world.tracker.game_active() || self.play.is_some() {
+                Some("game_detected")
+            } else if self.stop.is_stopped() {
+                Some("service_stopping")
+            } else if world.sample != SampleState::Fresh {
+                Some("process_sample_unavailable")
+            } else if world.changed.contains_key(&name) || world.unwatched.contains(&name) {
+                Some("set_file_changed_or_unwatched")
+            } else if self.reread_gates.get(&name).map_or(true, |gate| gate.is_blocked()) {
+                Some("file_watch_publish_blocked")
+            } else {
+                None
+            }
         };
+        let plan = self.plan.clone();
+        if reason.is_none() {
+            if let Some(plan) = plan.as_deref() {
+                reason = self.idle_plan_gate(plan);
+            }
+        }
+        if reason.is_none() && self.idle_keep.round_age_ms(now_ms).is_some_and(|age| age > IDLE_KEEP_ROUND_MAX_WITH_WAITING_WARM_MS) && self.warm_request_waiting(now_ms) {
+            reason = Some("waiting_prewarm_request");
+        }
         if let Some(reason) = reason {
             self.idle_cancel_round_of(Some(&name), reason);
         }
+    }
+
+    /// 진행 중인 유지 회차가 있으면 메모리·디스크·전원 상태를 봅니다. 회차가 시작된 뒤 다른 프로그램의 할당이나 디스크 쓰기가 늘거나 배터리로 바뀌어도 읽기를 계속하지 않으려는 것입니다.
+    pub(super) fn guard_idle_round_resources(&mut self) {
+        let Some(name) = self.idle_keep.games.iter().find(|(_, state)| state.reread.ticket.is_some() && !state.cancel_logged).map(|(name, _)| name.clone()) else { return };
+        let Some(plan) = self.plan.clone() else { return };
+        if self.idle_keep.low_memory.is_none() {
+            self.idle_keep.low_memory = LowMemoryNotice::create();
+        }
+        let now_ms = self.now_ms();
+        if let Some(reason) = self.idle_running_hold(&plan, &name, now_ms) {
+            self.idle_cancel_round_of(Some(&name), reason);
+        }
+    }
+
+    /// 실행할 때가 된 예열 요청이 대기열에 있는가.
+    fn warm_request_waiting(&self, now_ms: u64) -> bool {
+        self.warm_requests.iter().any(|request| request.retry_at_ms <= now_ms)
+    }
+
+    /// 진행 중인 회차를 계속해도 되는 메모리·디스크·전원 상태인가 (아니면 사유). 발행 전 검사와 같은 기준입니다.
+    fn idle_running_hold(&mut self, plan: &Plan, name: &str, now_ms: u64) -> Option<&'static str> {
+        if let Some(reason) = self.reread_pressure(now_ms, self.idle_keep.low_memory.as_ref()) {
+            return Some(reason);
+        }
+        let available = available_mib();
+        if idle_round_cap_bytes(available, plan.available_floor_mib()).is_none() {
+            return Some(if available.is_some() { "available_memory_low" } else { "available_memory_unknown" });
+        }
+        if let Some(reason) = power_hold_reason(on_ac_power()) {
+            return Some(reason);
+        }
+        let numbers = plan.game_index(name).map(|i| plan.games[i].disk_numbers.clone()).unwrap_or_default();
+        let key = disk_set(&numbers);
+        let probe = self.idle_keep.probes.entry(key).or_insert_with(DiskProbe::new);
+        probe.observe(&numbers, now_ms);
+        (probe.state == DiskState::Busy).then_some("disk_busy")
     }
 
     /// 진행 중인 유지 회차를 취소하고 취소한 줄을 한 번만 남깁니다 (결과는 나중에 도착해 한 번만 정산됨). `game` 이 있으면 그 게임의 회차만 대상입니다.
@@ -327,9 +462,8 @@ impl Engine<'_> {
         };
         for name in self.idle_keep.targets.clone() {
             let numbers = plan.game_index(&name).map(|i| plan.games[i].disk_numbers.clone()).unwrap_or_default();
-            self.idle_keep.probes.entry(name).or_insert_with(DiskProbe::new).observe(&numbers, now_ms);
+            self.idle_keep.probes.entry(disk_set(&numbers)).or_insert_with(DiskProbe::new).observe(&numbers, now_ms);
         }
-        self.idle_keep.probes.retain(|name, _| self.idle_keep.targets.contains(name));
         self.run_idle_round(plan, now_ms, inputs);
     }
 
@@ -361,9 +495,9 @@ impl Engine<'_> {
             stale: false,
             cancel_logged: false,
             started_logged: false,
+            round_started_ms: 0,
             lap_target_bytes: None,
-            lap_hit_bytes: 0,
-            lap_miss_bytes: 0,
+            lap_judged: HashMap::new(),
             rewarm_wanted: false,
             excluded_bytes: 0,
             summary_at_ms: now_ms,
@@ -372,23 +506,23 @@ impl Engine<'_> {
         }
     }
 
-    /// 발행 직전 검사: 이 게임의 회차를 내면 안 되게 하는 안전 사유 (없으면 None). 계획·감시·업데이트 상태는 게임 중 캐시 유지의 `reread_stop_gate` 와 같은 기준입니다.
-    fn idle_safety_gate(&self, plan: &Plan, game: &Game) -> Option<&'static str> {
-        let world = &self.world;
+    /// 발행 직전 검사: 이 게임의 회차를 내면 안 되게 하는 안전 사유 (없으면 None). 계획·설정·감시 상태는 게임 중 캐시 유지의 `reread_stop_gate` 와 같은 기준이고, 계획 파일과 설정 파일은 지금 다시 봅니다.
+    fn idle_safety_gate(&mut self, plan: &Plan, game: &Game) -> Option<&'static str> {
         if self.stop.is_stopped() {
             return Some("service_stopping");
         }
-        if !self.plan_active || world.plan_dirty || plan.generation != self.plan.as_ref().map_or(plan.generation, |current| current.generation) {
+        if plan.generation != self.plan.as_ref().map_or(plan.generation, |current| current.generation) {
             return Some("plan_inactive_or_changed");
         }
+        if let Some(reason) = self.idle_plan_gate(plan) {
+            return Some(reason);
+        }
+        let world = &self.world;
         if world.sample != SampleState::Fresh || !world.tracker.observed() || world.tracker.game_active() || self.play.is_some() {
             return Some("game_or_sample_unknown");
         }
         if !game.allow.idle_warm {
             return Some("prewarm_permission_revoked");
-        }
-        if world.tracker.update_process_running(&game.name) {
-            return Some("update_process_running");
         }
         if world.changed.contains_key(&game.name) || world.unwatched.contains(&game.name) || self.paused(&game.name, self.now_ms()) {
             return Some("set_file_changed_or_unwatched");
@@ -425,11 +559,13 @@ impl Engine<'_> {
         }
         let hold = self.idle_hold_reason(state, game, inputs, now_ms);
         self.note_idle_hold(state, &game.name, hold);
-        if let Some(reason) = hold.filter(|_| !state.reread.search_pending) {
-            // 보류 중에는 후보를 계산하지 않고 재사용량의 기준 표본만 새로 잡습니다 (회차 판정이 압박일 때 하는 일과 같음).
+        if let Some(reason) = hold {
+            // 보류 중에는 후보를 계산하지 않습니다. 재사용량의 기준 표본만 새로 잡고, 경계 찾기 요청은 그대로 둡니다 (보류가 풀리면 이어서 맡김).
             state.reread.note_decision("pressure_skip");
             state.reread.note_skip(reason);
-            state.reread.previous = Some(current);
+            if !state.reread.search_pending {
+                state.reread.previous = Some(current);
+            }
             return false;
         }
         let candidates = reread_candidates_of(&state.reread, set);
@@ -440,9 +576,12 @@ impl Engine<'_> {
                 None => state.reread.previous = Some(current),
                 Some(previous) if current.at_ms.saturating_sub(previous.at_ms) >= REREAD_MIN_ROUND_GAP_MS => {
                     state.reread.search_pending = false;
-                    match hold {
-                        None => self.start_idle_search(state, game, set, &candidates, now_ms),
-                        Some(reason) => state.reread.note_skip(reason),
+                    self.start_idle_search(state, game, set, &candidates, now_ms);
+                    if state.reread.ticket.is_none() {
+                        // 탐색에 넘길 후보가 없으면 결과가 돌아오지 않으므로, 지금까지 판정한 결과로 한 바퀴의 재예열 판정을 끝냅니다.
+                        if let Some(line) = evaluate_lap(state, &game.name) {
+                            self.log(&line);
+                        }
                     }
                 }
                 Some(_) => {}
@@ -483,7 +622,7 @@ impl Engine<'_> {
                     .as_mut()
                     .and_then(|worker| worker.start_round_capped(game.normalized_roots(), files, ranges, Vec::new(), budget, miss_used, IDLE_KEEP_MISS_CAP_BYTES, open_failures, gate));
                 if let Some(ticket) = started {
-                    self.begin_idle_round(state, &game.name, ticket);
+                    self.begin_idle_round(state, &game.name, ticket, now_ms);
                     state.reread.resume_ranges = remaining_resume;
                     state.reread.s0_bytes_last = s0_bytes;
                     state.reread.reused_bytes_last = reused_bytes;
@@ -505,7 +644,7 @@ impl Engine<'_> {
         if let Err(reason) = inputs.round_cap {
             return Some(reason);
         }
-        match self.idle_keep.probes.get(&game.name).map_or(DiskState::Unknown, |probe| probe.state) {
+        match self.idle_keep.probes.get(&disk_set(&game.disk_numbers)).map_or(DiskState::Unknown, |probe| probe.state) {
             DiskState::Idle => {}
             DiskState::Busy => return Some("disk_busy"),
             DiskState::Unknown => return Some("disk_unknown"),
@@ -539,8 +678,9 @@ impl Engine<'_> {
     }
 
     /// 회차를 낸 뒤의 기록: 티켓과 회차 수, 시작 줄(처음 발행할 때 한 번).
-    fn begin_idle_round(&mut self, state: &mut IdleGame, game: &str, ticket: RereadTicket) {
+    fn begin_idle_round(&mut self, state: &mut IdleGame, game: &str, ticket: RereadTicket, now_ms: u64) {
         state.reread.ticket = Some(ticket);
+        state.round_started_ms = now_ms;
         state.cancel_logged = false;
         state.reread.rounds = state.reread.rounds.saturating_add(1);
         state.reread.rounds_since_start = state.reread.rounds_since_start.saturating_add(1);
@@ -563,7 +703,7 @@ impl Engine<'_> {
             .as_mut()
             .and_then(|worker| worker.start_round_capped(game.normalized_roots(), files, Vec::new(), ranges, budget, miss_used, IDLE_KEEP_MISS_CAP_BYTES, open_failures, gate));
         if let Some(ticket) = started {
-            self.begin_idle_round(state, &game.name, ticket);
+            self.begin_idle_round(state, &game.name, ticket, now_ms);
             state.reread.last_search_ms = Some(now_ms);
         }
     }
@@ -572,15 +712,19 @@ impl Engine<'_> {
     fn request_idle_rewarms(&mut self, now_ms: u64) {
         let wanted: Vec<String> = self.idle_keep.games.iter().filter(|(_, state)| state.rewarm_wanted && !state.stale).map(|(name, _)| name.clone()).collect();
         for name in wanted {
-            if !rewarm_allowed(self.idle_keep.last_rewarm_ms.get(&name).copied(), now_ms) || !probe_may_request_lift(self.lift_no_gain_until_ms.get(&name).copied(), now_ms) {
+            if !self.idle_keep.rewarm_allowed_for(&name, now_ms) || !probe_may_request_lift(self.lift_no_gain_until_ms.get(&name).copied(), now_ms) {
                 continue;
             }
-            self.enqueue_warm_from_probe(name.clone(), now_ms);
-            self.idle_keep.last_rewarm_ms.insert(name.clone(), now_ms);
+            // 같은 게임의 요청이 이미 대기 중이면 필요가 충족된 것이므로 표시만 지우고, 시각과 로그는 실제로 대기열에 넣었을 때만 남깁니다.
+            let queued = self.enqueue_warm_from_probe(name.clone(), now_ms);
             if let Some(state) = self.idle_keep.games.get_mut(&name) {
                 state.rewarm_wanted = false;
             }
-            self.log(&format!("{name}: idle keep requested a re-prewarm (a quarter or more of the judged ranges were not in the file cache)"));
+            if queued {
+                self.idle_keep.note_rewarm(&name, now_ms);
+                self.idle_keep.rewarm_pending.insert(name.clone());
+                self.log(&format!("{name}: idle keep requested a re-prewarm (a quarter or more of the judged ranges were not in the file cache)"));
+            }
         }
     }
 
@@ -601,8 +745,13 @@ impl Engine<'_> {
         }
         let excluded: u64 = outcome.excluded_ranges.iter().chain(&outcome.search_excluded).map(|range| range.length).sum();
         state.excluded_bytes = state.excluded_bytes.saturating_add(excluded);
-        state.lap_hit_bytes = state.lap_hit_bytes.saturating_add(outcome.hit_ranges.iter().map(|range| range.length).sum());
-        state.lap_miss_bytes = state.lap_miss_bytes.saturating_add(excluded);
+        // 한 바퀴에서 판정한 범위는 (파일, 시작)마다 한 번만 셉니다: 상한으로 넘긴 범위를 다음 회차가 다시 처리해도 같은 바이트를 두 번 세지 않습니다.
+        for range in &outcome.hit_ranges {
+            state.lap_judged.insert((range.file, range.offset), (range.length, false));
+        }
+        for range in outcome.excluded_ranges.iter().chain(&outcome.search_excluded) {
+            state.lap_judged.insert((range.file, range.offset), (range.length, true));
+        }
         let mut lines: Vec<String> = search_log_line(&name, outcome).into_iter().collect();
 
         if state.stale {
@@ -621,6 +770,8 @@ impl Engine<'_> {
                 lines.push(format!("{name}: idle keep stopped until the next prewarm ({reason})"));
             }
             OutcomeVerdict::Pause(reason) => {
+                // 판정 함수는 게임 중 상한(16 MiB)의 이름을 돌려주므로, 게임이 실행 중이 아닐 때의 상한(1 MiB)에 맞는 이름으로 바꿔 기록합니다.
+                let reason = if reason == "miss_request_budget_16_mib" { "miss_request_budget_1_mib" } else { reason };
                 let wait_ms = state.reread.begin_pause(reason, now_ms);
                 lines.push(format!("{name}: idle keep paused ({reason}), resumes after {} s at the earliest", wait_ms / 1000));
             }
@@ -633,17 +784,16 @@ impl Engine<'_> {
                     state.reread.search_pending = true;
                 }
             }
-            OutcomeVerdict::Continue => {}
+            OutcomeVerdict::Continue => {
+                // 취소된 회차가 아니라 정상으로 끝난 회차만 10분 캐시 점검을 대신할 자격을 이어 줍니다.
+                if outcome.stopped_reason != Some("generation_invalidated") {
+                    self.idle_keep.last_normal_ms.insert(name.clone(), now_ms);
+                }
+            }
         }
         // 한 바퀴가 끝났을 때(넘긴 범위가 없을 때) 판정한 양과 미스 비율로 재예열이 필요한지 봅니다.
         if !state.reread.is_paused() && !state.reread.stopped && state.reread.resume_ranges.is_empty() && !state.reread.search_pending {
-            if let Some(target) = state.lap_target_bytes.take() {
-                let (hit, miss) = (std::mem::take(&mut state.lap_hit_bytes), std::mem::take(&mut state.lap_miss_bytes));
-                if rewarm_needed(target, hit + miss, miss) {
-                    state.rewarm_wanted = true;
-                    lines.push(format!("{name}: idle keep finished a lap: {} MiB judged of {} MiB, {} MiB were not in the file cache", (hit + miss) >> 20, target >> 20, miss >> 20));
-                }
-            }
+            lines.extend(evaluate_lap(&mut state, &name));
         }
         if now_ms.saturating_sub(state.summary_at_ms) >= IDLE_KEEP_SUMMARY_EVERY_MS {
             let (base, now) = (state.summary_base, &state.reread);
@@ -705,8 +855,12 @@ mod tests {
     }
 
     /// 예열을 끝낸 게임 둘이 있는 계획: 두 게임의 범위는 서로 다른 파일의 `range_bytes` 입니다. 첫 게임이 더 최근에 플레이됐습니다.
-    fn two_prewarmed_games(range_bytes: u64) -> Plan {
+    fn two_prewarmed_games(dir: &std::path::Path, range_bytes: u64) -> Plan {
         let mut plan = crate::plan::parse(EXAMPLE).unwrap();
+        // 설정 파일의 지문이 계획과 같아야 발행 직전 설정 검사를 통과합니다.
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("config.json"), b"{}").unwrap();
+        plan.config_stamp = config_stamp(dir).unwrap();
         let mut second = plan.games[0].clone();
         second.name = "Second".into();
         second.exe_names = vec!["second.exe".into()];
@@ -729,7 +883,9 @@ mod tests {
     /// 계획 파일 상태·표본·감시를 갖춘 엔진: 게임이 없고 완전한 표본을 받은 상태에서, 계획의 모든 게임이 예열을 끝낸 것으로 둡니다.
     fn idle_engine<'a>(dir: &std::path::Path, stop: &'a StopSignal, plan: &Plan) -> Engine<'a> {
         std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join("config.json"), b"{}").unwrap();
+        if !dir.join("config.json").exists() {
+            std::fs::write(dir.join("config.json"), b"{}").unwrap();
+        }
         let mut engine = Engine::new(dir.to_path_buf(), false, stop).unwrap();
         engine.plan_active = true;
         engine.world.sample = SampleState::Fresh;
@@ -768,36 +924,40 @@ mod tests {
 
     #[test]
     fn targets_are_chosen_by_recent_play_up_to_5_gib_without_counting_overlapping_ranges_twice() {
-        let ranges = vec![vec![(1, 0, 3 * GIB)], vec![(2, 0, 3 * GIB)], vec![(1, 0, 2 * GIB), (3, 0, GIB)]];
+        let ranges = vec![vec![((0, 1), 0, 3 * GIB)], vec![((0, 2), 0, 3 * GIB)], vec![((0, 1), 0, 2 * GIB), ((0, 3), 0, GIB)]];
         // 첫 게임 3 GiB, 둘째는 합계 6 GiB 가 돼 빠지고, 셋째는 첫 게임과 겹치는 2 GiB 를 뺀 1 GiB 만 더해 들어감
         assert_eq!(select_within_cap(&ranges, 5 * GIB), [true, false, true]);
         assert_eq!(select_within_cap(&ranges[..2], 6 * GIB), [true, true], "합계가 상한과 같으면 들어감");
-        assert_eq!(select_within_cap(&[vec![(1, 0, 6 * GIB)]], 5 * GIB), [false], "한 게임이 혼자 상한을 넘으면 빠짐");
+        assert_eq!(select_within_cap(&[vec![((0, 1), 0, 6 * GIB)]], 5 * GIB), [false], "한 게임이 혼자 상한을 넘으면 빠짐");
+        // 같은 파일 ID 와 오프셋이어도 볼륨이 다르면 다른 파일이므로 겹침으로 세지 않음
+        assert_eq!(select_within_cap(&[vec![((0, 1), 0, 3 * GIB)], vec![((1, 1), 0, 3 * GIB)]], 5 * GIB), [true, false]);
+        assert_eq!(select_within_cap(&[vec![((0, 1), 0, 3 * GIB)], vec![((0, 1), 0, 3 * GIB)]], 5 * GIB), [true, true], "같은 볼륨의 같은 파일은 한 번만 셈");
     }
 
     #[test]
     fn engine_targets_follow_the_last_play_order_and_leave_out_games_over_the_cap() {
         let dir = temp_dir("targets_cap");
         let stop = StopSignal::new();
-        let plan = two_prewarmed_games(3 * GIB);
+        let plan = two_prewarmed_games(&dir, 3 * GIB);
         let mut engine = idle_engine(&dir, &stop, &plan);
         assert_eq!(targets(&mut engine, &plan), [COD], "더 최근에 끝난 게임이 먼저이고 둘째는 합계 6 GiB 라 빠짐");
-        assert!(engine.idle_keep.is_target(COD) && !engine.idle_keep.is_target("Second"), "빠진 게임은 10분 캐시 점검을 받음");
+        assert!(engine.idle_keep.is_target(COD, 0) && !engine.idle_keep.is_target("Second", 0), "빠진 게임은 10분 캐시 점검을 받음");
         // 이번 실행에서 끝난 플레이는 계획 파일의 시각보다 새로우면 먼저 씀
         engine.idle_keep.ended_ft.insert("Second".into(), filetime_now());
         assert_eq!(targets(&mut engine, &plan), ["Second"]);
-        let small = two_prewarmed_games(GIB);
-        let mut engine_small = idle_engine(&temp_dir("targets_small"), &stop, &small);
+        let small_dir = temp_dir("targets_small");
+        let small = two_prewarmed_games(&small_dir, GIB);
+        let mut engine_small = idle_engine(&small_dir, &stop, &small);
         assert_eq!(targets(&mut engine_small, &small), [COD, "Second"], "두 게임의 합이 상한 안이면 둘 다 대상");
         std::fs::remove_dir_all(dir).unwrap();
-        let _ = std::fs::remove_dir_all(temp_dir("targets_small"));
+        let _ = std::fs::remove_dir_all(small_dir);
     }
 
     #[test]
     fn games_without_a_finished_prewarm_or_with_a_different_basis_are_not_targets() {
         let dir = temp_dir("targets_basis");
         let stop = StopSignal::new();
-        let plan = two_prewarmed_games(GIB);
+        let plan = two_prewarmed_games(&dir, GIB);
         let mut engine = idle_engine(&dir, &stop, &plan);
         engine.prewarmed.remove("Second");
         assert_eq!(targets(&mut engine, &plan), [COD], "예열을 끝까지 마치지 않은 게임은 대상이 아님");
@@ -815,28 +975,48 @@ mod tests {
     }
 
     #[test]
-    fn a_game_with_a_running_update_process_or_a_file_change_is_not_kept() {
+    fn a_launcher_that_is_always_running_does_not_block_the_keep_but_a_file_change_cancels_and_drops_it() {
         let dir = temp_dir("targets_update");
         let stop = StopSignal::new();
-        let plan = two_prewarmed_games(GIB);
+        let plan = two_prewarmed_games(&dir, GIB);
         let mut engine = idle_engine(&dir, &stop, &plan);
         assert_eq!(targets(&mut engine, &plan).len(), 2);
-        // 업데이트 프로세스가 실행 중인 게임은 빠짐 (프로세스를 새로 열지 않고 표본으로만 확인)
+        // Steam 같은 런처가 업데이트 프로세스로 등록돼 평소에 늘 실행 중이어도 유지 대상이고, 회차도 취소하지 않음
         let proc = |pid: u32, name: &str| crate::tracker::ProcSample { pid, create_time: 1, name: name.to_lowercase(), read_bytes: 0 };
         let _ = engine.world.tracker.observe(1_000, 0, &plan, &[proc(4, "system"), proc(100, "explorer.exe"), proc(300, "steam.exe")]);
-        assert!(engine.world.tracker.update_process_running(COD));
+        assert_eq!(targets(&mut engine, &plan), [COD, "Second"]);
+        engine.idle_keep.games.insert(COD.to_string(), engine.new_idle_game(&plan.games[0], plan.games[0].set.as_ref().unwrap(), 0));
+        engine.idle_keep.games.get_mut(COD).unwrap().reread.ticket = Some(ticket(3));
+        let game = &plan.games[0];
+        assert_eq!(engine.idle_safety_gate(&plan, game), None, "런처가 실행 중이어도 발행 검사를 통과함");
+        engine.guard_idle_round();
+        assert!(!engine.idle_keep.games[COD].cancel_logged, "런처가 실행되어도 진행 중인 회차를 취소하지 않음");
+        // 파일 변경이 알려지면 진행 중인 회차를 취소하고, 예열 기록이 지워져 다시 예열할 때까지 대상이 아님
+        engine.on_files_may_change(COD, 0, &ChangeScope::Game, "a set file changed");
+        assert!(engine.idle_keep.games[COD].cancel_logged && engine.idle_keep.games[COD].stale);
         assert_eq!(targets(&mut engine, &plan), ["Second"]);
-        // 파일 변경이 알려지면 예열 기록이 지워져 다시 예열할 때까지 대상이 아님
         engine.on_files_may_change("Second", 0, &ChangeScope::Game, "a set file changed");
         assert!(targets(&mut engine, &plan).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
+    fn a_target_game_whose_keep_has_not_finished_a_round_for_20_minutes_gets_the_ten_minute_check_again() {
+        let mut keep = IdleKeep { targets: vec![COD.to_string()], ..IdleKeep::default() };
+        assert!(keep.is_target(COD, 0), "기록이 없으면 대상으로 침");
+        keep.last_normal_ms.insert(COD.to_string(), 1_000);
+        assert!(keep.is_target(COD, 1_000 + IDLE_KEEP_PROBE_FALLBACK_MS - 1));
+        assert!(!keep.is_target(COD, 1_000 + IDLE_KEEP_PROBE_FALLBACK_MS), "마지막 정상 회차 뒤 20분이 지나면 점검을 다시 허용");
+        keep.last_normal_ms.insert(COD.to_string(), 1_000 + IDLE_KEEP_PROBE_FALLBACK_MS);
+        assert!(keep.is_target(COD, 1_000 + IDLE_KEEP_PROBE_FALLBACK_MS + 1), "유지가 정상으로 재개되면 다시 점검 대상에서 뺌");
+        assert!(!keep.is_target("Other", 0));
+    }
+
+    #[test]
     fn a_target_game_is_left_out_of_the_ten_minute_probe_and_other_games_are_probed() {
         let dir = temp_dir("probe_skip");
         let stop = StopSignal::new();
-        let plan = Arc::new(two_prewarmed_games(GIB));
+        let plan = Arc::new(two_prewarmed_games(&dir, GIB));
         let mut engine = idle_engine(&dir, &stop, &plan);
         engine.warm_requests.clear();
         engine.idle_keep.not_before_ms = u64::MAX; // 이 시험은 회차를 내지 않고 점검 대상만 봄
@@ -846,9 +1026,15 @@ mod tests {
         engine.probe_round.restart_now(0);
         engine.idle_work(1, &plan);
         // 점검을 시작하면 디스크를 열지 못하는 이 환경에서도 기다림 기록이 남음: 대상이 아닌 게임만 점검 대상
-        assert!(engine.wait_logs.keys().all(|key| key.game == "Second"), "{:?}", engine.wait_logs.keys().collect::<Vec<_>>());
         let log = std::fs::read_to_string(engine.store.dir().join("resident.log")).unwrap_or_default();
-        assert!(!log.contains("probe Call of Duty"), "{log}");
+        let mentions = |name: &str| {
+            engine.wait_logs.keys().any(|key| key.game == name)
+                || engine.skip_logs.keys().any(|(game, _, _)| game == name)
+                || log.contains(&format!("probe {name} "))
+                || log.contains(&format!("{name}: probe"))
+        };
+        assert!(mentions("Second"), "대상이 아닌 게임은 점검을 시작해 기록이 남아야 함: {log}");
+        assert!(!mentions(COD), "대상 게임은 점검하지 않음: {log}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -899,7 +1085,7 @@ mod tests {
     fn a_round_is_held_by_the_disk_the_battery_memory_and_the_limits_and_issued_when_none_applies() {
         let dir = temp_dir("hold_reasons");
         let stop = StopSignal::new();
-        let plan = Arc::new(two_prewarmed_games(MIB));
+        let plan = Arc::new(two_prewarmed_games(&dir, MIB));
         let mut engine = idle_engine(&dir, &stop, &plan);
         engine.plan = Some(Arc::clone(&plan));
         engine.idle_keep.targets = vec![COD.to_string()];
@@ -908,7 +1094,7 @@ mod tests {
         let set_probe = |engine: &mut Engine, state: DiskState| {
             let mut probe = DiskProbe::new();
             probe.state = state;
-            engine.idle_keep.probes.insert(COD.to_string(), probe);
+            engine.idle_keep.probes.insert(vec![1], probe);
         };
         let reason = |engine: &mut Engine, hold: Option<&'static str>, cap: Result<u64, &'static str>| {
             let state = engine.idle_keep.games.remove(COD).unwrap();
@@ -954,7 +1140,7 @@ mod tests {
     fn the_miss_window_is_not_cleared_when_the_game_changes_or_the_plan_is_replaced() {
         let dir = temp_dir("window_kept");
         let stop = StopSignal::new();
-        let plan = two_prewarmed_games(MIB);
+        let plan = two_prewarmed_games(&dir, MIB);
         let mut engine = idle_engine(&dir, &stop, &plan);
         engine.idle_keep.miss_windows.entry("disk 1".into()).or_default().push_back((5_000, 4096));
         engine.idle_forget_all("plan_generation_changed");
@@ -970,7 +1156,7 @@ mod tests {
     fn a_game_that_starts_cancels_the_round_once_and_the_late_result_is_settled_once() {
         let dir = temp_dir("game_start");
         let stop = StopSignal::new();
-        let plan = Arc::new(two_prewarmed_games(MIB));
+        let plan = Arc::new(two_prewarmed_games(&dir, MIB));
         let mut engine = idle_engine(&dir, &stop, &plan);
         engine.idle_keep.targets = vec![COD.to_string()];
         put_state(&mut engine, &plan, COD);
@@ -1003,7 +1189,7 @@ mod tests {
     fn the_sequence_numbers_checked_while_no_game_runs_are_handed_to_the_in_play_keep_without_reinitializing() {
         let dir = temp_dir("seq_handover");
         let stop = StopSignal::new();
-        let plan = Arc::new(two_prewarmed_games(MIB));
+        let plan = Arc::new(two_prewarmed_games(&dir, MIB));
         let mut engine = idle_engine(&dir, &stop, &plan);
         put_state(&mut engine, &plan, COD);
         let fingerprint = plan.games[0].set.as_ref().unwrap().fingerprint;
@@ -1034,7 +1220,7 @@ mod tests {
     fn the_keep_restarts_60_s_after_a_game_ends_and_drops_the_states() {
         let dir = temp_dir("restart_after_end");
         let stop = StopSignal::new();
-        let plan = Arc::new(two_prewarmed_games(MIB));
+        let plan = Arc::new(two_prewarmed_games(&dir, MIB));
         let mut engine = idle_engine(&dir, &stop, &plan);
         put_state(&mut engine, &plan, COD);
         engine.idle_on_play_ended(COD);
@@ -1052,7 +1238,7 @@ mod tests {
         let (mut engine, plan) = engine_with_idle_round(&dir, &stop);
         let mut probe = DiskProbe::new();
         probe.state = DiskState::Idle;
-        engine.idle_keep.probes.insert(COD.to_string(), probe);
+        engine.idle_keep.probes.insert(vec![1], probe);
         let at = |at_ms| IdleInputs { sample: Some(sample(at_ms, 262_144, 0)), hold: None, round_cap: Ok(GIB) };
         assert!(!engine.run_idle_round(&plan, 1_000, at(1_000)), "첫 표본은 기준만 잡음");
         assert!(!engine.run_idle_round(&plan, 2_000, at(2_000)), "최소 간격(2초) 전에는 내지 않음");
@@ -1080,7 +1266,7 @@ mod tests {
         let (mut engine2, plan2) = engine_with_idle_round(&temp_dir("issue_hold"), &stop);
         let mut probe = DiskProbe::new();
         probe.state = DiskState::Idle;
-        engine2.idle_keep.probes.insert(COD.to_string(), probe);
+        engine2.idle_keep.probes.insert(vec![1], probe);
         let held = |at_ms| IdleInputs { sample: Some(sample(at_ms, 262_144, 0)), hold: Some("on_battery"), round_cap: Ok(GIB) };
         assert!(!engine2.run_idle_round(&plan2, 1_000, held(1_000)) && !engine2.run_idle_round(&plan2, 3_000, held(3_000)));
         let state = &engine2.idle_keep.games[COD];
@@ -1124,10 +1310,170 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn plain_play(game: &str) -> PlayState {
+        PlayState {
+            game: game.into(),
+            load: LoadMonitor::default(),
+            record: PlayRecord { game: game.into(), ..PlayRecord::default() },
+            set_fingerprint: None,
+            plan_config_stamp: None,
+            update_started: false,
+            files_changed: false,
+            low_memory: None,
+            start_retry_after_load: false,
+            reread: RereadPlayState::default(),
+        }
+    }
+
+    #[test]
+    fn a_round_still_in_flight_at_game_start_hands_over_its_sequence_numbers_after_it_is_settled() {
+        let dir = temp_dir("seq_inflight");
+        let stop = StopSignal::new();
+        let (mut engine, plan) = engine_with_idle_round(&dir, &stop);
+        let fingerprint = plan.games[0].set.as_ref().unwrap().fingerprint;
+        let hit = engine.idle_keep.games.get_mut(COD).unwrap().reread.seqs.assign_next(0, 0, MIB);
+        engine.idle_keep.games.get_mut(COD).unwrap().reread.ticket = Some(ticket(7));
+        let mut play = plain_play(COD);
+        engine.start_reread(&plan.games[0], &mut play);
+        assert_eq!(play.reread.await_idle_seqs, Some(fingerprint), "회차가 끝나지 않았으면 넘겨받을 때까지 기다림");
+        assert!(engine.take_pending_idle_seqs(&mut play), "정산 전에는 게임 중 첫 회차를 내지 않음");
+        let outcome =
+            RereadOutcome { generation: 7, stopped_reason: Some("generation_invalidated"), hit_ranges: vec![Range { file: 0, offset: 0, length: MIB, grade: 1 }], ..RereadOutcome::default() };
+        engine.apply_reread_outcome(outcome, 1_000);
+        assert!(!engine.take_pending_idle_seqs(&mut play), "정산한 뒤에는 기다리지 않음");
+        assert!(play.reread.seqs.seq_at(0, 0) > hit, "취소된 회차가 확인한 순번까지 이어받음");
+        assert_eq!(play.reread.await_idle_seqs, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_lap_counts_each_range_once_and_still_ends_when_the_boundary_search_has_no_candidates() {
+        let dir = temp_dir("lap_judging");
+        let stop = StopSignal::new();
+        let (mut engine, plan) = engine_with_idle_round(&dir, &stop);
+        let range = |offset, length| Range { file: 0, offset, length, grade: 1 };
+        // 6 MiB 대상: 첫 회차가 4 MiB 를 적중으로 읽고 넘긴 범위가 남음, 다음 회차가 같은 4 MiB 를 다시 적중시키고 2 MiB 가 미스
+        engine.idle_keep.games.get_mut(COD).unwrap().lap_target_bytes = Some(6 * MIB);
+        arm(&mut engine, 1);
+        engine.apply_reread_outcome(RereadOutcome { generation: 1, hit_ranges: vec![range(0, 4 * MIB)], resume_ranges: vec![range(4 * MIB, 2 * MIB)], ..RereadOutcome::default() }, 1_000);
+        assert!(!engine.idle_keep.games[COD].rewarm_wanted, "넘긴 범위가 남아 아직 한 바퀴가 끝나지 않음");
+        engine.idle_keep.games.get_mut(COD).unwrap().reread.resume_ranges.clear();
+        arm(&mut engine, 2);
+        engine.apply_reread_outcome(RereadOutcome { generation: 2, hit_ranges: vec![range(0, 4 * MIB)], excluded_ranges: vec![range(4 * MIB, 2 * MIB)], ..RereadOutcome::default() }, 2_000);
+        assert!(engine.idle_keep.games[COD].rewarm_wanted, "고유한 6 MiB 가운데 2 MiB(33%)가 미스: 같은 적중을 두 번 세면 20% 가 돼 요청하지 않게 됨");
+
+        // 경계 찾기를 맡길 후보가 없으면 결과가 돌아오지 않으므로 그 자리에서 판정을 끝냄
+        let game = &plan.games[0];
+        let set = game.set.as_ref().unwrap();
+        let mut state = engine.new_idle_game(game, set, 0);
+        state.reread.search_pending = true;
+        state.reread.previous = Some(sample(0, 262_144, 0));
+        state.reread.excluded_ranges.push(range(0, MIB));
+        state.lap_target_bytes = Some(MIB);
+        state.lap_judged.insert((0, 0), (MIB, true));
+        let mut probe = DiskProbe::new();
+        probe.state = DiskState::Idle;
+        engine.idle_keep.probes.insert(vec![1], probe);
+        let inputs = IdleInputs { sample: Some(sample(3_000, 262_144, 0)), hold: None, round_cap: Ok(GIB) };
+        assert!(!engine.step_idle_game(&mut state, &plan, game, set, 3_000, inputs));
+        assert!(!state.reread.search_pending && state.rewarm_wanted, "후보가 없어도 누적 결과로 재예열 판정을 마침");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_hold_keeps_the_pending_boundary_search_and_skips_the_candidate_calculation() {
+        let dir = temp_dir("hold_search");
+        let stop = StopSignal::new();
+        let (mut engine, plan) = engine_with_idle_round(&dir, &stop);
+        let game = &plan.games[0];
+        let set = game.set.as_ref().unwrap();
+        let mut state = engine.new_idle_game(game, set, 0);
+        state.reread.search_pending = true;
+        state.reread.previous = Some(sample(0, 262_144, 0));
+        let held = IdleInputs { sample: Some(sample(5_000, 262_144, 0)), hold: Some("disk_busy"), round_cap: Ok(GIB) };
+        assert!(!engine.step_idle_game(&mut state, &plan, game, set, 5_000, held));
+        assert!(state.reread.search_pending, "보류 중에는 경계 찾기 요청을 지우지 않음");
+        assert_eq!(state.reread.previous, Some(sample(0, 262_144, 0)));
+        assert_eq!(state.reread.skipped_reasons.get("disk_busy"), Some(&1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_config_file_change_blocks_the_issue_at_once_and_a_waiting_prewarm_request_cancels_a_slow_round() {
+        let dir = temp_dir("config_gate");
+        let stop = StopSignal::new();
+        let (mut engine, plan) = engine_with_idle_round(&dir, &stop);
+        let game = &plan.games[0];
+        assert_eq!(engine.idle_safety_gate(&plan, game), None);
+        std::fs::write(dir.join("config.json"), b"{\"changed\": true}").unwrap();
+        assert_eq!(engine.idle_safety_gate(&plan, game), Some("config_stamp_changed"), "60초 주기의 계획 확인을 기다리지 않고 설정 파일을 봄");
+        std::fs::write(dir.join("config.json"), b"{}").unwrap();
+
+        arm(&mut engine, 4);
+        let state = engine.idle_keep.games.get_mut(COD).unwrap();
+        state.round_started_ms = 0;
+        engine.warm_requests.clear();
+        engine.guard_idle_round_at(10_000);
+        assert!(!engine.idle_keep.games[COD].cancel_logged, "대기 중인 예열 요청이 없으면 취소하지 않음");
+        engine.enqueue_warm(Some("Second".to_string()), 0);
+        engine.guard_idle_round_at(IDLE_KEEP_ROUND_MAX_WITH_WAITING_WARM_MS);
+        assert!(!engine.idle_keep.games[COD].cancel_logged, "5초 안에는 취소하지 않음");
+        engine.guard_idle_round_at(IDLE_KEEP_ROUND_MAX_WITH_WAITING_WARM_MS + 1);
+        assert!(engine.idle_keep.games[COD].cancel_logged, "대기 중인 예열 요청이 있고 회차가 5초를 넘으면 취소를 요청");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_rewarm_request_that_was_not_queued_leaves_no_time_or_log_and_the_time_is_shared() {
+        let dir = temp_dir("rewarm_shared");
+        let stop = StopSignal::new();
+        let (mut engine, _plan) = engine_with_idle_round(&dir, &stop);
+        engine.warm_requests.clear();
+        engine.enqueue_warm(Some(COD.to_string()), 0); // 같은 게임의 요청이 이미 대기 중
+        engine.idle_keep.games.get_mut(COD).unwrap().rewarm_wanted = true;
+        engine.request_idle_rewarms(5_000);
+        assert!(!engine.idle_keep.games[COD].rewarm_wanted && engine.idle_keep.rewarm_allowed_for(COD, 5_000), "이미 대기 중이면 필요만 충족된 것이고 시각은 기록하지 않음");
+        let log = std::fs::read_to_string(engine.store.dir().join("resident.log")).unwrap_or_default();
+        assert!(!log.contains("requested a re-prewarm"), "{log}");
+        engine.idle_keep.note_rewarm(COD, 5_000);
+        assert!(!engine.idle_keep.rewarm_allowed_for(COD, 5_001) && engine.idle_keep.rewarm_allowed_for(COD, 5_000 + IDLE_KEEP_REWARM_MIN_INTERVAL_MS), "10분 점검도 같은 시각을 씀");
+        // 대기열에서 사라진 요청의 표시는 지우고, 그 게임의 요청은 전원 때문에 막지 않음
+        engine.idle_keep.rewarm_pending.insert("Gone".to_string());
+        assert!(!engine.idle_keep.rewarm_blocked_by_power(&[COD], Some(COD)));
+        assert!(engine.idle_keep.rewarm_pending.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_pause_for_the_one_mib_cap_is_logged_with_its_real_limit_and_a_normal_round_renews_the_fallback_time() {
+        let dir = temp_dir("pause_names");
+        let stop = StopSignal::new();
+        let (mut engine, _plan) = engine_with_idle_round(&dir, &stop);
+        arm(&mut engine, 1);
+        engine.apply_reread_outcome(RereadOutcome { generation: 1, stopped_reason: Some("play_miss_budget"), stop_play: true, ..RereadOutcome::default() }, 1_000);
+        assert_eq!(engine.idle_keep.games[COD].reread.last_pause_reason.as_deref(), Some("miss_request_budget_1_mib"));
+        assert!(!engine.idle_keep.last_normal_ms.contains_key(COD), "일시 중지한 회차는 정상 종료로 세지 않음");
+        engine.idle_keep.games.get_mut(COD).unwrap().reread.end_pause(2_000);
+        arm(&mut engine, 2);
+        engine.apply_reread_outcome(RereadOutcome { generation: 2, cache_hits: MIB, ..RereadOutcome::default() }, 3_000);
+        assert_eq!(engine.idle_keep.last_normal_ms.get(COD), Some(&3_000));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_disk_probe_shared_by_games_on_the_same_disk_reads_once_per_cycle() {
+        let mut probe = DiskProbe::new();
+        probe.state = DiskState::Idle;
+        probe.previous = Some((100, Vec::new()));
+        probe.observe(&[1], 100);
+        assert!(probe.monitor.is_none() && probe.state == DiskState::Idle, "같은 주기의 두 번째 호출은 아무것도 하지 않음");
+        assert_eq!(disk_set(&[2, 1, 2]), [1, 2]);
+    }
+
     // ---- 결과 처리와 재예열 ----
 
     fn engine_with_idle_round<'a>(dir: &std::path::Path, stop: &'a StopSignal) -> (Engine<'a>, Arc<Plan>) {
-        let plan = Arc::new(two_prewarmed_games(MIB));
+        let plan = Arc::new(two_prewarmed_games(dir, MIB));
         let mut engine = idle_engine(dir, stop, &plan);
         engine.idle_keep.targets = vec![COD.to_string()];
         put_state(&mut engine, &plan, COD);
@@ -1190,8 +1536,8 @@ mod tests {
         // 대상 1 MiB 의 3/4 를 판정하고 그중 1/3 이 미스인 한 바퀴
         engine.idle_keep.games.get_mut(COD).unwrap().lap_target_bytes = Some(MIB);
         arm(&mut engine, 1);
-        let range = |length| Range { file: 0, offset: 0, length, grade: 1 };
-        let lap = RereadOutcome { generation: 1, hit_ranges: vec![range(MIB / 2)], excluded_ranges: vec![range(MIB / 4)], ..RereadOutcome::default() };
+        let range = |offset, length| Range { file: 0, offset, length, grade: 1 };
+        let lap = RereadOutcome { generation: 1, hit_ranges: vec![range(0, MIB / 2)], excluded_ranges: vec![range(MIB / 2, MIB / 4)], ..RereadOutcome::default() };
         engine.apply_reread_outcome(lap, 1_000);
         assert!(engine.idle_keep.games[COD].rewarm_wanted, "한 바퀴가 끝나 재예열이 필요하다고 판정");
         engine.request_idle_rewarms(2_000);
@@ -1207,7 +1553,7 @@ mod tests {
         engine.request_idle_rewarms(2_000 + IDLE_KEEP_REWARM_MIN_INTERVAL_MS);
         assert_eq!(engine.warm_requests.len(), 1);
         // 재예열이 끝나면 그 게임의 제외 목록과 순번을 새 예열 결과로 다시 잡음
-        engine.idle_keep.games.get_mut(COD).unwrap().reread.excluded_ranges.push(range(MIB));
+        engine.idle_keep.games.get_mut(COD).unwrap().reread.excluded_ranges.push(range(0, MIB));
         engine.idle_note_prewarmed(COD, plan.games[0].set.as_ref().unwrap().fingerprint, plan.config_stamp, plan.games[0].allowed_roots.clone());
         assert!(!engine.idle_keep.games.contains_key(COD), "상태를 비워 다음 주기에 새 예열 결과로 다시 만듦");
         std::fs::remove_dir_all(dir).unwrap();

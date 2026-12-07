@@ -168,6 +168,10 @@ pub const IDLE_KEEP_REWARM_MIN_INTERVAL_MS: u64 = 60 * 60_000;
 pub const IDLE_KEEP_SUMMARY_EVERY_MS: u64 = 10 * 60_000;
 /// 대상 게임 목록을 다시 계산하는 최소 간격(바뀐 일이 있으면 바로 다시 계산).
 pub const IDLE_KEEP_TARGET_REFRESH_MS: u64 = 10_000;
+/// 마지막으로 유지 회차가 정상 종료한 뒤 이 시간이 지나면 그 게임에 10분 캐시 점검을 다시 허용합니다 (유지가 계속 보류되거나 실패하는 게임이 점검도 못 받는 일을 막음).
+pub const IDLE_KEEP_PROBE_FALLBACK_MS: u64 = 20 * 60_000;
+/// 대기 중인 예열 요청이 있을 때 유지 회차가 이 시간을 넘게 진행 중이면 취소를 요청합니다.
+pub const IDLE_KEEP_ROUND_MAX_WITH_WAITING_WARM_MS: u64 = 5_000;
 
 // ---- 디스크 유휴 상태 (Prewarm.DiskGate.cs, SystemProbes.cs DiskActivity 에서 옮김) ----
 /// 이보다 많이 읽고 쓰는 중이면 바쁨 (바이트/초).

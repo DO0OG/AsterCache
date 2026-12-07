@@ -247,6 +247,8 @@ struct RereadPlayState {
     open_failures_base: u32,
     /// 게임 시작 때 가져온, 이번 실행에서 예열이 끝난 범위 (파일 번호 → 구간).
     prewarmed: HashMap<u64, BTreeMap<u64, u64>>,
+    /// 게임이 실행될 때 게임이 없을 때의 유지 회차가 아직 끝나지 않아 순번을 못 받았으면, 그 회차가 정산된 뒤 받아야 할 범위 목록 지문 (첫 회차를 내기 전에 넘겨받음).
+    await_idle_seqs: Option<u64>,
 }
 
 impl RereadPlayState {
@@ -616,6 +618,7 @@ impl<'a> Engine<'a> {
             }
 
             self.guard_idle_round();
+            self.guard_idle_round_resources();
             self.maintain_reread(now_ms, &plan);
             self.collect_reread_outcome(now_ms);
             self.retry_watchers(now_ms, &plan);
@@ -1024,6 +1027,10 @@ impl<'a> Engine<'a> {
             self.log(&format!("{}: idle keep handed over to the in-play re-read (sequence numbers carried over)", game.name));
         } else {
             self.assign_prewarm_seqs(&game.name, full_set, &mut play.reread.seqs);
+            // 게임이 없을 때의 유지 회차가 아직 끝나지 않았으면 그 회차가 정산된 뒤, 첫 회차를 내기 전에 확인한 순번을 넘겨받습니다.
+            if self.idle_keep.round_pending_for(&game.name, full_set.fingerprint) {
+                play.reread.await_idle_seqs = Some(full_set.fingerprint);
+            }
         }
         play.record.reread_started = Some(true);
         self.log(&format!("{}: R4 started (cache-only re-read)", game.name));
@@ -1036,6 +1043,20 @@ impl<'a> Engine<'a> {
         } else {
             self.stop_reread(play, "worker_unavailable");
         }
+    }
+
+    /// 게임 시작과 겹쳐 취소한 유지 회차의 순번을 넘겨받습니다. 그 회차가 아직 정산되지 않았으면 true (이번 주기에는 회차를 내지 않음).
+    fn take_pending_idle_seqs(&mut self, play: &mut PlayState) -> bool {
+        let Some(fingerprint) = play.reread.await_idle_seqs else { return false };
+        if self.idle_keep.round_pending_for(&play.game, fingerprint) {
+            return true;
+        }
+        play.reread.await_idle_seqs = None;
+        if let Some(seqs) = self.idle_keep.take_seqs(&play.game, fingerprint) {
+            play.reread.seqs = seqs;
+            self.log(&format!("{}: idle keep handed over to the in-play re-read (sequence numbers carried over after the cancelled round was settled)", play.game));
+        }
+        false
     }
 
     /// 예열이 범위를 끝낸 실제 순서대로 작은 순번을 줍니다: 대기 목록에서는 먼저 읽은 페이지가 먼저 재사용됩니다.
@@ -1101,6 +1122,10 @@ impl<'a> Engine<'a> {
         if play.reread.is_paused() {
             self.resume_reread_if_ready(plan, &mut play, now_ms);
             sync_reread_record(&mut play);
+            self.play = Some(play);
+            return;
+        }
+        if self.take_pending_idle_seqs(&mut play) {
             self.play = Some(play);
             return;
         }
@@ -1539,14 +1564,17 @@ impl<'a> Engine<'a> {
 
         // 유지 회차가 진행 중이면 예열·캐시 점검을 시작하지 않고 그 결과를 기다립니다.
         if self.idle_keep.has_round() {
-            return;
+            return; // 대기 중인 예열 요청 때문에 회차를 취소해야 하면 `guard_idle_round` 가 처리함
         }
         self.refresh_idle_targets(plan, now_ms);
 
         let warm_candidate = self.warm_candidate(plan, now_ms);
         if let Some((request_index, target)) = warm_candidate {
-            if now_ms >= self.warm_requests[request_index].retry_at_ms && self.can_start_idle(&plan.games[target], now_ms) {
-                let request_game = self.warm_requests[request_index].game.clone();
+            let request_game = self.warm_requests[request_index].game.clone();
+            let queued: Vec<&str> = self.warm_requests.iter().filter_map(|request| request.game.as_deref()).collect();
+            // 유지가 넣은 재예열 요청은 실행 직전에 전원 상태를 다시 확인합니다 (배터리로 바뀌었으면 실행하지 않음).
+            let on_battery = self.idle_keep.rewarm_blocked_by_power(&queued, request_game.as_deref());
+            if !on_battery && now_ms >= self.warm_requests[request_index].retry_at_ms && self.can_start_idle(&plan.games[target], now_ms) {
                 self.warm(plan, target, request_game, now_ms);
                 return;
             }
@@ -1561,13 +1589,13 @@ impl<'a> Engine<'a> {
         // 캐시 점검은 재시도 중인 예열과 따로 돕니다. 한 회차에 쓸 수 있는 게임을 모두 차례로 점검하고, 한 번의 호출에서는 한 게임만 점검합니다.
         // 디스크가 바쁘거나 관측하지 못해 점검을 시작하지 못한 게임은 그 회차의 끝으로 되돌려 60초 뒤에 다시 시도하고, 예산이 없는 등 다른 사유로 못 한 게임은 다음 회차에 봅니다.
         if self.probe_round.due(now_ms) {
-            let order = probe_order(plan, &|g| self.usable(g, now_ms) && !self.idle_keep.is_target(&g.name));
+            let order = probe_order(plan, &|g| self.usable(g, now_ms) && !self.idle_keep.is_target(&g.name, now_ms));
             self.probe_round.begin(now_ms, order);
         }
 
         let exclude = warm_candidate.map(|(_, target)| target);
         while let Some(target) = self.probe_round.take_next(now_ms) {
-            if Some(target) != exclude && plan.games.get(target).is_some_and(|g| self.usable(g, now_ms) && !self.idle_keep.is_target(&g.name) && self.can_start_idle(g, now_ms)) {
+            if Some(target) != exclude && plan.games.get(target).is_some_and(|g| self.usable(g, now_ms) && !self.idle_keep.is_target(&g.name, now_ms) && self.can_start_idle(g, now_ms)) {
                 if self.probe_game(plan, target, now_ms) == ProbeStart::DiskBusy {
                     self.probe_round.defer(target, self.world.now_ms()); // 그 회차의 끝으로 되돌려 60초 뒤에 다시 시도
                 }
@@ -1920,7 +1948,10 @@ impl<'a> Engine<'a> {
         if result.stop == StopReason::Completed && needs_rewarm(ratio) {
             let now = self.world.now_ms();
             if probe_may_request_lift(self.lift_no_gain_until_ms.get(&game_name).copied(), now) {
-                self.enqueue_warm_from_probe(game_name, now);
+                // 유지가 요청한 시각과 같은 시각을 씁니다: 자동 재예열 요청은 게임마다 한 시간에 한 번이고, 대기열에 실제로 넣었을 때만 기록합니다.
+                if self.idle_keep.rewarm_allowed_for(&game_name, now) && self.enqueue_warm_from_probe(game_name.clone(), now) {
+                    self.idle_keep.note_rewarm(&game_name, now);
+                }
             } else {
                 self.log_limited(
                     &game_name,

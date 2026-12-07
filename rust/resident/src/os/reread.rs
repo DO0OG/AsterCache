@@ -1342,6 +1342,25 @@ mod tests {
     }
 
     #[test]
+    fn idle_the_one_mib_cap_also_blocks_the_recheck_sample_and_the_body_request() {
+        let range = Range { file: 0, offset: 0, length: MIB, grade: 1 };
+        let cap = crate::constants::IDLE_KEEP_MISS_CAP_BYTES;
+        let run = |observations: Vec<ReadObservation>, used: u64| {
+            let mut source = script(observations, None);
+            let mut job = test_job(&source.cancelled);
+            job.miss_cap_bytes = cap;
+            let mut ctx = RoundCtx { job: &job, cpu_start: thread_cpu_100ns().unwrap(), daily_remaining: u64::MAX, round_remaining: REREAD_ROUND_CAP_BYTES, miss_bytes_used: used };
+            let mut outcome = RereadOutcome::default();
+            read_range(&mut ctx, &mut outcome, &mut source, 0, range);
+            (source.calls.len(), outcome.stopped_reason, outcome.rechecks)
+        };
+        // 첫 표본이 확인되지 않은 요청으로 4 KiB 를 채우면 재확인 표본은 상한에 막힘
+        assert_eq!(run(vec![slow_but_complete()], cap - 4096), (1, Some("play_miss_budget"), 0));
+        // 표본이 적중이어도 남은 양이 본문 요청(최대 64 KiB)보다 적으면 본문 요청은 내지 않음
+        assert_eq!(run(vec![observation(true, 0.0)], cap - 4096), (1, Some("play_miss_budget"), 0));
+    }
+
+    #[test]
     fn r4_the_recheck_page_is_the_last_page_and_never_the_first_samples_page() {
         assert_eq!(recheck_sample_offset(0, 1 << 20), Some((1 << 20) - 4096));
         assert_eq!(recheck_sample_offset(0, 8192), Some(4096));

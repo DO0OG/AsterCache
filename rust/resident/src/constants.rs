@@ -85,6 +85,11 @@ pub const REREAD_SHUTDOWN_SETTLE_MS: u64 = 1000;
 pub const REREAD_ROUND_CAP_BYTES: u64 = 1024 * MIB;
 pub const REREAD_ROUND_MAX_OPENS: usize = 128;
 pub const REREAD_ROUND_CPU_MS: u64 = 250;
+/// 다시 읽기의 4 KiB 표본이 반환 때 대기 중이었어도 호출부터 분류 시점까지 이 시간 미만에 완료돼 있으면 캐시 적중입니다.
+/// 겹친 핸들의 캐시 읽기는 반환 때 대기 중으로 보이지만 수 마이크로초 안에 끝납니다(`examples/reread_class_lab.rs` 실측: 7개 조건에서 최대 0.034 ms).
+/// 같은 장치의 캐시에 없는 4 KiB 읽기는 0.108 ms 이상 걸렸고 분류 시점(반환 직후)에 완료돼 있지 않았습니다. 그 사이의 0.1 ms 로 정했습니다.
+/// 더 빠른 장치(지연 0.1 ms 미만)에서는 디스크 읽기를 적중으로 잘못 셀 수 있으나, 그 읽기도 요청 길이가 플레이당 16 MiB 상한에 셉니다.
+pub const REREAD_PENDING_HIT_MAX_MS: f64 = 0.1;
 /// 동기 반환도 이 시간 이상 걸리면 빗나감입니다.
 pub const REREAD_SYNC_MISS_MS: f64 = CACHE_HIT_MAX_MS;
 /// 취소 완료가 이 시간을 넘으면 그 플레이의 R4 를 멈춥니다.

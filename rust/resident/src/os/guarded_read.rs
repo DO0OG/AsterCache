@@ -441,7 +441,7 @@ impl GuardedFile {
         if !cache_hit {
             stop.on_disk_read(u64::from(length)); // 취소 완료를 기다리다 서비스가 끝나도 이 요청은 청구되게 먼저 알립니다.
         }
-        let cancel_started = if cancel_pending && pending_at_return {
+        let cancel_started = if cancel_pending && pending_at_return && !cache_hit {
             let started = Instant::now();
             // SAFETY: 이번 읽기 하나만 그 OVERLAPPED 로 취소하며 완료까지 Shared 의 버퍼를 유지합니다.
             unsafe { CancelIoEx(shared.file(), overlapped.cast()) };
@@ -449,7 +449,7 @@ impl GuardedFile {
         } else {
             None
         };
-        if ok == 0 || (cancel_pending && pending_at_return) {
+        if ok == 0 || cancel_started.is_some() {
             loop {
                 // SAFETY: EV_READ 는 이번 읽기의 OVERLAPPED 에 연결된 수동 초기화 이벤트입니다.
                 let waited = unsafe { WaitForSingleObject(shared.event(EV_READ), 50) };

@@ -10,7 +10,8 @@ public readonly record struct LoadPhaseWaitNote(string? LeftOutReason = null, bo
 
 /// 계획 파일을 만들 때 검사를 거친 뒤의 결과: 저장된 후보 수 (StoredBlocks), 채운 블록 수와 바이트, 점수 합과 후보 전체의 점수 합 (마이크로초).
 /// FellBack 이 참이면 검사를 통과한 후보가 하나도 없어 이 방식을 쓰지 않고 이전 방식의 범위로 내보낸 것입니다.
-public readonly record struct LoadPhaseWaitFinal(long StoredBlocks, long Blocks, long Bytes, double ScoreUs, double TotalScoreUs, bool FellBack);
+/// Blocks·ScoreUs 는 최종 범위에 실제로 남은 후보 블록의 수와 점수 합이고, Bytes 는 최종 범위의 바이트 (메운 틈 포함), FilledGapBytes 는 그 가운데 메운 틈의 바이트입니다.
+public readonly record struct LoadPhaseWaitFinal(long StoredBlocks, long Blocks, long Bytes, double ScoreUs, double TotalScoreUs, bool FellBack, long FilledGapBytes = 0);
 
 /// 고른 블록 (순위순), 그 파일들의 지금 크기·수정 시각, 요약.
 public sealed record LoadPhaseWaitSelection(List<LoadPhaseCandidate> Ranked, Dictionary<string, LoadRefillFileStat> Files, LoadPhaseWaitSummary Summary);
@@ -19,6 +20,9 @@ public sealed record LoadPhaseWaitSelection(List<LoadPhaseCandidate> Ranked, Dic
 /// 블록 (64 KiB) 의 점수는 그 블록에 겹친, 캐시를 거치는 읽기의 지연 합입니다. 같은 블록을 여러 번 읽었으면 모두 더하므로 캐시에서 자주 밀려나 다시 디스크로 가는 블록의 점수가 큽니다.
 public static class LoadPhaseWaitRank
 {
+    /// 선택 규칙의 버전: 범위 목록 파일에 적어 두었다가, 서비스를 시작할 때 이보다 낮은 버전의 목록은 한 번 다시 만듭니다 (없던 필드는 0). 2: 낡은 변경 표시만 있는 파일을 세대 대조로 판정하고 점수 분모를 점수 대상 읽기 전부로 바꿈, 범위 수 상한에서 작은 틈을 메움.
+    public const int RuleVersion = 2;
+
     /// 계획 파일 범위의 등급 경계: 점수순으로 채운 누적 바이트가 TopTierBytes 까지는 TopGrade, TopTierBytes 와 MidTierBytes 사이는 MidGrade, 그 뒤는 LowGrade 입니다.
     /// 상주 서비스는 게임 실행 중 다시 읽기에서 한 회차에 읽을 범위를 고를 때만 등급을 씁니다 (rust/resident/src/reread_rules.rs 의 choose_ranges 가 높은 등급부터 회차 상한까지 고르고 같은 등급은 파일·오프셋 순으로).
     /// 게임을 실행하기 전의 예열은 등급과 관계없이 계획 파일에 적은 물리 위치 순서로 읽습니다. 점수가 높은 범위가 다시 읽기에서 먼저 고르면 되므로 등급 수는 세 개면 충분하고, 등급이 적을수록 이웃 블록이 같은 등급으로 합쳐져 범위 수 (16,384개 상한) 가 덜 늘어납니다.

@@ -56,6 +56,40 @@ public sealed class WaitRankedRangeFitTests
     }
 
     [Fact]
+    public void ALongRangeThatCrossesAGradeBoundaryGetsOneGradeForItsWholeLength()
+    {
+        long tier = LoadPhaseWaitRank.TopTierBytes;
+        var input = new List<(ReadRange Range, int Grade, double Score)>
+        {
+            (new(A, 0, 4 * tier), 0, 9), // 점수가 가장 높고 등급 7 의 경계 (512 MiB) 를 가로지름: 범위 전체가 등급 7
+            (new(B, 0, tier), 0, 5), // 앞에서 2 GiB 를 채운 뒤라 등급 1 (2 GiB 경계)
+        };
+
+        List<(ReadRange Range, int Grade, double Score)> regraded = WaitRankedRangeFit.Regrade(input);
+
+        Assert.Equal([LoadPhaseWaitRank.TopGrade, LoadPhaseWaitRank.LowGrade], regraded.Select(range => range.Grade));
+        Assert.Equal(input.Select(range => range.Range), regraded.Select(range => range.Range)); // 범위를 쪼개지 않음
+    }
+
+    [Fact]
+    public void CoveredCountsOnlyTheSelectedBlocksInsideTheFinalRangesAndTheFilledGapBytes()
+    {
+        (string Path, long Block, long Length, double Score)[] picked = [At(A, 0, 8), At(A, 2, 4), At(A, 9, 1), At(B, 0, 2)];
+        var ranges = new List<(ReadRange Range, int Grade, double Score)> { (new(A, 0, 3 * Block), 0, 1), (new(B, 0, Block), 0, 1) }; // a.pak 의 블록 9 는 최종 범위에 없음
+
+        (long blocks, long blockBytes, double score, long gapBytes) = WaitRankedRangeFit.Covered(picked, ranges);
+
+        Assert.Equal((3L, 3 * Block, 14d, Block), (blocks, blockBytes, score, gapBytes)); // 틈은 a.pak 의 블록 1
+    }
+
+    [Fact]
+    public void ACancelRequestStopsMergingAndRegrading()
+    {
+        _ = Assert.Throws<OperationCanceledException>(() => WaitRankedRangeFit.Merge(Pick(A, 0, 2, 4), 1, Block, () => true));
+        _ = Assert.Throws<OperationCanceledException>(() => WaitRankedRangeFit.Regrade([(new ReadRange(A, 0, Block), 0, 1d)], () => true));
+    }
+
+    [Fact]
     public void RegradeGivesTheHighestScoresTheTopGradeUntilTheTierBytesAreFilled()
     {
         long tier = LoadPhaseWaitRank.TopTierBytes;

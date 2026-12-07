@@ -39,6 +39,9 @@ public sealed record LoadPhaseSetFile(
     /// WaitRanked 를 고른 결과 요약. 범위 목록 파일에는 쓴 기록 수, 후보 블록 수, 후보 전체의 점수 합 (wait_summary) 만 저장하므로, 파일에서 읽은 것의 고른 블록 수와 점수 합은 저장된 목록에서 다시 셉니다.
     public LoadPhaseWaitSummary? WaitSummary { get; init; }
 
+    /// WaitRanked 를 고른 규칙의 버전 (LoadPhaseWaitRank.RuleVersion, 파일의 선택 필드 wait_rule, WaitRanked 가 없거나 필드가 없으면 0).
+    public int WaitRuleVersion { get; init; }
+
     /// 범위 목록을 만들 때 그 파일의 ID (없으면 null).
     public ulong? SavedFileReference(string path) => FileReferences is not null && FileReferences.TryGetValue(path, out ulong id) ? id : null;
 
@@ -281,7 +284,8 @@ public sealed record LoadPhaseSetFile(
             FileReferences = references.Count == 0 ? null : references,
             ChangeTimes = changeTimes.Count == 0 ? null : changeTimes,
             WaitRanked = waitRanked.Count == 0 ? null : waitRanked,
-            WaitSummary = update.WaitSummary,
+            WaitSummary = update.WaitSummary is { } updated ? updated with { SelectedBlocks = waitRanked.Count, SelectedScoreUs = waitRanked.Sum(candidate => candidate.Score) } : null, // 들이지 못한 후보를 뺀 뒤의 고른 블록 수와 점수 합
+            WaitRuleVersion = waitRanked.Count == 0 ? 0 : update.WaitRuleVersion,
         };
 
         void CheckCancelled()
@@ -335,6 +339,7 @@ public static class LoadPhaseSetStore
         {
             // 플레이 전체 기록의 디스크 대기 시간으로 고른 블록 (점수 순): [파일 번호, 블록 번호, 점수 (마이크로초)]. 있을 때만 적어 없으면 기존 파일과 같은 모양
             root.Add("wait_ranked", waitRanked.Select(candidate => (object?)new List<object?> { index[candidate.Path], candidate.Block, (long)Math.Round(candidate.Score) }).ToList());
+            root.Add("wait_rule", (long)file.WaitRuleVersion);
             if (file.WaitSummary is { } summary)
             {
                 root.Add("wait_summary", new List<object?> { (long)summary.Plays, summary.CandidateBlocks, (long)Math.Round(summary.TotalScoreUs) });
@@ -504,6 +509,7 @@ public static class LoadPhaseSetStore
                 references.Count == 0 ? null : references, changeTimes.Count == 0 ? null : changeTimes, idleBlocks, idleReferences, waitRanked)
             {
                 WaitSummary = waitRanked is null ? null : ReadWaitSummary(root, waitRanked),
+                WaitRuleVersion = waitRanked is not null && root.TryGetValue("wait_rule", out object? rule) && rule is long ruleVersion && ruleVersion is >= 0 and <= int.MaxValue ? (int)ruleVersion : 0,
             };
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or PyValueException or OverflowException or FormatException or ArgumentException)
@@ -1046,6 +1052,7 @@ public static class LoadPhaseSetBuilder
             waitRanked)
         {
             WaitSummary = waitSummary,
+            WaitRuleVersion = waitRanked is null ? 0 : LoadPhaseWaitRank.RuleVersion,
         };
     }
 }

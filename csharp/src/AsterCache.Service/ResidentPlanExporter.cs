@@ -199,6 +199,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
             var exclusions = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
             var waitExclusions = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase); // 대기 시간 순위 후보에 쓰는 제외 사유: 낡은 변경 표시만 있는 파일을 예열 전용으로 둠
             var liftOnly = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var staleMarked = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // 낡은 변경 표시만 있어 대기 시간 순위 후보로 남긴 경로
             string[] rangePaths = setFile is null ? [] : [.. setFile.Candidates().Select(candidate => candidate.Path)
                 .Concat(setFile.Candidates(preferWaitRanked: false).Select(candidate => candidate.Path)) // 대기 시간 순위의 후보가 모두 빠지면 이전 방식의 후보를 쓰므로 그 파일도 함께 판정
                 .Concat(setFile.MatchBlocks?.Select(block => block.Path) ?? [])
@@ -218,7 +219,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                     try
                     {
                         // 가변 파일은 어느 경우에도 뺍니다. 매핑 유지 판정을 만들 수 없는 (원시 추적이 없는) 게임의 파일과 매핑을 유지하면 손해인 (캐시 없는 읽기가 느려지는) 파일은 빼지 않고 예열 전용으로 둡니다.
-                        // 대기 시간 순위 후보만 예외입니다: 낡은 변경 표시 (VolatileFiles.LegacyChangedReason) 뿐인 파일은 빼지 않고 예열 전용으로 둡니다.
+                        // 대기 시간 순위 후보만 예외입니다: 낡은 변경 표시 (VolatileFiles.LegacyChangedReason) 만으로는 후보를 제외하지 않고 예열 전용으로 둡니다.
                         string? reason = rules?.Reason(path);
                         string? waitReason = reason;
                         if (VolatileFiles.Reason(path, marked) is { } volatileWhy)
@@ -227,7 +228,8 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                             waitReason = VolatileFiles.WaitRankedReason(path, marked);
                             if (waitReason is null)
                             {
-                                liftOnly.Add(path); // 낡은 변경 표시만 있음: 파일 세대 대조는 범위 목록을 만들 때와 계획을 만들 때 이미 했으므로 매핑은 유지하지 않고 예열만 함
+                                liftOnly.Add(path); // 낡은 변경 표시만 있음: 매핑은 유지하지 않고 예열만 함. 파일 세대는 범위 목록을 만들 때와 계획을 만들 때 (ResidentPlanBuilder 가 ID·ChangeTime 을 새로 조회해) 대조함
+                                staleMarked.Add(path);
                             }
                         }
                         else if (rules is null || reason == Prewarmer.HoldNoCacheRead)
@@ -307,7 +309,8 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                 liftOnly,
                 idleLiftExclusions,
                 final => info?.Invoke($"{game.Name}: {WaitFinalLine(final)}"),
-                waitExclusions));
+                waitExclusions,
+                staleMarked));
         }
 
         source.Retain(cachedPaths);
@@ -324,12 +327,12 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
         }
     }
 
-    /// 계획 파일을 만들 때 검사를 거친 뒤의 대기 시간 순위 결과 한 줄.
+    /// 계획 파일을 만들 때 검사를 거치고 범위를 합치거나 뺀 뒤의 최종 범위를 기준으로 센 대기 시간 순위 결과 한 줄.
     internal static string WaitFinalLine(LoadPhaseWaitFinal final) => final.FellBack
         ? string.Create(CultureInfo.InvariantCulture, $"wait-ranked plan: none of the {final.StoredBlocks} stored blocks passed the final checks, the earlier ranges are used")
         : string.Create(CultureInfo.InvariantCulture,
-            $"wait-ranked plan: {final.Blocks} blocks/{final.Bytes / (double)(1 << 20):0.0} MiB passed the final checks out of {final.StoredBlocks} stored blocks, "
-            + $"{(final.TotalScoreUs > 0 ? final.ScoreUs / final.TotalScoreUs * 100 : 0):0.0}% of the total wait score");
+            $"wait-ranked plan: {final.Blocks} of the {final.StoredBlocks} stored blocks remain in the final ranges ({final.Bytes / (double)(1 << 20):0.0} MiB), "
+            + $"{(final.TotalScoreUs > 0 ? final.ScoreUs / final.TotalScoreUs * 100 : 0):0.0}% of the total wait score{(final.FilledGapBytes > 0 ? $", {final.FilledGapBytes / (double)(1 << 20):0.0} MiB of the range bytes are filled gaps" : string.Empty)}");
 
     private static (List<TraceEvent>? Rows, long? BuiltAtFileTime, string? Problem) LoadPriorRanges(GameSettings game, ResidentFileQueries.Batch queries, Func<bool> gameStarted)
     {
@@ -866,14 +869,15 @@ public sealed class ResidentFileQueries
                 return null;
             }
 
+            long? changeTime = handle is null ? null : ChangeTimeOf(handle); // 같은 크기·수정 시각으로 덮어써도 바뀌므로 캐시한 값과 매번 대조함
             if (_cache.TryGetValue(path, out Snapshot? cached)
-                && cached.Info.Length == length && cached.Info.MTimeTicks == ticks && cached.Identity == id
+                && cached.Info.Length == length && cached.Info.MTimeTicks == ticks && cached.Identity == id && cached.Info.ChangeTimeFileTime == changeTime
                 && string.Equals(cached.FinalPath, finalPath, StringComparison.OrdinalIgnoreCase))
             {
                 return cached;
             }
 
-            var info = new ResidentPlanFileInfo(id.FileReference, length, ticks, file.LastWriteTimeUtc.ToFileTimeUtc(), FileGuards.FileAttributes(path), handle is null ? null : ChangeTimeOf(handle));
+            var info = new ResidentPlanFileInfo(id.FileReference, length, ticks, file.LastWriteTimeUtc.ToFileTimeUtc(), FileGuards.FileAttributes(path), changeTime);
             return _cache[path] = new Snapshot(info, id, finalPath);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or Win32Exception or ArgumentException or NotSupportedException)

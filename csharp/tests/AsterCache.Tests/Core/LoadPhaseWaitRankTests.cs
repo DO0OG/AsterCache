@@ -288,6 +288,43 @@ public sealed class LoadPhaseWaitRankTests : IDisposable
     }
 
     [Fact]
+    public void TheRuleVersionSurvivesTheRangeListFileAndIsZeroWithoutTheField()
+    {
+        string path = _dir.Combine("v.loadphases.json");
+        var files = new Dictionary<string, LoadRefillFileStat> { [GamePath] = new(100 * Block, 5) };
+        var saved = new LoadPhaseSetFile(DateTimeOffset.UnixEpoch, files, [], 1, WaitRanked: [new LoadPhaseCandidate(GamePath, 4, 1234)]) { WaitRuleVersion = LoadPhaseWaitRank.RuleVersion };
+
+        LoadPhaseSetStore.Write(path, saved);
+
+        Assert.Equal(LoadPhaseWaitRank.RuleVersion, LoadPhaseSetStore.Read(path)!.WaitRuleVersion);
+        LoadPhaseSetStore.Write(path, saved with { WaitRuleVersion = 0 });
+        Assert.Equal(0, LoadPhaseSetStore.Read(path)!.WaitRuleVersion);
+        Assert.Equal(LoadPhaseWaitRank.RuleVersion, LoadPhaseSetBuilder.Build([], Table(GamePath), AnyFile, _ => false, 8, LoadPhaseSetRule.Default, DateTimeOffset.UnixEpoch,
+            waitPlays: [Play(1, (0, 2, 90f))], waitCapBlocks: 8).WaitRuleVersion); // 새로 만든 목록은 지금 규칙의 버전
+    }
+
+    [Fact]
+    public void APartialUpdateRecountsTheRankedSummaryAfterCandidatesThatCouldNotBeAdoptedAreDropped()
+    {
+        const string other = @"D:\Games\other.bin";
+        var baseFiles = new Dictionary<string, LoadRefillFileStat> { [GamePath] = new(100 * Block, 1) };
+        var firstLoad = new LoadPhaseSetFile(DateTimeOffset.UnixEpoch, baseFiles, [new LoadPhaseKeySet("1:cod.exe", [(GamePath, 0L, 0.9, 1d)], [], 2)], 2,
+            FileReferences: new Dictionary<string, ulong> { [GamePath] = 7 }, ChangeTimes: new Dictionary<string, long> { [GamePath] = 9 });
+        var updateFiles = new Dictionary<string, LoadRefillFileStat> { [GamePath] = new(100 * Block, 2), [other] = new(10 * Block, 1) }; // 첫 로딩이 쓰는 파일은 세대가 다름
+        var update = new LoadPhaseSetFile(DateTimeOffset.UnixEpoch, updateFiles, [], 2, WaitRanked: [new LoadPhaseCandidate(GamePath, 1, 10), new LoadPhaseCandidate(other, 1, 20)])
+        {
+            WaitSummary = new LoadPhaseWaitSummary(1, 2, 2, 30, 100),
+            WaitRuleVersion = LoadPhaseWaitRank.RuleVersion,
+        };
+
+        LoadPhaseSetFile merged = firstLoad.WithMatchRangesFrom(update);
+
+        Assert.Equal([other], merged.WaitRanked!.Select(candidate => candidate.Path));
+        Assert.Equal((1L, 20d, 100d), (merged.WaitSummary!.Value.SelectedBlocks, merged.WaitSummary.Value.SelectedScoreUs, merged.WaitSummary.Value.TotalScoreUs));
+        Assert.Equal(LoadPhaseWaitRank.RuleVersion, merged.WaitRuleVersion);
+    }
+
+    [Fact]
     public void GradesFollowTheCumulativeBytesFilledInScoreOrder()
     {
         Assert.Equal(LoadPhaseWaitRank.TopGrade, LoadPhaseWaitRank.GradeOf(0));

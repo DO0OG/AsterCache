@@ -1064,6 +1064,11 @@ impl<'a> Engine<'a> {
         self.play = Some(play);
     }
 
+    /// 이 플레이 도중 업데이트 프로세스가 새로 시작되었는가. 게임 시작 전부터 실행 중이던 런처는 해당하지 않습니다(런처는 게임을 하는 내내 실행 중임).
+    fn update_started_during_play(&self, play: &PlayState) -> bool {
+        play.update_started || self.world.pending.iter().any(|e| matches!(e, Event::UpdateProcessStarted { game } if game == &play.game))
+    }
+
     fn reread_stop_gate(&mut self, play: &PlayState, plan: &Plan, now_ms: u64) -> Option<&'static str> {
         // 캐시에서 끝난 것으로 분류돼 청구되지 않은 요청도 플레이당 누적 상한을 넘으면 멈춥니다.
         if play.reread.requested_done >= REREAD_PLAY_TOTAL_REQUEST_CAP_BYTES {
@@ -1101,8 +1106,8 @@ impl<'a> Engine<'a> {
         if self.world.tracker.overlapping() {
             return Some("overlapping_game_processes");
         }
-        if play.update_started || self.world.tracker.has_update_process(&play.game) || self.world.pending.iter().any(|e| matches!(e, Event::UpdateProcessStarted { game } if game == &play.game)) {
-            return Some("update_process_present");
+        if self.update_started_during_play(play) {
+            return Some("update_process_started");
         }
         if play.files_changed || self.world.changed.contains_key(&play.game) || self.world.unwatched.contains(&play.game) {
             return Some("set_file_changed_or_unwatched");
@@ -2371,6 +2376,25 @@ mod tests {
         assert_eq!(engine.reread_stop_gate(&play, &plan, 0), Some("play_request_total_cap_64_gib"));
         play.reread.requested_done = REREAD_PLAY_TOTAL_REQUEST_CAP_BYTES - 1;
         assert_ne!(engine.reread_stop_gate(&play, &plan, 0), Some("play_request_total_cap_64_gib"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r4_a_launcher_running_before_the_play_does_not_stop_the_reread_but_one_started_during_it_does() {
+        let dir = temp_dir("update_gate");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let mut play = bare_play("Call of Duty");
+        // 게임 시작 전부터 업데이트 프로세스 이름의 프로세스(런처)가 실행 중이어도 이벤트가 없으면 멈추지 않음
+        assert!(!engine.update_started_during_play(&play));
+        // 플레이 도중 새로 시작되면 대기 중인 이벤트로도, 이미 처리된 표시로도 멈춤
+        engine.world.pending.push_back(Event::UpdateProcessStarted { game: "Call of Duty".into() });
+        assert!(engine.update_started_during_play(&play));
+        engine.world.pending.clear();
+        engine.world.pending.push_back(Event::UpdateProcessStarted { game: "다른 게임".into() });
+        assert!(!engine.update_started_during_play(&play));
+        play.update_started = true;
+        assert!(engine.update_started_during_play(&play));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

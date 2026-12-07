@@ -23,7 +23,7 @@ use crate::store::Store;
 use crate::timefmt::{day_number, utc_string};
 use crate::tracker::{Event, Tracker};
 use crate::walk_stops::{idle_may_start, start_blocker, stop_label, stop_reason, BusyCause, IdleGate, SampleState, Signals, StartGate};
-use crate::warm_rules::{choose_target, disk_state, may_prewarm, observe_due, probe_order, warm_allowance, DiskReadDelayWindow, DiskState, ForeignLoadWindow, ProbeRound};
+use crate::warm_rules::{allowance_stop, choose_target, disk_state, may_prewarm, observe_due, probe_order, warm_allowance, DiskReadDelayWindow, DiskState, ForeignLoadWindow, ProbeRound};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -94,7 +94,8 @@ struct WarmRequest {
     retry_at_ms: u64,
     retries: u32,
     waiting: bool,
-    /// 런처 실행이나 제어 코드 128 로 걸린 플레이 직전 예열 요청이면 참. 같은 게임에 두 종류의 요청이 겹치면 참이 이깁니다.
+    /// 런처 실행이나 제어 코드 128 로 걸린 플레이 직전 예열 요청이면 참. 같은 게임의 요청은 하나로 합치고, 합친 요청에 플레이 직전 요청이 섞였으면 플레이 직전 예열로 처리합니다.
+    /// 이 표시는 그 요청에만 붙고 요청이 끝나면 함께 사라지므로, 같은 게임의 다른 요청(일반 요청, 캐시 점검에서 온 요청)의 읽기 종류에는 영향을 주지 않습니다.
     before_play: bool,
 }
 
@@ -1279,7 +1280,7 @@ impl<'a> Engine<'a> {
     fn apply_reread_outcome(&mut self, outcome: RereadOutcome, now_ms: u64) {
         let mut active_stop = None;
         if let Some(play) = self.play.as_mut().filter(|play| play.reread.ticket.as_ref().is_some_and(|ticket| ticket.generation == outcome.generation)) {
-            active_stop = absorb_reread_outcome(play, &outcome, now_ms);
+            active_stop = absorb_reread_outcome(play, &outcome, now_ms).map(|reason| reread_stop_reason(&self.ledger, &play.reread.disks, reason));
             if let Some(worker) = self.reread_worker.as_ref() {
                 worker.discard_samples();
             }
@@ -1387,9 +1388,9 @@ impl<'a> Engine<'a> {
         self.warm_requests.iter_mut().filter(|request| request.game.as_deref() == Some(game)).for_each(|request| request.before_play = true);
     }
 
-    /// 이번 예열의 읽기 종류: 이 요청이나 같은 게임의 어느 요청이 플레이 직전 요청이면 플레이 직전, 아니면 배경.
-    fn warm_read_kind(&self, request_game: &Option<String>, game: &str) -> ReadKind {
-        let before_play = self.warm_requests.iter().any(|request| request.before_play && (request.game == *request_game || request.game.as_deref() == Some(game)));
+    /// 이번 예열의 읽기 종류: 예열을 수행하는 그 요청의 표시만 봅니다. 같은 게임의 다른 요청이 플레이 직전 요청이어도 이 요청은 배경 읽기입니다.
+    fn warm_read_kind(&self, request_game: &Option<String>) -> ReadKind {
+        let before_play = self.warm_requests.iter().any(|request| request.before_play && request.game == *request_game);
         if before_play {
             ReadKind::BeforePlay
         } else {
@@ -1451,7 +1452,7 @@ impl<'a> Engine<'a> {
         };
 
         let disks = game.disk_keys();
-        let kind = self.warm_read_kind(&request_game, &game_name);
+        let kind = self.warm_read_kind(&request_game);
         let (room, budget_stop) = self.ledger.read_room_and_stop(&disks, kind);
         if room == 0 {
             self.finish_warm_request(&request_game, &game_name);
@@ -1461,6 +1462,7 @@ impl<'a> Engine<'a> {
 
         let available = available_mib();
         let allowance = warm_allowance(set.bytes, available, plan.available_floor_mib(), room);
+        let budget_stop = allowance_stop(allowance, set.bytes, room, budget_stop);
         if allowance == 0 {
             let reason = if available.is_some() { WaitReason::MemoryLow } else { WaitReason::MemoryUnknown };
             self.defer_warm_request(&request_game, &game_name, reason, now_ms, NO_MEMORY_RETRY_MS);
@@ -2276,6 +2278,19 @@ fn sync_reread_record(play: &mut PlayState) {
     record.reread_no_range_candidates_last = play.reread.no_range_candidates_last;
 }
 
+/// `absorb_reread_outcome` 이 하루 읽기 상한으로 멈췄다고 알리는 값: 어느 상한인지는 `reread_stop_reason` 이 정합니다.
+const REREAD_DAILY_BUDGET_REASON: &str = "daily_read_budget_exhausted";
+
+/// 하루 읽기 상한으로 멈춘 다시 읽기의 사유를 실제로 걸린 상한으로 바꿉니다: 배경 상한이면 `background_daily_read_budget_exhausted`, 디스크 전체 상한이면 `read_budget_exhausted`
+/// (예열과 같은 두 문자열). 정산이 끝난 뒤에 부르므로 장부의 남은 양이 멈춘 때의 값입니다. 다른 사유는 그대로 돌려줍니다.
+fn reread_stop_reason(ledger: &Ledger, disks: &[String], reason: &'static str) -> &'static str {
+    if reason == REREAD_DAILY_BUDGET_REASON {
+        ledger.read_room_and_stop(disks, ReadKind::Background).1.label()
+    } else {
+        reason
+    }
+}
+
 fn absorb_reread_outcome(play: &mut PlayState, outcome: &RereadOutcome, _now_ms: u64) -> Option<&'static str> {
     if !play.reread.ticket.as_ref().is_some_and(|ticket| ticket.generation == outcome.generation) {
         return None;
@@ -2322,7 +2337,7 @@ fn absorb_reread_outcome(play: &mut PlayState, outcome: &RereadOutcome, _now_ms:
     } else if outcome.stopped_reason == Some("play_miss_budget") {
         Some("miss_request_budget_16_mib")
     } else if outcome.budget_exhausted {
-        Some("daily_read_budget_exhausted")
+        Some(REREAD_DAILY_BUDGET_REASON)
     } else if outcome.stop_play {
         Some(outcome.stopped_reason.unwrap_or("reread_worker_stopped"))
     } else if play.reread.consecutive_miss_rounds >= 2 {
@@ -3520,39 +3535,84 @@ mod tests {
     }
 
     #[test]
-    fn only_launcher_and_control_128_requests_are_before_play_and_a_background_request_of_the_same_game_is_upgraded() {
+    fn a_before_play_mark_stays_on_its_own_request_and_goes_away_with_it() {
         let dir = temp_dir("read_kinds");
         let stop = StopSignal::new();
         let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
         let plan = two_game_plan();
         engine.warm_requests.clear();
-        let kind = |engine: &Engine, request_game: Option<&str>, game: &str| engine.warm_read_kind(&request_game.map(str::to_string), game);
+        let kind = |engine: &Engine, request_game: Option<&str>| engine.warm_read_kind(&request_game.map(str::to_string));
+        let cod = Some("Call of Duty".to_string());
 
         // 일반 요청과 캐시 점검에서 온 요청은 배경 읽기
         engine.enqueue_warm(None, 0);
         assert!(engine.enqueue_warm_from_probe("Call of Duty".into(), 0));
-        assert_eq!((kind(&engine, None, "Call of Duty"), kind(&engine, Some("Call of Duty"), "Call of Duty")), (ReadKind::Background, ReadKind::Background));
+        assert_eq!((kind(&engine, None), kind(&engine, Some("Call of Duty"))), (ReadKind::Background, ReadKind::Background));
 
-        // 런처 실행은 플레이 직전: 같은 게임의 배경 요청과 그 게임을 고르는 일반 요청도 플레이 직전으로 봄
+        // 런처 실행은 같은 게임의 캐시 점검 요청을 하나의 플레이 직전 요청으로 합침. 재시도를 기다리는 동안에도 일반 요청은 그 표시를 가져가지 않음
         engine.world.pending.push_back(Event::LauncherStarted { game: "Call of Duty".into() });
         engine.handle_pending(0, &plan);
-        assert_eq!((kind(&engine, Some("Call of Duty"), "Call of Duty"), kind(&engine, None, "Call of Duty")), (ReadKind::BeforePlay, ReadKind::BeforePlay));
-        assert_eq!(kind(&engine, None, "VALORANT"), ReadKind::Background, "다른 게임은 영향 없음");
+        engine.warm_requests.iter_mut().find(|request| request.game == cod).unwrap().retry_at_ms = 99_000;
+        assert_eq!((kind(&engine, Some("Call of Duty")), kind(&engine, None), kind(&engine, Some("VALORANT"))), (ReadKind::BeforePlay, ReadKind::Background, ReadKind::Background));
 
-        // 제어 코드 128 이 이미 있는 캐시 점검 요청에 합쳐져도 플레이 직전이 됨
-        assert!(engine.enqueue_warm_from_probe("VALORANT".into(), 0));
-        assert_eq!(kind(&engine, Some("VALORANT"), "VALORANT"), ReadKind::Background);
-        engine.request_prewarm_of_latest_game(&plan, 0);
-        assert!(log_text(&engine).contains("VALORANT: prewarm request (control 128) merged into the waiting request"));
-        assert_eq!(kind(&engine, Some("VALORANT"), "VALORANT"), ReadKind::BeforePlay);
-
-        // 배경 읽기가 하루 절반을 다 써도 플레이 직전 요청의 예열은 읽을 양이 남음
+        // 일반 요청이 배경 상한에서 끝나도 플레이 직전 요청은 그대로 남아 플레이 직전으로 읽음
         let disks = vec!["disk 1".to_string()];
         engine.ledger.add_read_to(&disks, BACKGROUND_DAILY_DISK_READ_BYTES, ReadKind::Background);
-        let (background_room, reason) = engine.ledger.read_room_and_stop(&disks, ReadKind::Background);
-        assert_eq!((background_room, reason.label()), (0, "background_daily_read_budget_exhausted"));
-        assert_eq!(engine.ledger.read_room_and_stop(&disks, kind(&engine, Some("Call of Duty"), "Call of Duty")).0, BACKGROUND_DAILY_DISK_READ_BYTES);
+        assert_eq!(engine.ledger.read_room_and_stop(&disks, kind(&engine, None)), (0, StopReason::BackgroundBudgetExhausted));
+        engine.finish_warm_request(&None, "Call of Duty");
+        assert_eq!(kind(&engine, Some("Call of Duty")), ReadKind::BeforePlay);
+        assert_eq!(engine.ledger.read_room_and_stop(&disks, kind(&engine, Some("Call of Duty"))).0, BACKGROUND_DAILY_DISK_READ_BYTES);
+
+        // 플레이 직전 요청이 끝난 뒤의 다음 요청(캐시 점검에서 온 것)은 다시 배경 읽기
+        engine.finish_warm_request(&cod, "Call of Duty");
+        assert!(engine.enqueue_warm_from_probe("Call of Duty".into(), 0));
+        assert_eq!(kind(&engine, Some("Call of Duty")), ReadKind::Background);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn with_the_background_limit_used_up_a_launcher_and_control_128_request_still_read_and_are_charged_to_the_total_only() {
+        const GIB: u64 = 1024 * MIB;
+        let dir = temp_dir("read_kinds_budget");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = two_game_plan();
+        let disks = vec!["disk 1".to_string()];
+        engine.warm_requests.clear();
+        engine.ledger.add_read_to(&disks, BACKGROUND_DAILY_DISK_READ_BYTES, ReadKind::Background);
+        engine.world.pending.push_back(Event::LauncherStarted { game: "Call of Duty".into() });
+        engine.handle_pending(0, &plan);
+        engine.request_prewarm_of_latest_game(&plan, 0);
+        assert_eq!(engine.warm_requests.iter().map(|request| (request.game.as_deref(), request.before_play)).collect::<Vec<_>>(), [(Some("Call of Duty"), true), (Some("VALORANT"), true)]);
+
+        for game in ["Call of Duty", "VALORANT"] {
+            let request_game = Some(game.to_string());
+            let kind = engine.warm_read_kind(&request_game);
+            assert_eq!(kind, ReadKind::BeforePlay, "{game}");
+            let (room, reason) = engine.ledger.read_room_and_stop(&disks, kind);
+            assert!(room >= BACKGROUND_DAILY_DISK_READ_BYTES - GIB && reason == StopReason::BudgetExhausted, "{game}: {room} {reason:?}");
+            let mut check = engine.walk_check(&plan, game, &disks, kind);
+            check.spend.progress(GIB);
+        }
+        let disk = &engine.ledger.disks["disk 1"];
+        assert_eq!((disk.read_bytes_today, disk.background_bytes_today), (BACKGROUND_DAILY_DISK_READ_BYTES + 2 * GIB, BACKGROUND_DAILY_DISK_READ_BYTES), "플레이 직전 읽기는 디스크 합계에만 셈");
+
+        // 같은 시각의 일반 요청은 배경 읽기라 더 읽지 못함
+        engine.enqueue_warm(None, 0);
+        assert_eq!(engine.ledger.read_room_and_stop(&disks, engine.warm_read_kind(&None)), (0, StopReason::BackgroundBudgetExhausted));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_reread_stopped_by_the_daily_limit_records_which_limit_stopped_it() {
+        let disks = vec!["disk 1".to_string()];
+        let mut background_full = Ledger::default();
+        background_full.add_read_to(&disks, BACKGROUND_DAILY_DISK_READ_BYTES, ReadKind::Background);
+        assert_eq!(reread_stop_reason(&background_full, &disks, REREAD_DAILY_BUDGET_REASON), "background_daily_read_budget_exhausted");
+        let mut disk_full = Ledger::default();
+        disk_full.add_read_to(&disks, DAILY_DISK_READ_BYTES, ReadKind::BeforePlay);
+        assert_eq!(reread_stop_reason(&disk_full, &disks, REREAD_DAILY_BUDGET_REASON), "read_budget_exhausted");
+        assert_eq!(reread_stop_reason(&disk_full, &disks, "miss_request_budget_16_mib"), "miss_request_budget_16_mib", "다른 사유는 그대로");
     }
 
     #[test]

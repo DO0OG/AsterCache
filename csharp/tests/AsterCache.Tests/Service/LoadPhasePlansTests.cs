@@ -791,4 +791,23 @@ public sealed class LoadPhasePlansTests : IDisposable
         Assert.Equal([Path.Combine(_root, "a.bin")], files.Select(file => (string)file["path"]!));
         Assert.Equal(false, files[0]["hold"]);
     }
+
+    [Fact]
+    public void AStartupRebuildIsWantedOnlyForNewLogsWithoutARankedListAndNotRepeatedForTheSameLogs()
+    {
+        string series = _dir.Combine("play_series");
+        Directory.CreateDirectory(series);
+
+        Assert.False(LoadPhasePlans.WaitRankNeeded(_game, null, series, null)); // 읽기 기록이 없음
+        File.WriteAllBytes(Path.Combine(series, "Foo_20261201-010000.reads.bin"), [1, 2, 3]); // 읽을 수 없는 기록
+        Assert.True(LoadPhasePlans.WaitRankNeeded(_game, null, series, null));
+        Assert.False(LoadPhasePlans.WaitRankNeeded(_game, new LoadPhaseSetFile(Origin, new Dictionary<string, LoadRefillFileStat>(), [], 0,
+            WaitRanked: [new LoadPhaseCandidate(Path.Combine(_root, "a.bin"), 0, 1)]), series, null)); // 이미 순위 목록이 있음
+
+        _ = LoadPhasePlans.Rebuild(_game, series, Origin); // 후보가 나오지 않으면 같은 기록 목록의 지문을 적어 둠
+
+        Assert.False(LoadPhasePlans.WaitRankNeeded(_game, null, series, null));
+        File.WriteAllBytes(Path.Combine(series, "Foo_20261202-010000.reads.bin"), [1, 2, 3]); // 새 기록이 생김
+        Assert.True(LoadPhasePlans.WaitRankNeeded(_game, null, series, null));
+    }
 }

@@ -283,7 +283,7 @@ public static class PerReadDiskReadLogStore
         }
     }
 
-    public static PerReadDiskReadLog Read(string path, int maxRecords = int.MaxValue)
+    public static PerReadDiskReadLog Read(string path, int maxRecords = int.MaxValue, Func<bool>? cancelled = null)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024, FileOptions.SequentialScan);
         if (stream.Length < HeaderSize || stream.Length > MaxFileBytes)
@@ -348,6 +348,11 @@ public static class PerReadDiskReadLogStore
         var records = new List<PerReadDiskReadRow>((int)recordCount);
         for (uint i = 0; i < recordCount; i++)
         {
+            if ((i & 0xFFFF) == 0 && cancelled?.Invoke() == true)
+            {
+                throw new OperationCanceledException(); // 등록 게임이 시작되면 행을 다 읽기 전에 멈춤
+            }
+
             var row = new PerReadDiskReadRow(reader.ReadInt64(), reader.ReadInt64(), reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32(),
                 reader.ReadUInt32(), reader.ReadUInt32(), reader.ReadUInt32());
             if (row.FileNumber > fileCount)

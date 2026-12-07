@@ -43,6 +43,53 @@ internal static class LoadPhasePlans
 
     public static string PathOf(GameSettings g) => LoadPhaseSetStore.PathFor(AutoTracer.RawTracePath(g));
 
+    /// 읽기 기록에서 대기 시간 순위의 후보가 나오지 않았던 입력 (읽기 기록 파일 목록의 지문) 을 적어 두는 파일: 서비스를 시작할 때마다 같은 기록을 다시 읽지 않게 합니다.
+    private static string WaitMarkPath(GameSettings g) => PathOf(g) + ".waitrank";
+
+    /// 후보가 나오지 않은 입력의 지문을 적습니다. 빈 문자열이면 (후보가 있거나 읽기 기록이 없음) 파일을 지웁니다. 쓰지 못해도 범위 목록 저장은 막지 않습니다.
+    private static void SetWaitMark(GameSettings g, string fingerprint)
+    {
+        try
+        {
+            if (fingerprint.Length == 0)
+            {
+                File.Delete(WaitMarkPath(g));
+            }
+            else
+            {
+                File.WriteAllText(WaitMarkPath(g), fingerprint);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // 표시는 시작 때 다시 읽는 비용을 줄이는 용도라 없어도 동작은 같음
+        }
+    }
+
+    /// 서비스를 시작할 때 범위 목록을 다시 만들어야 하는가: 쓸 수 있는 읽기 기록이 있는데 범위 목록 파일에 대기 시간 순위 (wait_ranked) 가 없고, 같은 기록 목록으로 이미 후보가 없다고 확인하지 않았을 때.
+    internal static bool WaitRankNeeded(GameSettings g, LoadPhaseSetFile? file, string seriesDirectory, IReadOnlyCollection<string>? knownGameNames)
+    {
+        if (file?.WaitRanked is { Count: > 0 })
+        {
+            return false;
+        }
+
+        string fingerprint = LoadPhaseReader.DiskLogFingerprint(seriesDirectory, g.Name, knownGameNames);
+        if (fingerprint.Length == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            return !File.Exists(WaitMarkPath(g)) || File.ReadAllText(WaitMarkPath(g)) != fingerprint;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+
     internal static void SetRowCacheRunningProbe(Func<GameSettings, bool> isRunning) => _rowCacheRunning = isRunning;
 
     /// 파일의 (길이, 수정 시각) 이 같으면 읽은 내용을 다시 쓰고, 없거나 읽을 수 없으면 null.
@@ -392,7 +439,11 @@ internal static class LoadPhasePlans
         CheckCancelled();
         string[] rawPaths = [.. table.Paths];
         var diskLogSkipped = new List<(string Id, string Reason)>();
-        List<LoadPhasePlayRecord> diskLogPlays = LoadPhaseReader.ReadDiskLogs(seriesDirectory, g.Name, table, diskLogSkipped, cancelled, knownGameNames); // 경기 범위에만 쓰는 입력: 첫 로딩·가변 표시·읽기 방식에는 들어가지 않음
+        string diskLogMark = LoadPhaseReader.DiskLogFingerprint(seriesDirectory, g.Name, knownGameNames);
+        var wait = new LoadPhaseWaitLogs(); // 같은 읽기 기록에서 플레이 전체의 디스크 대기 시간으로 계획 파일의 범위 후보를 고르는 입력도 함께 만듦
+        List<LoadPhasePlayRecord> diskLogPlays = LoadPhaseReader.ReadDiskLogs(seriesDirectory, g.Name, table, diskLogSkipped, cancelled, knownGameNames, wait); // 경기 범위에만 쓰는 입력: 첫 로딩·가변 표시·읽기 방식에는 들어가지 않음
+        List<LoadPhasePlayRecord> waitPlays = wait.Plays;
+        var waitSkipped = wait.Skipped;
         CheckCancelled();
         string? volatileLine = matchOnly ? null : MarkVolatile(g, plays, rawPaths, CheckCancelled); // 범위 목록을 만들기 전에 표시해야 표시한 파일이 이번 범위 목록에서 제외됨
         CheckCancelled();
@@ -446,7 +497,7 @@ internal static class LoadPhasePlans
         IReadOnlyDictionary<string, string> marksNow = idleLift ? AutoTracer.ReadVolatile(AutoTracer.VolatilePath(g)) : new Dictionary<string, string>(); // 이번에 새로 표시한 가변 파일까지 반영
         LoadPhaseSetFile file = LoadPhaseSetBuilder.Build(plays, table, Stat, p => unbuffered.Contains(p) || IsSparse(p), LoadPhaseRules.CapBlocks(ramMib), LoadPhaseSetRule.Default, now,
             LoadPhaseSetRule.FillByFrequency, LoadPhaseRules.TotalCapBlocks(ramMib), unbuffered.Contains, FileReference, diskLogPlays, matchBase, ChangeTime, cancelled,
-            idleLift ? path => !unbuffered.Contains(path) && VolatileFiles.IdleLiftExclusion(path, marksNow) is null : null);
+            idleLift ? path => !unbuffered.Contains(path) && VolatileFiles.IdleLiftExclusion(path, marksNow) is null : null, waitPlays, LoadPhaseRules.TotalCapBlocks(ramMib) * LoadPhaseWaitRank.StoreFactor);
         if (matchOnly && matchBase is { } firstLoad)
         {
             file = firstLoad.WithMatchRangesFrom(file, cancelled);
@@ -456,7 +507,7 @@ internal static class LoadPhasePlans
 
         var lines = new List<string>();
         string path = PathOf(g);
-        bool hasSet = file.Keys.Count > 0 || file.MatchBlocks is { Count: > 0 };
+        bool hasSet = file.HasPlanCandidates || file.MatchBlocks is { Count: > 0 };
         bool keepExisting = !hasSet && keepIfEmpty;
         if (!hasSet && keepIfEmpty)
         {
@@ -491,6 +542,14 @@ internal static class LoadPhasePlans
         if (diskLogPlays.Count > 0 || diskLogSkipped.Count > 0)
         {
             lines.Add($"disk read logs for match ranges: {diskLogPlays.Count} used, {diskLogSkipped.Count} left out{string.Concat(diskLogSkipped.Take(3).Select(left => $" [{left.Id}: {left.Reason}]"))}");
+        }
+
+        if (waitPlays.Count > 0 || waitSkipped.Count > 0)
+        {
+            LoadPhaseWaitSummary summary = file.WaitSummary ?? default;
+            lines.Add(string.Create(CultureInfo.InvariantCulture,
+                $"wait-ranked ranges: {waitPlays.Count} disk read logs used, {waitSkipped.Count} left out{string.Concat(waitSkipped.Take(3).Select(left => $" [{left.Id}: {left.Reason}]"))}, {summary.CandidateBlocks} candidate blocks, "
+                + $"{summary.SelectedBlocks} blocks/{summary.SelectedBlocks * LoadBoundaries.Block / (double)(1 << 20):0.0} MiB stored for the plan (checked again when the plan is built), {(summary.TotalScoreUs > 0 ? summary.SelectedScoreUs / summary.TotalScoreUs * 100 : 0):0.0}% of the total wait score"));
         }
 
         if (volatileLine is not null)
@@ -542,11 +601,13 @@ internal static class LoadPhasePlans
             {
                 File.Delete(path);
                 Forget(g);
+                SetWaitMark(g, diskLogMark);
                 return true;
             }
 
             LoadPhaseSetStore.Write(path, file, cancelled);
             Forget(g);
+            SetWaitMark(g, file.WaitRanked is null ? diskLogMark : string.Empty);
             return true;
         }
     }

@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using AsterCache.Core;
 using AsterCache.Core.Apply;
@@ -112,7 +113,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
             }
 
             long generation = ReadGeneration(_document) + 1;
-            JObject next = BuildDocument(current, configPath, _samplesPath, generation, DateTimeOffset.UtcNow, _queries, before, () => AnyGameRunning(current.Games), _verdictOf);
+            JObject next = BuildDocument(current, configPath, _samplesPath, generation, DateTimeOffset.UtcNow, _queries, before, () => AnyGameRunning(current.Games), _verdictOf, _log.Info);
             if (ConfigMark(configPath) != before)
             {
                 _log.Info("resident plan not published: config changed while building");
@@ -155,14 +156,14 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
 
     /// CLI는 호출자가 지정한 출력 파일에만 씁니다.
     public static JObject BuildDocument(AsterSettings settings, string configPath, string samplesPath, long generation, DateTimeOffset now, ResidentFileQueries? queries = null,
-        ResidentPlanConfigStamp? configStamp = null, Func<bool>? gameStarted = null, Func<GameSettings, AutoTraceVerdict>? verdictOf = null)
+        ResidentPlanConfigStamp? configStamp = null, Func<bool>? gameStarted = null, Func<GameSettings, AutoTraceVerdict>? verdictOf = null, Action<string>? info = null)
     {
         ResidentFileQueries source = queries ?? new ResidentFileQueries();
         Func<bool> abort = gameStarted ?? (() => AnyGameRunning(settings.Games, TakeProcesses()));
         source.Abort = abort; // CLI도 서비스와 같은 실행 판정을 씁니다.
         try
         {
-            return BuildDocumentCore(settings, samplesPath, generation, now, source, configStamp ?? ConfigMark(configPath), abort, verdictOf ?? (g => AutoEnv.DetectAutoTraceVerdict(g)));
+            return BuildDocumentCore(settings, samplesPath, generation, now, source, configStamp ?? ConfigMark(configPath), abort, verdictOf ?? (g => AutoEnv.DetectAutoTraceVerdict(g)), info);
         }
         finally
         {
@@ -171,7 +172,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
     }
 
     private static JObject BuildDocumentCore(AsterSettings settings, string samplesPath, long generation, DateTimeOffset now,
-        ResidentFileQueries source, ResidentPlanConfigStamp stamp, Func<bool> gameStarted, Func<GameSettings, AutoTraceVerdict> verdictOf)
+        ResidentFileQueries source, ResidentPlanConfigStamp stamp, Func<bool> gameStarted, Func<GameSettings, AutoTraceVerdict> verdictOf, Action<string>? info)
     {
         ResidentFileQueries.Batch queries = source.BeginBatch();
         var games = new List<ResidentPlanGameInput>(settings.Games.Count);
@@ -190,14 +191,15 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
             string? noSetReason = !GamePolicy.AllowsPrewarm(game) ? "game settings disable prewarm"
                 : new[] { Capabilities.Decide(CapabilityFeature.BaselineRead, game.AntiCheat), Capabilities.Decide(CapabilityFeature.BaselineRead, detected) }
                     .FirstOrDefault(decision => decision.Outcome != CapabilityOutcome.Allow)?.Reason;
-            // 첫 로딩 키가 없는 범위 목록 (경기 블록만 있는 것) 은 쓰지 않고 기존 예열 범위 (prior_ranges) 를 그대로 둡니다.
-            LoadPhaseSetFile? setFile = noSetReason is null && traceAllowed && LoadPhasePlans.Load(game) is { Keys.Count: > 0 } phaseSet ? phaseSet : null;
+            // 첫 로딩 키도 플레이 전체 기록으로 고른 블록도 없는 범위 목록 (경기 블록만 있는 것) 은 쓰지 않고 기존 예열 범위 (prior_ranges) 를 그대로 둡니다.
+            LoadPhaseSetFile? setFile = noSetReason is null && traceAllowed && LoadPhasePlans.Load(game) is { HasPlanCandidates: true } phaseSet ? phaseSet : null;
             (List<TraceEvent>? priorRows, long? priorBuiltAt, string? priorProblem) = noSetReason is not null ? (null, null, noSetReason)
-                : setFile is null ? LoadPriorRanges(game, queries, gameStarted)
+                : setFile is null || setFile.Keys.Count == 0 ? LoadPriorRanges(game, queries, gameStarted) // 첫 로딩 키가 없는 범위 목록은 대기 시간 순위의 후보가 모두 검사에서 빠질 때 기존 예열 범위로 내려갈 수 있어야 함
                 : (null, null, null);
             var exclusions = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
             var liftOnly = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             string[] rangePaths = setFile is null ? [] : [.. setFile.Candidates().Select(candidate => candidate.Path)
+                .Concat(setFile.Candidates(preferWaitRanked: false).Select(candidate => candidate.Path)) // 대기 시간 순위의 후보가 모두 빠지면 이전 방식의 후보를 쓰므로 그 파일도 함께 판정
                 .Concat(setFile.MatchBlocks?.Select(block => block.Path) ?? [])
                 .Distinct(StringComparer.OrdinalIgnoreCase)];
             if (rangePaths.Length > 0)
@@ -293,7 +295,8 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                 priorBuiltAt,
                 priorProblem,
                 liftOnly,
-                idleLiftExclusions));
+                idleLiftExclusions,
+                final => info?.Invoke($"{game.Name}: {WaitFinalLine(final)}")));
         }
 
         source.Retain(cachedPaths);
@@ -309,6 +312,13 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
             throw new PlanAbortedException(); // 긴 목록을 처리하는 도중 등록 게임이 시작됨
         }
     }
+
+    /// 계획 파일을 만들 때 검사를 거친 뒤의 대기 시간 순위 결과 한 줄.
+    internal static string WaitFinalLine(LoadPhaseWaitFinal final) => final.FellBack
+        ? string.Create(CultureInfo.InvariantCulture, $"wait-ranked plan: none of the {final.StoredBlocks} stored blocks passed the final checks, the earlier ranges are used")
+        : string.Create(CultureInfo.InvariantCulture,
+            $"wait-ranked plan: {final.Blocks} blocks/{final.Bytes / (double)(1 << 20):0.0} MiB passed the final checks out of {final.StoredBlocks} stored blocks, "
+            + $"{(final.TotalScoreUs > 0 ? final.ScoreUs / final.TotalScoreUs * 100 : 0):0.0}% of the total wait score");
 
     private static (List<TraceEvent>? Rows, long? BuiltAtFileTime, string? Problem) LoadPriorRanges(GameSettings game, ResidentFileQueries.Batch queries, Func<bool> gameStarted)
     {

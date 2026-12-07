@@ -3,13 +3,13 @@ using AsterCache.Core.Json;
 
 namespace AsterCache.Core.Trace;
 
-/// 구간 열쇠 하나의 범위 목록: 블록은 (경로, 블록 번호, 점수, 구간 시작 뒤 처음 읽히는 초의 중앙값), Gaps 는 같은 열쇠의 앞선 구간들에서 관측한 틈 (초, 오래된 순, 최근 GapObservations 개), Phases 는 배운 구간 수입니다.
-/// WindowS: 이 열쇠의 구간 창 (구간 시작부터 끝까지, 배운 구간의 중앙값, 실행 중 구간을 열어 두는 시간), MaxWsMib: 구간 안 게임 작업 집합 최댓값의 중앙값 (예산식의 게임이 더 가져갈 양, 모르면 null).
+/// 구간 키 하나의 범위 목록: 블록은 (경로, 블록 번호, 점수, 구간 시작 뒤 처음 읽히는 초의 중앙값), Gaps 는 같은 키의 앞선 구간들에서 관측한 틈 (초, 오래된 순, 최근 GapObservations 개), Phases 는 배운 구간 수입니다.
+/// WindowS: 이 키의 구간 창 (구간 시작부터 끝까지, 배운 구간의 중앙값, 실행 중 구간을 열어 두는 시간), MaxWsMib: 구간 안 게임 작업 집합 최댓값의 중앙값 (예산식의 게임이 더 가져갈 양, 모르면 null).
 /// ResidentBlocks: 계획 파일 전용 블록 (LoadPhaseSetRule.FillByFrequency 로 고른 것: 한 번만 나온 블록과 스파스 파일의 블록도 들어 있음, 없으면 null). 기존 소비자는 Blocks 만 봅니다.
 public sealed record LoadPhaseKeySet(string Key, IReadOnlyList<(string Path, long Block, double Score, double TauS)> Blocks, IReadOnlyList<double> Gaps, int Phases, double? WindowS = null, double? MaxWsMib = null,
     IReadOnlyList<(string Path, long Block, double Score, double TauS)>? ResidentBlocks = null)
 {
-    /// "순서:실행 파일" 열쇠의 순서 (읽을 수 없으면 큰 값).
+    /// "순서:실행 파일" 키의 순서 (읽을 수 없으면 큰 값).
     public int Order => int.TryParse(Key.AsSpan(0, Math.Max(0, Key.IndexOf(':', StringComparison.Ordinal))), NumberStyles.None, CultureInfo.InvariantCulture, out int order) ? order : int.MaxValue;
 
     public string Exe => Key[(Key.IndexOf(':', StringComparison.Ordinal) + 1)..];
@@ -30,15 +30,22 @@ public sealed record LoadPhaseSetFile(
     IReadOnlyDictionary<string, ulong>? FileReferences = null,
     IReadOnlyDictionary<string, long>? ChangeTimes = null,
     IReadOnlyList<LoadPhaseIdleBlock>? IdleBlocks = null,
-    IReadOnlyDictionary<string, ulong>? IdleFileReferences = null)
+    IReadOnlyDictionary<string, ulong>? IdleFileReferences = null,
+    IReadOnlyList<LoadPhaseCandidate>? WaitRanked = null)
 {
+    /// 플레이 전체 기록의 디스크 대기 시간으로 고른 블록 (WaitRanked, 점수 순) 이 있는가: 있으면 첫 로딩 키가 없어도 계획 파일의 범위 후보가 됩니다.
+    public bool HasPlanCandidates => Keys.Count > 0 || WaitRanked is { Count: > 0 };
+
+    /// WaitRanked 를 고른 결과 요약. 범위 목록 파일에는 쓴 기록 수, 후보 블록 수, 후보 전체의 점수 합 (wait_summary) 만 저장하므로, 파일에서 읽은 것의 고른 블록 수와 점수 합은 저장된 목록에서 다시 셉니다.
+    public LoadPhaseWaitSummary? WaitSummary { get; init; }
+
     /// 범위 목록을 만들 때 그 파일의 ID (없으면 null).
     public ulong? SavedFileReference(string path) => FileReferences is not null && FileReferences.TryGetValue(path, out ulong id) ? id : null;
 
     /// 범위 목록을 만들 때 그 파일의 ChangeTime (없으면 옛 범위 목록).
     public long? SavedChangeTime(string path) => ChangeTimes is not null && ChangeTimes.TryGetValue(path, out long ticks) ? ticks : null;
 
-    /// 첫 로딩 열쇠가 실제로 참조하는 파일 경로.
+    /// 첫 로딩 키가 실제로 참조하는 파일 경로.
     public HashSet<string> FirstLoadPaths(Func<bool>? cancelled = null)
     {
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -82,7 +89,7 @@ public sealed record LoadPhaseSetFile(
         return true;
     }
 
-    /// 구간 순서대로 이어 붙인 읽기 목록의 행: 열쇠마다 처음 읽히는 순서 (연속한 블록은 한 행) 로 놓습니다. 지금 파일의 크기·수정 시각이 저장한 값과 다르거나 (current 가 null) 파일이 없으면 그 파일의 블록은 뺍니다.
+    /// 구간 순서대로 이어 붙인 읽기 목록의 행: 키마다 처음 읽히는 순서 (연속한 블록은 한 행) 로 놓습니다. 지금 파일의 크기·수정 시각이 저장한 값과 다르거나 (current 가 null) 파일이 없으면 그 파일의 블록은 뺍니다.
     /// 저장한 ID 가 있는 파일은 지금 ID (currentFileReference) 가 같아야 하고, 지금 ID 를 알 수 없으면 뺍니다.
     public List<TraceEvent> Rows(Func<string, LoadRefillFileStat?> current, LoadPhaseKeySet? only = null, Func<string, ulong?>? currentFileReference = null)
     {
@@ -134,9 +141,15 @@ public sealed record LoadPhaseSetFile(
         return rows;
     }
 
-    /// 계획 파일의 후보 블록: 구간별 전용 블록 (ResidentBlocks, 없는 옛 파일은 Blocks) 가운데 중복은 가장 높은 점수로 한 번만 내보냅니다. 파일의 지금 상태 대조는 부르는 쪽이 합니다.
-    public IEnumerable<LoadPhaseCandidate> Candidates()
+    /// 계획 파일의 후보 블록: 플레이 전체 기록으로 고른 블록 (WaitRanked) 이 있고 preferWaitRanked 이면 그것, 아니면 구간별 전용 블록 (ResidentBlocks, 없는 옛 파일은 Blocks) 가운데 중복은 가장 높은 점수로 한 번만 내보냅니다.
+    /// 파일의 지금 상태 대조는 부르는 쪽이 합니다.
+    public IEnumerable<LoadPhaseCandidate> Candidates(bool preferWaitRanked = true)
     {
+        if (preferWaitRanked && WaitRanked is { Count: > 0 })
+        {
+            return WaitRanked;
+        }
+
         var seen = new Dictionary<(string Path, long Block), int>();
         var candidates = new List<LoadPhaseCandidate>();
         foreach (LoadPhaseKeySet key in Keys.OrderBy(k => k.Order))
@@ -160,7 +173,7 @@ public sealed record LoadPhaseSetFile(
         return candidates;
     }
 
-    /// 경기 범위만 갱신한 결과를 합치며 첫 로딩 열쇠와 기존 파일 세대 표시는 그대로 둡니다.
+    /// 경기 범위만 갱신한 결과를 합치며 첫 로딩 키와 기존 파일 세대 표시는 그대로 둡니다.
     public LoadPhaseSetFile WithMatchRangesFrom(LoadPhaseSetFile update, Func<bool>? cancelled = null)
     {
         CheckCancelled();
@@ -200,49 +213,63 @@ public sealed record LoadPhaseSetFile(
                 }
             }
         }
+        // 갱신 결과의 파일을 이 파일에 들일 수 있는가: 첫 로딩 키가 쓰는 파일은 세대가 모두 같아야 하고, 그 밖의 파일은 갱신 결과의 세대 표시와 함께 들입니다.
+        bool Adopt(string path)
+        {
+            if (!update.Files.TryGetValue(path, out LoadRefillFileStat stat))
+            {
+                return false;
+            }
+
+            if (firstLoadPaths.Contains(path))
+            {
+                if (!Files.TryGetValue(path, out LoadRefillFileStat saved))
+                {
+                    return false;
+                }
+
+                ulong? savedReference = SavedFileReference(path);
+                ulong? updateReference = update.SavedFileReference(path);
+                long? savedChangeTime = SavedChangeTime(path);
+                long? updateChangeTime = update.SavedChangeTime(path);
+                return saved == stat && savedReference is not null && updateReference is not null && savedReference == updateReference
+                    && savedChangeTime is not null && updateChangeTime is not null && savedChangeTime == updateChangeTime;
+            }
+
+            files[path] = stat;
+            _ = references.Remove(path);
+            _ = changeTimes.Remove(path);
+            if (update.SavedFileReference(path) is { } reference)
+            {
+                references[path] = reference;
+            }
+
+            if (update.SavedChangeTime(path) is { } changeTime)
+            {
+                changeTimes[path] = changeTime;
+            }
+
+            return true;
+        }
+
         var matchBlocks = new List<LoadPhaseMatchBlock>();
         foreach (LoadPhaseMatchBlock block in update.MatchBlocks ?? [])
         {
             CheckCancelled();
-            if (!update.Files.TryGetValue(block.Path, out LoadRefillFileStat stat))
+            if (Adopt(block.Path))
             {
-                continue;
+                matchBlocks.Add(block);
             }
+        }
 
-            if (firstLoadPaths.Contains(block.Path))
+        var waitRanked = new List<LoadPhaseCandidate>();
+        foreach (LoadPhaseCandidate candidate in update.WaitRanked ?? [])
+        {
+            CheckCancelled();
+            if (Adopt(candidate.Path))
             {
-                if (!Files.TryGetValue(block.Path, out LoadRefillFileStat saved))
-                {
-                    continue;
-                }
-
-                ulong? savedReference = SavedFileReference(block.Path);
-                ulong? updateReference = update.SavedFileReference(block.Path);
-                long? savedChangeTime = SavedChangeTime(block.Path);
-                long? updateChangeTime = update.SavedChangeTime(block.Path);
-                if (saved != stat || savedReference is null || updateReference is null || savedReference != updateReference
-                    || savedChangeTime is null || updateChangeTime is null || savedChangeTime != updateChangeTime)
-                {
-                    continue;
-                }
+                waitRanked.Add(candidate);
             }
-            else
-            {
-                files[block.Path] = stat;
-                _ = references.Remove(block.Path);
-                _ = changeTimes.Remove(block.Path);
-                if (update.SavedFileReference(block.Path) is { } reference)
-                {
-                    references[block.Path] = reference;
-                }
-
-                if (update.SavedChangeTime(block.Path) is { } changeTime)
-                {
-                    changeTimes[block.Path] = changeTime;
-                }
-            }
-
-            matchBlocks.Add(block);
         }
 
         CheckCancelled();
@@ -253,6 +280,8 @@ public sealed record LoadPhaseSetFile(
             MatchBlocks = matchBlocks,
             FileReferences = references.Count == 0 ? null : references,
             ChangeTimes = changeTimes.Count == 0 ? null : changeTimes,
+            WaitRanked = waitRanked.Count == 0 ? null : waitRanked,
+            WaitSummary = update.WaitSummary,
         };
 
         void CheckCancelled()
@@ -264,7 +293,7 @@ public sealed record LoadPhaseSetFile(
         }
     }
 
-    /// 실행 파일이 실행된 구간의 열쇠: 정확히 같은 (순서, 실행 파일) 이 있으면 그것, 없으면 같은 순서에서 실행 파일을 모르는 ("?") 구간.
+    /// 실행 파일이 실행된 구간의 키: 정확히 같은 (순서, 실행 파일) 이 있으면 그것, 없으면 같은 순서에서 실행 파일을 모르는 ("?") 구간.
     public LoadPhaseKeySet? ForKey(int order, string exe) =>
         Keys.FirstOrDefault(k => k.Order == order && string.Equals(k.Exe, exe, StringComparison.OrdinalIgnoreCase)) ?? Keys.FirstOrDefault(k => k.Order == order && k.Exe == "?");
 }
@@ -300,6 +329,16 @@ public static class LoadPhaseSetStore
                 (long)block.Appearances,
                 block.LastSeenUtcTicks,
             }).ToList());
+        }
+
+        if (file.WaitRanked is { Count: > 0 } waitRanked)
+        {
+            // 플레이 전체 기록의 디스크 대기 시간으로 고른 블록 (점수 순): [파일 번호, 블록 번호, 점수 (마이크로초)]. 있을 때만 적어 없으면 기존 파일과 같은 모양
+            root.Add("wait_ranked", waitRanked.Select(candidate => (object?)new List<object?> { index[candidate.Path], candidate.Block, (long)Math.Round(candidate.Score) }).ToList());
+            if (file.WaitSummary is { } summary)
+            {
+                root.Add("wait_summary", new List<object?> { (long)summary.Plays, summary.CandidateBlocks, (long)Math.Round(summary.TotalScoreUs) });
+            }
         }
 
         if (file.IdleBlocks is { Count: > 0 } idleBlocks && file.IdleFileReferences is { } idleReferences)
@@ -456,12 +495,16 @@ public static class LoadPhaseSetStore
                 keys.Add(new LoadPhaseKeySet(key, blocks, gaps, (int)Math.Clamp(phases, 0, int.MaxValue), Real(k, "window_s"), Real(k, "max_ws_mib"), resident));
             }
 
-            // 경기 부분 (선택 필드) 이 깨져도 기존 열쇠는 그대로 돌려줍니다: 경기 부분만 버림.
+            // 경기 부분 (선택 필드) 이 깨져도 기존 키는 그대로 돌려줍니다: 경기 부분만 버림.
             (List<LoadPhaseMatchBlock>? matchBlocks, int matchPlays) = ReadMatchBlocks(root, paths, files);
 
             (List<LoadPhaseIdleBlock>? idleBlocks, Dictionary<string, ulong>? idleReferences) = ReadIdleBlocks(root);
+            List<LoadPhaseCandidate>? waitRanked = ReadWaitRanked(root, paths, files);
             return new LoadPhaseSetFile(builtAt, files, keys, (int)Math.Clamp(plays, 0, int.MaxValue), matchPlays, matchBlocks,
-                references.Count == 0 ? null : references, changeTimes.Count == 0 ? null : changeTimes, idleBlocks, idleReferences);
+                references.Count == 0 ? null : references, changeTimes.Count == 0 ? null : changeTimes, idleBlocks, idleReferences, waitRanked)
+            {
+                WaitSummary = waitRanked is null ? null : ReadWaitSummary(root, waitRanked),
+            };
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or PyValueException or OverflowException or FormatException or ArgumentException)
         {
@@ -511,6 +554,48 @@ public static class LoadPhaseSetStore
         }
 
         return (blocks, references);
+    }
+
+    /// 플레이 전체 기록으로 고른 블록 (선택 필드): 없거나 깨졌으면 null (그 부분만 버리고 범위 목록은 그대로).
+    private static List<LoadPhaseCandidate>? ReadWaitRanked(JObject root, List<string> paths, Dictionary<string, LoadRefillFileStat> files)
+    {
+        if (!root.TryGetValue("wait_ranked", out object? value) || value is not List<object?> rows)
+        {
+            return null;
+        }
+
+        var blocks = new List<LoadPhaseCandidate>(rows.Count);
+        var seen = new HashSet<(string Path, long Block)>(new MatchBlockComparer());
+        foreach (object? row in rows)
+        {
+            if (row is not List<object?> { Count: 3 } cells
+                || cells[0] is not long file || file < 0 || file >= paths.Count
+                || cells[1] is not long block || block < 0
+                || cells[2] is not long score || score < 0)
+            {
+                return null;
+            }
+
+            string path = paths[(int)file];
+            if (!files.TryGetValue(path, out LoadRefillFileStat stat) || stat.Size <= 0 || block > (stat.Size - 1) / LoadBoundaries.Block || !seen.Add((path, block)))
+            {
+                return null;
+            }
+
+            blocks.Add(new LoadPhaseCandidate(path, block, score));
+        }
+
+        return blocks.Count == 0 ? null : blocks;
+    }
+
+    /// 고른 결과 요약 (선택 필드 wait_summary): 없거나 깨졌으면 저장된 목록만으로 센 값 (후보 전체의 점수 합을 몰라 점수 비율은 계산할 수 없음).
+    private static LoadPhaseWaitSummary ReadWaitSummary(JObject root, List<LoadPhaseCandidate> ranked)
+    {
+        double selectedScore = ranked.Sum(candidate => candidate.Score);
+        return root.TryGetValue("wait_summary", out object? value) && value is List<object?> { Count: 3 } cells
+            && cells[0] is long plays && plays >= 0 && cells[1] is long candidates && candidates >= 0 && cells[2] is long total && total >= 0
+            ? new LoadPhaseWaitSummary((int)Math.Min(plays, int.MaxValue), candidates, ranked.Count, selectedScore, total)
+            : new LoadPhaseWaitSummary(0, ranked.Count, ranked.Count, selectedScore, 0);
     }
 
     private static (List<LoadPhaseMatchBlock>? Blocks, int Plays) ReadMatchBlocks(JObject root, List<string> paths, Dictionary<string, LoadRefillFileStat> files)
@@ -604,12 +689,12 @@ public static class LoadPhaseSetStore
     }
 }
 
-/// 플레이 기록에서 구간별 범위 목록 파일의 내용을 만드는 순수 계산. 같은 열쇠의 구간이 minPhases 개 이상 (논리 기록이 구간을 포함하는 플레이 둘 이상) 인 열쇠만 범위 목록을 가집니다.
+/// 플레이 기록에서 구간별 범위 목록 파일의 내용을 만드는 순수 계산. 같은 키의 구간이 minPhases 개 이상 (논리 기록이 구간을 포함하는 플레이 둘 이상) 인 키만 범위 목록을 가집니다.
 public static class LoadPhaseSetBuilder
 {
     public const int MinPhases = 2;
 
-    /// 한 열쇠의 범위 목록 후보: 앞선 구간들의 필요 블록으로 점수·횟수·정렬·상한을 정합니다. 평가 명령 (LoadPhaseEval) 과 서비스의 범위 목록 계산이 이 한 함수를 씁니다.
+    /// 한 키의 범위 목록 후보: 앞선 구간들의 필요 블록으로 점수·횟수·정렬·상한을 정합니다. 평가 명령 (LoadPhaseEval) 과 서비스의 범위 목록 계산이 이 한 함수를 씁니다.
     public static List<LoadPhaseSetBlock> SelectKey(IReadOnlyList<IReadOnlyDictionary<long, float>> history, long capBlocks, LoadPhaseSetRule rule) =>
         LoadPhaseSet.Select(history, capBlocks, rule);
 
@@ -620,17 +705,18 @@ public static class LoadPhaseSetBuilder
     }
 
     /// stat: 지금 있고 허용 루트 안인 파일의 크기·수정 시각 (아니면 null → 그 파일의 블록 뺌). excluded: 범위 목록에서 뺄 파일 (캐시 없이 읽힌 적이 있거나 스파스인 파일 등).
-    /// 열쇠마다 최근 HistoryPlays 개 구간으로 후보를 고르고, 같은 블록은 가장 높은 점수를 남긴 뒤 전체 후보를 점수순으로 capBlocks 까지 담습니다.
+    /// 키마다 최근 HistoryPlays 개 구간으로 후보를 고르고, 같은 블록은 가장 높은 점수를 남긴 뒤 전체 후보를 점수순으로 capBlocks 까지 담습니다.
     /// residentRule 이 있으면 같은 구간 기록에서 계획 파일 전용 블록 (ResidentBlocks) 도 따로 고릅니다: 그 규칙의 점수·횟수·플레이 수로 residentCapBlocks 까지, residentExcluded 인 파일만 빼고
     /// (스파스 파일도 담음), 파일의 수정 시각이 그 플레이를 관찰하기 시작한 때보다 뒤이면 (업데이트 전의 낡은 기록) 그 플레이에서 나온 것으로 세지 않습니다. MatchBlocks 도 같은 제외 규칙을 씁니다.
     /// 추적 당시 파일 세대 (ID·크기·수정 시각·ChangeTime) 를 남긴 플레이는 읽기 목록·계획 파일 전용 블록·경기 블록 모두 순위를 세기 전에 지금 파일과 대조해 세대가 다른 파일의 블록을 그 플레이에서 뺍니다
     /// (ID 나 ChangeTime 을 남긴 플레이의 파일은 지금 값을 조회하지 못하면 뺌). 표지가 없는 옛 플레이는 예전과 같은 시간·크기 판정만 합니다.
     /// 채택한 파일의 지금 ID 와 ChangeTime 은 범위 목록 파일에 남깁니다. diskLogPlays 는 디스크 읽기 기록에서 만든 경기 중 로딩 구간 전용 기록으로, 경기 블록에만 쓰고 읽기 목록·플레이 수에는 넣지 않습니다.
-    /// matchBase 가 있으면 첫 로딩 열쇠가 실제로 참조하는 파일과 겹치는 경기 범위는 크기·수정 시각·ID·ChangeTime 이 모두 같은 경우에만 채택합니다.
+    /// matchBase 가 있으면 첫 로딩 키가 실제로 참조하는 파일과 겹치는 경기 범위는 크기·수정 시각·ID·ChangeTime 이 모두 같은 경우에만 채택합니다.
+    /// waitPlays (LoadPhaseReader.ReadWaitLogs 의 플레이 전체 기록) 가 있으면 그 디스크 대기 시간으로 고른 블록 waitCapBlocks 개까지를 WaitRanked 로 더합니다 (LoadPhaseWaitRank).
     public static LoadPhaseSetFile Build(IReadOnlyList<LoadPhasePlayRecord> plays, LoadPhasePaths table, Func<string, LoadRefillFileStat?> stat, Func<string, bool> excluded, long capBlocks, LoadPhaseSetRule rule, DateTimeOffset now,
         LoadPhaseSetRule? residentRule = null, long residentCapBlocks = 0, Func<string, bool>? residentExcluded = null, Func<string, ulong?>? fileReference = null,
         IReadOnlyList<LoadPhasePlayRecord>? diskLogPlays = null, LoadPhaseSetFile? matchBase = null, Func<string, long?>? currentChangeTime = null, Func<bool>? cancelled = null,
-        Func<string, bool>? idleEligible = null)
+        Func<string, bool>? idleEligible = null, IReadOnlyList<LoadPhasePlayRecord>? waitPlays = null, long waitCapBlocks = 0)
     {
         void CheckCancelled()
         {
@@ -854,6 +940,24 @@ public static class LoadPhaseSetBuilder
             }
         }
 
+        // 플레이 전체 기록 (waitPlays) 이 있으면 그 디스크 대기 시간으로 계획 파일의 범위 후보를 따로 고릅니다: 읽기 목록·경기 범위와 달리 구간·창과 파일 단위 제외 없이 블록 점수만 보고, 고른 파일은 파일 세대 표시에 넣습니다.
+        List<LoadPhaseCandidate>? waitRanked = null;
+        LoadPhaseWaitSummary? waitSummary = null;
+        if (waitPlays is { Count: > 0 })
+        {
+            LoadPhaseWaitSelection selection = LoadPhaseWaitRank.Select(waitPlays, table, path =>
+            {
+                CheckCancelled();
+                return stat(path);
+            }, waitCapBlocks, CurrentReference, CurrentChangeTime, cancelled);
+            waitSummary = selection.Summary;
+            waitRanked = selection.Ranked.Count > 0 ? selection.Ranked : null;
+            foreach ((string path, LoadRefillFileStat saved) in selection.Files)
+            {
+                files[path] = saved;
+            }
+        }
+
         // 기여한 플레이 수도 블록을 고른 것과 같은 검증 (같은 플레이 묶음·원시 우선·세대 대조) 으로 셉니다.
         int matchPlays = 0;
         CheckCancelled();
@@ -936,6 +1040,10 @@ public static class LoadPhaseSetBuilder
         }
 
         CheckCancelled();
-        return new LoadPhaseSetFile(now, files, keys, plays.Count, matchPlays, matchBlocks, references, changeTimes, idleBlocks is { Count: > 0 } ? idleBlocks : null, idleBlocks is { Count: > 0 } ? idleReferences : null);
+        return new LoadPhaseSetFile(now, files, keys, Math.Max(plays.Count, waitSummary?.Plays ?? 0), matchPlays, matchBlocks, references, changeTimes, idleBlocks is { Count: > 0 } ? idleBlocks : null, idleBlocks is { Count: > 0 } ? idleReferences : null,
+            waitRanked)
+        {
+            WaitSummary = waitSummary,
+        };
     }
 }

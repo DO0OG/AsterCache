@@ -824,6 +824,83 @@ public sealed class ResidentPlanBuilderTests
         Assert.Equal(PyJson.Dumps(ExportedSet(IdleDocument(source, null))["ranges"]), PyJson.Dumps(running["ranges"]));
     }
 
+    [Fact]
+    public void WaitRankedBlocksFillInScoreOrderWithoutAFirstLoadKeyAndLeaveOutTheMatchRanges()
+    {
+        const string path = @"D:\game.pak";
+        var files = new Dictionary<string, LoadRefillFileStat> { [path] = new(32 * Mib, 123) };
+        var source = new LoadPhaseSetFile(BuiltAt, files, [], 3, MatchPlays: 2, MatchBlocks: [new LoadPhaseMatchBlock(path, 20, 2, 1)],
+            WaitRanked: [new LoadPhaseCandidate(path, 7, 900), new LoadPhaseCandidate(path, 3, 500), new LoadPhaseCandidate(path, 4, 100)]);
+
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(Game(source, new Dictionary<string, string?> { [path] = null }, 8 * BlockBytes)), _ => Info(path, 32 * Mib), _ => [0, 0], _ => Layout(1)));
+
+        Assert.Equal("load_phases", set["source"]);
+        Assert.False(set.ContainsKey("match_ranges")); // 경기 중 읽기도 순위의 점수에 이미 들어 있음
+        Assert.Equal(3 * BlockBytes, set["bytes"]);
+        List<List<object?>> ranges = [.. Assert.IsType<List<object?>>(set["ranges"]).Select(row => Assert.IsType<List<object?>>(row))];
+        Assert.Equal([(3L, 2 * BlockBytes), (7L, BlockBytes)], ranges.Select(range => ((long)range[1]! / BlockBytes, (long)range[2]!))); // 블록 3 과 4 는 이어져 한 범위
+        Assert.Equal([(long)LoadPhaseWaitRank.TopGrade], ranges.Select(range => (long)range[3]!).Distinct());
+        AssertTheResidentServiceAccepts(set);
+    }
+
+    private const string Image = @"D:\game\image.pak";
+    private const string Data = @"D:\game\data.pak";
+
+    // 대기 시간 순위의 저장 후보: image.pak 의 블록 0..3 이 가장 높은 점수이고 (실행 이미지라 검사에서 빠짐), 그 뒤에 data.pak 의 블록 0..1.
+    private static LoadPhaseSetFile WaitSet(params LoadPhaseKeySet[] keys) => new(BuiltAt,
+        new Dictionary<string, LoadRefillFileStat>(StringComparer.OrdinalIgnoreCase) { [Image] = new(32 * Mib, 123), [Data] = new(32 * Mib, 123) }, keys, 3,
+        WaitRanked: [.. Enumerable.Range(0, 4).Select(block => new LoadPhaseCandidate(Image, block, 900 - block)), new LoadPhaseCandidate(Data, 0, 50), new LoadPhaseCandidate(Data, 1, 40)])
+    {
+        WaitSummary = new LoadPhaseWaitSummary(2, 6, 6, 3500, 4000),
+    };
+
+    private static JObject BuildWait(LoadPhaseSetFile source, long capBytes, List<LoadPhaseWaitFinal> finals, IReadOnlyList<TraceEvent>? prior = null)
+    {
+        var exclusions = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { [Image] = null, [Data] = null, [@"D:\game\keyed.pak"] = null, [@"D:\game\prior.pak"] = null };
+        ResidentPlanGameInput game = Game(source, exclusions, capBytes) with { PriorRows = prior, PriorBuiltAtFileTime = prior is null ? null : 55, OnWaitFinal = finals.Add };
+        return ExportedSet(ResidentPlanBuilder.Build(Input(game), path => Info(path, 32 * Mib), path => path == Image ? [(byte)'M', (byte)'Z'] : [0, 0], _ => Layout(1)));
+    }
+
+    [Fact]
+    public void CandidatesThatFailTheFinalChecksAreReplacedByTheNextOnesUpToTheCap()
+    {
+        var finals = new List<LoadPhaseWaitFinal>();
+
+        JObject set = BuildWait(WaitSet(), 2 * BlockBytes, finals);
+
+        Assert.Equal(2 * BlockBytes, set["bytes"]); // 점수가 높은 실행 이미지 네 블록이 빠져도 data.pak 두 블록으로 상한을 채움
+        Assert.Equal([(Data, 2 * BlockBytes)], Spans(set).Select(span => (span.Path, span.Bytes)));
+        LoadPhaseWaitFinal final = Assert.Single(finals);
+        Assert.Equal((6L, 2L, 2 * BlockBytes, 90d, 4000d, false), (final.StoredBlocks, final.Blocks, final.Bytes, final.ScoreUs, final.TotalScoreUs, final.FellBack));
+        AssertTheResidentServiceAccepts(set);
+    }
+
+    [Fact]
+    public void WhenNoCandidateSurvivesTheEarlierRangesAreUsed()
+    {
+        LoadPhaseSetFile onlyImage = WaitSet() with
+        {
+            WaitRanked = [new LoadPhaseCandidate(Image, 0, 900), new LoadPhaseCandidate(Image, 1, 800)],
+        };
+        const string keyed = @"D:\game\keyed.pak";
+        LoadPhaseSetFile withKey = onlyImage with
+        {
+            Files = new Dictionary<string, LoadRefillFileStat>(StringComparer.OrdinalIgnoreCase) { [Image] = new(32 * Mib, 123), [keyed] = new(32 * Mib, 123) },
+            Keys = [new LoadPhaseKeySet("1:game.exe", [(keyed, 5L, 0.9, 1d)], [], 3)],
+        };
+        var keyedFinals = new List<LoadPhaseWaitFinal>();
+        var priorFinals = new List<LoadPhaseWaitFinal>();
+
+        JObject firstLoad = BuildWait(withKey, 4 * BlockBytes, keyedFinals); // 첫 로딩 키가 있으면 그 범위
+        JObject prior = BuildWait(onlyImage with { WaitSummary = null }, 4 * BlockBytes, priorFinals, [new TraceEvent(@"D:\game\prior.pak", 0, BlockBytes)]); // 키가 없으면 기존 예열 범위
+
+        Assert.Equal("load_phases", firstLoad["source"]);
+        Assert.Equal([(keyed, BlockBytes)], Spans(firstLoad).Select(span => (span.Path, span.Bytes)));
+        Assert.True(Assert.Single(keyedFinals).FellBack);
+        Assert.Equal("prior_ranges", prior["source"]);
+        Assert.True(Assert.Single(priorFinals).FellBack);
+    }
+
     private static JObject ExportedSet(JObject document) =>
         Assert.IsType<JObject>(Assert.IsType<JObject>(Assert.IsType<List<object?>>(document["games"])[0])["set"]);
 

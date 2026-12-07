@@ -181,8 +181,8 @@ public static class ResidentPlanBuilder
         Func<ResidentPlanGameInput, string, bool>? fileAllowed,
         Func<bool>? cancelled)
     {
-        // 첫 로딩 열쇠가 없으면 경기 블록이 있어도 기존 예열 후보 (prior_ranges) 를 그대로 둡니다: 경기 범위는 첫 로딩 범위가 있는 범위 목록에만 붙고, 없는 범위 목록이 기존 예열을 지우지 않게.
-        if (traceAllowed && game.SetFile is { Keys.Count: > 0 } source)
+        // 첫 로딩 열쇠도 플레이 전체 기록으로 고른 블록 (WaitRanked) 도 없으면 경기 블록이 있어도 기존 예열 후보 (prior_ranges) 를 그대로 둡니다: 경기 범위는 첫 로딩 범위가 있는 범위 목록에만 붙고, 없는 범위 목록이 기존 예열을 지우지 않게.
+        if (traceAllowed && game.SetFile is { HasPlanCandidates: true } source)
         {
             return BuildLoadPhaseSet(plan, game, source, fileInfo, headBytes, layout, fileAllowed, cancelled);
         }
@@ -320,11 +320,13 @@ public static class ResidentPlanBuilder
 
         // 3 단계: 채운 순서의 바이트 8분위로 등급을 매기고 (앞이 7), 같은 파일·같은 등급의 이어진 블록만 범위로 합칩니다.
         // 범위가 너무 많아지면 등급 단위를 키워 (한 파일의 같은 단위 묶음은 가장 높은 등급 하나) 범위 수를 제한합니다.
+        // 플레이 전체 기록의 대기 시간 순위 (WaitRanked) 로 고른 후보는 점수순으로 채운 누적 바이트의 세 구간으로 등급을 매깁니다 (LoadPhaseWaitRank.GradeOf).
+        bool waitRanked = source.WaitRanked is { Count: > 0 };
         int[] grades = new int[selected.Count];
         long before = 0;
         for (int i = 0; i < selected.Count; i++)
         {
-            grades[i] = GradeOf(before, bytes);
+            grades[i] = waitRanked ? LoadPhaseWaitRank.GradeOf(before) : GradeOf(before, bytes);
             before += selected[i].Length;
         }
 
@@ -363,7 +365,8 @@ public static class ResidentPlanBuilder
         var matchSelections = new List<List<(string Path, long Offset, long Length)>>();
         long matchBytes = 0;
         int matchPieceCount = 0;
-        if (source.MatchBlocks is { Count: > 0 } matchCandidates && matchEntryCap > 0 && matchByteCap > 0)
+        // 대기 시간 순위로 고른 후보는 경기 중 읽기까지 이미 점수에 포함하므로 경기 범위를 따로 더하지 않습니다.
+        if (!waitRanked && source.MatchBlocks is { Count: > 0 } matchCandidates && matchEntryCap > 0 && matchByteCap > 0)
         {
             int checkedMatch = 0;
             var seenMatchBlocks = new HashSet<(string Path, long Block)>();

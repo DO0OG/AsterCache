@@ -824,6 +824,25 @@ public sealed class ResidentPlanBuilderTests
         Assert.Equal(PyJson.Dumps(ExportedSet(IdleDocument(source, null))["ranges"]), PyJson.Dumps(running["ranges"]));
     }
 
+    [Fact]
+    public void WaitRankedBlocksFillInScoreOrderWithoutAFirstLoadKeyAndLeaveOutTheMatchRanges()
+    {
+        const string path = @"D:\game.pak";
+        var files = new Dictionary<string, LoadRefillFileStat> { [path] = new(32 * Mib, 123) };
+        var source = new LoadPhaseSetFile(BuiltAt, files, [], 3, MatchPlays: 2, MatchBlocks: [new LoadPhaseMatchBlock(path, 20, 2, 1)],
+            WaitRanked: [new LoadPhaseCandidate(path, 7, 900), new LoadPhaseCandidate(path, 3, 500), new LoadPhaseCandidate(path, 4, 100)]);
+
+        JObject set = ExportedSet(ResidentPlanBuilder.Build(Input(Game(source, new Dictionary<string, string?> { [path] = null }, 8 * BlockBytes)), _ => Info(path, 32 * Mib), _ => [0, 0], _ => Layout(1)));
+
+        Assert.Equal("load_phases", set["source"]);
+        Assert.False(set.ContainsKey("match_ranges")); // 경기 중 읽기도 순위의 점수에 이미 들어 있음
+        Assert.Equal(3 * BlockBytes, set["bytes"]);
+        List<List<object?>> ranges = [.. Assert.IsType<List<object?>>(set["ranges"]).Select(row => Assert.IsType<List<object?>>(row))];
+        Assert.Equal([(3L, 2 * BlockBytes), (7L, BlockBytes)], ranges.Select(range => ((long)range[1]! / BlockBytes, (long)range[2]!))); // 블록 3 과 4 는 이어져 한 범위
+        Assert.Equal([(long)LoadPhaseWaitRank.TopGrade], ranges.Select(range => (long)range[3]!).Distinct());
+        AssertTheResidentServiceAccepts(set);
+    }
+
     private static JObject ExportedSet(JObject document) =>
         Assert.IsType<JObject>(Assert.IsType<JObject>(Assert.IsType<List<object?>>(document["games"])[0])["set"]);
 

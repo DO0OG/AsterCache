@@ -394,6 +394,9 @@ internal static class LoadPhasePlans
         var diskLogSkipped = new List<(string Id, string Reason)>();
         List<LoadPhasePlayRecord> diskLogPlays = LoadPhaseReader.ReadDiskLogs(seriesDirectory, g.Name, table, diskLogSkipped, cancelled, knownGameNames); // 경기 범위에만 쓰는 입력: 첫 로딩·가변 표시·읽기 방식에는 들어가지 않음
         CheckCancelled();
+        var waitSkipped = new List<(string Id, string Reason)>();
+        List<LoadPhasePlayRecord> waitPlays = LoadPhaseReader.ReadWaitLogs(seriesDirectory, g.Name, table, waitSkipped, cancelled, knownGameNames); // 플레이 전체의 디스크 대기 시간으로 계획 파일의 범위 후보를 고르는 입력
+        CheckCancelled();
         string? volatileLine = matchOnly ? null : MarkVolatile(g, plays, rawPaths, CheckCancelled); // 범위 목록을 만들기 전에 표시해야 표시한 파일이 이번 범위 목록에서 제외됨
         CheckCancelled();
         HashSet<string> unbuffered = UnbufferedFiles.Excluded(g);
@@ -446,7 +449,7 @@ internal static class LoadPhasePlans
         IReadOnlyDictionary<string, string> marksNow = idleLift ? AutoTracer.ReadVolatile(AutoTracer.VolatilePath(g)) : new Dictionary<string, string>(); // 이번에 새로 표시한 가변 파일까지 반영
         LoadPhaseSetFile file = LoadPhaseSetBuilder.Build(plays, table, Stat, p => unbuffered.Contains(p) || IsSparse(p), LoadPhaseRules.CapBlocks(ramMib), LoadPhaseSetRule.Default, now,
             LoadPhaseSetRule.FillByFrequency, LoadPhaseRules.TotalCapBlocks(ramMib), unbuffered.Contains, FileReference, diskLogPlays, matchBase, ChangeTime, cancelled,
-            idleLift ? path => !unbuffered.Contains(path) && VolatileFiles.IdleLiftExclusion(path, marksNow) is null : null);
+            idleLift ? path => !unbuffered.Contains(path) && VolatileFiles.IdleLiftExclusion(path, marksNow) is null : null, waitPlays, LoadPhaseRules.TotalCapBlocks(ramMib));
         if (matchOnly && matchBase is { } firstLoad)
         {
             file = firstLoad.WithMatchRangesFrom(file, cancelled);
@@ -456,7 +459,7 @@ internal static class LoadPhasePlans
 
         var lines = new List<string>();
         string path = PathOf(g);
-        bool hasSet = file.Keys.Count > 0 || file.MatchBlocks is { Count: > 0 };
+        bool hasSet = file.HasPlanCandidates || file.MatchBlocks is { Count: > 0 };
         bool keepExisting = !hasSet && keepIfEmpty;
         if (!hasSet && keepIfEmpty)
         {
@@ -491,6 +494,14 @@ internal static class LoadPhasePlans
         if (diskLogPlays.Count > 0 || diskLogSkipped.Count > 0)
         {
             lines.Add($"disk read logs for match ranges: {diskLogPlays.Count} used, {diskLogSkipped.Count} left out{string.Concat(diskLogSkipped.Take(3).Select(left => $" [{left.Id}: {left.Reason}]"))}");
+        }
+
+        if (waitPlays.Count > 0 || waitSkipped.Count > 0)
+        {
+            LoadPhaseWaitSummary wait = file.WaitSummary ?? default;
+            lines.Add(string.Create(CultureInfo.InvariantCulture,
+                $"wait-ranked ranges: {waitPlays.Count} disk read logs used, {waitSkipped.Count} left out{string.Concat(waitSkipped.Take(3).Select(left => $" [{left.Id}: {left.Reason}]"))}, {wait.CandidateBlocks} candidate blocks, "
+                + $"{wait.SelectedBlocks} blocks/{wait.SelectedBlocks * LoadBoundaries.Block / (double)(1 << 20):0.0} MiB chosen, {(wait.TotalScoreUs > 0 ? wait.SelectedScoreUs / wait.TotalScoreUs * 100 : 0):0.0}% of the total wait score"));
         }
 
         if (volatileLine is not null)

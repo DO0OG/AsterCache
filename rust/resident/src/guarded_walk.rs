@@ -477,10 +477,10 @@ pub enum StopReason {
     FilesChanged,
     /// 계획 파일의 길이·수정 시각이 바뀜: 단계가 끝난 뒤 바로 다시 읽음.
     PlanChanged,
-    /// 읽기 예산(하루 상한이나 이번 허용량)을 다 씀.
+    /// 읽기 예산(디스크 하루 상한이나 이번 허용량)을 다 씀.
     BudgetExhausted,
-    /// 게임별 하루 읽기 할당량을 다 씀.
-    GameBudgetExhausted,
+    /// 배경 읽기의 하루 상한(디스크 하루 상한의 절반)을 다 씀.
+    BackgroundBudgetExhausted,
 }
 
 impl StopReason {
@@ -499,7 +499,7 @@ impl StopReason {
             StopReason::FilesChanged => "set_file_changed_or_watch_failed",
             StopReason::PlanChanged => "plan_file_changed",
             StopReason::BudgetExhausted => "read_budget_exhausted",
-            StopReason::GameBudgetExhausted => "game_daily_read_budget_exhausted",
+            StopReason::BackgroundBudgetExhausted => "background_daily_read_budget_exhausted",
         }
     }
 }
@@ -839,7 +839,7 @@ mod tests {
         let rewarm = crate::probe_rules::needs_rewarm(crate::probe_rules::missing_ratio(&probe.samples));
         if rewarm {
             let lift = lift(&mut backend, &set, u64::MAX, &mut Never);
-            ledger.add_game_read_to("g", &["disk 0".into()], lift.read_bytes);
+            ledger.add_game_read_to("g", &["disk 0".into()], lift.read_bytes, crate::budget::ReadKind::Background);
         }
 
         assert!(!rewarm);

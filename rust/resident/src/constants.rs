@@ -49,10 +49,11 @@ pub const AVAILABLE_FLOOR_MIB: u64 = 4096;
 pub const AVAIL_MARGIN_MIB: u64 = 1024;
 
 // ---- R-2 예열, R-3 캐시 점검 ----
-/// 하루 읽기 상한은 물리 디스크 하나마다 32 GiB: 이 디스크 모델의 연간 사용량 등급 55 TB 의 약 21% (32 GiB × 365 일 = 11.7 TB).
-/// 12 GiB 는 게임이 셋이면 게임당 4 GiB 라 1.4 GiB 범위 목록을 하루 두 번밖에 다시 예열하지 못했습니다. 예산은 캐시 미스 읽기만 세므로
-/// 이미 메모리에 있는 블록은 들지 않고, 같은 범위 목록을 반복해서 예열하는 데 상한을 두는 것이 역할입니다. 게임마다 따로 두지 않아 게임을 번갈아 해도 서로의 할당량을 깎지 않습니다.
-pub const DAILY_DISK_READ_BYTES: u64 = 32 * 1024 * MIB;
+/// 하루 읽기 상한은 물리 디스크 하나마다 64 GiB 입니다. 같은 범위를 반복해서 읽는 결함이 났을 때 멈추는 장치이고, 평소 사용은 이보다 훨씬 적습니다.
+/// 예산은 캐시 미스 읽기만 세므로 이미 메모리에 있는 블록은 들지 않습니다. 게임별 할당량은 두지 않아 게임을 번갈아 해도 서로의 읽기를 막지 않습니다.
+pub const DAILY_DISK_READ_BYTES: u64 = 64 * 1024 * MIB;
+/// 배경 읽기(플레이 직전 예열이 아닌 모든 디스크 읽기)가 하루에 쓸 수 있는 양은 디스크 하루 상한의 절반입니다. 두 종류는 같은 디스크 합계에 세므로, 배경 읽기가 절반을 다 써도 플레이 직전 예열에는 절반이 남습니다.
+pub const BACKGROUND_DAILY_DISK_READ_BYTES: u64 = DAILY_DISK_READ_BYTES / 2;
 // 판별로 센 캐시 미스 바이트는 실제 디스크 읽기와 같았습니다: 하드디스크 D: 의 디스크 성능 누계 ÷ 센 바이트가 8회 모두 1.0005 이하
 // (캐시에 없는 512 MiB 파일 전체 읽기 5회, 4 MiB 씩 8 MiB 간격으로 읽기 3회). 그래서 예산에 따로 곱하는 값 없이 센 바이트를 그대로 셉니다.
 /// 비켜 주는 읽기와 캐시 점검의 단위.
@@ -203,8 +204,8 @@ mod tests {
             // 매핑을 유지하는 부분은 2560 MiB, 예열 전용 부분까지 4096 MiB 를 넘지 않고, 하한의 범위는 1~16 GiB
             assert!(HOLD_SET_CAP_BYTES <= 2560 * MIB && SET_CAP_BYTES <= 4096 * MIB);
             assert!(HOLD_FLOOR_MIN_MIB >= 1024 && HOLD_FLOOR_MAX_MIB <= 16384);
-            // 하루 읽기는 디스크마다 32 GiB
-            assert!(DAILY_DISK_READ_BYTES == 32 * 1024 * MIB);
+            // 하루 읽기는 디스크마다 64 GiB, 그중 배경 읽기는 절반
+            assert!(DAILY_DISK_READ_BYTES == 64 * 1024 * MIB && BACKGROUND_DAILY_DISK_READ_BYTES * 2 == DAILY_DISK_READ_BYTES);
         }
     }
 }

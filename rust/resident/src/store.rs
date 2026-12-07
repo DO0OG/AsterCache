@@ -82,7 +82,7 @@ mod tests {
         assert_eq!(store.load_ledger(), Ledger::default());
         let mut l = Ledger::default();
         l.roll_day(5);
-        l.add_read("g", 1234);
+        l.add_read("g", 1234, crate::budget::ReadKind::Background);
         store.save_ledger(&l).unwrap();
         store.save_ledger(&l).unwrap(); // 이미 있는 파일을 바꿔 끼움
         assert_eq!(store.load_ledger(), l);

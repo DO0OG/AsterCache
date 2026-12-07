@@ -5,6 +5,7 @@ use crate::constants::{
     AVAIL_MARGIN_MIB, DISK_BUSY_BYTES_PER_SEC, DISK_BUSY_IDLE_PERCENT, DISK_OBSERVE_EVERY_MS, FOREIGN_BUSY_BYTES_PER_SEC, FOREIGN_WINDOW_MAX_MS, FOREIGN_WINDOW_MIN_MS, MIB, PROBE_EVERY_MS,
     PROBE_RETRY_MS, READ_DELAY_LIMIT, READ_DELAY_LIMIT_MS, READ_DELAY_WINDOW,
 };
+use crate::guarded_walk::StopReason;
 use crate::plan::{Game, Plan};
 use std::cmp::Reverse;
 use std::collections::VecDeque;
@@ -171,6 +172,17 @@ impl ForeignLoadWindow {
 pub fn warm_allowance(set_bytes: u64, available_mib: Option<u64>, floor_mib: u64, daily_room: u64) -> u64 {
     let headroom = available_mib.map_or(0, |a| a.saturating_sub(floor_mib).saturating_mul(MIB));
     set_bytes.min(headroom).min(daily_room)
+}
+
+/// 예열이 허용량에서 멈출 때 기록할 사유: 허용량을 줄인 조건에 맞춥니다.
+/// 하루 읽기의 남은 양(`daily_room`)이 허용량과 같거나 범위 목록 전체(`set_bytes`)가 들어가면 하루 읽기 상한 사유(`budget_stop`: 디스크 전체 또는 배경)이고,
+/// 가용 메모리 하한이 허용량을 더 줄였으면 가용 메모리 부족입니다. 값이 같으면 하루 읽기 상한 → 가용 메모리 순으로 고릅니다.
+pub fn allowance_stop(allowance: u64, set_bytes: u64, daily_room: u64, budget_stop: StopReason) -> StopReason {
+    if allowance < set_bytes && allowance < daily_room {
+        StopReason::LowMemory
+    } else {
+        budget_stop
+    }
 }
 
 /// 물리 디스크 하나의 누계 (`IOCTL_DISK_PERFORMANCE`). 시간은 100 ns.
@@ -426,6 +438,21 @@ mod tests {
         assert_eq!(warm_allowance(100 * MIB, Some(4096), 4096, u64::MAX), 0);
         assert_eq!(warm_allowance(100 * MIB, Some(100), 4096, u64::MAX), 0);
         assert_eq!(warm_allowance(100 * MIB, None, 4096, u64::MAX), 0);
+    }
+
+    #[test]
+    fn the_stop_reason_follows_the_condition_that_limited_the_allowance() {
+        let background = StopReason::BackgroundBudgetExhausted;
+        // 가용 메모리가 허용량을 줄임: 3000 MiB 중 904 MiB 만 읽을 수 있고 하루 남은 양은 4000 MiB
+        let allowance = warm_allowance(3000 * MIB, Some(5000), 4096, 4000 * MIB);
+        assert_eq!(allowance_stop(allowance, 3000 * MIB, 4000 * MIB, background), StopReason::LowMemory);
+        // 하루 남은 양이 허용량을 줄임, 또는 메모리와 값이 같으면 하루 읽기 상한 사유
+        let allowance = warm_allowance(3000 * MIB, Some(9000), 4096, 100 * MIB);
+        assert_eq!(allowance_stop(allowance, 3000 * MIB, 100 * MIB, background), background);
+        let allowance = warm_allowance(3000 * MIB, Some(4096 + 100), 4096, 100 * MIB);
+        assert_eq!(allowance_stop(allowance, 3000 * MIB, 100 * MIB, StopReason::BudgetExhausted), StopReason::BudgetExhausted);
+        // 범위 목록 전체가 들어가면 어느 쪽도 허용량을 줄이지 않음
+        assert_eq!(allowance_stop(100 * MIB, 100 * MIB, 4000 * MIB, background), background);
     }
 
     /// 요청 수는 읽고 쓴 바이트 수와 같다고 둠 (바이트가 있으면 요청도 있음).

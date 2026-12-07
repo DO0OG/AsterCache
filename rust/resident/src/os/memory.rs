@@ -1,6 +1,7 @@
 //! 메모리 값 읽기: 가용 물리 메모리·커밋 여유, 시스템의 메모리 부족 알림, 페이지 파일 쓰기 누계.
 //! 모두 프로세스를 열지 않는 시스템 통계이고 문서화된 호출(`GlobalMemoryStatusEx`, 성능 카운터)만 씁니다.
 
+use super::ntdll::{NtQuerySystemInformation, SYSTEM_MEMORY_LIST_INFORMATION};
 use super::pdh::PdhQuery;
 use crate::constants::MIB;
 use crate::reread_rules::StandbySample;
@@ -68,6 +69,25 @@ pub fn standby_sample(at_ms: u64) -> Option<StandbySample> {
     let values =
         raw_values(&QUERY, &[r"\Memory\Standby Cache Reserve Bytes", r"\Memory\Standby Cache Normal Priority Bytes", r"\Memory\Standby Cache Core Bytes", r"\Memory\Transition Pages RePurposed/sec"])?;
     standby_from_counters(at_ms, &values)
+}
+
+/// 시스템 메모리 목록 정보(`SystemMemoryListInformation`, 정보 종류 80)의 대기 목록 우선순위(0~7)별 페이지 수와 재사용 누계. 진단 기록용이고 판정에는 쓰지 않습니다.
+/// 권한을 새로 켜지 않으므로 이 호출이 허락되지 않는 환경에서는 None 입니다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryLists {
+    pub standby_pages: [u64; 8],
+    pub repurposed_pages: [u64; 8],
+}
+
+pub fn memory_lists() -> Option<MemoryLists> {
+    // 영 페이지, 빈 페이지, 수정, 수정 안 씀, 불량, 우선순위별 대기 8, 우선순위별 재사용 8, 페이지 파일 수정 (모두 포인터 크기 정수)
+    let mut raw = [0usize; 22];
+    let mut returned = 0u32;
+    // SAFETY: 크기에 맞는 버퍼를 넘기는 시스템 정보 조회입니다.
+    let status = unsafe { NtQuerySystemInformation(SYSTEM_MEMORY_LIST_INFORMATION, raw.as_mut_ptr().cast(), std::mem::size_of_val(&raw) as u32, &mut returned) };
+    // 반환 길이가 넘긴 크기와 다르면 형식을 알 수 없으므로 비웁니다 (짧은 응답의 초기값 0 을 통계로 기록하지 않음).
+    (status >= 0 && returned as usize == std::mem::size_of_val(&raw))
+        .then(|| MemoryLists { standby_pages: std::array::from_fn(|i| raw[5 + i] as u64), repurposed_pages: std::array::from_fn(|i| raw[13 + i] as u64) })
 }
 
 /// 카운터 질의를 처음 쓸 때 만들고 원시 값을 읽습니다 (질의는 한 번에 한 스레드만 씀).

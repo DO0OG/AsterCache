@@ -147,6 +147,58 @@ pub struct PlayRecord {
     /// 고를 범위가 없어 건너뛴 마지막 판단 때의 후보 수.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_no_range_candidates_last: Option<u64>,
+    /// 게임 중 미스 시간 한도에서 청구한 시간의 합(ms)과, 한도가 채워지기를 기다리느라 일시 중지한 횟수. 옛 기록에는 없습니다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_miss_time_charged_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_miss_time_waits: Option<u32>,
+}
+
+/// 게임 중 회차나 경계 찾기가 끝날 때마다 `reread_rounds.jsonl` 에 한 줄.
+#[derive(Debug, Clone, Serialize)]
+pub struct RereadRoundLine {
+    pub game: String,
+    /// 플레이 시작부터의 초.
+    pub t_s: f64,
+    /// `round`(회차) 또는 `boundary_search`(경계 찾기).
+    pub kind: &'static str,
+    /// 발행 조건 (`issue`, `issue_by_time`, `issue_first_round`, `issue_resumed_ranges`, `boundary_search`).
+    pub trigger: &'static str,
+    /// 발행 때의 대기 목록 크기와, 기준 표본 뒤 재사용량 (바이트).
+    pub standby_bytes: u64,
+    pub reused_bytes: u64,
+    /// 고른 범위의 수와 바이트 합.
+    pub ranges: u32,
+    pub range_bytes: u64,
+    pub cache_hit_bytes: u64,
+    /// 적중으로 확인되지 않은 요청 수(4 KiB 표본, 본문 요청)와 판정 보류 수.
+    pub unconfirmed_samples: u32,
+    pub unconfirmed_bodies: u32,
+    pub undecided: u32,
+    /// 미스 시간 한도에서 청구한 시간과 남은 한도 (ms).
+    pub charged_ms: u64,
+    pub budget_left_ms: u64,
+    /// 요청 완료 시간 분포: 0.1 ms 미만, 0.1~1, 1~10, 10~100, 100 ms 이상의 건수. 반환 때 대기 중이 아니었던 요청과 대기 중이었던 요청을 나눕니다.
+    pub completion_sync_ms: [u32; 5],
+    pub completion_pending_ms: [u32; 5],
+    pub thread_cpu_ms: u64,
+    pub elapsed_ms: u64,
+    pub stopped: Option<String>,
+    pub search_steps: u32,
+    pub search_excluded_bytes: u64,
+    /// 이 플레이의 제외 목록 크기.
+    pub excluded_ranges: u64,
+    /// 경계 찾기를 하지 않는 때라 연속 미스에서 멈추지 않고 계속 읽은 횟수.
+    pub surge_continued: u32,
+    /// 대기 목록의 우선순위(0~7)별 페이지 수와 재사용 누계: 기록만 하고 판정에는 쓰지 않습니다. 조회에 실패하면 없음.
+    pub standby_pages_by_priority: Option<[u64; 8]>,
+    pub repurposed_pages_by_priority: Option<[u64; 8]>,
+}
+
+impl RereadRoundLine {
+    pub fn to_line(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+    }
 }
 
 impl PlayRecord {
@@ -288,5 +340,70 @@ mod tests {
         let line =
             OpLine { op: "warm", game: "Call of Duty", read_bytes: 5 << 20, cache_hits: 8, cache_misses: 80, seconds: 1.25, stopped_because: "completed", budget_left_bytes: 100 << 20 }.format();
         assert!(line.contains("5120 KiB") && line.contains("cache hits 8") && line.contains("cache misses 80") && line.contains("completed") && line.contains("100 MiB"));
+    }
+
+    #[test]
+    fn the_round_line_and_the_new_play_fields_are_written_under_descriptive_keys() {
+        let line = RereadRoundLine {
+            game: "g".into(),
+            t_s: 1.5,
+            kind: "round",
+            trigger: "issue_first_round",
+            standby_bytes: 10,
+            reused_bytes: 2,
+            ranges: 3,
+            range_bytes: 4,
+            cache_hit_bytes: 5,
+            unconfirmed_samples: 6,
+            unconfirmed_bodies: 7,
+            undecided: 1,
+            charged_ms: 8,
+            budget_left_ms: 1900,
+            completion_sync_ms: [1, 2, 3, 4, 5],
+            completion_pending_ms: [5, 4, 3, 2, 1],
+            thread_cpu_ms: 9,
+            elapsed_ms: 10,
+            stopped: Some("miss_time_budget".into()),
+            search_steps: 0,
+            search_excluded_bytes: 0,
+            excluded_ranges: 11,
+            surge_continued: 1,
+            standby_pages_by_priority: Some([1; 8]),
+            repurposed_pages_by_priority: None,
+        }
+        .to_line();
+        assert!(!line.contains('\n'));
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        for key in [
+            "game",
+            "t_s",
+            "kind",
+            "trigger",
+            "standby_bytes",
+            "reused_bytes",
+            "ranges",
+            "range_bytes",
+            "cache_hit_bytes",
+            "unconfirmed_samples",
+            "unconfirmed_bodies",
+            "undecided",
+            "charged_ms",
+            "budget_left_ms",
+            "completion_sync_ms",
+            "completion_pending_ms",
+            "thread_cpu_ms",
+            "elapsed_ms",
+            "stopped",
+            "excluded_ranges",
+            "standby_pages_by_priority",
+            "repurposed_pages_by_priority",
+        ] {
+            assert!(v.get(key).is_some(), "{key}");
+        }
+        assert_eq!(v["completion_pending_ms"][0], 5);
+        let record = PlayRecord { reread_miss_time_charged_ms: Some(120), reread_miss_time_waits: Some(2), ..PlayRecord::default() };
+        let value: serde_json::Value = serde_json::from_str(&record.to_line()).unwrap();
+        assert_eq!((value["reread_miss_time_charged_ms"].clone(), value["reread_miss_time_waits"].clone()), (120.into(), 2.into()));
+        assert!(serde_json::from_str::<serde_json::Value>(&PlayRecord::default().to_line()).unwrap().get("reread_miss_time_waits").is_none(), "옛 기록에는 없음");
     }
 }

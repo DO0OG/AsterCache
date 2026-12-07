@@ -75,7 +75,8 @@ pub const REREAD_BETA_DENOMINATOR: u64 = 3;
 /// 한 플레이에서 발행하는 요청 바이트의 상한 (취소 요청도 요청 길이로 셉니다).
 /// 다시 읽기가 범위마다 먼저 읽는 표본의 크기: 캐시에 없으면 이 바이트만 디스크로 갑니다.
 pub const REREAD_SAMPLE_BYTES: u64 = 4096;
-/// 최근 `REREAD_MISS_WINDOW_MS` 동안 적중으로 확인되지 않은 요청 길이의 합이 넘으면 안 되는 상한. 닿으면 그 플레이를 끝내지 않고 일시 중지합니다.
+/// 최근 `REREAD_MISS_WINDOW_MS` 동안 적중으로 확인되지 않은 요청 길이의 합이 넘으면 안 되는 바이트 상한 (작업 스레드의 바이트 상한 경로를 테스트가 쓰는 값).
+/// 게임 중 캐시 유지는 이 상한 대신 아래의 미스 시간 한도를 쓰고, 이 상한을 쓰는 쪽은 게임이 실행 중이 아닐 때의 유지(`IDLE_KEEP_MISS_CAP_BYTES`)입니다.
 pub const REREAD_PLAY_REQUEST_CAP_BYTES: u64 = 16 * MIB;
 /// 위 상한을 세는 최근 구간(600초). 일시 중지의 최대 대기 시간과 같게 두어, 한 번 일시 중지하면 오래된 요청이 구간에서 빠질 시간이 생깁니다.
 pub const REREAD_MISS_WINDOW_MS: u64 = 600_000;
@@ -88,8 +89,20 @@ pub const REREAD_PAUSE_MAX_MS: u64 = 600_000;
 pub const REREAD_SURGE_MISS_RANGES: u32 = 4;
 /// 밀려난 경계를 찾는 이분 탐색의 최대 단계 수: 한 번의 탐색이 디스크로 요청하는 양은 4 KiB x 16 = 64 KiB 이하입니다.
 pub const REREAD_BOUNDARY_MAX_STEPS: u32 = 16;
-/// 경계 찾기를 다시 하기까지의 최소 간격: 이 안에 연속 미스가 또 나오면 일시 중지합니다.
+/// 경계 찾기를 다시 하기까지의 최소 간격: 이 안에 연속 미스가 또 나오면 일시 중지합니다. 게임이 실행 중이 아닐 때의 유지만 씁니다 (게임 중에는 이 제한이 없음).
 pub const REREAD_BOUNDARY_MIN_INTERVAL_MS: u64 = 30_000;
+/// 게임 중 캐시 유지의 미스 시간 한도: 적중으로 확인되지 않은 요청이 디스크에 머문 시간(ms)을 청구하는 연속 채움 방식입니다.
+/// 최대 2,000 ms 를 담을 수 있고 1초에 20 ms(전체 시간의 2%)씩 채워지며, 플레이를 시작할 때는 가득 차 있습니다.
+/// 0 이 되면 작업 스레드가 그 회차를 멈추고, 엔진은 200 ms 이상 채워질 때까지 기다린 뒤 다음 회차를 냅니다.
+pub const REREAD_MISS_TIME_CAP_MS: u64 = 2_000;
+pub const REREAD_MISS_TIME_REFILL_MS_PER_S: u64 = 20;
+pub const REREAD_MISS_TIME_RESUME_MS: u64 = 200;
+/// 게임 중 경계 찾기는 이 플레이에서 한 적이 없거나, 마지막 경계 찾기 뒤 시스템 전체 재사용량이 그때 대기 목록 크기의 이 비율(분자/분모) 이상 늘었을 때만 합니다.
+/// 아니면 연속 4개 범위가 미스여도 회차를 멈추지 않고 미스가 난 범위만 제외하며 계속 읽습니다.
+pub const REREAD_SEARCH_REUSE_NUMERATOR: u64 = 1;
+pub const REREAD_SEARCH_REUSE_DENOMINATOR: u64 = 4;
+/// 회차 진단 기록 파일(`reread_rounds.jsonl`)의 크기 상한: 이 크기에 닿으면 더 쓰지 않고, 다음 플레이를 시작할 때 비우고 새로 씁니다.
+pub const REREAD_ROUNDS_LOG_MAX_BYTES: u64 = 4 * MIB;
 /// 한 플레이에서 발행하는 다시 읽기 요청 바이트 전체(캐시에서 끝난 것으로 분류한 요청 포함)의 상한: 넘으면 그 플레이의 다시 읽기를 멈춥니다.
 /// 회차당 최대 1 GiB, 첫 긴 로딩에 10~13회차, 한 플레이 수십 회차를 포함하는 값입니다. 장치에서 읽혔는데 1 ms 안에 끝나 캐시로 분류된 요청이
 /// 하루 예산과 빗나감 한도를 피해 끝없이 반복되는 것을 막습니다.

@@ -65,11 +65,13 @@ pub struct GuardedReport {
     pub reads: u64,
     pub retries: u64,
     pub skipped: BTreeMap<usize, SkipReason>,
+    /// 끝까지 읽은 범위를 읽은 순서대로 적습니다. 열기 실패로 다시 시도한 파일의 범위는 다시 읽은 때 한 번 더 나옵니다.
+    pub completed_ranges: Vec<Range>,
 }
 
 impl Default for GuardedReport {
     fn default() -> Self {
-        Self { stop: StopReason::Completed, processed_bytes: 0, read_bytes: 0, cache_hits: 0, cache_misses: 0, reads: 0, retries: 0, skipped: BTreeMap::new() }
+        Self { stop: StopReason::Completed, processed_bytes: 0, read_bytes: 0, cache_hits: 0, cache_misses: 0, reads: 0, retries: 0, skipped: BTreeMap::new(), completed_ranges: Vec::new() }
     }
 }
 
@@ -206,6 +208,7 @@ fn read_ranges<B: GuardedReadBackend>(
                 }
             }
         }
+        report.completed_ranges.push(*range);
     }
 
     FileOutcome::Complete

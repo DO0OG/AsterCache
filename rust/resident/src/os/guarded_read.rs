@@ -5,7 +5,7 @@
 
 use super::wide;
 use crate::constants::{CACHE_HIT_MAX_MS, GUARDED_READ_BYTES, REREAD_COPY_BUFFER_BYTES, REREAD_SYNC_MISS_MS};
-use crate::guarded_walk::{is_cache_hit, GuardedReadBackend, ReadObservation, ReadResult};
+use crate::guarded_walk::{is_cache_hit, is_undecided, GuardedReadBackend, ReadObservation, ReadResult};
 use crate::guarded_walk::{SkipReason, StopCheck};
 use crate::plan::{is_under, SetData, SetFile};
 use std::cell::UnsafeCell;
@@ -437,11 +437,13 @@ impl GuardedFile {
         let checked_ms = started.elapsed().as_secs_f64() * 1000.0;
         let cache_hit_max_ms = if shared.reread { REREAD_SYNC_MISS_MS } else { CACHE_HIT_MAX_MS };
         let cache_hit = is_cache_hit(pending_at_return, completed_at_check, issue_ms, checked_ms, cache_hit_max_ms, shared.reread);
-        let mut observation = ReadObservation { cache_hit, elapsed_ms: checked_ms, pending_at_return, issue_ms, cancel_wait_ms: 0.0 };
+        // 판정 보류: 대기 중으로 반환했고 분류 시점에 완료돼 있었지만 적중 기준은 넘은 읽기 (캐시에서 읽었어도 스레드가 밀리면 이 구간에 들 수 있음)
+        let undecided = shared.reread && is_undecided(cache_hit, pending_at_return, completed_at_check, checked_ms);
+        let mut observation = ReadObservation { cache_hit, elapsed_ms: checked_ms, pending_at_return, issue_ms, cancel_wait_ms: 0.0, undecided };
         if !cache_hit {
             stop.on_disk_read(u64::from(length)); // 취소 완료를 기다리다 서비스가 끝나도 이 요청은 청구되게 먼저 알립니다.
         }
-        let cancel_started = if cancel_pending && pending_at_return && !cache_hit {
+        let cancel_started = if cancel_pending && pending_at_return && !cache_hit && !undecided {
             let started = Instant::now();
             // SAFETY: 이번 읽기 하나만 그 OVERLAPPED 로 취소하며 완료까지 Shared 의 버퍼를 유지합니다.
             unsafe { CancelIoEx(shared.file(), overlapped.cast()) };

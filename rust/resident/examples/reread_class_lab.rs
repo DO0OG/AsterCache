@@ -1,7 +1,8 @@
 //! 실측용 예제(제품 명령이 아님, CI 에서 돌지 않음): 게임 중 다시 읽기의 표본 읽기(4 KiB)가 파일 캐시에 있는 페이지에서도
 //! "캐시 적중으로 확인됨"으로 분류되는지 조건별로 잽니다. 다시 읽기 경로의 실제 함수(`GuardedFile::open_reread`, `read_at_reread`)를 부릅니다.
 //!
-//! 사용: `reread_class_lab --dir <임시 폴더> [--mib <크기>] [--samples <N>] [--cold <파일 캐시에 없을 큰 읽기 전용 파일>]`
+//! 사용: `reread_class_lab --dir <임시 폴더> [--mib <크기>] [--samples <N>] [--cold <파일 캐시에 없을 큰 읽기 전용 파일>] [--busy]`
+//! `--busy` 는 코어 수만큼 계산 스레드를 돌려 CPU 를 모두 바쁘게 한 상태에서 표본 200개를 잽니다(약 수 초).
 //! `--cold` 파일은 읽기만 하며(시스템 설치 캐시 같은 게임 파일이 아닌 것), 캐시에 없는 읽기의 시간 분포를 얻는 데 씁니다.
 //! 표준 출력(JSON 한 줄씩): 조건마다 표본별 분류·걸린 시간과 요약. 끝나면 만든 임시 파일을 지웁니다.
 
@@ -52,7 +53,7 @@ fn run_with_stride(condition: &str, path: &Path, roots: &[String], samples: u64,
         Ok(file) => file,
         Err(reason) => return say(json!({"condition": condition, "open_error": format!("{reason:?}")})),
     };
-    let (mut hits, mut times) = (0u32, Vec::new());
+    let (mut hits, mut undecided, mut times, mut elapsed) = (0u32, 0u32, Vec::new(), Vec::new());
     for i in 0..samples {
         // 서로 다른 4 KiB 조각을 읽습니다 (같은 곳을 되풀이해 읽지 않음).
         let offset = (i * stride) % (length - 4096) / 4096 * 4096;
@@ -64,6 +65,8 @@ fn run_with_stride(condition: &str, path: &Path, roots: &[String], samples: u64,
         if let Some(o) = observation {
             hits += u32::from(o.cache_hit && matches!(result, ReadResult::Completed(_)));
             times.push(o.issue_ms);
+            elapsed.push(o.elapsed_ms);
+            undecided += u32::from(o.undecided);
             if condition.starts_with('F') {
                 say(json!({"condition": condition, "sample": i, "cache_hit": o.cache_hit, "pending_at_return": o.pending_at_return, "issue_ms": o.issue_ms, "elapsed_ms": o.elapsed_ms}));
             }
@@ -76,7 +79,12 @@ fn run_with_stride(condition: &str, path: &Path, roots: &[String], samples: u64,
     }
     times.sort_by(|a, b| a.total_cmp(b));
     let at = |p: f64| times.get(((times.len() as f64 - 1.0) * p) as usize).copied().unwrap_or(0.0);
-    say(json!({"condition": condition, "samples": samples, "confirmed_hits": hits, "issue_ms_p50": at(0.5), "issue_ms_p90": at(0.9), "issue_ms_max": at(1.0)}));
+    elapsed.sort_by(|a, b| a.total_cmp(b));
+    let end = |p: f64| elapsed.get(((elapsed.len() as f64 - 1.0) * p) as usize).copied().unwrap_or(0.0);
+    let unconfirmed = samples as u32 - hits - undecided;
+    say(
+        json!({"condition": condition, "samples": samples, "confirmed_hits": hits, "undecided": undecided, "unconfirmed": unconfirmed, "issue_ms_p50": at(0.5), "issue_ms_p90": at(0.9), "issue_ms_max": at(1.0), "elapsed_ms_p50": end(0.5), "elapsed_ms_p99": end(0.99), "elapsed_ms_max": end(1.0)}),
+    );
     guarded.close();
 }
 
@@ -141,6 +149,36 @@ fn main() {
         })
         .join()
         .unwrap();
+    }
+    // CPU 를 모두 바쁘게 한 상태: 코어 수만큼 계산 스레드를 돌리고 낮은 우선순위(서비스의 작업 스레드와 같은 조건)와 보통 우선순위로 잽니다.
+    if args.iter().any(|a| a == "--busy") {
+        let stop = Arc::new(AtomicBool::new(false));
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let burners: Vec<_> = (0..cores)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut x = 1u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        std::hint::black_box(x);
+                    }
+                })
+            })
+            .collect();
+        let (path2, roots2) = (path.clone(), roots.clone());
+        std::thread::spawn(move || {
+            run("G_all_cores_busy_normal_priority", &path2, &roots2, 200, length, "reread");
+            // SAFETY: 현재 스레드의 우선순위만 바꿉니다.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            run("H_all_cores_busy_below_normal_priority", &path2, &roots2, 200, length, "reread");
+        })
+        .join()
+        .unwrap();
+        stop.store(true, Ordering::Relaxed);
+        for burner in burners {
+            burner.join().unwrap();
+        }
     }
     if let Some(cold) = value("--cold") {
         let cold = std::path::PathBuf::from(cold);

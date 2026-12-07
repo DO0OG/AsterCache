@@ -51,6 +51,12 @@ pub struct RereadOutcome {
     pub misses: u32,
     /// 반환 때 대기 중이거나 오류·짧은 읽기여서 캐시 적중으로 확인되지 않은 요청 수.
     pub unconfirmed_requests: u32,
+    /// 그 가운데 판정 보류(캐시 적중 기준은 넘었지만 1 ms 미만에 완료)로 센 표본 수.
+    pub undecided_samples: u32,
+    /// 판정 보류를 받은 범위의 (파일 번호, 시작 오프셋): 제외하지 않고 엔진이 연속 횟수를 셉니다.
+    pub undecided_ranges: Vec<Range>,
+    /// 표본이 캐시 적중으로 확인된 범위의 (파일 번호, 시작 오프셋): 연속 판정 보류 횟수를 되돌립니다.
+    pub confirmed_ranges: Vec<(usize, u64)>,
     pub cache_hits: u64,
     pub oplock_rejected: u32,
     pub oplock_broken: u32,
@@ -591,7 +597,8 @@ fn confirmed_or_unconfirmed(result: &ReadResult, issued: bool) -> Option<ReadObs
     let unconfirmed = |observation: Option<ReadObservation>| ReadObservation {
         cache_hit: false,
         pending_at_return: true,
-        ..observation.unwrap_or(ReadObservation { cache_hit: false, elapsed_ms: 0.0, pending_at_return: true, issue_ms: 0.0, cancel_wait_ms: 0.0 })
+        undecided: false,
+        ..observation.unwrap_or(ReadObservation { cache_hit: false, elapsed_ms: 0.0, pending_at_return: true, issue_ms: 0.0, cancel_wait_ms: 0.0, undecided: false })
     };
     match result {
         ReadResult::Completed(observation) => Some(*observation),
@@ -609,6 +616,8 @@ fn account_observation(outcome: &mut RereadOutcome, daily_remaining: &mut u64, m
     if observation.cache_hit {
         if completed {
             outcome.cache_hits = outcome.cache_hits.saturating_add(length);
+        } else {
+            outcome.confirmed_ranges.push((missed_range.file, missed_range.offset));
         }
         return false;
     }
@@ -627,6 +636,12 @@ fn account_observation(outcome: &mut RereadOutcome, daily_remaining: &mut u64, m
         if outcome.stopped_reason.is_none() {
             outcome.stopped_reason = Some("daily_read_budget");
         }
+    }
+    if observation.undecided {
+        // 판정 보류: 요청 길이는 위에서 16 MiB 상한에 셌고, 이번 회차에서 이 범위의 나머지는 읽지 않지만 제외하지는 않습니다.
+        outcome.undecided_samples = outcome.undecided_samples.saturating_add(1);
+        outcome.undecided_ranges.push(missed_range);
+        return true;
     }
     outcome.excluded_ranges.push(missed_range);
     if observation.cancel_wait_ms > REREAD_CANCEL_MAX_MS as f64 {
@@ -739,7 +754,7 @@ mod tests {
     }
 
     fn observation(cache_hit: bool, cancel_wait_ms: f64) -> ReadObservation {
-        ReadObservation { cache_hit, elapsed_ms: 0.5, pending_at_return: !cache_hit, issue_ms: 0.1, cancel_wait_ms }
+        ReadObservation { cache_hit, elapsed_ms: 0.5, pending_at_return: !cache_hit, issue_ms: 0.1, cancel_wait_ms, undecided: false }
     }
 
     fn missed() -> Range {
@@ -847,7 +862,7 @@ mod tests {
 
     /// 반환 때 대기 중이 아니고 1 ms 이상 걸려 끝난 읽기: 디스크에서 읽은 것이 확인된 빗나감.
     fn slow_sync_miss() -> ReadObservation {
-        ReadObservation { cache_hit: false, elapsed_ms: 3.0, pending_at_return: false, issue_ms: 3.0, cancel_wait_ms: 0.0 }
+        ReadObservation { cache_hit: false, elapsed_ms: 3.0, pending_at_return: false, issue_ms: 3.0, cancel_wait_ms: 0.0, undecided: false }
     }
 
     #[test]
@@ -868,6 +883,19 @@ mod tests {
         let (mut outcome, mut daily, mut used) = (RereadOutcome::default(), u64::MAX, 0u64);
         assert!(account_observation(&mut outcome, &mut daily, &mut used, &slow_sync_miss(), true, GUARDED_READ_BYTES, missed()));
         assert_eq!((outcome.misses, outcome.unconfirmed_requests, outcome.had_miss), (1, 0, true));
+    }
+
+    #[test]
+    fn r4_an_undecided_sample_counts_against_the_cap_but_does_not_exclude_the_range_until_the_limit() {
+        let undecided = ReadObservation { cache_hit: false, elapsed_ms: 0.5, pending_at_return: true, issue_ms: 0.01, cancel_wait_ms: 0.0, undecided: true };
+        let (mut outcome, mut daily, mut used) = (RereadOutcome::default(), u64::MAX, 0u64);
+        assert!(account_observation(&mut outcome, &mut daily, &mut used, &undecided, false, 4096, missed()), "이번 회차에서 그 범위의 나머지를 읽지 않음");
+        assert_eq!((outcome.undecided_samples, outcome.unconfirmed_requests, used), (1, 1, 4096), "16 MiB 상한에 셈");
+        assert!(outcome.excluded_ranges.is_empty() && outcome.undecided_ranges == [missed()], "제외하지 않고 보류로만 남김");
+        // 표본이 캐시 적중으로 확인된 범위는 연속 횟수를 되돌리도록 기록함
+        let hit = observation(true, 0.0);
+        account_observation(&mut outcome, &mut daily, &mut used, &hit, false, 4096, missed());
+        assert_eq!(outcome.confirmed_ranges, [(0, 0)]);
     }
 
     #[test]
@@ -916,9 +944,10 @@ mod tests {
         if outcome.miss_bytes == 0 {
             assert_eq!(outcome.cache_hits, 4 << 20, "표본이 적중이면 범위 전체를 읽음");
         } else {
-            // 표본이 캐시 적중으로 확인되지 않음(볼륨에 따라 다름): 디스크로 갈 수 있는 바이트는 표본 하나뿐이고 범위 전체를 건너뜀
-            assert_eq!((outcome.requested_bytes, outcome.miss_bytes), (REREAD_SAMPLE_BYTES, REREAD_SAMPLE_BYTES));
-            assert_eq!(outcome.excluded_ranges, vec![Range { file: 0, offset: 0, length: 4 << 20, grade: 1 }]);
+            // 표본이나 이어진 요청이 적중으로 확인되지 않음(볼륨과 스레드 스케줄링에 따라 다름): 디스크로 갈 수 있는 것은 요청 하나뿐이고
+            // 그 범위는 이번 회차에서 읽기를 멈춥니다. 제외되거나(미확인) 판정 보류로 남습니다.
+            assert!(outcome.miss_bytes <= GUARDED_READ_BYTES && outcome.requested_bytes <= 4 << 20);
+            assert_eq!(outcome.excluded_ranges.len() + outcome.undecided_ranges.len(), 1);
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

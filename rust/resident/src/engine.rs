@@ -33,6 +33,9 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod idle_keep;
+use idle_keep::IdleKeep;
+
 /// 멈춘 뒤 다시 시도하기까지의 대기.
 const BUSY_RETRY_MS: u64 = 60_000;
 const NO_MEMORY_RETRY_MS: u64 = 5 * 60_000;
@@ -143,6 +146,8 @@ pub struct Engine<'a> {
     pagefile_samples: VecDeque<(u64, Option<u64>)>,
     bad_match_ranges_logged: HashSet<(String, u64)>,
     bad_idle_only_logged: HashSet<(String, u64)>,
+    /// 게임이 실행 중이 아닐 때 예열한 범위를 캐시에서만 다시 읽어 유지하는 상태 (`engine/idle_keep.rs`).
+    idle_keep: IdleKeep,
 }
 
 /// 진행 중인 플레이 하나의 상태.
@@ -242,6 +247,8 @@ struct RereadPlayState {
     open_failures_base: u32,
     /// 게임 시작 때 가져온, 이번 실행에서 예열이 끝난 범위 (파일 번호 → 구간).
     prewarmed: HashMap<u64, BTreeMap<u64, u64>>,
+    /// 게임이 실행될 때 게임이 없을 때의 유지 회차가 아직 끝나지 않아 순번을 못 받았으면, 그 회차가 정산된 뒤 받아야 할 범위 목록 지문 (첫 회차를 내기 전에 넘겨받음).
+    await_idle_seqs: Option<u64>,
 }
 
 impl RereadPlayState {
@@ -506,6 +513,7 @@ impl<'a> Engine<'a> {
             pagefile_samples: VecDeque::from([(0, initial_pagefile_sample)]),
             bad_match_ranges_logged: HashSet::new(),
             bad_idle_only_logged: HashSet::new(),
+            idle_keep: IdleKeep::default(),
         })
     }
 
@@ -609,6 +617,8 @@ impl<'a> Engine<'a> {
                 self.handle_pending(now_ft, &plan);
             }
 
+            self.guard_idle_round();
+            self.guard_idle_round_resources();
             self.maintain_reread(now_ms, &plan);
             self.collect_reread_outcome(now_ms);
             self.retry_watchers(now_ms, &plan);
@@ -715,6 +725,7 @@ impl<'a> Engine<'a> {
         self.enqueue_warm(None, now_ms);
         self.probe_round.restart_now(now_ms);
         self.lift_no_gain_until_ms.clear();
+        self.idle_forget_all("plan_generation_changed");
         self.rebuild_watchers(plan);
     }
 
@@ -803,6 +814,7 @@ impl<'a> Engine<'a> {
         let until = now_ms + UPDATE_PAUSE_MS;
         self.prewarmed.remove(game);
         self.prewarm_order.remove(game); // 바뀐 파일이 있으면 예열한 내용을 믿을 수 없으므로 다시 예열할 때까지 다시 읽지 않음
+        self.idle_forget_game(game, "set_file_changed");
         if let Some(gate) = self.reread_gates.get(game) {
             gate.block();
         }
@@ -1009,14 +1021,16 @@ impl<'a> Engine<'a> {
         play.reread.started_at = Some(Instant::now());
         play.reread.disks = game.disk_keys();
         play.reread.prewarmed = self.prewarmed.get(&game.name).cloned().unwrap_or_default();
-        // 예열이 범위를 끝낸 실제 순서대로 작은 순번을 줍니다: 대기 목록에서는 먼저 읽은 페이지가 먼저 재사용됩니다.
-        // 기록한 순서는 지금 범위 목록과 지문이 같을 때만 쓰고, 아니면 계획 파일의 범위 순서를 씁니다.
-        let order = match self.prewarm_order.get(&game.name) {
-            Some((fingerprint, order)) if *fingerprint == full_set.fingerprint => order.clone(),
-            _ => warm_ranges(&full_set.files, &full_set.ranges, &full_set.match_ranges),
-        };
-        for range in order {
-            play.reread.seqs.assign_next(range.file, range.offset, range.length);
+        // 게임이 실행 중이 아닐 때 확인한 순번(범위마다 마지막으로 캐시에 있다고 확인된 순번)이 있으면 이어받고, 없으면 예열 순서로 새로 줍니다.
+        if let Some(seqs) = self.idle_keep.take_seqs(&game.name, full_set.fingerprint) {
+            play.reread.seqs = seqs;
+            self.log(&format!("{}: idle keep handed over to the in-play re-read (sequence numbers carried over)", game.name));
+        } else {
+            self.assign_prewarm_seqs(&game.name, full_set, &mut play.reread.seqs);
+            // 게임이 없을 때의 유지 회차가 아직 끝나지 않았으면 그 회차가 정산된 뒤, 첫 회차를 내기 전에 확인한 순번을 넘겨받습니다.
+            if self.idle_keep.round_pending_for(&game.name, full_set.fingerprint) {
+                play.reread.await_idle_seqs = Some(full_set.fingerprint);
+            }
         }
         play.record.reread_started = Some(true);
         self.log(&format!("{}: R4 started (cache-only re-read)", game.name));
@@ -1031,8 +1045,35 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// 게임 시작과 겹쳐 취소한 유지 회차의 순번을 넘겨받습니다. 그 회차가 아직 정산되지 않았으면 true (이번 주기에는 회차를 내지 않음).
+    fn take_pending_idle_seqs(&mut self, play: &mut PlayState) -> bool {
+        let Some(fingerprint) = play.reread.await_idle_seqs else { return false };
+        if self.idle_keep.round_pending_for(&play.game, fingerprint) {
+            return true;
+        }
+        play.reread.await_idle_seqs = None;
+        if let Some(seqs) = self.idle_keep.take_seqs(&play.game, fingerprint) {
+            play.reread.seqs = seqs;
+            self.log(&format!("{}: idle keep handed over to the in-play re-read (sequence numbers carried over after the cancelled round was settled)", play.game));
+        }
+        false
+    }
+
+    /// 예열이 범위를 끝낸 실제 순서대로 작은 순번을 줍니다: 대기 목록에서는 먼저 읽은 페이지가 먼저 재사용됩니다.
+    /// 기록한 순서는 지금 범위 목록과 지문이 같을 때만 쓰고, 아니면 계획 파일의 범위 순서를 씁니다.
+    fn assign_prewarm_seqs(&self, game: &str, full_set: &SetData, seqs: &mut SeqMap) {
+        let order = match self.prewarm_order.get(game) {
+            Some((fingerprint, order)) if *fingerprint == full_set.fingerprint => order.clone(),
+            _ => warm_ranges(&full_set.files, &full_set.ranges, &full_set.match_ranges),
+        };
+        for range in order {
+            seqs.assign_next(range.file, range.offset, range.length);
+        }
+    }
+
     fn on_play_ended(&mut self, game: &str, ran_ms: u64, fast_exit: bool) {
         let Some(mut play) = self.play.take().filter(|p| p.game == game) else { return };
+        self.idle_on_play_ended(game);
         // 새 세대가 오지 않는 종료 경로가 있으므로, 종료 뒤 처리와 다시 읽기 정산이 끝날 시간을 두고 점검 회차를 예약합니다 (게임이 실행 중이거나 디스크가 바쁘면 회차는 돌지 않음).
         self.probe_round.schedule_by(self.now_ms().saturating_add(PLAY_END_PROBE_DELAY_MS));
         self.stop_reread(&mut play, "game_exit");
@@ -1081,6 +1122,10 @@ impl<'a> Engine<'a> {
         if play.reread.is_paused() {
             self.resume_reread_if_ready(plan, &mut play, now_ms);
             sync_reread_record(&mut play);
+            self.play = Some(play);
+            return;
+        }
+        if self.take_pending_idle_seqs(&mut play) {
             self.play = Some(play);
             return;
         }
@@ -1216,10 +1261,7 @@ impl<'a> Engine<'a> {
                     let candidate_bytes = cohort_bytes(&candidates);
                     let kept_bytes = selected_cohort_bytes(&candidates, &ranges);
                     let remaining_resume = remaining_resume_ranges(&candidates, deferred, &ranges, &set.files);
-                    let mut file_indices: Vec<usize> = ranges.iter().map(|r| r.file).collect();
-                    file_indices.sort_unstable();
-                    file_indices.dedup();
-                    let files = file_indices.into_iter().filter_map(|index| set.files.get(index).cloned().map(|file| (index, file))).collect();
+                    let files = round_files(set, ranges.iter().map(|r| r.file));
                     let (budget, miss_used, open_failures) = self.reread_round_limits(&mut play, now_ms);
                     let started = self.reread_worker.as_mut().and_then(|worker| worker.start_round(game.normalized_roots(), files, ranges, Vec::new(), budget, miss_used, open_failures, publish_gate));
                     if let Some(ticket) = started {
@@ -1284,18 +1326,9 @@ impl<'a> Engine<'a> {
             play.reread.note_skip(reason);
             return;
         }
-        let mut ordered: Vec<(u64, Range)> = candidates.iter().map(|candidate| (play.reread.seqs.seq_at(candidate.range.file, candidate.range.offset), candidate.range)).collect();
-        ordered.sort_by_key(|(seq, range)| (*seq, range.file, range.offset));
-        if ordered.is_empty() {
-            return;
-        }
+        let Some((files, ranges)) = boundary_search_inputs(&play.reread.seqs, set, candidates) else { return };
         let Some(publish_gate) = self.reread_publish_gate(play) else { return };
-        let mut file_indices: Vec<usize> = ordered.iter().map(|(_, range)| range.file).collect();
-        file_indices.sort_unstable();
-        file_indices.dedup();
-        let files = file_indices.into_iter().filter_map(|index| set.files.get(index).cloned().map(|file| (index, file))).collect();
         let (budget, miss_used, open_failures) = self.reread_round_limits(play, now_ms);
-        let ranges = ordered.into_iter().map(|(_, range)| range).collect();
         let started = self.reread_worker.as_mut().and_then(|worker| worker.start_round(game.normalized_roots(), files, Vec::new(), ranges, budget, miss_used, open_failures, publish_gate));
         if let Some(ticket) = started {
             play.reread.ticket = Some(ticket);
@@ -1413,6 +1446,7 @@ impl<'a> Engine<'a> {
             changed |= bill_reread_requests(play, &mut self.ledger);
             sync_reread_record(play);
         }
+        changed |= self.idle_keep.bill_requests(&mut self.ledger);
         if changed {
             self.save_ledger();
         }
@@ -1479,6 +1513,8 @@ impl<'a> Engine<'a> {
         } else if let Some(play) = self.reread_finishing.iter_mut().find(|play| play.reread.ticket.as_ref().is_some_and(|ticket| ticket.generation == outcome.generation)) {
             let _ = absorb_reread_outcome(play, &outcome, now_ms);
             search_log = search_log_line(&play.game, &outcome);
+        } else {
+            self.apply_idle_outcome(&outcome, now_ms);
         }
         if let Some(line) = search_log {
             self.log(&line);
@@ -1526,25 +1562,40 @@ impl<'a> Engine<'a> {
             return;
         }
 
+        // 유지 회차가 진행 중이면 예열·캐시 점검을 시작하지 않고 그 결과를 기다립니다.
+        if self.idle_keep.has_round() {
+            return; // 대기 중인 예열 요청 때문에 회차를 취소해야 하면 `guard_idle_round` 가 처리함
+        }
+        self.refresh_idle_targets(plan, now_ms);
+
         let warm_candidate = self.warm_candidate(plan, now_ms);
         if let Some((request_index, target)) = warm_candidate {
-            if now_ms >= self.warm_requests[request_index].retry_at_ms && self.can_start_idle(&plan.games[target], now_ms) {
-                let request_game = self.warm_requests[request_index].game.clone();
+            let request_game = self.warm_requests[request_index].game.clone();
+            let queued: Vec<&str> = self.warm_requests.iter().filter_map(|request| request.game.as_deref()).collect();
+            // 유지가 넣은 재예열 요청은 실행 직전에 전원 상태를 다시 확인합니다 (배터리로 바뀌었으면 실행하지 않음).
+            let on_battery = self.idle_keep.rewarm_blocked_by_power(&queued, request_game.as_deref());
+            if !on_battery && now_ms >= self.warm_requests[request_index].retry_at_ms && self.can_start_idle(&plan.games[target], now_ms) {
                 self.warm(plan, target, request_game, now_ms);
                 return;
             }
         }
 
+        // 실행할 예열 요청이 없을 때만 유지 회차를 냅니다 (유지 대상 게임은 10분 캐시 점검을 받지 않고 회차의 결과가 대신함).
+        self.maintain_idle_keep(now_ms, plan);
+        if self.idle_keep.has_round() {
+            return;
+        }
+
         // 캐시 점검은 재시도 중인 예열과 따로 돕니다. 한 회차에 쓸 수 있는 게임을 모두 차례로 점검하고, 한 번의 호출에서는 한 게임만 점검합니다.
         // 디스크가 바쁘거나 관측하지 못해 점검을 시작하지 못한 게임은 그 회차의 끝으로 되돌려 60초 뒤에 다시 시도하고, 예산이 없는 등 다른 사유로 못 한 게임은 다음 회차에 봅니다.
         if self.probe_round.due(now_ms) {
-            let order = probe_order(plan, &|g| self.usable(g, now_ms));
+            let order = probe_order(plan, &|g| self.usable(g, now_ms) && !self.idle_keep.is_target(&g.name, now_ms));
             self.probe_round.begin(now_ms, order);
         }
 
         let exclude = warm_candidate.map(|(_, target)| target);
         while let Some(target) = self.probe_round.take_next(now_ms) {
-            if Some(target) != exclude && plan.games.get(target).is_some_and(|g| self.usable(g, now_ms) && self.can_start_idle(g, now_ms)) {
+            if Some(target) != exclude && plan.games.get(target).is_some_and(|g| self.usable(g, now_ms) && !self.idle_keep.is_target(&g.name, now_ms) && self.can_start_idle(g, now_ms)) {
                 if self.probe_game(plan, target, now_ms) == ProbeStart::DiskBusy {
                     self.probe_round.defer(target, self.world.now_ms()); // 그 회차의 끝으로 되돌려 60초 뒤에 다시 시도
                 }
@@ -1715,7 +1766,7 @@ impl<'a> Engine<'a> {
         }
         match report.stop {
             StopReason::Completed => {
-                self.note_prewarmed(&game_name, set, &report);
+                self.note_prewarmed(plan, &game_name, set, &report);
                 self.finish_lifted_requests(plan, target, &request_game, stopped_at_ms)
             }
             StopReason::BudgetExhausted | StopReason::BackgroundBudgetExhausted => self.finish_warm_request(&request_game, &game_name),
@@ -1727,7 +1778,7 @@ impl<'a> Engine<'a> {
     }
 
     /// 예열이 끝까지 간 범위를 기록합니다: 열기에 실패해 건너뛴 파일(공유 위반 등)은 뺍니다. 중간에 멈춘 예열은 어느 범위까지 갔는지 알 수 없으므로 기록하지 않습니다.
-    fn note_prewarmed(&mut self, game: &str, set: &SetData, report: &GuardedReport) {
+    fn note_prewarmed(&mut self, plan: &Plan, game: &str, set: &SetData, report: &GuardedReport) {
         let mut done: HashMap<u64, BTreeMap<u64, u64>> = HashMap::new();
         for range in &set.ranges {
             let Some(file) = set.files.get(range.file).filter(|file| file.in_roots && !report.skipped.contains_key(&range.file)) else { continue };
@@ -1737,6 +1788,9 @@ impl<'a> Engine<'a> {
         self.prewarmed.insert(game.to_string(), done);
         let order = report.completed_ranges.iter().filter(|range| set.files.get(range.file).is_some_and(|file| file.in_roots) && !report.skipped.contains_key(&range.file)).copied().collect();
         self.prewarm_order.insert(game.to_string(), (set.fingerprint, order));
+        // 새 예열 결과로 유지 상태(제외 목록과 순번)를 다시 잡고, 이 예열이 어떤 계획 위에서 끝났는지 적어 둡니다.
+        let roots = plan.game_index(game).map(|i| plan.games[i].allowed_roots.clone()).unwrap_or_default();
+        self.idle_note_prewarmed(game, set.fingerprint, plan.config_stamp, roots);
     }
 
     fn defer_warm_request(&mut self, request_game: &Option<String>, game: &str, reason: WaitReason, now_ms: u64, delay_ms: u64) {
@@ -1894,7 +1948,10 @@ impl<'a> Engine<'a> {
         if result.stop == StopReason::Completed && needs_rewarm(ratio) {
             let now = self.world.now_ms();
             if probe_may_request_lift(self.lift_no_gain_until_ms.get(&game_name).copied(), now) {
-                self.enqueue_warm_from_probe(game_name, now);
+                // 유지가 요청한 시각과 같은 시각을 씁니다: 자동 재예열 요청은 게임마다 한 시간에 한 번이고, 대기열에 실제로 넣었을 때만 기록합니다.
+                if self.idle_keep.rewarm_allowed_for(&game_name, now) && self.enqueue_warm_from_probe(game_name.clone(), now) {
+                    self.idle_keep.note_rewarm(&game_name, now);
+                }
             } else {
                 self.log_limited(
                     &game_name,
@@ -2202,10 +2259,15 @@ fn pagefile_write_window(samples: &VecDeque<(u64, Option<u64>)>, now_ms: u64) ->
 }
 
 fn reread_candidates(play: &PlayState, set: &SetData) -> Vec<RereadCandidate> {
-    let excluded_file_refs: HashSet<u64> = play.reread.excluded_files.iter().filter_map(|i| set.files.get(*i).map(|f| f.file_ref)).collect();
+    reread_candidates_of(&play.reread, set)
+}
+
+/// 다시 읽을 후보 범위: 이번 실행에서 예열이 끝난 구간 가운데 제외하지 않은 것 (게임 중 캐시 유지와 게임이 실행 중이 아닐 때의 캐시 유지가 함께 씀).
+fn reread_candidates_of(state: &RereadPlayState, set: &SetData) -> Vec<RereadCandidate> {
+    let excluded_file_refs: HashSet<u64> = state.excluded_files.iter().filter_map(|i| set.files.get(*i).map(|f| f.file_ref)).collect();
     let mut blocked: HashMap<u64, BTreeMap<u64, u64>> = HashMap::new();
     let mut match_blocked: HashMap<u64, BTreeMap<u64, u64>> = HashMap::new();
-    for range in &play.reread.excluded_ranges {
+    for range in &state.excluded_ranges {
         let Some(file_ref) = set.files.get(range.file).map(|file| file.file_ref) else { continue };
         let Some(end) = range.offset.checked_add(range.length).filter(|end| range.length > 0 && *end > range.offset) else { continue };
         insert_interval(blocked.entry(file_ref).or_default(), range.offset, end);
@@ -2213,7 +2275,7 @@ fn reread_candidates(play: &PlayState, set: &SetData) -> Vec<RereadCandidate> {
     }
     let mut first_load_blocked = blocked.clone();
     let mut output = Vec::new();
-    let prewarmed = &play.reread.prewarmed;
+    let prewarmed = &state.prewarmed;
     append_reread_candidates(&mut output, &mut first_load_blocked, set, &set.ranges, CandidateCohort::FirstLoad, &excluded_file_refs, prewarmed);
     // 같은 바이트는 한 부분에만 둡니다: 경기 중 로딩 범위는 첫 로딩 범위가 이미 가진 구간을 뺍니다.
     for candidate in &output {
@@ -2221,7 +2283,29 @@ fn reread_candidates(play: &PlayState, set: &SetData) -> Vec<RereadCandidate> {
         insert_interval(match_blocked.entry(file.file_ref).or_default(), candidate.range.offset, candidate.range.offset + candidate.range.length);
     }
     append_reread_candidates(&mut output, &mut match_blocked, set, &set.match_ranges, CandidateCohort::Match, &excluded_file_refs, prewarmed);
-    prioritize_resume_candidates(output, &play.reread.resume_ranges, &set.files)
+    prioritize_resume_candidates(output, &state.resume_ranges, &set.files)
+}
+
+/// 회차가 읽을 파일들: 범위가 가리키는 파일 번호마다 한 번씩 (번호, 파일 정보).
+fn round_files(set: &SetData, file_indices: impl Iterator<Item = usize>) -> Vec<(usize, crate::plan::SetFile)> {
+    let mut indices: Vec<usize> = file_indices.collect();
+    indices.sort_unstable();
+    indices.dedup();
+    indices.into_iter().filter_map(|index| set.files.get(index).cloned().map(|file| (index, file))).collect()
+}
+
+/// 경계 찾기에 맡길 입력: 읽을 파일들과 순번 오름차순의 후보 범위.
+type SearchInputs = (Vec<(usize, crate::plan::SetFile)>, Vec<Range>);
+
+/// 경계 찾기에 맡길 입력: 후보를 순번 오름차순으로 놓은 범위 목록과 그 파일들. 후보가 없으면 None.
+fn boundary_search_inputs(seqs: &SeqMap, set: &SetData, candidates: &[RereadCandidate]) -> Option<SearchInputs> {
+    let mut ordered: Vec<(u64, Range)> = candidates.iter().map(|candidate| (seqs.seq_at(candidate.range.file, candidate.range.offset), candidate.range)).collect();
+    ordered.sort_by_key(|(seq, range)| (*seq, range.file, range.offset));
+    if ordered.is_empty() {
+        return None;
+    }
+    let files = round_files(set, ordered.iter().map(|(_, range)| range.file));
+    Some((files, ordered.into_iter().map(|(_, range)| range).collect()))
 }
 
 fn append_reread_candidates(
@@ -2419,7 +2503,12 @@ fn selected_cohort_bytes(candidates: &[RereadCandidate], selected: &[Range]) -> 
 }
 
 fn bill_reread_requests(play: &mut PlayState, ledger: &mut Ledger) -> bool {
-    let Some(ticket) = play.reread.ticket.as_ref() else { return false };
+    bill_ticket_requests(&mut play.reread, ledger, ReadKind::InPlay)
+}
+
+/// 진행 중이거나 막 끝난 회차의 디스크 요청 바이트 가운데 아직 청구하지 않은 만큼을 `kind` 로 하루 예산에 청구합니다 (게임 중은 `InPlay`, 게임이 실행 중이 아닐 때는 `Background`).
+fn bill_ticket_requests(state: &mut RereadPlayState, ledger: &mut Ledger, kind: ReadKind) -> bool {
+    let Some(ticket) = state.ticket.as_ref() else { return false };
     // 하루 예산에는 디스크로 간 것으로 분류한 요청만 청구합니다 (캐시에서 끝난 요청은 청구하지 않음).
     let on_disk = ticket.disk_bytes.load(std::sync::atomic::Ordering::Acquire);
     let previously_billed = ticket.billed_bytes.swap(on_disk, std::sync::atomic::Ordering::AcqRel);
@@ -2427,7 +2516,7 @@ fn bill_reread_requests(play: &mut PlayState, ledger: &mut Ledger) -> bool {
     if delta == 0 {
         return false;
     }
-    ledger.add_read_to(&play.reread.disks, delta, ReadKind::InPlay);
+    ledger.add_read_to(&state.disks, delta, kind);
     true
 }
 
@@ -2518,57 +2607,63 @@ fn search_log_line(game: &str, outcome: &RereadOutcome) -> Option<String> {
 }
 
 fn absorb_reread_outcome(play: &mut PlayState, outcome: &RereadOutcome, now_ms: u64) -> OutcomeVerdict {
-    if !play.reread.ticket.as_ref().is_some_and(|ticket| ticket.generation == outcome.generation) {
+    let verdict = absorb_outcome_into(&mut play.reread, outcome, now_ms);
+    sync_reread_record(play);
+    verdict
+}
+
+/// 회차 결과를 상태에 반영하고 다음 상태를 판정합니다 (게임 중 캐시 유지와 게임이 실행 중이 아닐 때의 캐시 유지가 함께 씀).
+fn absorb_outcome_into(state: &mut RereadPlayState, outcome: &RereadOutcome, now_ms: u64) -> OutcomeVerdict {
+    if !state.ticket.as_ref().is_some_and(|ticket| ticket.generation == outcome.generation) {
         return OutcomeVerdict::Continue;
     }
-    play.reread.ticket = None;
-    play.reread.previous = None;
-    play.reread.requested_done = play.reread.requested_done.saturating_add(outcome.requested_bytes);
-    play.reread.round_elapsed_ms = play.reread.round_elapsed_ms.saturating_add(outcome.elapsed_ms);
-    play.reread.thread_cpu_ms = play.reread.thread_cpu_ms.saturating_add(outcome.thread_cpu_ms);
-    play.reread.oplock_rejected = play.reread.oplock_rejected.saturating_add(outcome.oplock_rejected);
-    play.reread.oplock_broken = play.reread.oplock_broken.saturating_add(outcome.oplock_broken);
-    play.reread.open_errors = play.reread.open_errors.saturating_add(outcome.open_errors);
-    play.reread.open_failures = play.reread.open_failures.saturating_add(outcome.open_failures);
-    play.reread.misses = play.reread.misses.saturating_add(outcome.misses);
-    play.reread.unconfirmed = play.reread.unconfirmed.saturating_add(outcome.unconfirmed_requests);
-    play.reread.undecided_samples = play.reread.undecided_samples.saturating_add(outcome.undecided_samples);
-    play.reread.rechecks = play.reread.rechecks.saturating_add(outcome.rechecks);
-    play.reread.rechecks_survived = play.reread.rechecks_survived.saturating_add(outcome.rechecks_survived);
+    state.ticket = None;
+    state.previous = None;
+    state.requested_done = state.requested_done.saturating_add(outcome.requested_bytes);
+    state.round_elapsed_ms = state.round_elapsed_ms.saturating_add(outcome.elapsed_ms);
+    state.thread_cpu_ms = state.thread_cpu_ms.saturating_add(outcome.thread_cpu_ms);
+    state.oplock_rejected = state.oplock_rejected.saturating_add(outcome.oplock_rejected);
+    state.oplock_broken = state.oplock_broken.saturating_add(outcome.oplock_broken);
+    state.open_errors = state.open_errors.saturating_add(outcome.open_errors);
+    state.open_failures = state.open_failures.saturating_add(outcome.open_failures);
+    state.misses = state.misses.saturating_add(outcome.misses);
+    state.unconfirmed = state.unconfirmed.saturating_add(outcome.unconfirmed_requests);
+    state.undecided_samples = state.undecided_samples.saturating_add(outcome.undecided_samples);
+    state.rechecks = state.rechecks.saturating_add(outcome.rechecks);
+    state.rechecks_survived = state.rechecks_survived.saturating_add(outcome.rechecks_survived);
     for key in &outcome.confirmed_ranges {
-        play.reread.undecided_streak.remove(key);
+        state.undecided_streak.remove(key);
     }
     for range in &outcome.undecided_ranges {
-        let streak = play.reread.undecided_streak.entry((range.file, range.offset)).or_default();
+        let streak = state.undecided_streak.entry((range.file, range.offset)).or_default();
         *streak += 1;
         if *streak >= REREAD_UNDECIDED_LIMIT {
-            play.reread.excluded_ranges.push(*range);
+            state.excluded_ranges.push(*range);
         }
     }
-    play.reread.cache_hit_bytes = play.reread.cache_hit_bytes.saturating_add(outcome.cache_hits);
-    play.reread.miss_request_bytes = play.reread.miss_request_bytes.saturating_add(outcome.miss_bytes);
+    state.cache_hit_bytes = state.cache_hit_bytes.saturating_add(outcome.cache_hits);
+    state.miss_request_bytes = state.miss_request_bytes.saturating_add(outcome.miss_bytes);
     if outcome.miss_bytes > 0 {
-        play.reread.miss_window.push_back((now_ms, outcome.miss_bytes));
+        state.miss_window.push_back((now_ms, outcome.miss_bytes));
     }
     for range in &outcome.hit_ranges {
-        play.reread.seqs.assign_next(range.file, range.offset, range.length);
+        state.seqs.assign_next(range.file, range.offset, range.length);
     }
     if outcome.searched {
-        play.reread.search_count = play.reread.search_count.saturating_add(1);
-        play.reread.search_excluded_bytes = play.reread.search_excluded_bytes.saturating_add(outcome.search_excluded.iter().map(|range| range.length).sum());
-        play.reread.search_disk_bytes = play.reread.search_disk_bytes.saturating_add(outcome.miss_bytes);
-        play.reread.excluded_ranges.extend(outcome.search_excluded.iter().copied());
+        state.search_count = state.search_count.saturating_add(1);
+        state.search_excluded_bytes = state.search_excluded_bytes.saturating_add(outcome.search_excluded.iter().map(|range| range.length).sum());
+        state.search_disk_bytes = state.search_disk_bytes.saturating_add(outcome.miss_bytes);
+        state.excluded_ranges.extend(outcome.search_excluded.iter().copied());
     }
-    play.reread.excluded_files.extend(outcome.excluded_files.iter().copied());
-    play.reread.excluded_ranges.extend(outcome.excluded_ranges.iter().copied());
-    play.reread.resume_ranges.extend(outcome.resume_ranges.iter().copied());
+    state.excluded_files.extend(outcome.excluded_files.iter().copied());
+    state.excluded_ranges.extend(outcome.excluded_ranges.iter().copied());
+    state.resume_ranges.extend(outcome.resume_ranges.iter().copied());
 
     let verdict = judge_outcome(outcome);
     // 캐시 적중이 있고 일시 중지 사유 없이 끝난 회차가 나오면 다음 일시 중지의 대기 시간을 60초로 되돌립니다.
     if verdict == OutcomeVerdict::Continue && outcome.cache_hits > 0 {
-        play.reread.consecutive_pauses = 0;
+        state.consecutive_pauses = 0;
     }
-    sync_reread_record(play);
     verdict
 }
 

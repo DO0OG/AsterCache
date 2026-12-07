@@ -1,8 +1,9 @@
 //! R4 회차 판정과 후보 범위 고르기. 운영체제 호출은 `os::reread` 에 둡니다.
 
 use crate::constants::{
-    REREAD_ALPHA, REREAD_BETA_DENOMINATOR, REREAD_BETA_NUMERATOR, REREAD_BOUNDARY_MAX_STEPS, REREAD_CANCEL_MAX_MS, REREAD_MAX_IDLE_MS, REREAD_MIN_ROUND_GAP_MS, REREAD_MISS_WINDOW_MS,
-    REREAD_PAUSE_INITIAL_MS, REREAD_PAUSE_MAX_MS, REREAD_ROUND_CAP_BYTES, REREAD_ROUND_MAX_OPENS, REREAD_SURGE_MISS_RANGES,
+    AVAILABLE_FLOOR_MIB, AVAIL_MARGIN_MIB, IDLE_KEEP_REWARM_MIN_INTERVAL_MS, IDLE_KEEP_REWARM_MISS_PERCENT, MIB, REREAD_ALPHA, REREAD_BETA_DENOMINATOR, REREAD_BETA_NUMERATOR,
+    REREAD_BOUNDARY_MAX_STEPS, REREAD_CANCEL_MAX_MS, REREAD_MAX_IDLE_MS, REREAD_MIN_ROUND_GAP_MS, REREAD_MISS_WINDOW_MS, REREAD_PAUSE_INITIAL_MS, REREAD_PAUSE_MAX_MS, REREAD_ROUND_CAP_BYTES,
+    REREAD_ROUND_MAX_OPENS, REREAD_SAMPLE_BYTES, REREAD_SURGE_MISS_RANGES,
 };
 use crate::os::reread::RereadOutcome;
 use crate::plan::Range;
@@ -147,6 +148,21 @@ pub struct RangeSelection {
     pub deferred: Vec<Range>,
 }
 
+/// 회차 발행 규칙의 한도: 시간 기준 발행 간격과 한 회차에 고를 바이트 상한. 게임 중 캐시 유지는 기본값(30초, 1 GiB)을 쓰고,
+/// 게임이 실행 중이 아닐 때는 시간 기준을 300초로, 상한을 가용 메모리 여유로 더 줄여 씁니다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoundLimits {
+    pub max_idle_ms: u64,
+    pub round_cap_bytes: u64,
+}
+
+impl Default for RoundLimits {
+    fn default() -> Self {
+        Self { max_idle_ms: REREAD_MAX_IDLE_MS, round_cap_bytes: REREAD_ROUND_CAP_BYTES }
+    }
+}
+
+/// 게임 중 캐시 유지의 회차 판정 (기본 한도).
 pub fn decide_round(
     previous: Option<StandbySample>,
     current: Option<StandbySample>,
@@ -155,6 +171,20 @@ pub fn decide_round(
     pressure: bool,
     last_issue_ms: u64,
     first_round: bool,
+) -> RoundDecision {
+    decide_round_with_limits(previous, current, candidates, first_long_load_ended, pressure, last_issue_ms, first_round, RoundLimits::default())
+}
+
+#[allow(clippy::too_many_arguments)] // `decide_round` 와 같은 입력에 한도만 더한 것이라 이 변경 범위에서 묶지 않음
+pub fn decide_round_with_limits(
+    previous: Option<StandbySample>,
+    current: Option<StandbySample>,
+    candidates: &[RereadCandidate],
+    first_long_load_ended: bool,
+    pressure: bool,
+    last_issue_ms: u64,
+    first_round: bool,
+    limits: RoundLimits,
 ) -> RoundDecision {
     let Some(current) = current else { return RoundDecision::Reset(None) };
     let Some(previous) = previous else { return RoundDecision::Reset(Some(current)) };
@@ -166,7 +196,7 @@ pub fn decide_round(
     }
 
     let s0_bytes = previous.standby_pages.saturating_mul(4096);
-    let selection = choose_ranges_with_deferred(candidates, current.standby_pages.saturating_mul(4096), first_long_load_ended, REREAD_ROUND_CAP_BYTES, REREAD_ROUND_MAX_OPENS);
+    let selection = choose_ranges_with_deferred(candidates, current.standby_pages.saturating_mul(4096), first_long_load_ended, limits.round_cap_bytes, REREAD_ROUND_MAX_OPENS);
     let RangeSelection { ranges, deferred } = selection;
     let keep_bytes: u64 = ranges.iter().map(|r| r.length).sum();
     if keep_bytes == 0 {
@@ -185,7 +215,7 @@ pub fn decide_round(
         Some(IssueTrigger::ResumedRanges)
     } else if reused_bytes as f64 >= REREAD_ALPHA * required_bytes as f64 {
         Some(IssueTrigger::Reuse)
-    } else if current.at_ms.saturating_sub(last_issue_ms) >= REREAD_MAX_IDLE_MS {
+    } else if current.at_ms.saturating_sub(last_issue_ms) >= limits.max_idle_ms {
         Some(IssueTrigger::Time)
     } else {
         None
@@ -194,6 +224,37 @@ pub fn decide_round(
         Some(trigger) => RoundDecision::Issue { ranges, deferred, s0_bytes, reused_bytes, trigger },
         None => RoundDecision::WaitThreshold,
     }
+}
+
+/// 게임이 실행 중이 아닐 때 한 회차에 고를 수 있는 바이트 상한: 회차 상한(1 GiB)과 `가용 메모리 − 가용 메모리 하한(최소 4,096 MiB) − 1,024 MiB` 가운데 작은 값입니다.
+/// 대기 메모리의 ⅓ 은 회차 판정이 따로 적용합니다. 가용 메모리를 모르거나 여유가 없으면 None (그 주기에는 발행하지 않음).
+pub fn idle_round_cap_bytes(available_mib: Option<u64>, floor_mib: u64) -> Option<u64> {
+    let room_mib = available_mib?.checked_sub(floor_mib.max(AVAILABLE_FLOOR_MIB))?.checked_sub(AVAIL_MARGIN_MIB).filter(|room| *room > 0)?;
+    Some(room_mib.saturating_mul(MIB).min(REREAD_ROUND_CAP_BYTES))
+}
+
+/// 최근 구간에 이미 쓴 캐시 미스 요청 길이 `used` 에 표본 하나(4 KiB)를 더해도 상한 `cap` 을 넘지 않는가.
+pub fn miss_room_left(used: u64, cap: u64) -> bool {
+    used.saturating_add(REREAD_SAMPLE_BYTES) <= cap
+}
+
+/// 전원 상태가 읽기를 허용하는가: 배터리 전원이거나 상태를 알 수 없으면 사유를 돌려줍니다 (`GetSystemPowerStatus` 의 교류 전원 여부).
+pub fn power_hold_reason(on_ac_power: Option<bool>) -> Option<&'static str> {
+    match on_ac_power {
+        Some(true) => None,
+        Some(false) => Some("on_battery"),
+        None => Some("power_status_unknown"),
+    }
+}
+
+/// 한 바퀴를 도는 동안 판정한 바이트가 대상의 절반 이상이고 그중 미스가 25% 이상이면 재예열이 필요합니다.
+pub fn rewarm_needed(target_bytes: u64, judged_bytes: u64, missed_bytes: u64) -> bool {
+    judged_bytes > 0 && judged_bytes.saturating_mul(2) >= target_bytes && missed_bytes.saturating_mul(100) >= judged_bytes.saturating_mul(IDLE_KEEP_REWARM_MISS_PERCENT)
+}
+
+/// 같은 게임의 마지막 자동 재예열 요청에서 한 시간이 지났는가 (요청한 적이 없으면 허용).
+pub fn rewarm_allowed(last_requested_ms: Option<u64>, now_ms: u64) -> bool {
+    last_requested_ms.map_or(true, |last| now_ms.saturating_sub(last) >= IDLE_KEEP_REWARM_MIN_INTERVAL_MS)
 }
 
 /// 범위가 마지막으로 캐시에 있다고 확인된 순번: 파일 번호별로 구간마다 순번을 둡니다. 순번이 작을수록 대기 목록에서 오래된 페이지입니다.

@@ -10,6 +10,7 @@ pub mod guarded_read;
 pub mod memory;
 pub mod ntdll;
 pub mod pdh;
+pub mod power;
 pub mod processes;
 pub mod reread;
 pub mod service;

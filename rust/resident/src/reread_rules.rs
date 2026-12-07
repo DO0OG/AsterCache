@@ -2,8 +2,9 @@
 
 use crate::constants::{
     AVAILABLE_FLOOR_MIB, AVAIL_MARGIN_MIB, IDLE_KEEP_REWARM_MIN_INTERVAL_MS, IDLE_KEEP_REWARM_MISS_PERCENT, MIB, REREAD_ALPHA, REREAD_BETA_DENOMINATOR, REREAD_BETA_NUMERATOR,
-    REREAD_BOUNDARY_MAX_STEPS, REREAD_CANCEL_MAX_MS, REREAD_MAX_IDLE_MS, REREAD_MIN_ROUND_GAP_MS, REREAD_MISS_WINDOW_MS, REREAD_PAUSE_INITIAL_MS, REREAD_PAUSE_MAX_MS, REREAD_ROUND_CAP_BYTES,
-    REREAD_ROUND_MAX_OPENS, REREAD_SAMPLE_BYTES, REREAD_SURGE_MISS_RANGES,
+    REREAD_BOUNDARY_MAX_STEPS, REREAD_CANCEL_MAX_MS, REREAD_MAX_IDLE_MS, REREAD_MIN_ROUND_GAP_MS, REREAD_MISS_TIME_CAP_MS, REREAD_MISS_TIME_REFILL_MS_PER_S, REREAD_MISS_TIME_RESUME_MS,
+    REREAD_MISS_WINDOW_MS, REREAD_PAUSE_INITIAL_MS, REREAD_PAUSE_MAX_MS, REREAD_ROUND_CAP_BYTES, REREAD_ROUND_MAX_OPENS, REREAD_SAMPLE_BYTES, REREAD_SEARCH_REUSE_DENOMINATOR,
+    REREAD_SEARCH_REUSE_NUMERATOR, REREAD_SURGE_MISS_RANGES,
 };
 use crate::os::reread::RereadOutcome;
 use crate::plan::Range;
@@ -38,10 +39,13 @@ pub fn judge_outcome(outcome: &RereadOutcome) -> OutcomeVerdict {
     if outcome.stop_play && !outcome.stopped_reason.is_some_and(|reason| PAUSE_WORKER_REASONS.contains(&reason)) {
         return OutcomeVerdict::Stop(outcome.stopped_reason.unwrap_or("reread_worker_stopped"));
     }
-    if outcome.cancel_wait_max_ms > REREAD_CANCEL_MAX_MS as f64 {
+    // 미스 시간 한도로 도는 회차(게임 중)는 취소 지연을 따로 일시 중지 사유로 삼지 않습니다: 취소가 오래 걸린 요청은 그 시간만큼 한도에서 빠집니다.
+    if !outcome.time_budgeted && outcome.cancel_wait_max_ms > REREAD_CANCEL_MAX_MS as f64 {
         OutcomeVerdict::Pause("cancel_completion_over_100ms")
     } else if outcome.opened_files > 0 && u64::from(outcome.oplock_rejected) * 2 > u64::from(outcome.opened_files) {
         OutcomeVerdict::Pause("oplock_not_granted_for_most_files")
+    } else if outcome.stopped_reason == Some("miss_time_budget") {
+        OutcomeVerdict::Pause("miss_time_budget")
     } else if outcome.stopped_reason == Some("play_miss_budget") {
         OutcomeVerdict::Pause("miss_request_budget_16_mib")
     } else if outcome.stopped_reason == Some("play_open_failure_limit") {
@@ -296,6 +300,78 @@ impl SeqMap {
     }
 }
 
+/// 게임 중 캐시 유지의 미스 시간 한도: 적중으로 확인되지 않은 요청이 디스크에 머문 시간을 청구하는 연속 채움 방식입니다.
+/// 담을 수 있는 최대량(`REREAD_MISS_TIME_CAP_MS`)과 채워지는 속도(`REREAD_MISS_TIME_REFILL_MS_PER_S`)는 상수에 있고, 플레이를 시작할 때는 가득 차 있습니다.
+/// 요청 하나가 한도보다 오래 걸리면 한도는 음수가 되고, 그 초과분만큼 다음 회차를 낼 때까지 더 기다립니다.
+/// 값은 마이크로초로 들고 있어 1초에 20 ms 를 채우는 것이 밀리초당 20 마이크로초가 됩니다 (소수점 없이 셈).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissTimeBudget {
+    level_us: i64,
+    last_ms: u64,
+}
+
+impl Default for MissTimeBudget {
+    fn default() -> Self {
+        Self { level_us: (REREAD_MISS_TIME_CAP_MS * 1000) as i64, last_ms: 0 }
+    }
+}
+
+impl MissTimeBudget {
+    /// `now_ms` 까지 흐른 시간만큼 채웁니다 (시각이 거꾸로 가면 채우지 않음).
+    pub fn refill(&mut self, now_ms: u64) {
+        let elapsed_ms = now_ms.saturating_sub(self.last_ms);
+        self.last_ms = self.last_ms.max(now_ms);
+        let added = i64::try_from(elapsed_ms.saturating_mul(REREAD_MISS_TIME_REFILL_MS_PER_S)).unwrap_or(i64::MAX);
+        self.level_us = self.level_us.saturating_add(added).min((REREAD_MISS_TIME_CAP_MS * 1000) as i64);
+    }
+
+    /// 미스 요청이 디스크에 머문 시간(ms)을 청구합니다. 0 아래로 내려가도 그대로 둡니다.
+    pub fn charge(&mut self, ms: u64) {
+        self.level_us = self.level_us.saturating_sub(i64::try_from(ms.saturating_mul(1000)).unwrap_or(i64::MAX));
+    }
+
+    /// 지금 청구할 수 있는 시간(ms): 음수이면 0.
+    pub fn available_ms(&self) -> u64 {
+        u64::try_from(self.level_us / 1000).unwrap_or(0)
+    }
+
+    /// 다음 회차를 낼 수 있을 만큼(`REREAD_MISS_TIME_RESUME_MS` 이상) 채워졌는가.
+    pub fn ready(&self) -> bool {
+        self.level_us >= (REREAD_MISS_TIME_RESUME_MS * 1000) as i64
+    }
+
+    /// 지금부터 `ready` 가 될 때까지 걸리는 시간(ms): 채워지는 속도가 일정하므로 정확히 셀 수 있습니다.
+    pub fn wait_until_ready_ms(&self) -> u64 {
+        let missing_us = (REREAD_MISS_TIME_RESUME_MS * 1000) as i64 - self.level_us;
+        u64::try_from(missing_us).unwrap_or(0).div_ceil(REREAD_MISS_TIME_REFILL_MS_PER_S)
+    }
+}
+
+/// 게임 중 경계 찾기를 해도 되는가: 이 플레이에서 한 적이 없거나, 마지막 경계 찾기 뒤 시스템 전체 재사용량이 그때 대기 목록 크기의 1/4 이상 늘었을 때입니다.
+/// 재사용 누계가 거꾸로 갔거나 표본이 없으면 판단할 수 없으므로 허용합니다.
+/// 한계: 재사용 누계는 시스템 전체 값이라 우선순위가 다른 목록의 재사용도 섞여 있습니다. 여기서는 경계 찾기를 얼마나 자주 할지만 정하고 범위를 제외하는 데는 쓰지 않습니다.
+pub fn search_allowed(last_search: Option<StandbySample>, current: Option<StandbySample>) -> bool {
+    let (Some(last), Some(current)) = (last_search, current) else { return true };
+    let Some(reused_pages) = current.repurposed_pages.checked_sub(last.repurposed_pages) else { return true };
+    reused_pages.saturating_mul(REREAD_SEARCH_REUSE_DENOMINATOR) >= last.standby_pages.saturating_mul(REREAD_SEARCH_REUSE_NUMERATOR)
+}
+
+/// 회차 판정이 쓸 기준 표본(`previous`)을 정합니다. 기준을 다시 잡느라 주기를 더 쓰지 않게 하는 규칙입니다.
+/// - 이미 기준이 있으면 그대로 씁니다.
+/// - 넘긴 범위가 남아 있고 직전 회차의 발행 표본이 있으면 그 표본을 기준으로 삼아, 발행 뒤 최소 간격(2초)이 지나면 바로 다음 회차를 냅니다.
+/// - 플레이를 시작하거나 재개한 뒤 첫 회차이면(직전 발행이 없으면) 지금 표본을 최소 간격 전의 표본으로 보아 바로 낼 수 있게 합니다.
+/// - 그 밖에는 None: 지금 표본으로 기준을 새로 잡습니다.
+pub fn round_baseline(previous: Option<StandbySample>, current: StandbySample, last_issue_sample: Option<StandbySample>, resume_pending: bool, first_round: bool) -> Option<StandbySample> {
+    if previous.is_some() {
+        return previous;
+    }
+    match last_issue_sample {
+        Some(issued) if resume_pending => Some(issued),
+        None if first_round => Some(StandbySample { at_ms: current.at_ms.saturating_sub(REREAD_MIN_ROUND_GAP_MS), ..current }),
+        _ => None,
+    }
+}
+
 /// 밀려난 경계를 찾는 이분 탐색의 단계 결정. 후보는 순번 오름차순이고, 대기 목록에서는 순번이 작은 것부터 재사용되므로
 /// 앞쪽 후보는 이미 밀려났고 뒤쪽 후보는 아직 남아 있다고 봅니다(경계 앞은 미스, 경계부터는 적중).
 #[derive(Debug, Clone, Copy)]
@@ -341,16 +417,38 @@ pub fn choose_ranges(candidates: &[RereadCandidate], standby_bytes: u64, first_l
     choose_ranges_with_deferred(candidates, standby_bytes, first_long_load_ended, round_bytes, max_files).ranges
 }
 
+/// 로딩 단계 묶음의 읽기 순서: 첫 긴 로딩이 끝나기 전에는 첫 로딩·해제 구간이, 끝난 뒤에는 경기 중 로딩 구간이 먼저입니다.
+fn cohort_rank(first_long_load_ended: bool, cohort: CandidateCohort) -> u8 {
+    match (first_long_load_ended, cohort) {
+        (false, CandidateCohort::FirstLoad | CandidateCohort::Released) | (true, CandidateCohort::Match) => 0,
+        (false, CandidateCohort::Match) | (true, CandidateCohort::FirstLoad | CandidateCohort::Released) => 1,
+    }
+}
+
+/// 게임 중 한 바퀴의 대상: 고정 순서(로딩 단계 묶음, 등급 내림차순, 파일, 위치)로 후보를 채워 합계가 대기 메모리의 1/3 을 넘지 않는 앞부분입니다.
+/// 순번을 이 순서에 넣지 않는 것은, 같은 등급 안에서 대상이 회차마다 바뀌어 모든 범위를 조금씩만 읽게 되는 것을 막기 위해서입니다.
+/// 한도에 걸친 마지막 범위는 앞부분만 대상에 넣습니다. 대상 밖의 범위는 이번 회차에서 넘기지도 읽지도 않습니다.
+pub fn select_round_target(candidates: &[RereadCandidate], first_long_load_ended: bool, standby_bytes: u64) -> Vec<RereadCandidate> {
+    let limit = standby_bytes.saturating_mul(REREAD_BETA_NUMERATOR) / REREAD_BETA_DENOMINATOR;
+    let mut ordered = candidates.to_vec();
+    ordered.sort_by_key(|c| (cohort_rank(first_long_load_ended, c.cohort), std::cmp::Reverse(c.range.grade), c.range.file, c.range.offset));
+    let mut total = 0u64;
+    let mut target = Vec::new();
+    for candidate in ordered {
+        if total >= limit {
+            break;
+        }
+        let length = candidate.range.length.min(limit - total);
+        total += length;
+        target.push(RereadCandidate { range: Range { length, ..candidate.range }, ..candidate });
+    }
+    target
+}
+
 pub fn choose_ranges_with_deferred(candidates: &[RereadCandidate], standby_bytes: u64, first_long_load_ended: bool, round_bytes: u64, max_files: usize) -> RangeSelection {
     let beta_bytes = standby_bytes.saturating_mul(REREAD_BETA_NUMERATOR) / REREAD_BETA_DENOMINATOR;
     let mut ordered = candidates.to_vec();
-    ordered.sort_by_key(|c| {
-        let cohort = match (first_long_load_ended, c.cohort) {
-            (false, CandidateCohort::FirstLoad | CandidateCohort::Released) | (true, CandidateCohort::Match) => 0,
-            (false, CandidateCohort::Match) | (true, CandidateCohort::FirstLoad | CandidateCohort::Released) => 1,
-        };
-        (!c.resume, cohort, std::cmp::Reverse(c.range.grade), c.range.file, c.range.offset)
-    });
+    ordered.sort_by_key(|c| (!c.resume, cohort_rank(first_long_load_ended, c.cohort), std::cmp::Reverse(c.range.grade), c.range.file, c.range.offset));
 
     let byte_limit = beta_bytes.min(round_bytes);
     let (mut picked, mut deferred, mut total, mut files) = (Vec::new(), Vec::new(), 0u64, HashSet::new());
@@ -641,5 +739,76 @@ mod tests {
         let (streak, reached) = update_miss_streak(3, false);
         assert_eq!((streak, reached), (0, false), "중간에 적중이나 판정 보류가 나오면 다시 셈");
         assert_eq!(update_miss_streak(2, true), (3, false));
+    }
+
+    #[test]
+    fn the_miss_time_budget_starts_full_refills_20_ms_per_second_and_may_go_negative() {
+        let mut budget = MissTimeBudget::default();
+        assert_eq!((budget.available_ms(), budget.ready()), (2_000, true), "플레이 시작 때는 가득 참");
+        budget.charge(2_000);
+        assert_eq!((budget.available_ms(), budget.ready(), budget.wait_until_ready_ms()), (0, false, 10_000), "0 에서 200 ms 까지 10초");
+        budget.refill(5_000);
+        assert_eq!(budget.available_ms(), 100);
+        budget.refill(10_000);
+        assert!(budget.ready() && budget.wait_until_ready_ms() == 0, "200 ms 에서 재개");
+        budget.refill(1_000_000);
+        assert_eq!(budget.available_ms(), 2_000, "가득 찬 값을 넘지 않음");
+        budget.charge(2_500);
+        assert_eq!(budget.available_ms(), 0, "음수이면 쓸 수 있는 시간은 0");
+        assert_eq!(budget.wait_until_ready_ms(), (200 + 500) * 1000 / 20, "초과분만큼 더 기다림");
+        budget.refill(0);
+        assert_eq!(budget.wait_until_ready_ms(), 35_000, "시각이 거꾸로 가면 채우지 않음");
+    }
+
+    #[test]
+    fn a_boundary_search_is_allowed_the_first_time_and_after_a_quarter_of_the_standby_list_was_reused() {
+        let last = sample(1_000, 1_000, 500);
+        assert!(search_allowed(None, Some(sample(2_000, 800, 500))), "이 플레이에서 한 적이 없음");
+        assert!(search_allowed(Some(last), None), "표본이 없으면 허용");
+        assert!(!search_allowed(Some(last), Some(sample(2_000, 800, 749))), "249 페이지 < 1/4");
+        assert!(search_allowed(Some(last), Some(sample(2_000, 800, 750))), "정확히 1/4");
+        assert!(search_allowed(Some(last), Some(sample(2_000, 800, 499))), "누계가 거꾸로 갔으면 허용");
+    }
+
+    #[test]
+    fn the_round_target_is_a_fixed_order_prefix_of_one_third_of_the_standby_list() {
+        let candidates = [candidate(2, 0, 4 * MIB, 4, CandidateCohort::FirstLoad), candidate(1, 0, 4 * MIB, 7, CandidateCohort::FirstLoad), candidate(0, 0, 4 * MIB, 7, CandidateCohort::FirstLoad)];
+        let target = select_round_target(&candidates, false, 18 * MIB); // 한도는 6 MiB (대기 목록의 3분의 1)
+        assert_eq!(target.iter().map(|c| (c.range.file, c.range.length)).collect::<Vec<_>>(), [(0, 4 * MIB), (1, 2 * MIB)], "높은 등급부터, 한도에 걸친 범위는 앞부분만");
+        assert!(target.iter().map(|c| c.range.length).sum::<u64>() <= 6 * MIB);
+        let resumed = [RereadCandidate { resume: true, ..candidates[0] }, candidates[1], candidates[2]];
+        assert_eq!(select_round_target(&resumed, false, 18 * MIB).iter().map(|c| c.range.file).collect::<Vec<_>>(), [0, 1], "넘긴 구간 표시는 대상 선정 순서에 영향을 주지 않음");
+        assert!(select_round_target(&candidates, false, 0).is_empty());
+        assert_eq!(select_round_target(&candidates, false, 900 * MIB).len(), 3, "대상이 후보 전체보다 크면 전체");
+    }
+
+    #[test]
+    fn the_baseline_for_the_next_round_is_the_issue_sample_while_ranges_remain_and_the_first_round_needs_no_gap() {
+        let issued = sample(10_000, 768, 5);
+        let now = sample(12_000, 700, 9);
+        assert_eq!(round_baseline(Some(sample(1, 1, 1)), now, Some(issued), true, false), Some(sample(1, 1, 1)), "이미 있는 기준은 그대로");
+        assert_eq!(round_baseline(None, now, Some(issued), true, false), Some(issued));
+        assert_eq!(round_baseline(None, now, Some(issued), false, false), None, "넘긴 범위가 없으면 새로 잡음");
+        let first = round_baseline(None, now, None, false, true).unwrap();
+        assert_eq!((first.at_ms, first.standby_pages), (10_000, 700));
+        // 이 기준으로 직전 발행 뒤 2초가 지난 주기에는 바로 발행하고, 1999 ms 에서는 발행하지 않음
+        let ranges = [RereadCandidate { resume: true, ..candidate(0, 0, MIB, 7, CandidateCohort::FirstLoad) }];
+        assert!(matches!(decide_round(Some(issued), Some(sample(12_000, 768, 5)), &ranges, false, false, 10_000, false), RoundDecision::Issue { trigger: IssueTrigger::ResumedRanges, .. }));
+        assert_eq!(decide_round(Some(issued), Some(sample(11_999, 768, 5)), &ranges, false, false, 10_000, false), RoundDecision::WaitMinGap);
+    }
+
+    #[test]
+    fn a_time_budgeted_round_does_not_pause_for_a_slow_cancel_and_waits_for_the_budget_instead() {
+        let mut o = outcome();
+        (o.time_budgeted, o.cancel_wait_max_ms) = (true, 500.0);
+        assert_eq!(judge_outcome(&o), OutcomeVerdict::Continue);
+        o.stopped_reason = Some("miss_time_budget");
+        assert_eq!(judge_outcome(&o), OutcomeVerdict::Pause("miss_time_budget"));
+        o.stopped_reason = Some("unconfirmed_io_completion");
+        o.stop_play = true;
+        assert_eq!(judge_outcome(&o), OutcomeVerdict::Stop("unconfirmed_io_completion"), "입출력 완료 미확인 중지가 우선");
+        let mut idle = outcome();
+        idle.cancel_wait_max_ms = 500.0;
+        assert_eq!(judge_outcome(&idle), OutcomeVerdict::Pause("cancel_completion_over_100ms"), "게임이 없을 때는 기존 규칙 그대로");
     }
 }

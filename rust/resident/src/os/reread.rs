@@ -431,6 +431,14 @@ fn read_range(ctx: &mut RoundCtx, outcome: &mut RereadOutcome, reader: &mut dyn 
             outcome.stop_play = true;
             break;
         }
+        // 하루 상한에 남은 양보다 긴 요청은 내기 전에 막습니다: 디스크 전체 상한을 한 요청 길이만큼 넘기지 않게 하며, 남은 양이 0 이면 어떤 요청도 내지 않습니다.
+        if length > ctx.daily_remaining {
+            outcome.budget_exhausted = true;
+            if outcome.stopped_reason.is_none() {
+                outcome.stopped_reason = Some("daily_read_budget");
+            }
+            break;
+        }
         // 발행 요청 바이트를 센 값입니다. 취소 전에 장치가 처리한 읽기와 동기 완료의 실제 장치 I/O 양은 이 수치로 제한할 수 없습니다.
         ctx.round_remaining -= length;
         let mut stop = RereadStopCheck {
@@ -462,6 +470,16 @@ fn read_range(ctx: &mut RoundCtx, outcome: &mut RereadOutcome, reader: &mut dyn 
         }
         // 요청한 길이만큼 성공하고 캐시 적중으로 판정된 것만 적중입니다. 오류·짧은 읽기·중단은 관측값이 적중이어도 확인되지 않은 요청으로 셉니다.
         let observation = confirmed_or_unconfirmed(&result, stop.issued_bytes > 0);
+        // 적중으로 분류됐다가 오류·짧은 읽기로 확인되지 않은 요청이 된 것은 읽기 도구가 디스크 바이트로 세지 않았으므로, 하루 잔여량에서 빼는 것과 같은 분류로 장부에도 청구되게 여기서 더합니다.
+        if observation.as_ref().is_some_and(|o| !o.cache_hit) {
+            let counted_as_disk = match &result {
+                ReadResult::Completed(o) | ReadResult::Failed { observation: Some(o), .. } | ReadResult::Stopped { observation: Some(o), .. } => !o.cache_hit,
+                _ => false,
+            };
+            if !counted_as_disk {
+                stop.on_disk_read(length);
+            }
+        }
         let mut skip_range_remainder = false;
         let mut start_recheck = false;
         if let Some(observation) = observation {
@@ -566,7 +584,8 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
             outcome.stop_play = true;
             break;
         }
-        let next_request = ranges.first().map_or(0, |range| range.length.min(GUARDED_READ_BYTES));
+        // 이 파일의 첫 요청 길이: 4 KiB 보다 긴 범위는 4 KiB 표본부터, 그보다 짧은 범위는 범위 전체를 한 번에 읽습니다 (`read_range` 와 같은 계산).
+        let next_request = ranges.first().map_or(0, |range| if range.length > REREAD_SAMPLE_BYTES { REREAD_SAMPLE_BYTES } else { range.length.min(GUARDED_READ_BYTES) });
         if miss_bytes_used.saturating_add(next_request) > REREAD_PLAY_REQUEST_CAP_BYTES {
             outcome.stopped_reason = Some("play_miss_budget");
             outcome.stop_play = true;
@@ -1135,6 +1154,27 @@ mod tests {
         let mut source = script(vec![observation(true, 0.0)], None);
         let (outcome, _) = run_range(tiny, &mut source, 0);
         assert_eq!(outcome.confirmed_ranges, [(0, 0)]);
+    }
+
+    #[test]
+    fn r4_a_request_longer_than_the_daily_room_is_not_issued_and_ends_the_round_as_budget_exhausted() {
+        let range = Range { file: 0, offset: 0, length: MIB, grade: 1 };
+        for room in [0, REREAD_SAMPLE_BYTES - 1] {
+            let mut source = script(vec![], None);
+            let job = test_job(&source.cancelled);
+            let mut ctx = RoundCtx { job: &job, cpu_start: thread_cpu_100ns().unwrap(), daily_remaining: room, round_remaining: REREAD_ROUND_CAP_BYTES, miss_bytes_used: 0 };
+            let mut outcome = RereadOutcome::default();
+            read_range(&mut ctx, &mut outcome, &mut source, 0, range);
+            assert!(source.calls.is_empty(), "남은 양 {room} 에서는 요청을 내지 않음");
+            assert!(outcome.budget_exhausted && outcome.stopped_reason == Some("daily_read_budget"));
+        }
+        // 남은 양이 첫 표본 길이와 같으면 표본은 냄
+        let mut source = script(vec![observation(true, 0.0)], None);
+        let job = test_job(&source.cancelled);
+        let mut ctx = RoundCtx { job: &job, cpu_start: thread_cpu_100ns().unwrap(), daily_remaining: REREAD_SAMPLE_BYTES, round_remaining: REREAD_ROUND_CAP_BYTES, miss_bytes_used: 0 };
+        let mut outcome = RereadOutcome::default();
+        read_range(&mut ctx, &mut outcome, &mut source, 0, range);
+        assert_eq!(source.calls.len(), 1);
     }
 
     #[test]

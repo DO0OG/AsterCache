@@ -25,7 +25,7 @@ public sealed class LoadPhaseWaitRankTests : IDisposable
 
     private static DateTimeOffset Start(int play) => First.AddHours(play);
 
-    private string LogPath(int play) => Path.Combine(_series, $"Foo_{Start(play).ToLocalTime():yyyyMMdd-HHmmss}.reads.bin");
+    private string LogPath(int play, string key = "Foo") => Path.Combine(_series, $"{key}_{Start(play).ToLocalTime():yyyyMMdd-HHmmss}.reads.bin");
 
     private static long TickAt(double seconds) => Tick0 + (long)(seconds * System.Diagnostics.Stopwatch.Frequency);
 
@@ -36,20 +36,29 @@ public sealed class LoadPhaseWaitRankTests : IDisposable
         new([new IoSummaryFile(GamePath, false, 9, size, 777, 888)], [new IoReadLayoutRange(1, DiskBase, 0, 1 << 20, 0)]);
 
     // 플레이 기록 (csv) 없이 읽기 기록만 둡니다: 이 규칙은 플레이 전체를 쓰므로 경기 창과 csv 를 보지 않음.
-    private void WriteLog(int play, IReadOnlyList<PerReadDiskRead> reads, long eventsLost = 0, Func<string, long, long, long, bool>? service = null)
+    private void WriteLog(int play, IReadOnlyList<PerReadDiskRead> reads, long eventsLost = 0, Func<string, long, long, long, bool>? service = null, string key = "Foo")
     {
         DateTimeOffset start = Start(play);
         var snapshot = new PerReadDiskReadSnapshot(start, start.AddSeconds(400), reads, 0);
-        Assert.True(PerReadDiskReadLogStore.StageForPlay(LogPath(play), snapshot, Guid.NewGuid().ToString("N"), new PlayOrigin(start, Tick0), [@"D:\Games"], Layout(),
+        Assert.True(PerReadDiskReadLogStore.StageForPlay(LogPath(play, key), snapshot, Guid.NewGuid().ToString("N"), new PlayOrigin(start, Tick0), [@"D:\Games"], Layout(),
             eventsLost, service, CancellationToken.None));
     }
 
     private static long Key(int file, long block) => LoadPhaseSet.KeyOf(file, block);
 
+    // 한 번에 같은 기록을 읽어 플레이 전체의 대기 점수 기록만 꺼냅니다 (경기 구간 학습용 기록은 이 테스트에서 쓰지 않음).
+    private List<LoadPhasePlayRecord> ReadWaits(LoadPhasePaths table, List<(string Id, string Reason)> skipped, string game = "Foo", string[]? known = null)
+    {
+        var wait = new LoadPhaseWaitLogs();
+        _ = LoadPhaseReader.ReadDiskLogs(_series, game, table, [], null, known, wait);
+        skipped.AddRange(wait.Skipped);
+        return wait.Plays;
+    }
+
     private static LoadPhasePlayRecord Play(int run, params (int File, long Block, float WaitUs)[] waits) =>
         new(run, $"s{run}", DateTimeOffset.UnixEpoch.AddHours(run), [], new HashSet<string>())
         {
-            WaitUs = waits.ToDictionary(wait => Key(wait.File, wait.Block), wait => wait.WaitUs),
+            WaitUs = waits.ToDictionary(wait => Key(wait.File, wait.Block), wait => (double)wait.WaitUs),
         };
 
     private static LoadPhasePaths Table(params string[] paths)
@@ -68,7 +77,7 @@ public sealed class LoadPhaseWaitRankTests : IDisposable
     [Fact]
     public void ALatencyIsSplitByTheBytesOverlappingEachBlock()
     {
-        var scores = new Dictionary<long, float>();
+        var scores = new Dictionary<long, double>();
 
         LoadPhaseWaitRank.Spread(scores, 3, Block - 4096, 8192, 1000); // 블록 0 에 4096 바이트, 블록 1 에 4096 바이트
         LoadPhaseWaitRank.Spread(scores, 3, 4 * Block, Block, 600); // 블록 4 에 통째로
@@ -94,13 +103,16 @@ public sealed class LoadPhaseWaitRankTests : IDisposable
             Read(100, 6 * Block, latencyUs: 60, irp: 0x08), // 캐시 없음 표시가 꺼진 읽기: 파일 캐시를 거침
             Read(100, 4 * Block + 4096, latencyUs: 5000), // 서비스 자신의 읽기와 겹침
             Read(100, 9 * Block, latencyUs: 400), // 저장한 파일 크기 (8 블록) 밖
+            Read(100, 0, latencyUs: 900, length: 0), // 길이 0 인 행
+            Read(100, (8 * Block) - 4096, latencyUs: 40), // 파일 끝에 정확히 닿는 행: 블록 7 에 셈
         ], service: (_, offset, _, _) => offset == (4 * Block) + 4096);
         var skipped = new List<(string Id, string Reason)>();
 
-        LoadPhasePlayRecord play = Assert.Single(LoadPhaseReader.ReadWaitLogs(_series, "Foo", new LoadPhasePaths(), skipped));
+        LoadPhasePlayRecord play = Assert.Single(ReadWaits(new LoadPhasePaths(), skipped));
 
         Assert.Empty(skipped);
-        Assert.Equal(4, play.WaitUs!.Count);
+        Assert.Equal(5, play.WaitUs!.Count);
+        Assert.Equal(40f, play.WaitUs[Key(0, 7)]);
         Assert.Equal(500f, play.WaitUs[Key(0, 0)]);
         Assert.Equal(150f, play.WaitUs[Key(0, 2)]);
         Assert.Equal(700f, play.WaitUs[Key(0, 3)]);
@@ -117,7 +129,7 @@ public sealed class LoadPhaseWaitRankTests : IDisposable
         WriteLog(1, [Read(5, 0)], eventsLost: 3);
         var skipped = new List<(string Id, string Reason)>();
 
-        Assert.Empty(LoadPhaseReader.ReadWaitLogs(_series, "Foo", new LoadPhasePaths(), skipped));
+        Assert.Empty(ReadWaits(new LoadPhasePaths(), skipped));
 
         Assert.Contains("lost data", Assert.Single(skipped).Reason, StringComparison.Ordinal);
     }
@@ -183,7 +195,7 @@ public sealed class LoadPhaseWaitRankTests : IDisposable
             Read(10, Block, latencyUs: 100),
         ]);
         var table = new LoadPhasePaths();
-        List<LoadPhasePlayRecord> plays = LoadPhaseReader.ReadWaitLogs(_series, "Foo", table, []);
+        List<LoadPhasePlayRecord> plays = ReadWaits(table, []);
 
         LoadPhaseWaitSelection selection = LoadPhaseWaitRank.Select(plays, table, path => new LoadRefillFileStat(8 * Block, 777), 8, _ => 9UL, _ => 888L);
 
@@ -242,5 +254,59 @@ public sealed class LoadPhaseWaitRankTests : IDisposable
         Assert.Equal(LoadPhaseWaitRank.LowGrade, LoadPhaseWaitRank.GradeOf(LoadPhaseWaitRank.MidTierBytes));
         Assert.InRange(LoadPhaseWaitRank.LowGrade, 0, LoadPhaseWaitRank.MidGrade);
         Assert.InRange(LoadPhaseWaitRank.TopGrade, LoadPhaseWaitRank.MidGrade, LoadPhaseRules.GradeCount - 1);
+    }
+
+    [Fact]
+    public void ABlockNumberThatDoesNotFitIn32BitsOrARangeThatOverflowsIsSkippedAndSumsKeepTheirPrecision()
+    {
+        var scores = new Dictionary<long, double>();
+
+        LoadPhaseWaitRank.Spread(scores, 1, (uint.MaxValue + 1L) * Block, 4096, 10); // 블록 번호 2^32: 키의 32비트에 담기지 않음
+        LoadPhaseWaitRank.Spread(scores, 1, long.MaxValue - 100, 4096, 10); // 끝 위치가 넘침
+        LoadPhaseWaitRank.Spread(scores, 1, 0, 0, 10); // 길이 0
+        Assert.Empty(scores);
+
+        LoadPhaseWaitRank.Spread(scores, 1, uint.MaxValue * Block, 4096, 10); // 마지막으로 표현되는 블록
+        Assert.Equal(10d, scores[Key(1, uint.MaxValue)]);
+
+        scores[Key(2, 0)] = 16_777_216d; // float 로는 1 을 더해도 변하지 않는 크기
+        LoadPhaseWaitRank.Spread(scores, 2, 0, 4096, 1);
+        Assert.Equal(16_777_217d, scores[Key(2, 0)]);
+    }
+
+    [Fact]
+    public void TheNewestLogsAreChosenByStartTimeEvenWhenTheGameKeyOfTheirNameDiffers()
+    {
+        const string game = "Call_of_Duty"; // 새 이름 Call__of__Duty_ 와 옛 이름 Call_of_Duty_ 이 섞임
+        WriteLog(1, [Read(5, 0)], key: "Call_of_Duty"); // 가장 오래된 기록이지만 이름 순으로는 앞섬
+        for (int play = 2; play <= 9; play++)
+        {
+            WriteLog(play, [Read(5, 0)], key: "Call__of__Duty");
+        }
+
+        List<LoadPhasePlayRecord> plays = ReadWaits(new LoadPhasePaths(), [], game, [game]);
+
+        Assert.Equal(LoadPhaseRules.ReadPlays, plays.Count);
+        Assert.Equal(Enumerable.Range(2, 8).Select(play => Start(play).UtcDateTime), plays.Select(play => play.ObservedAtUtc.UtcDateTime)); // 가장 오래된 첫 기록이 빠짐
+    }
+
+    [Fact]
+    public void TheLogListFingerprintChangesWithTheLogsAndIsEmptyWithoutAny()
+    {
+        Assert.Equal(string.Empty, LoadPhaseReader.DiskLogFingerprint(_series, "Foo"));
+        WriteLog(1, [Read(5, 0)]);
+        string one = LoadPhaseReader.DiskLogFingerprint(_series, "Foo");
+        WriteLog(2, [Read(5, 0)]);
+
+        Assert.NotEqual(string.Empty, one);
+        Assert.NotEqual(one, LoadPhaseReader.DiskLogFingerprint(_series, "Foo"));
+    }
+
+    [Fact]
+    public void ACancelRequestStopsReadingTheRowsOfALog()
+    {
+        WriteLog(1, [Read(5, 0)]);
+
+        _ = Assert.Throws<OperationCanceledException>(() => PerReadDiskReadLogStore.Read(LogPath(1), cancelled: () => true));
     }
 }

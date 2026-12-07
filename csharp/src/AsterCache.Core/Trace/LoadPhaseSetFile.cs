@@ -36,7 +36,7 @@ public sealed record LoadPhaseSetFile(
     /// 플레이 전체 기록의 디스크 대기 시간으로 고른 블록 (WaitRanked, 점수 순) 이 있는가: 있으면 첫 로딩 열쇠가 없어도 계획 파일의 범위 후보가 됩니다.
     public bool HasPlanCandidates => Keys.Count > 0 || WaitRanked is { Count: > 0 };
 
-    /// WaitRanked 를 고른 결과 요약 (범위 목록 파일에는 저장하지 않으므로 파일에서 읽은 것에는 없음).
+    /// WaitRanked 를 고른 결과 요약. 범위 목록 파일에는 쓴 기록 수, 후보 블록 수, 후보 전체의 점수 합 (wait_summary) 만 저장하므로, 파일에서 읽은 것의 고른 블록 수와 점수 합은 저장된 목록에서 다시 셉니다.
     public LoadPhaseWaitSummary? WaitSummary { get; init; }
 
     /// 범위 목록을 만들 때 그 파일의 ID (없으면 null).
@@ -141,11 +141,11 @@ public sealed record LoadPhaseSetFile(
         return rows;
     }
 
-    /// 계획 파일의 후보 블록: 플레이 전체 기록으로 고른 블록 (WaitRanked) 이 있으면 그것, 없으면 구간별 전용 블록 (ResidentBlocks, 없는 옛 파일은 Blocks) 가운데 중복은 가장 높은 점수로 한 번만 내보냅니다.
+    /// 계획 파일의 후보 블록: 플레이 전체 기록으로 고른 블록 (WaitRanked) 이 있고 preferWaitRanked 이면 그것, 아니면 구간별 전용 블록 (ResidentBlocks, 없는 옛 파일은 Blocks) 가운데 중복은 가장 높은 점수로 한 번만 내보냅니다.
     /// 파일의 지금 상태 대조는 부르는 쪽이 합니다.
-    public IEnumerable<LoadPhaseCandidate> Candidates()
+    public IEnumerable<LoadPhaseCandidate> Candidates(bool preferWaitRanked = true)
     {
-        if (WaitRanked is { Count: > 0 })
+        if (preferWaitRanked && WaitRanked is { Count: > 0 })
         {
             return WaitRanked;
         }
@@ -335,6 +335,10 @@ public static class LoadPhaseSetStore
         {
             // 플레이 전체 기록의 디스크 대기 시간으로 고른 블록 (점수 순): [파일 번호, 블록 번호, 점수 (마이크로초)]. 있을 때만 적어 없으면 기존 파일과 같은 모양
             root.Add("wait_ranked", waitRanked.Select(candidate => (object?)new List<object?> { index[candidate.Path], candidate.Block, (long)Math.Round(candidate.Score) }).ToList());
+            if (file.WaitSummary is { } summary)
+            {
+                root.Add("wait_summary", new List<object?> { (long)summary.Plays, summary.CandidateBlocks, (long)Math.Round(summary.TotalScoreUs) });
+            }
         }
 
         if (file.IdleBlocks is { Count: > 0 } idleBlocks && file.IdleFileReferences is { } idleReferences)
@@ -495,8 +499,12 @@ public static class LoadPhaseSetStore
             (List<LoadPhaseMatchBlock>? matchBlocks, int matchPlays) = ReadMatchBlocks(root, paths, files);
 
             (List<LoadPhaseIdleBlock>? idleBlocks, Dictionary<string, ulong>? idleReferences) = ReadIdleBlocks(root);
+            List<LoadPhaseCandidate>? waitRanked = ReadWaitRanked(root, paths, files);
             return new LoadPhaseSetFile(builtAt, files, keys, (int)Math.Clamp(plays, 0, int.MaxValue), matchPlays, matchBlocks,
-                references.Count == 0 ? null : references, changeTimes.Count == 0 ? null : changeTimes, idleBlocks, idleReferences, ReadWaitRanked(root, paths, files));
+                references.Count == 0 ? null : references, changeTimes.Count == 0 ? null : changeTimes, idleBlocks, idleReferences, waitRanked)
+            {
+                WaitSummary = waitRanked is null ? null : ReadWaitSummary(root, waitRanked),
+            };
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or PyValueException or OverflowException or FormatException or ArgumentException)
         {
@@ -578,6 +586,16 @@ public static class LoadPhaseSetStore
         }
 
         return blocks.Count == 0 ? null : blocks;
+    }
+
+    /// 고른 결과 요약 (선택 필드 wait_summary): 없거나 깨졌으면 저장된 목록만으로 센 값 (후보 전체의 점수 합을 몰라 점수 비율은 계산할 수 없음).
+    private static LoadPhaseWaitSummary ReadWaitSummary(JObject root, List<LoadPhaseCandidate> ranked)
+    {
+        double selectedScore = ranked.Sum(candidate => candidate.Score);
+        return root.TryGetValue("wait_summary", out object? value) && value is List<object?> { Count: 3 } cells
+            && cells[0] is long plays && plays >= 0 && cells[1] is long candidates && candidates >= 0 && cells[2] is long total && total >= 0
+            ? new LoadPhaseWaitSummary((int)Math.Min(plays, int.MaxValue), candidates, ranked.Count, selectedScore, total)
+            : new LoadPhaseWaitSummary(0, ranked.Count, ranked.Count, selectedScore, 0);
     }
 
     private static (List<LoadPhaseMatchBlock>? Blocks, int Plays) ReadMatchBlocks(JObject root, List<string> paths, Dictionary<string, LoadRefillFileStat> files)

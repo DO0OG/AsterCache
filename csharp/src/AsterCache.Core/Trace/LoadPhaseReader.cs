@@ -77,7 +77,7 @@ public sealed record LoadPhasePlayRecord(int Run, string SessionId, DateTimeOffs
     public bool FromDiskLog { get; init; }
 
     /// 플레이 전체의 디스크 대기 점수 (LoadPhaseReader.ReadWaitLogs 가 만든 기록에만 있음): 블록 키 → 그 블록에 겹친, 캐시를 거치는 읽기의 지연 합 (마이크로초).
-    public IReadOnlyDictionary<long, float>? WaitUs { get; init; }
+    public IReadOnlyDictionary<long, double>? WaitUs { get; init; }
 }
 
 /// 계획 폴더의 회차별 논리 추적 기록과 집계, 초 단위 기록에서 플레이마다 로딩 구간 기록을 읽습니다 (파일 시스템 조회 없음, 게임 데이터 파일은 읽지 않음).

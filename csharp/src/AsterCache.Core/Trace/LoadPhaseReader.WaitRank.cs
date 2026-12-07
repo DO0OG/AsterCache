@@ -1,45 +1,44 @@
 namespace AsterCache.Core.Trace;
 
+/// 읽기 기록 (.reads.bin) 에서 만든 플레이 전체의 블록별 대기 점수 기록 (오래된 순) 과 건너뛴 기록의 사유: LoadPhaseReader.ReadDiskLogs 가 경기 구간 학습과 같은 읽기로 함께 채웁니다.
+public sealed class LoadPhaseWaitLogs
+{
+    public List<LoadPhasePlayRecord> Plays { get; } = [];
+
+    public List<(string Id, string Reason)> Skipped { get; } = [];
+
+    internal void Add(string id, LoadPhasePlayRecord? play, string? reason)
+    {
+        if (play is null)
+        {
+            Skipped.Add((id, reason!));
+        }
+        else if (Plays.Any(other => other.SessionId == play.SessionId))
+        {
+            Skipped.Add((id, "duplicate session id: not counted twice"));
+        }
+        else
+        {
+            Plays.Add(play);
+        }
+    }
+
+    internal void OrderByStart()
+    {
+        LoadPhasePlayRecord[] ordered = [.. Plays.OrderBy(play => play.ObservedAtUtc)];
+        Plays.Clear();
+        Plays.AddRange(ordered);
+    }
+}
+
 /// 플레이마다 남는 디스크 읽기 기록 (.reads.bin) 에서 플레이 전체의 블록별 디스크 대기 점수를 읽는 쪽입니다.
 public static partial class LoadPhaseReader
 {
-    /// 디스크 읽기 기록에서 플레이 전체의 블록별 대기 점수를 담은 플레이 기록을 만듭니다 (최근 ReadPlays 개, 오래된 순).
-    /// 기록을 건너뛰는 조건은 경기 구간 학습과 같습니다 (손상·옛 형식·유실, 같은 세션 중복). 다만 플레이 기록 csv 와 경기 창 조건은 보지 않고 플레이 전체를 씁니다.
+    /// 열어 둔 읽기 기록에서 플레이 전체의 블록별 대기 점수를 담은 플레이 기록을 만듭니다. 플레이 기록 csv 와 경기 창 조건은 보지 않고 플레이 전체를 씁니다.
     /// 행은 서비스 읽기와 겹치지 않는, 파일 캐시를 거치는 읽기 (IsWaitScoredRead) 이고 파일 세대와 크기를 아는 파일의 범위 안인 것만 씁니다.
-    public static List<LoadPhasePlayRecord> ReadWaitLogs(string seriesDirectory, string game, LoadPhasePaths table, List<(string Id, string Reason)> skipped, Func<bool>? cancelled = null,
-        IReadOnlyCollection<string>? knownGameNames = null)
+    private static LoadPhasePlayRecord? WaitRecord(PerReadDiskReadLog log, PerReadLearningMeta learning, LoadPhasePaths table, Func<bool>? cancelled, out string? reason)
     {
-        CheckCancelled(cancelled);
-        var plays = new List<LoadPhasePlayRecord>();
-        foreach (DiskLogFile log in FindDiskLogs(seriesDirectory, game, knownGameNames, cancelled))
-        {
-            CheckCancelled(cancelled);
-            LoadPhasePlayRecord? play = ReadWaitLog(log.FilePath, table, cancelled, out string? reason);
-            if (play is null)
-            {
-                skipped.Add((log.Stem, reason!));
-            }
-            else if (plays.Any(other => other.SessionId == play.SessionId))
-            {
-                skipped.Add((log.Stem, "duplicate session id: not counted twice"));
-            }
-            else
-            {
-                plays.Add(play);
-            }
-        }
-
-        return [.. plays.OrderBy(play => play.ObservedAtUtc)];
-    }
-
-    private static LoadPhasePlayRecord? ReadWaitLog(string logPath, LoadPhasePaths table, Func<bool>? cancelled, out string? reason)
-    {
-        if (OpenLearningLog(logPath, cancelled, out reason) is not { } opened)
-        {
-            return null;
-        }
-
-        (PerReadDiskReadLog log, PerReadLearningMeta learning) = opened;
+        reason = null;
         DateTimeOffset observedAt;
         try
         {
@@ -52,7 +51,7 @@ public static partial class LoadPhaseReader
         }
 
         int[] fileIds = [.. log.Files.Select(_ => -1)];
-        var waitUs = new Dictionary<long, float>();
+        var waitUs = new Dictionary<long, double>();
         int seen = 0;
         foreach (PerReadDiskReadRow row in log.Records)
         {

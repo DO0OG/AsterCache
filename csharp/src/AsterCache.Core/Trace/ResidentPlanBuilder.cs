@@ -30,7 +30,8 @@ public sealed record ResidentPlanGameInput(
     long? PriorBuiltAtFileTime = null,
     string? PriorProblem = null,
     IReadOnlySet<string>? LiftOnlyPaths = null,
-    IReadOnlyDictionary<string, string?>? IdleLiftExclusions = null);
+    IReadOnlyDictionary<string, string?>? IdleLiftExclusions = null,
+    Action<LoadPhaseWaitFinal>? OnWaitFinal = null);
 
 public sealed record ResidentPlanInput(
     long Generation,
@@ -184,7 +185,19 @@ public static class ResidentPlanBuilder
         // 첫 로딩 열쇠도 플레이 전체 기록으로 고른 블록 (WaitRanked) 도 없으면 경기 블록이 있어도 기존 예열 후보 (prior_ranges) 를 그대로 둡니다: 경기 범위는 첫 로딩 범위가 있는 범위 목록에만 붙고, 없는 범위 목록이 기존 예열을 지우지 않게.
         if (traceAllowed && game.SetFile is { HasPlanCandidates: true } source)
         {
-            return BuildLoadPhaseSet(plan, game, source, fileInfo, headBytes, layout, fileAllowed, cancelled);
+            bool useWait = source.WaitRanked is { Count: > 0 };
+            (JObject? Set, string? Reason) built = BuildLoadPhaseSet(plan, game, source, useWait, fileInfo, headBytes, layout, fileAllowed, cancelled);
+            if (built.Set is not null || !useWait)
+            {
+                return built;
+            }
+
+            // 대기 시간 순위의 후보가 검사에서 모두 빠졌으면 이전 방식의 범위 (첫 로딩 열쇠가 있으면 그 범위, 없으면 기존 예열 범위) 로 내보냅니다.
+            game.OnWaitFinal?.Invoke(new LoadPhaseWaitFinal(source.WaitRanked!.Count, 0, 0, 0, source.WaitSummary?.TotalScoreUs ?? 0, true));
+            if (source.Keys.Count > 0)
+            {
+                return BuildLoadPhaseSet(plan, game, source, false, fileInfo, headBytes, layout, fileAllowed, cancelled);
+            }
         }
 
         return game.PriorRows is { } priorRows
@@ -199,6 +212,7 @@ public static class ResidentPlanBuilder
         ResidentPlanInput plan,
         ResidentPlanGameInput game,
         LoadPhaseSetFile source,
+        bool waitRanked,
         Func<string, ResidentPlanFileInfo?> fileInfo,
         Func<string, byte[]?> headBytes,
         Func<string, FileLayoutInfo?> layout,
@@ -257,7 +271,7 @@ public static class ResidentPlanBuilder
         var candidates = new List<(string Path, long Block, double Score, FileVerdict File)>();
         var candidateBlocks = new HashSet<(string Path, long Block)>();
         int seen = 0;
-        foreach (LoadPhaseCandidate candidate in source.Candidates())
+        foreach (LoadPhaseCandidate candidate in source.Candidates(waitRanked))
         {
             if (++seen % CancelCheckRows == 0 && cancelled?.Invoke() == true)
             {
@@ -321,7 +335,7 @@ public static class ResidentPlanBuilder
         // 3 단계: 채운 순서의 바이트 8분위로 등급을 매기고 (앞이 7), 같은 파일·같은 등급의 이어진 블록만 범위로 합칩니다.
         // 범위가 너무 많아지면 등급 단위를 키워 (한 파일의 같은 단위 묶음은 가장 높은 등급 하나) 범위 수를 제한합니다.
         // 플레이 전체 기록의 대기 시간 순위 (WaitRanked) 로 고른 후보는 점수순으로 채운 누적 바이트의 세 구간으로 등급을 매깁니다 (LoadPhaseWaitRank.GradeOf).
-        bool waitRanked = source.WaitRanked is { Count: > 0 };
+        // 저장된 후보는 상한보다 많아서 (LoadPhaseWaitRank.StoreFactor) 위의 검사에서 빠진 만큼은 뒤의 후보가 채웁니다.
         int[] grades = new int[selected.Count];
         long before = 0;
         for (int i = 0; i < selected.Count; i++)
@@ -356,6 +370,11 @@ public static class ResidentPlanBuilder
         if (ranges.Count == 0)
         {
             return (null, "no eligible ranges"); // 경기 범위만으로는 범위 목록을 만들지 않음 (첫 로딩 범위가 없는 범위 목록이 기존 예열을 대신하지 않게)
+        }
+
+        if (waitRanked)
+        {
+            game.OnWaitFinal?.Invoke(new LoadPhaseWaitFinal(source.WaitRanked!.Count, selected.Count, bytes, selected.Sum(block => block.Score), source.WaitSummary?.TotalScoreUs ?? 0, false));
         }
 
         Dictionary<string, List<ReadRange>> rangesByPath = ranges.GroupBy(range => range.Path, StringComparer.OrdinalIgnoreCase)

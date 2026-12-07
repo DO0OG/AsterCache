@@ -4262,8 +4262,8 @@ public sealed class AutoTracer
                     else if (phaseUpgradeNow)
                     {
                         LoadPhaseSetFile? current = LoadPhasePlans.Load(g);
-                        bool matchOnly = !phaseStaleNow && current is { Keys.Count: > 0, MatchBlocks: null }
-                            && current.Keys.All(key => key.ResidentBlocks is not null) && current.HasFirstLoadChangeTimes();
+                        bool matchOnly = !phaseStaleNow && current is { Keys.Count: > 0 }
+                            && current.Keys.All(key => key.ResidentBlocks is not null) && current.HasFirstLoadChangeTimes(); // 첫 로딩 쪽이 다 갖춰졌으면 경기 범위와 대기 시간 순위만 다시 만듦
                         if (RebuildLoadPhases(g, " (service start)", upgrade: true, matchOnly: matchOnly, cancellationToken: ct) == LoadPhaseOutcome.Built)
                         {
                             lock (_lock)
@@ -4277,7 +4277,7 @@ public sealed class AutoTracer
         }
     }
 
-    // 이전 버전이 만든 구간별 범위 목록 파일: 첫 로딩 키가 있는데 계획 파일 전용 블록이나 경기 블록이 없으면 서비스 시작 때 다시 만듦.
+    // 이전 버전이 만든 구간별 범위 목록 파일: 첫 로딩 키가 있는데 계획 파일 전용 블록이나 경기 블록이 없거나, 쓸 수 있는 읽기 기록이 있는데 대기 시간 순위가 없으면 서비스 시작 때 다시 만듦.
     private bool PhaseSetsNeedStartupRebuild(GameSettings g)
     {
         GameSettings latest = _settings().Games.FirstOrDefault(x => string.Equals(x.Name, g.Name, StringComparison.OrdinalIgnoreCase)) ?? g;
@@ -4294,8 +4294,9 @@ public sealed class AutoTracer
             }
         }
 
-        return LoadPhasePlans.Load(g) is { Keys.Count: > 0 } file
-            && (file.MatchBlocks is null || file.Keys.All(k => k.ResidentBlocks is null));
+        LoadPhaseSetFile? file = LoadPhasePlans.Load(g);
+        return (file is { Keys.Count: > 0 } && (file.MatchBlocks is null || file.Keys.All(k => k.ResidentBlocks is null)))
+            || LoadPhasePlans.WaitRankNeeded(g, file, _env.SeriesDirectory ?? string.Empty, [.. _settings().Games.Select(x => x.Name)]);
     }
 
     private bool PhaseSetIsStale(GameSettings g) =>

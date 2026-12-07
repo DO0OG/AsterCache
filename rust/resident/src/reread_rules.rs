@@ -335,6 +335,11 @@ impl MissTimeBudget {
         u64::try_from(self.level_us / 1000).unwrap_or(0)
     }
 
+    /// 한도를 다 썼는가(쓸 수 있는 시간이 0): 한도 대기에 들어가는 조건입니다. 대기를 푸는 조건은 `ready` 입니다.
+    pub fn exhausted(&self) -> bool {
+        self.available_ms() == 0
+    }
+
     /// 다음 회차를 낼 수 있을 만큼(`REREAD_MISS_TIME_RESUME_MS` 이상) 채워졌는가.
     pub fn ready(&self) -> bool {
         self.level_us >= (REREAD_MISS_TIME_RESUME_MS * 1000) as i64
@@ -425,11 +430,20 @@ fn cohort_rank(first_long_load_ended: bool, cohort: CandidateCohort) -> u8 {
     }
 }
 
+/// 직전 회차나 경계 찾기가 실제로 수락된 때(`last_issue_ms`)부터 최소 간격(2초)이 지났는가. 기준 표본의 시각이 아니라 실제 발행 시각으로 봅니다.
+pub fn issue_gap_elapsed(last_issue_ms: Option<u64>, now_ms: u64) -> bool {
+    last_issue_ms.map_or(true, |last| now_ms.saturating_sub(last) >= REREAD_MIN_ROUND_GAP_MS)
+}
+
 /// 게임 중 한 바퀴의 대상: 고정 순서(로딩 단계 묶음, 등급 내림차순, 파일, 위치)로 후보를 채워 합계가 대기 메모리의 1/3 을 넘지 않는 앞부분입니다.
 /// 순번을 이 순서에 넣지 않는 것은, 같은 등급 안에서 대상이 회차마다 바뀌어 모든 범위를 조금씩만 읽게 되는 것을 막기 위해서입니다.
 /// 한도에 걸친 마지막 범위는 앞부분만 대상에 넣습니다. 대상 밖의 범위는 이번 회차에서 넘기지도 읽지도 않습니다.
 pub fn select_round_target(candidates: &[RereadCandidate], first_long_load_ended: bool, standby_bytes: u64) -> Vec<RereadCandidate> {
     let limit = standby_bytes.saturating_mul(REREAD_BETA_NUMERATOR) / REREAD_BETA_DENOMINATOR;
+    // 1/3 이 회차 상한(1 GiB) 미만이면 한 바퀴가 한 회차에 끝나므로 대상을 따로 줄이지 않습니다: 넘긴 구간을 먼저 읽는 기존 우선순위로 `choose_ranges_with_deferred` 가 고릅니다.
+    if limit < REREAD_ROUND_CAP_BYTES {
+        return candidates.to_vec();
+    }
     let mut ordered = candidates.to_vec();
     ordered.sort_by_key(|c| (cohort_rank(first_long_load_ended, c.cohort), std::cmp::Reverse(c.range.grade), c.range.file, c.range.offset));
     let mut total = 0u64;
@@ -772,14 +786,21 @@ mod tests {
 
     #[test]
     fn the_round_target_is_a_fixed_order_prefix_of_one_third_of_the_standby_list() {
-        let candidates = [candidate(2, 0, 4 * MIB, 4, CandidateCohort::FirstLoad), candidate(1, 0, 4 * MIB, 7, CandidateCohort::FirstLoad), candidate(0, 0, 4 * MIB, 7, CandidateCohort::FirstLoad)];
-        let target = select_round_target(&candidates, false, 18 * MIB); // 한도는 6 MiB (대기 목록의 3분의 1)
-        assert_eq!(target.iter().map(|c| (c.range.file, c.range.length)).collect::<Vec<_>>(), [(0, 4 * MIB), (1, 2 * MIB)], "높은 등급부터, 한도에 걸친 범위는 앞부분만");
-        assert!(target.iter().map(|c| c.range.length).sum::<u64>() <= 6 * MIB);
+        let gib = 1024 * MIB;
+        let candidates = [candidate(2, 0, 4 * gib, 4, CandidateCohort::FirstLoad), candidate(1, 0, 4 * gib, 7, CandidateCohort::FirstLoad), candidate(0, 0, 4 * gib, 7, CandidateCohort::FirstLoad)];
+        let target = select_round_target(&candidates, false, 18 * gib); // 한도는 6 GiB (대기 목록의 3분의 1)
+        assert_eq!(target.iter().map(|c| (c.range.file, c.range.length)).collect::<Vec<_>>(), [(0, 4 * gib), (1, 2 * gib)], "높은 등급부터, 한도에 걸친 범위는 앞부분만");
         let resumed = [RereadCandidate { resume: true, ..candidates[0] }, candidates[1], candidates[2]];
-        assert_eq!(select_round_target(&resumed, false, 18 * MIB).iter().map(|c| c.range.file).collect::<Vec<_>>(), [0, 1], "넘긴 구간 표시는 대상 선정 순서에 영향을 주지 않음");
-        assert!(select_round_target(&candidates, false, 0).is_empty());
-        assert_eq!(select_round_target(&candidates, false, 900 * MIB).len(), 3, "대상이 후보 전체보다 크면 전체");
+        assert_eq!(select_round_target(&resumed, false, 18 * gib).iter().map(|c| c.range.file).collect::<Vec<_>>(), [0, 1], "넘긴 구간 표시는 대상 선정 순서에 영향을 주지 않음");
+        assert!(select_round_target(&candidates, false, 0).len() == 3, "1/3 이 1 GiB 미만이면 줄이지 않고 기존 우선순위로 고름");
+        assert_eq!(select_round_target(&candidates, false, 90 * gib).len(), 3, "대상이 후보 전체보다 크면 전체");
+    }
+
+    #[test]
+    fn the_two_second_gap_counts_from_the_real_issue_time_not_the_sample_time() {
+        assert!(issue_gap_elapsed(None, 0));
+        assert!(!issue_gap_elapsed(Some(10_400), 11_999), "표본은 10.0초였어도 실제 발행이 10.4초면 12.0초 표본은 이르다");
+        assert!(issue_gap_elapsed(Some(10_400), 12_400));
     }
 
     #[test]

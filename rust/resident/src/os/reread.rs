@@ -50,15 +50,10 @@ struct RereadJob {
     open_failures_used: u32,
 }
 
-/// 요청 하나의 미스 시간 청구량(ms): 요청을 낸 때부터 완료나 취소 완료를 확인한 때까지를 한 번만 청구하며 최소 1 ms 입니다.
-/// 정상 완료 경로의 `elapsed_ms` 에는 취소 완료 대기가 이미 들어 있어 `cancel_wait_ms` 를 더하지 않습니다.
-/// 대기 실패·취소 시간 초과·중단 경로는 `elapsed_ms` 를 다시 쓰지 않을 수 있어, 호출 뒤 시간(`checked_ms`)에 취소 대기를 더한 값과 비교해 큰 쪽을 씁니다.
-fn miss_time_charge_ms(result: &ReadResult, observation: &ReadObservation) -> u64 {
-    let ms = match result {
-        ReadResult::Completed(_) => observation.elapsed_ms,
-        _ => observation.elapsed_ms.max(observation.checked_ms + observation.cancel_wait_ms),
-    };
-    (ms.ceil() as u64).max(1)
+/// 요청 하나의 미스 시간 청구량(ms): 요청을 낸 때부터 완료를 확인했거나 확인을 포기한 때까지를 모든 반환 경로에서 한 번 잰 값이며 최소 1 ms 입니다.
+/// 읽기 호출이 오류로 늦게 돌아온 경우, 대기 실패, 중단 뒤 취소 완료를 기다린 경우도 호출 전체의 경과 시간이라 빠지지 않고, 정상 완료 경로의 취소 대기도 두 번 세지 않습니다.
+fn miss_time_charge_ms(call: Duration) -> u64 {
+    (call.as_secs_f64() * 1000.0).ceil().max(1.0) as u64
 }
 
 /// 요청 완료 시간 분포의 칸 번호: 0.1 ms 미만, 0.1~1, 1~10, 10~100, 100 ms 이상.
@@ -296,7 +291,7 @@ impl RereadWorker {
         self.start_job(roots, files, ranges, search_candidates, daily_disk_budget, (miss_bytes_used, miss_cap_bytes, None), true, open_failures_used, publish_gate)
     }
 
-    /// 회차 작업을 만들어 작업 스레드에 맡깁니다. `miss_limits` 는 (최근 미스 요청 바이트, 그 상한, 미스 시간 한도의 이 회차 몫)입니다.
+    /// 회차 작업을 만들어 작업 스레드에 맡깁니다. `miss_limits` 는 (최근 미스 요청 바이트, 그 상한, 이 회차가 쓸 수 있는 미스 시간 한도)입니다.
     #[allow(clippy::too_many_arguments)] // 게임 중과 게임이 없을 때가 함께 쓰는 입력이라 이 변경 범위에서 묶지 않음
     fn start_job(
         &mut self,
@@ -536,12 +531,6 @@ fn read_range(ctx: &mut RoundCtx, outcome: &mut RereadOutcome, reader: &mut dyn 
             result_end = RangeEnd::Limit(remaining_here);
             break;
         }
-        // 게임 중에는 미스 시간 한도가 0 이 되면 이 회차를 멈춥니다: 다음 요청이 캐시 미스일 수 있어 디스크에 머무는 시간을 더 청구할 수 없습니다.
-        if job.miss_time_ms.is_some() && ctx.time_remaining_ms == 0 {
-            outcome.stopped_reason = Some("miss_time_budget");
-            result_end = RangeEnd::Limit(remaining_here);
-            break;
-        }
         let sampling = !sampled;
         let length = if sampling { REREAD_SAMPLE_BYTES } else { GUARDED_READ_BYTES.min(end - offset).min(ctx.round_remaining) };
         if ctx.miss_bytes_used.saturating_add(length) > job.miss_cap_bytes {
@@ -557,6 +546,12 @@ fn read_range(ctx: &mut RoundCtx, outcome: &mut RereadOutcome, reader: &mut dyn 
             }
             break;
         }
+        // 요청 전 하루 잔여량 검사 뒤에, 게임 중에는 미스 시간 한도가 0 이 되면 이 회차를 멈춥니다: 다음 요청이 캐시 미스일 수 있어 디스크에 머무는 시간을 더 청구할 수 없습니다.
+        if job.miss_time_ms.is_some() && ctx.time_remaining_ms == 0 {
+            outcome.stopped_reason = Some("miss_time_budget");
+            result_end = RangeEnd::Limit(remaining_here);
+            break;
+        }
         // 발행 요청 바이트를 센 값입니다. 취소 전에 장치가 처리한 읽기와 동기 완료의 실제 장치 I/O 양은 이 수치로 제한할 수 없습니다.
         ctx.round_remaining -= length;
         let mut stop = RereadStopCheck {
@@ -570,7 +565,9 @@ fn read_range(ctx: &mut RoundCtx, outcome: &mut RereadOutcome, reader: &mut dyn 
             issued_bytes: 0,
         };
         let read_offset = if recheck_pending { recheck_offset.unwrap_or(offset) } else { offset };
+        let call_started = Instant::now();
         let result = reader.read(read_offset, length as u32, outcome.requested_bytes, &mut stop);
+        let call_elapsed = call_started.elapsed();
         outcome.requested_bytes = outcome.requested_bytes.saturating_add(stop.issued_bytes);
         if stop.issued_bytes == 0 {
             ctx.round_remaining = ctx.round_remaining.saturating_add(length);
@@ -589,10 +586,10 @@ fn read_range(ctx: &mut RoundCtx, outcome: &mut RereadOutcome, reader: &mut dyn 
         // 요청한 길이만큼 성공하고 캐시 적중으로 판정된 것만 적중입니다. 오류·짧은 읽기·중단은 관측값이 적중이어도 확인되지 않은 요청으로 셉니다.
         let observation = confirmed_or_unconfirmed(&result, stop.issued_bytes > 0);
         if let Some(observed) = observation.as_ref() {
-            note_request_stats(outcome, observed, sampling);
+            note_request_stats(outcome, observed, sampling || length <= REREAD_SAMPLE_BYTES);
             if !observed.cache_hit {
                 // 적중으로 확인되지 않은 요청(미확인·판정 보류·경계 찾기 표본 포함)마다 디스크에 머문 시간을 청구합니다.
-                let charge = miss_time_charge_ms(&result, observed);
+                let charge = miss_time_charge_ms(call_elapsed);
                 outcome.charged_ms = outcome.charged_ms.saturating_add(charge);
                 ctx.time_remaining_ms = ctx.time_remaining_ms.saturating_sub(charge);
             }
@@ -1267,7 +1264,12 @@ mod tests {
                 return ReadResult::Stopped { reason: StopReason::ServiceStopping, observation: None };
             }
             self.calls.push((offset, length));
-            ReadResult::Completed(self.observations.pop_front().unwrap_or_else(|| observation(true, 0.0)))
+            let observed = self.observations.pop_front().unwrap_or_else(|| observation(true, 0.0));
+            if !observed.cache_hit {
+                thread::sleep(Duration::from_micros((observed.elapsed_ms * 1000.0) as u64));
+                // 미스는 관측값만큼 걸린 것으로 흉내 냄
+            }
+            ReadResult::Completed(observed)
         }
 
         fn completion_unconfirmed(&self) -> bool {
@@ -1636,13 +1638,10 @@ mod tests {
     }
 
     #[test]
-    fn a_miss_is_charged_once_from_the_issue_to_the_confirmed_completion_with_a_one_ms_minimum() {
-        let completed = ReadResult::Completed(ReadObservation { cancel_wait_ms: 30.0, ..miss_taking(40.5) });
-        assert_eq!(miss_time_charge_ms(&completed, &miss_taking(40.5)), 41, "완료 경로의 경과 시간에는 취소 대기가 이미 들어 있어 더하지 않음");
-        let timed_out = ReadResult::Failed { reason: SkipReason::Read(-1), observation: None };
-        let observed = ReadObservation { elapsed_ms: 50.0, checked_ms: 0.2, cancel_wait_ms: 1500.0, ..miss_taking(50.0) };
-        assert_eq!(miss_time_charge_ms(&timed_out, &observed), 1501, "경과 시간이 갱신되지 않은 경로는 호출 뒤 시간과 취소 대기의 합");
-        assert_eq!(miss_time_charge_ms(&completed, &miss_taking(0.0)), 1);
+    fn a_miss_is_charged_once_for_the_whole_call_with_a_one_ms_minimum() {
+        assert_eq!(miss_time_charge_ms(Duration::from_micros(40_500)), 41);
+        assert_eq!(miss_time_charge_ms(Duration::from_secs(3)), 3_000, "호출이 오류로 늦게 돌아온 경우도 그 시간만큼 청구");
+        assert_eq!(miss_time_charge_ms(Duration::ZERO), 1);
         assert_eq!([0.05, 0.5, 5.0, 50.0, 500.0].map(completion_bucket), [0, 1, 2, 3, 4]);
     }
 
@@ -1653,7 +1652,7 @@ mod tests {
         let mut open = |_: &SetFile, _: &[String]| Ok(Box::new(script(vec![miss_taking(40.0), miss_taking(40.0)], None)) as Box<dyn RereadSource>);
         let outcome = run_round_with(job, &mut open);
         assert!(outcome.time_budgeted && outcome.stopped_reason == Some("miss_time_budget") && !outcome.stop_play);
-        assert_eq!(outcome.charged_ms, 80, "한도 60 ms 를 넘긴 마지막 요청도 그 시간만큼 청구");
+        assert!(outcome.charged_ms >= 80, "한도 60 ms 를 넘긴 마지막 요청도 그 시간만큼 청구");
         assert_eq!(outcome.resume_ranges.len(), 6, "읽지 못한 범위는 다음 회차로 넘김");
         assert_eq!((outcome.unconfirmed_samples, outcome.unconfirmed_bodies), (2, 0));
         assert_eq!(outcome.completion_buckets[0][3], 2, "10~100 ms 칸에 반환 때 대기 중이 아니던 요청 둘");

@@ -85,7 +85,9 @@ pub fn memory_lists() -> Option<MemoryLists> {
     let mut returned = 0u32;
     // SAFETY: 크기에 맞는 버퍼를 넘기는 시스템 정보 조회입니다.
     let status = unsafe { NtQuerySystemInformation(SYSTEM_MEMORY_LIST_INFORMATION, raw.as_mut_ptr().cast(), std::mem::size_of_val(&raw) as u32, &mut returned) };
-    (status >= 0).then(|| MemoryLists { standby_pages: std::array::from_fn(|i| raw[5 + i] as u64), repurposed_pages: std::array::from_fn(|i| raw[13 + i] as u64) })
+    // 반환 길이가 넘긴 크기와 다르면 형식을 알 수 없으므로 비웁니다 (짧은 응답의 초기값 0 을 통계로 기록하지 않음).
+    (status >= 0 && returned as usize == std::mem::size_of_val(&raw))
+        .then(|| MemoryLists { standby_pages: std::array::from_fn(|i| raw[5 + i] as u64), repurposed_pages: std::array::from_fn(|i| raw[13 + i] as u64) })
 }
 
 /// 카운터 질의를 처음 쓸 때 만들고 원시 값을 읽습니다 (질의는 한 번에 한 스레드만 씀).

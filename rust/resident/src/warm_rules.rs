@@ -49,9 +49,21 @@ pub struct ProbeRound {
     /// 시작하지 못해 되돌려진 게임과 다시 시도할 시각.
     retry: VecDeque<(usize, u64)>,
     next_start_ms: u64,
+    /// 점검 회차 번호: 회차를 시작할 때마다 1 늘고, 표본 위치를 회차마다 바꾸는 데 씁니다.
+    number: u64,
 }
 
 impl ProbeRound {
+    /// 회차 번호의 시작값을 정해 만듭니다: 서비스를 다시 시작해도 직전 실행과 같은 위치가 되풀이되지 않도록 호출한 쪽이 시각에서 얻은 값을 줍니다.
+    pub fn with_start_number(number: u64) -> Self {
+        ProbeRound { number, ..ProbeRound::default() }
+    }
+
+    /// 지금 회차의 번호.
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
     /// 새 회차를 시작할 때인가: 진행 중인 회차가 없고 시작 시각이 됨.
     pub fn due(&self, now_ms: u64) -> bool {
         self.pending.is_empty() && now_ms >= self.next_start_ms
@@ -61,6 +73,7 @@ impl ProbeRound {
     pub fn begin(&mut self, now_ms: u64, order: Vec<usize>) {
         self.pending = order.into();
         self.retry.clear(); // 지난 회차에서 되돌려진 채 남은 게임은 이번 회차의 순서에서 봄
+        self.number = self.number.wrapping_add(1);
         self.next_start_ms = now_ms.saturating_add(PROBE_EVERY_MS);
     }
 
@@ -438,6 +451,23 @@ mod tests {
         assert_eq!(warm_allowance(100 * MIB, Some(4096), 4096, u64::MAX), 0);
         assert_eq!(warm_allowance(100 * MIB, Some(100), 4096, u64::MAX), 0);
         assert_eq!(warm_allowance(100 * MIB, None, 4096, u64::MAX), 0);
+    }
+
+    #[test]
+    fn the_probe_round_number_starts_from_the_given_value_and_grows_with_each_round() {
+        let mut round = ProbeRound::with_start_number(1_000);
+        assert_eq!(round.number(), 1_000);
+        round.begin(0, vec![0]);
+        round.begin(PROBE_EVERY_MS, vec![0]);
+        assert_eq!(round.number(), 1_002);
+        round.restart_now(0);
+        assert_eq!(round.number(), 1_002, "회차를 다시 시작하라는 요청만으로는 번호가 늘지 않음");
+        round.begin(0, vec![0]);
+        assert_eq!(round.number(), 1_003);
+        assert_eq!(ProbeRound::with_start_number(u64::MAX).number(), u64::MAX);
+        let mut wrap = ProbeRound::with_start_number(u64::MAX);
+        wrap.begin(0, vec![]);
+        assert_eq!(wrap.number(), 0, "한 바퀴 돌아도 멈추지 않음");
     }
 
     #[test]

@@ -10,9 +10,18 @@ pub struct Sample {
     pub length: u64,
 }
 
-/// 범위 목록의 범위(`allowed_roots` 안의 파일만)를 이어 붙인 누적 바이트를 `count` 등분한 칸의 한가운데에서 표본 하나씩.
-/// 표본은 범위 안에서 4 KiB 경계로 내려 잡고 범위 끝을 넘지 않습니다.
-pub fn pick_samples(set: &SetData, count: usize) -> Vec<Sample> {
+/// 칸 번호와 점검 회차 값으로 정하는 64비트 값(SplitMix64): 같은 입력은 같은 값이고, 회차 값이 다르면 칸 안의 위치가 달라집니다.
+fn position_mix(round: u64, cell: u64) -> u64 {
+    let mut z = round.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(cell.wrapping_add(1).wrapping_mul(0xD1B5_4A32_D192_ED03));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// 범위 목록의 범위(`allowed_roots` 안의 파일만)를 이어 붙인 누적 바이트를 `count` 등분한 칸마다 표본 하나씩.
+/// 칸 안의 위치는 점검 회차 값(`round`)과 칸 번호로 정해서 회차마다 달라지게 합니다: 위치가 늘 같으면 한 번 점검으로 캐시에 들어온 자리만 다시 읽어, 범위 목록의 나머지가 캐시에 없어도 캐시 미스 0% 로 나옵니다.
+/// 같은 `round` 에는 같은 결과를 냅니다. 표본은 범위 안에서 4 KiB 경계로 내려 잡고 범위 끝을 넘지 않습니다.
+pub fn pick_samples(set: &SetData, count: usize, round: u64) -> Vec<Sample> {
     let usable: Vec<_> = set.ranges.iter().filter(|r| set.files[r.file].in_roots).collect();
     let total: u64 = usable.iter().map(|r| r.length).sum();
     if total == 0 || count == 0 {
@@ -22,7 +31,9 @@ pub fn pick_samples(set: &SetData, count: usize) -> Vec<Sample> {
     let mut picks = Vec::with_capacity(count);
     let (mut before, mut index) = (0u64, 0usize);
     for i in 0..count {
-        let target = ((i as f64 + 0.5) * total as f64 / count as f64) as u64;
+        let cell_start = (i as u128 * total as u128 / count as u128) as u64;
+        let cell_end = ((i as u128 + 1) * total as u128 / count as u128) as u64;
+        let target = cell_start + position_mix(round, i as u64) % cell_end.saturating_sub(cell_start).max(1);
         while index + 1 < usable.len() && before + usable[index].length <= target {
             before += usable[index].length;
             index += 1;
@@ -90,18 +101,52 @@ mod tests {
     #[test]
     fn r3_samples_are_spread_over_the_whole_set() {
         let s = set(vec![Range { file: 0, offset: 0, length: 640 * 4096, grade: 0 }], vec![file(true)]);
-        let picks = pick_samples(&s, 64);
+        for round in [0, 1, 99] {
+            let picks = pick_samples(&s, 64, round);
+            assert_eq!(picks.len(), 64);
+            for (i, p) in picks.iter().enumerate() {
+                // 칸마다 10 블록 중 하나: 칸의 경계를 넘지 않음
+                assert!(p.offset >= i as u64 * 10 * 4096 && p.offset < (i as u64 + 1) * 10 * 4096, "round {round} cell {i}: {p:?}");
+            }
+            assert!(picks.windows(2).all(|w| w[1].offset > w[0].offset));
+            assert!(picks.iter().all(|p| p.length == 4096 && p.offset % 4096 == 0));
+        }
+    }
+
+    #[test]
+    fn r3_the_same_round_value_gives_the_same_samples_and_another_value_moves_them() {
+        let s = set(vec![Range { file: 0, offset: 0, length: 640 * 4096, grade: 0 }], vec![file(true)]);
+        assert_eq!(pick_samples(&s, 64, 7), pick_samples(&s, 64, 7));
+        let (a, b) = (pick_samples(&s, 64, 7), pick_samples(&s, 64, 8));
+        assert!(a.iter().zip(&b).filter(|(x, y)| x.offset != y.offset).count() >= 32, "다음 회차는 대부분의 칸에서 다른 자리를 봄");
+    }
+
+    #[test]
+    fn r3_many_rounds_visit_many_different_places_in_a_cell() {
+        let s = set(vec![Range { file: 0, offset: 0, length: 640 * 4096, grade: 0 }], vec![file(true)]);
+        for cell in [0usize, 31, 63] {
+            let places: std::collections::HashSet<u64> = (0..16).map(|round| pick_samples(&s, 64, round)[cell].offset).collect();
+            assert!(places.len() >= 6, "칸 {cell}: 16회차에 {}곳", places.len());
+        }
+    }
+
+    #[test]
+    fn r3_a_cell_with_a_single_block_and_a_set_smaller_than_the_sample_count_still_work() {
+        let one = set(vec![Range { file: 0, offset: 4096, length: 64 * 4096, grade: 0 }], vec![file(true)]); // 칸마다 4 KiB 하나
+        for round in 0..4 {
+            let picks = pick_samples(&one, 64, round);
+            assert!(picks.iter().enumerate().all(|(i, p)| p.offset == 4096 + i as u64 * 4096 && p.length == 4096));
+        }
+        let tiny = set(vec![Range { file: 0, offset: 8192, length: 100, grade: 0 }], vec![file(true)]);
+        let picks = pick_samples(&tiny, 64, 3);
         assert_eq!(picks.len(), 64);
-        assert_eq!(picks[0].offset, 5 * 4096); // 첫 칸(10 블록)의 한가운데
-        assert!(picks.windows(2).all(|w| w[1].offset > w[0].offset));
-        assert!(picks[63].offset >= 630 * 4096);
-        assert!(picks.iter().all(|p| p.length == 4096 && p.offset % 4096 == 0));
+        assert!(picks.iter().all(|p| p.offset == 8192 && p.length == 100));
     }
 
     #[test]
     fn r3_samples_stay_inside_their_range_and_across_files() {
         let s = set(vec![Range { file: 0, offset: 8192, length: 100, grade: 0 }, Range { file: 1, offset: 4096, length: 8192, grade: 0 }], vec![file(true), file(true)]);
-        for p in pick_samples(&s, 64) {
+        for p in pick_samples(&s, 64, 5) {
             let (start, end) = if p.file == 0 { (8192, 8292) } else { (4096, 12_288) };
             assert!(p.offset >= start && p.offset + p.length <= end, "{p:?}");
         }
@@ -110,9 +155,9 @@ mod tests {
     #[test]
     fn r3_files_outside_the_allowed_roots_are_not_probed() {
         let s = set(vec![Range { file: 0, offset: 0, length: 4096, grade: 0 }, Range { file: 1, offset: 0, length: 4096, grade: 0 }], vec![file(false), file(true)]);
-        assert!(pick_samples(&s, 8).iter().all(|p| p.file == 1));
+        assert!(pick_samples(&s, 8, 0).iter().all(|p| p.file == 1));
         let none = set(vec![Range { file: 0, offset: 0, length: 4096, grade: 0 }], vec![file(false)]);
-        assert!(pick_samples(&none, 8).is_empty());
+        assert!(pick_samples(&none, 8, 0).is_empty());
     }
 
     #[test]

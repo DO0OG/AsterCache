@@ -248,7 +248,7 @@ fn main() {
     let handles_before = handle_count();
     let started = Instant::now();
     let out = if flag("--probe") {
-        let samples = pick_samples(&set, 64);
+        let samples = pick_samples(&set, 64, 0);
         let report = probe(&mut reader, &samples, budget, &mut stop);
         let ratio = missing_ratio(&report.samples);
         json!({"stop": report.stop.label(), "samples": report.samples.iter().flatten().count(), "missing_share": ratio, "read_bytes": report.read_bytes,

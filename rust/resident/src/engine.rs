@@ -435,7 +435,7 @@ impl<'a> Engine<'a> {
             pause_until_ms: HashMap::new(),
             pause_files_until_ms: HashMap::new(),
             warm_requests: VecDeque::from([WarmRequest { game: None, requested_at_ms: 0, retry_at_ms: 0, retries: 0, waiting: false, before_play: false }]),
-            probe_round: ProbeRound::default(),
+            probe_round: ProbeRound::with_start_number(filetime_now()),
             lift_no_gain_until_ms: HashMap::new(),
             next_watch_retry_ms: PROBE_EVERY_MS,
             wait_logs: HashMap::new(),
@@ -1658,7 +1658,7 @@ impl<'a> Engine<'a> {
         self.finish_wait(WaitAction::Probe, &game_name, observed_at);
         let live = self.live_set(&game_name, &set, observed_at);
         let set = &*live;
-        let samples = pick_samples(set, PROBE_SAMPLES);
+        let samples = pick_samples(set, PROBE_SAMPLES, self.probe_round.number());
         let started = Instant::now();
         let mut reader = GuardedReader::new(set, game.normalized_roots());
         let mut check = self.walk_check(plan, &game_name, &disks, ReadKind::Background);
@@ -3141,7 +3141,7 @@ mod tests {
         let without_idle = SetData { idle: Default::default(), ..with_idle.clone() };
         let play = bare_play("Call of Duty");
         assert_eq!(reread_candidates(&play, &with_idle), reread_candidates(&play, &without_idle));
-        assert_eq!(pick_samples(&with_idle.warm_set(), 64), pick_samples(&without_idle.warm_set(), 64));
+        assert_eq!(pick_samples(&with_idle.warm_set(), 64, 0), pick_samples(&without_idle.warm_set(), 64, 0));
         assert!(with_idle.warm_set().files.len() == 1 && with_idle.lift_set().files.len() == 2);
     }
 

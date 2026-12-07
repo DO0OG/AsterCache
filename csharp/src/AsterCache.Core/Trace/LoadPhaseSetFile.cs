@@ -3,13 +3,13 @@ using AsterCache.Core.Json;
 
 namespace AsterCache.Core.Trace;
 
-/// 구간 열쇠 하나의 범위 목록: 블록은 (경로, 블록 번호, 점수, 구간 시작 뒤 처음 읽히는 초의 중앙값), Gaps 는 같은 열쇠의 앞선 구간들에서 관측한 틈 (초, 오래된 순, 최근 GapObservations 개), Phases 는 배운 구간 수입니다.
-/// WindowS: 이 열쇠의 구간 창 (구간 시작부터 끝까지, 배운 구간의 중앙값, 실행 중 구간을 열어 두는 시간), MaxWsMib: 구간 안 게임 작업 집합 최댓값의 중앙값 (예산식의 게임이 더 가져갈 양, 모르면 null).
+/// 구간 키 하나의 범위 목록: 블록은 (경로, 블록 번호, 점수, 구간 시작 뒤 처음 읽히는 초의 중앙값), Gaps 는 같은 키의 앞선 구간들에서 관측한 틈 (초, 오래된 순, 최근 GapObservations 개), Phases 는 배운 구간 수입니다.
+/// WindowS: 이 키의 구간 창 (구간 시작부터 끝까지, 배운 구간의 중앙값, 실행 중 구간을 열어 두는 시간), MaxWsMib: 구간 안 게임 작업 집합 최댓값의 중앙값 (예산식의 게임이 더 가져갈 양, 모르면 null).
 /// ResidentBlocks: 계획 파일 전용 블록 (LoadPhaseSetRule.FillByFrequency 로 고른 것: 한 번만 나온 블록과 스파스 파일의 블록도 들어 있음, 없으면 null). 기존 소비자는 Blocks 만 봅니다.
 public sealed record LoadPhaseKeySet(string Key, IReadOnlyList<(string Path, long Block, double Score, double TauS)> Blocks, IReadOnlyList<double> Gaps, int Phases, double? WindowS = null, double? MaxWsMib = null,
     IReadOnlyList<(string Path, long Block, double Score, double TauS)>? ResidentBlocks = null)
 {
-    /// "순서:실행 파일" 열쇠의 순서 (읽을 수 없으면 큰 값).
+    /// "순서:실행 파일" 키의 순서 (읽을 수 없으면 큰 값).
     public int Order => int.TryParse(Key.AsSpan(0, Math.Max(0, Key.IndexOf(':', StringComparison.Ordinal))), NumberStyles.None, CultureInfo.InvariantCulture, out int order) ? order : int.MaxValue;
 
     public string Exe => Key[(Key.IndexOf(':', StringComparison.Ordinal) + 1)..];
@@ -33,7 +33,7 @@ public sealed record LoadPhaseSetFile(
     IReadOnlyDictionary<string, ulong>? IdleFileReferences = null,
     IReadOnlyList<LoadPhaseCandidate>? WaitRanked = null)
 {
-    /// 플레이 전체 기록의 디스크 대기 시간으로 고른 블록 (WaitRanked, 점수 순) 이 있는가: 있으면 첫 로딩 열쇠가 없어도 계획 파일의 범위 후보가 됩니다.
+    /// 플레이 전체 기록의 디스크 대기 시간으로 고른 블록 (WaitRanked, 점수 순) 이 있는가: 있으면 첫 로딩 키가 없어도 계획 파일의 범위 후보가 됩니다.
     public bool HasPlanCandidates => Keys.Count > 0 || WaitRanked is { Count: > 0 };
 
     /// WaitRanked 를 고른 결과 요약. 범위 목록 파일에는 쓴 기록 수, 후보 블록 수, 후보 전체의 점수 합 (wait_summary) 만 저장하므로, 파일에서 읽은 것의 고른 블록 수와 점수 합은 저장된 목록에서 다시 셉니다.
@@ -45,7 +45,7 @@ public sealed record LoadPhaseSetFile(
     /// 범위 목록을 만들 때 그 파일의 ChangeTime (없으면 옛 범위 목록).
     public long? SavedChangeTime(string path) => ChangeTimes is not null && ChangeTimes.TryGetValue(path, out long ticks) ? ticks : null;
 
-    /// 첫 로딩 열쇠가 실제로 참조하는 파일 경로.
+    /// 첫 로딩 키가 실제로 참조하는 파일 경로.
     public HashSet<string> FirstLoadPaths(Func<bool>? cancelled = null)
     {
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -89,7 +89,7 @@ public sealed record LoadPhaseSetFile(
         return true;
     }
 
-    /// 구간 순서대로 이어 붙인 읽기 목록의 행: 열쇠마다 처음 읽히는 순서 (연속한 블록은 한 행) 로 놓습니다. 지금 파일의 크기·수정 시각이 저장한 값과 다르거나 (current 가 null) 파일이 없으면 그 파일의 블록은 뺍니다.
+    /// 구간 순서대로 이어 붙인 읽기 목록의 행: 키마다 처음 읽히는 순서 (연속한 블록은 한 행) 로 놓습니다. 지금 파일의 크기·수정 시각이 저장한 값과 다르거나 (current 가 null) 파일이 없으면 그 파일의 블록은 뺍니다.
     /// 저장한 ID 가 있는 파일은 지금 ID (currentFileReference) 가 같아야 하고, 지금 ID 를 알 수 없으면 뺍니다.
     public List<TraceEvent> Rows(Func<string, LoadRefillFileStat?> current, LoadPhaseKeySet? only = null, Func<string, ulong?>? currentFileReference = null)
     {
@@ -173,7 +173,7 @@ public sealed record LoadPhaseSetFile(
         return candidates;
     }
 
-    /// 경기 범위만 갱신한 결과를 합치며 첫 로딩 열쇠와 기존 파일 세대 표시는 그대로 둡니다.
+    /// 경기 범위만 갱신한 결과를 합치며 첫 로딩 키와 기존 파일 세대 표시는 그대로 둡니다.
     public LoadPhaseSetFile WithMatchRangesFrom(LoadPhaseSetFile update, Func<bool>? cancelled = null)
     {
         CheckCancelled();
@@ -213,7 +213,7 @@ public sealed record LoadPhaseSetFile(
                 }
             }
         }
-        // 갱신 결과의 파일을 이 파일에 들일 수 있는가: 첫 로딩 열쇠가 쓰는 파일은 세대가 모두 같아야 하고, 그 밖의 파일은 갱신 결과의 세대 표시와 함께 들입니다.
+        // 갱신 결과의 파일을 이 파일에 들일 수 있는가: 첫 로딩 키가 쓰는 파일은 세대가 모두 같아야 하고, 그 밖의 파일은 갱신 결과의 세대 표시와 함께 들입니다.
         bool Adopt(string path)
         {
             if (!update.Files.TryGetValue(path, out LoadRefillFileStat stat))
@@ -293,7 +293,7 @@ public sealed record LoadPhaseSetFile(
         }
     }
 
-    /// 실행 파일이 실행된 구간의 열쇠: 정확히 같은 (순서, 실행 파일) 이 있으면 그것, 없으면 같은 순서에서 실행 파일을 모르는 ("?") 구간.
+    /// 실행 파일이 실행된 구간의 키: 정확히 같은 (순서, 실행 파일) 이 있으면 그것, 없으면 같은 순서에서 실행 파일을 모르는 ("?") 구간.
     public LoadPhaseKeySet? ForKey(int order, string exe) =>
         Keys.FirstOrDefault(k => k.Order == order && string.Equals(k.Exe, exe, StringComparison.OrdinalIgnoreCase)) ?? Keys.FirstOrDefault(k => k.Order == order && k.Exe == "?");
 }
@@ -495,7 +495,7 @@ public static class LoadPhaseSetStore
                 keys.Add(new LoadPhaseKeySet(key, blocks, gaps, (int)Math.Clamp(phases, 0, int.MaxValue), Real(k, "window_s"), Real(k, "max_ws_mib"), resident));
             }
 
-            // 경기 부분 (선택 필드) 이 깨져도 기존 열쇠는 그대로 돌려줍니다: 경기 부분만 버림.
+            // 경기 부분 (선택 필드) 이 깨져도 기존 키는 그대로 돌려줍니다: 경기 부분만 버림.
             (List<LoadPhaseMatchBlock>? matchBlocks, int matchPlays) = ReadMatchBlocks(root, paths, files);
 
             (List<LoadPhaseIdleBlock>? idleBlocks, Dictionary<string, ulong>? idleReferences) = ReadIdleBlocks(root);
@@ -689,12 +689,12 @@ public static class LoadPhaseSetStore
     }
 }
 
-/// 플레이 기록에서 구간별 범위 목록 파일의 내용을 만드는 순수 계산. 같은 열쇠의 구간이 minPhases 개 이상 (논리 기록이 구간을 포함하는 플레이 둘 이상) 인 열쇠만 범위 목록을 가집니다.
+/// 플레이 기록에서 구간별 범위 목록 파일의 내용을 만드는 순수 계산. 같은 키의 구간이 minPhases 개 이상 (논리 기록이 구간을 포함하는 플레이 둘 이상) 인 키만 범위 목록을 가집니다.
 public static class LoadPhaseSetBuilder
 {
     public const int MinPhases = 2;
 
-    /// 한 열쇠의 범위 목록 후보: 앞선 구간들의 필요 블록으로 점수·횟수·정렬·상한을 정합니다. 평가 명령 (LoadPhaseEval) 과 서비스의 범위 목록 계산이 이 한 함수를 씁니다.
+    /// 한 키의 범위 목록 후보: 앞선 구간들의 필요 블록으로 점수·횟수·정렬·상한을 정합니다. 평가 명령 (LoadPhaseEval) 과 서비스의 범위 목록 계산이 이 한 함수를 씁니다.
     public static List<LoadPhaseSetBlock> SelectKey(IReadOnlyList<IReadOnlyDictionary<long, float>> history, long capBlocks, LoadPhaseSetRule rule) =>
         LoadPhaseSet.Select(history, capBlocks, rule);
 
@@ -705,13 +705,13 @@ public static class LoadPhaseSetBuilder
     }
 
     /// stat: 지금 있고 허용 루트 안인 파일의 크기·수정 시각 (아니면 null → 그 파일의 블록 뺌). excluded: 범위 목록에서 뺄 파일 (캐시 없이 읽힌 적이 있거나 스파스인 파일 등).
-    /// 열쇠마다 최근 HistoryPlays 개 구간으로 후보를 고르고, 같은 블록은 가장 높은 점수를 남긴 뒤 전체 후보를 점수순으로 capBlocks 까지 담습니다.
+    /// 키마다 최근 HistoryPlays 개 구간으로 후보를 고르고, 같은 블록은 가장 높은 점수를 남긴 뒤 전체 후보를 점수순으로 capBlocks 까지 담습니다.
     /// residentRule 이 있으면 같은 구간 기록에서 계획 파일 전용 블록 (ResidentBlocks) 도 따로 고릅니다: 그 규칙의 점수·횟수·플레이 수로 residentCapBlocks 까지, residentExcluded 인 파일만 빼고
     /// (스파스 파일도 담음), 파일의 수정 시각이 그 플레이를 관찰하기 시작한 때보다 뒤이면 (업데이트 전의 낡은 기록) 그 플레이에서 나온 것으로 세지 않습니다. MatchBlocks 도 같은 제외 규칙을 씁니다.
     /// 추적 당시 파일 세대 (ID·크기·수정 시각·ChangeTime) 를 남긴 플레이는 읽기 목록·계획 파일 전용 블록·경기 블록 모두 순위를 세기 전에 지금 파일과 대조해 세대가 다른 파일의 블록을 그 플레이에서 뺍니다
     /// (ID 나 ChangeTime 을 남긴 플레이의 파일은 지금 값을 조회하지 못하면 뺌). 표지가 없는 옛 플레이는 예전과 같은 시간·크기 판정만 합니다.
     /// 채택한 파일의 지금 ID 와 ChangeTime 은 범위 목록 파일에 남깁니다. diskLogPlays 는 디스크 읽기 기록에서 만든 경기 중 로딩 구간 전용 기록으로, 경기 블록에만 쓰고 읽기 목록·플레이 수에는 넣지 않습니다.
-    /// matchBase 가 있으면 첫 로딩 열쇠가 실제로 참조하는 파일과 겹치는 경기 범위는 크기·수정 시각·ID·ChangeTime 이 모두 같은 경우에만 채택합니다.
+    /// matchBase 가 있으면 첫 로딩 키가 실제로 참조하는 파일과 겹치는 경기 범위는 크기·수정 시각·ID·ChangeTime 이 모두 같은 경우에만 채택합니다.
     /// waitPlays (LoadPhaseReader.ReadWaitLogs 의 플레이 전체 기록) 가 있으면 그 디스크 대기 시간으로 고른 블록 waitCapBlocks 개까지를 WaitRanked 로 더합니다 (LoadPhaseWaitRank).
     public static LoadPhaseSetFile Build(IReadOnlyList<LoadPhasePlayRecord> plays, LoadPhasePaths table, Func<string, LoadRefillFileStat?> stat, Func<string, bool> excluded, long capBlocks, LoadPhaseSetRule rule, DateTimeOffset now,
         LoadPhaseSetRule? residentRule = null, long residentCapBlocks = 0, Func<string, bool>? residentExcluded = null, Func<string, ulong?>? fileReference = null,

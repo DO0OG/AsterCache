@@ -182,7 +182,7 @@ public static class ResidentPlanBuilder
         Func<ResidentPlanGameInput, string, bool>? fileAllowed,
         Func<bool>? cancelled)
     {
-        // 첫 로딩 열쇠도 플레이 전체 기록으로 고른 블록 (WaitRanked) 도 없으면 경기 블록이 있어도 기존 예열 후보 (prior_ranges) 를 그대로 둡니다: 경기 범위는 첫 로딩 범위가 있는 범위 목록에만 붙고, 없는 범위 목록이 기존 예열을 지우지 않게.
+        // 첫 로딩 키도 플레이 전체 기록으로 고른 블록 (WaitRanked) 도 없으면 경기 블록이 있어도 기존 예열 후보 (prior_ranges) 를 그대로 둡니다: 경기 범위는 첫 로딩 범위가 있는 범위 목록에만 붙고, 없는 범위 목록이 기존 예열을 지우지 않게.
         if (traceAllowed && game.SetFile is { HasPlanCandidates: true } source)
         {
             bool useWait = source.WaitRanked is { Count: > 0 };
@@ -192,7 +192,7 @@ public static class ResidentPlanBuilder
                 return built;
             }
 
-            // 대기 시간 순위의 후보가 검사에서 모두 빠졌으면 이전 방식의 범위 (첫 로딩 열쇠가 있으면 그 범위, 없으면 기존 예열 범위) 로 내보냅니다.
+            // 대기 시간 순위의 후보가 검사에서 모두 빠졌으면 이전 방식의 범위 (첫 로딩 키가 있으면 그 범위, 없으면 기존 예열 범위) 로 내보냅니다.
             game.OnWaitFinal?.Invoke(new LoadPhaseWaitFinal(source.WaitRanked!.Count, 0, 0, 0, source.WaitSummary?.TotalScoreUs ?? 0, true));
             if (source.Keys.Count > 0)
             {

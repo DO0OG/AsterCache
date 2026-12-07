@@ -891,8 +891,8 @@ public sealed class ResidentPlanBuilderTests
         var keyedFinals = new List<LoadPhaseWaitFinal>();
         var priorFinals = new List<LoadPhaseWaitFinal>();
 
-        JObject firstLoad = BuildWait(withKey, 4 * BlockBytes, keyedFinals); // 첫 로딩 열쇠가 있으면 그 범위
-        JObject prior = BuildWait(onlyImage with { WaitSummary = null }, 4 * BlockBytes, priorFinals, [new TraceEvent(@"D:\game\prior.pak", 0, BlockBytes)]); // 열쇠가 없으면 기존 예열 범위
+        JObject firstLoad = BuildWait(withKey, 4 * BlockBytes, keyedFinals); // 첫 로딩 키가 있으면 그 범위
+        JObject prior = BuildWait(onlyImage with { WaitSummary = null }, 4 * BlockBytes, priorFinals, [new TraceEvent(@"D:\game\prior.pak", 0, BlockBytes)]); // 키가 없으면 기존 예열 범위
 
         Assert.Equal("load_phases", firstLoad["source"]);
         Assert.Equal([(keyed, BlockBytes)], Spans(firstLoad).Select(span => (span.Path, span.Bytes)));

@@ -5,7 +5,7 @@
 
 use super::wide;
 use crate::constants::{CACHE_HIT_MAX_MS, GUARDED_READ_BYTES, REREAD_COPY_BUFFER_BYTES, REREAD_SYNC_MISS_MS};
-use crate::guarded_walk::{is_cache_hit, GuardedReadBackend, ReadObservation, ReadResult};
+use crate::guarded_walk::{is_cache_hit, is_undecided, GuardedReadBackend, ReadObservation, ReadResult};
 use crate::guarded_walk::{SkipReason, StopCheck};
 use crate::plan::{is_under, SetData, SetFile};
 use std::cell::UnsafeCell;
@@ -430,18 +430,29 @@ impl GuardedFile {
 
         // 호출 직후 완료돼 있어도 호출이 오래 걸렸으면 디스크 읽기입니다 (읽는 스레드가 밀린 사이에 끝났을 수 있음).
         let pending_at_return = error == ERROR_IO_PENDING || status_at_return == STATUS_PENDING;
-        // 캐시에서 완료되는 겹친 읽기는 ReadFile 가 대기 중으로 돌아온 직후에 끝날 수 있습니다.
+        // 캐시에서 완료되는 비동기 읽기는 ReadFile 가 대기 중으로 돌아온 직후에 끝날 수 있습니다.
         // R4 는 반환 당시 판정을 그대로 쓰므로 여기서는 상태만 다시 관측합니다.
         let status_at_check = unsafe { std::ptr::read_volatile(std::ptr::addr_of!((*overlapped).internal)) };
         let completed_at_check = status_at_check != STATUS_PENDING;
         let checked_ms = started.elapsed().as_secs_f64() * 1000.0;
         let cache_hit_max_ms = if shared.reread { REREAD_SYNC_MISS_MS } else { CACHE_HIT_MAX_MS };
         let cache_hit = is_cache_hit(pending_at_return, completed_at_check, issue_ms, checked_ms, cache_hit_max_ms, shared.reread);
-        let mut observation = ReadObservation { cache_hit, elapsed_ms: checked_ms, pending_at_return, issue_ms, cancel_wait_ms: 0.0 };
+        // 판정 보류: 대기 중으로 반환했고 분류 시점에 완료돼 있었지만 적중 기준은 넘은 읽기 (캐시에서 읽었어도 스레드가 밀리면 이 구간에 들 수 있음)
+        let undecided = shared.reread && is_undecided(cache_hit, pending_at_return, completed_at_check, checked_ms);
+        let mut observation = ReadObservation {
+            cache_hit,
+            elapsed_ms: checked_ms,
+            pending_at_return,
+            issue_ms,
+            cancel_wait_ms: 0.0,
+            undecided,
+            recheckable: shared.reread && !cache_hit && !undecided && completed_at_check,
+            checked_ms,
+        };
         if !cache_hit {
             stop.on_disk_read(u64::from(length)); // 취소 완료를 기다리다 서비스가 끝나도 이 요청은 청구되게 먼저 알립니다.
         }
-        let cancel_started = if cancel_pending && pending_at_return {
+        let cancel_started = if cancel_pending && pending_at_return && !cache_hit && !completed_at_check {
             let started = Instant::now();
             // SAFETY: 이번 읽기 하나만 그 OVERLAPPED 로 취소하며 완료까지 Shared 의 버퍼를 유지합니다.
             unsafe { CancelIoEx(shared.file(), overlapped.cast()) };
@@ -449,7 +460,7 @@ impl GuardedFile {
         } else {
             None
         };
-        if ok == 0 || (cancel_pending && pending_at_return) {
+        if ok == 0 || cancel_started.is_some() {
             loop {
                 // SAFETY: EV_READ 는 이번 읽기의 OVERLAPPED 에 연결된 수동 초기화 이벤트입니다.
                 let waited = unsafe { WaitForSingleObject(shared.event(EV_READ), 50) };

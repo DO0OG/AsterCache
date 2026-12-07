@@ -105,6 +105,14 @@ pub struct PlayRecord {
     /// 반환 때 대기 중이거나 오류·짧은 읽기여서 캐시 적중으로 확인되지 않은 요청 수.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_unconfirmed_requests: Option<u32>,
+    /// 판정 보류 표본 수: 캐시 적중 기준(0.1 ms)은 넘고 1 ms 미만에 완료된 표본. 크면 적중 기준을 다시 봐야 한다는 신호입니다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_undecided_samples: Option<u32>,
+    /// 미확인 뒤 같은 범위의 다른 위치에서 표본을 다시 읽은 횟수와, 그중 적중이 확인돼 범위를 계속 읽은 횟수.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_rechecks: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_rechecks_survived: Option<u32>,
     /// 디스크로 간 것으로 분류한 요청의 바이트 합: 하루 디스크 읽기 예산에 청구한 양과 같습니다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_miss_request_bytes: Option<u64>,
@@ -218,6 +226,9 @@ mod tests {
             reread_requested_bytes: Some(64 * 1024),
             reread_active_seconds: Some(12.5),
             reread_skipped_reasons: BTreeMap::from([("pagefile_write".to_string(), 3)]),
+            reread_undecided_samples: Some(4),
+            reread_rechecks: Some(3),
+            reread_rechecks_survived: Some(2),
             reread_decisions: BTreeMap::from([("threshold_wait".to_string(), 7)]),
             reread_no_range_candidates_last: Some(0),
             ..PlayRecord::default()
@@ -236,6 +247,8 @@ mod tests {
         assert_eq!(value["reread_requested_bytes"], 64 * 1024);
         assert_eq!(value["reread_active_seconds"], 12.5);
         assert_eq!(value["reread_skipped_reasons"]["pagefile_write"], 3);
+        assert_eq!(value["reread_undecided_samples"], 4);
+        assert_eq!((value["reread_rechecks"].clone(), value["reread_rechecks_survived"].clone()), (3.into(), 2.into()));
         assert_eq!(value["reread_decisions"]["threshold_wait"], 7);
         assert_eq!(value["reread_no_range_candidates_last"], 0);
         assert!(old_value.get("reread_decisions").is_none() && old_value.get("reread_no_range_candidates_last").is_none());

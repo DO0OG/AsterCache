@@ -205,6 +205,12 @@ struct RereadPlayState {
     misses: u32,
     /// 캐시 적중으로 확인되지 않은 요청 수.
     unconfirmed: u32,
+    /// 판정 보류 표본 수와, 범위(파일 번호, 시작 오프셋)별 연속 보류 횟수.
+    undecided_samples: u32,
+    /// 미확인 뒤 다른 위치에서 표본을 다시 읽은 횟수와, 그중 둘째 표본이 적중이어서 범위를 계속 읽은 횟수(재확인에서 적중한 횟수).
+    rechecks: u32,
+    rechecks_survived: u32,
+    undecided_streak: HashMap<(usize, u64), u32>,
     miss_request_bytes: u64,
     /// 게임 시작 때 가져온, 이번 실행에서 예열이 끝난 범위 (파일 번호 → 구간).
     prewarmed: HashMap<u64, BTreeMap<u64, u64>>,
@@ -2193,7 +2199,15 @@ fn reread_summary(state: &RereadPlayState) -> String {
     let active = state.active_seconds.or_else(|| state.started_at.map(|at| at.elapsed().as_secs_f64())).unwrap_or(0.0);
     let skipped = if state.skipped_reasons.is_empty() { "none".to_string() } else { state.skipped_reasons.iter().map(|(reason, n)| format!("{reason}={n}")).collect::<Vec<_>>().join(",") };
     let decisions = if state.decisions.is_empty() { "none".to_string() } else { state.decisions.iter().map(|(name, n)| format!("{name}={n}")).collect::<Vec<_>>().join(",") };
-    format!("active {active:.0} s, {} rounds, cache {} MiB, disk {} KiB, skipped {skipped}, decisions {decisions}", state.rounds, state.cache_hit_bytes >> 20, state.miss_request_bytes >> 10)
+    format!(
+        "active {active:.0} s, {} rounds, cache {} MiB, disk {} KiB, undecided {}, rechecked {}/{}, skipped {skipped}, decisions {decisions}",
+        state.rounds,
+        state.cache_hit_bytes >> 20,
+        state.miss_request_bytes >> 10,
+        state.undecided_samples,
+        state.rechecks_survived,
+        state.rechecks
+    )
 }
 
 fn sync_reread_record(play: &mut PlayState) {
@@ -2227,6 +2241,9 @@ fn sync_reread_record(play: &mut PlayState) {
     record.reread_open_failures = Some(play.reread.open_failures);
     record.reread_misses = Some(play.reread.misses);
     record.reread_unconfirmed_requests = Some(play.reread.unconfirmed);
+    record.reread_undecided_samples = Some(play.reread.undecided_samples);
+    record.reread_rechecks = Some(play.reread.rechecks);
+    record.reread_rechecks_survived = Some(play.reread.rechecks_survived);
     record.reread_miss_request_bytes = Some(play.reread.miss_request_bytes);
     let in_flight = play.reread.ticket.as_ref().map_or(0, |ticket| ticket.requested_bytes.load(std::sync::atomic::Ordering::Acquire));
     record.reread_requested_bytes = Some(play.reread.requested_done.saturating_add(in_flight));
@@ -2251,6 +2268,19 @@ fn absorb_reread_outcome(play: &mut PlayState, outcome: &RereadOutcome, _now_ms:
     play.reread.open_failures = play.reread.open_failures.saturating_add(outcome.open_failures);
     play.reread.misses = play.reread.misses.saturating_add(outcome.misses);
     play.reread.unconfirmed = play.reread.unconfirmed.saturating_add(outcome.unconfirmed_requests);
+    play.reread.undecided_samples = play.reread.undecided_samples.saturating_add(outcome.undecided_samples);
+    play.reread.rechecks = play.reread.rechecks.saturating_add(outcome.rechecks);
+    play.reread.rechecks_survived = play.reread.rechecks_survived.saturating_add(outcome.rechecks_survived);
+    for key in &outcome.confirmed_ranges {
+        play.reread.undecided_streak.remove(key);
+    }
+    for range in &outcome.undecided_ranges {
+        let streak = play.reread.undecided_streak.entry((range.file, range.offset)).or_default();
+        *streak += 1;
+        if *streak >= REREAD_UNDECIDED_LIMIT {
+            play.reread.excluded_ranges.push(*range);
+        }
+    }
     play.reread.cache_hit_bytes = play.reread.cache_hit_bytes.saturating_add(outcome.cache_hits);
     play.reread.miss_request_bytes = play.reread.miss_request_bytes.saturating_add(outcome.miss_bytes);
     if outcome.had_miss {
@@ -2661,6 +2691,41 @@ mod tests {
         let shares = GameShares { games_per_disk: BTreeMap::from([("disk 1".to_string(), 2)]), set_bytes: BTreeMap::new() };
         assert!(ledger.games.get("g").map_or(true, |game| game.read_bytes_today_by_disk.is_empty()));
         assert_eq!(ledger.game_room("g", &play.reread.disks, &shares).0, DAILY_DISK_READ_BYTES / 2);
+    }
+
+    #[test]
+    fn r4_a_range_is_excluded_only_after_consecutive_undecided_samples_and_a_hit_resets_the_count() {
+        let range = Range { file: 0, offset: 0, length: GUARDED_READ_BYTES, grade: 1 };
+        let ticket = |generation| {
+            Some(RereadTicket {
+                generation,
+                requested_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                disk_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                billed_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            })
+        };
+        let undecided = |generation| RereadOutcome { generation, undecided_samples: 1, undecided_ranges: vec![range], ..RereadOutcome::default() };
+        let hit = |generation| RereadOutcome { generation, confirmed_ranges: vec![(0, 0)], ..RereadOutcome::default() };
+        let mut play = bare_play("g");
+        play.reread.started = true;
+        // 보류는 제외하지 않고, 다음 회차에 다시 후보가 됨. 연속 횟수에 닿으면 제외됨
+        for generation in 1..REREAD_UNDECIDED_LIMIT as u64 {
+            play.reread.ticket = ticket(generation);
+            absorb_reread_outcome(&mut play, &undecided(generation), 0);
+            assert!(play.reread.excluded_ranges.is_empty(), "보류 {generation}회는 제외하지 않음");
+        }
+        // 중간에 캐시 적중으로 확인되면 연속 횟수가 처음부터 다시 시작됨
+        play.reread.ticket = ticket(10);
+        absorb_reread_outcome(&mut play, &hit(10), 0);
+        for generation in 11..11 + REREAD_UNDECIDED_LIMIT as u64 - 1 {
+            play.reread.ticket = ticket(generation);
+            absorb_reread_outcome(&mut play, &undecided(generation), 0);
+        }
+        assert!(play.reread.excluded_ranges.is_empty());
+        play.reread.ticket = ticket(20);
+        absorb_reread_outcome(&mut play, &undecided(20), 0);
+        assert_eq!(play.reread.excluded_ranges, [range], "연속 보류가 상수에 닿으면 제외");
+        assert_eq!(play.reread.undecided_samples, 2 * REREAD_UNDECIDED_LIMIT - 1);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! 겹친 읽기로 게임이 실행 중이 아닐 때의 범위 목록을 예열하고 캐시 점검을 하는 순수한 순회 규칙입니다.
 
-use crate::constants::{GUARDED_READ_BYTES, MIB, PROBE_MISS_COST_BYTES};
+use crate::constants::{CACHE_HIT_MAX_MS, GUARDED_READ_BYTES, MIB, PROBE_MISS_COST_BYTES, REREAD_PENDING_HIT_MAX_MS};
 use crate::plan::{Range, SetData};
 use crate::probe_rules::Sample;
 use std::collections::{BTreeMap, HashSet};
@@ -15,6 +15,12 @@ pub struct ReadObservation {
     pub issue_ms: f64,
     /// R4 에서 대기 중인 요청을 취소한 뒤 완료까지 기다린 시간.
     pub cancel_wait_ms: f64,
+    /// R4 전용 판정 보류: 반환 때 대기 중이었고 분류 시점에는 완료돼 있었지만 캐시 적중 기준(`REREAD_PENDING_HIT_MAX_MS`)은 넘고 1 ms 미만인 읽기. 적중으로 세지 않되 그 범위를 제외하지는 않습니다.
+    pub undecided: bool,
+    /// R4 전용: 캐시 적중도 판정 보류도 아니지만 분류 시점에 읽기가 이미 완료돼 있었는가(스레드가 밀려 늦었을 수 있음). 같은 범위의 다른 위치에서 표본을 한 번 더 읽어 확인합니다.
+    pub recheckable: bool,
+    /// 분류에 쓴 값: 호출 직전부터 완료 여부를 다시 읽은 직후까지의 시간(실측용). `elapsed_ms` 는 완료를 기다린 뒤 갱신됩니다.
+    pub checked_ms: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -31,13 +37,21 @@ pub trait GuardedReadBackend {
     fn read_at(&mut self, session: &mut Self::Session, offset: u64, length: u32, processed_bytes: u64, stop: &mut dyn StopCheck) -> ReadResult;
 }
 
-/// 게임이 실행 중이 아닐 때의 읽기는 분류 시점에 완료됐고 호출부터 그 시점까지 짧으면 캐시 적중입니다. R4 는 반환 때 대기 중이 아니고 호출도 짧아야 캐시 적중입니다.
+/// 게임이 실행 중이 아닐 때의 읽기는 분류 시점에 완료됐고 호출부터 그 시점까지 짧으면 캐시 적중입니다.
+/// R4 는 분류 시점에 완료돼 있어야 하고, 반환 때 대기 중이 아니었으면 호출이 짧아야(`max_ms`), 대기 중이었으면 분류 시점까지 `REREAD_PENDING_HIT_MAX_MS` 미만이어야 합니다.
+/// 비동기 핸들의 캐시 읽기는 반환 때 대기 중으로 보이는데, 실측에서 수 마이크로초 안에 끝났고 캐시에 없는 읽기는 100 마이크로초 이상 걸렸습니다.
 pub fn is_cache_hit(pending_at_return: bool, completed_at_check: bool, issue_ms: f64, elapsed_ms: f64, max_ms: f64, reread: bool) -> bool {
     if reread {
-        !pending_at_return && completed_at_check && issue_ms < max_ms
+        completed_at_check && if pending_at_return { elapsed_ms < REREAD_PENDING_HIT_MAX_MS } else { issue_ms < max_ms }
     } else {
         completed_at_check && elapsed_ms < max_ms
     }
+}
+
+/// R4 판정 보류: 캐시 적중은 아니지만 대기 중으로 반환한 뒤 분류 시점에 완료돼 있었고 `CACHE_HIT_MAX_MS`(1 ms) 미만인 읽기.
+/// 캐시에서 읽었어도 스레드가 밀리면 이 구간에 들 수 있고, 하드디스크에서 디스크로 간 읽기는 보통 이 구간을 넘습니다.
+pub fn is_undecided(cache_hit: bool, pending_at_return: bool, completed_at_check: bool, elapsed_ms: f64) -> bool {
+    !cache_hit && pending_at_return && completed_at_check && elapsed_ms < CACHE_HIT_MAX_MS
 }
 
 #[derive(Debug)]
@@ -608,7 +622,16 @@ mod tests {
             }
             self.read_offsets.push((*session, offset));
             let cache_hit = self.hits.pop().unwrap_or(false);
-            ReadResult::Completed(ReadObservation { cache_hit, elapsed_ms: if cache_hit { 1.0 } else { 250.0 }, pending_at_return: !cache_hit, issue_ms: 0.0, cancel_wait_ms: 0.0 })
+            ReadResult::Completed(ReadObservation {
+                cache_hit,
+                elapsed_ms: if cache_hit { 1.0 } else { 250.0 },
+                pending_at_return: !cache_hit,
+                issue_ms: 0.0,
+                cancel_wait_ms: 0.0,
+                undecided: false,
+                recheckable: false,
+                checked_ms: 0.0,
+            })
         }
     }
 
@@ -634,13 +657,21 @@ mod tests {
     }
 
     #[test]
-    fn idle_reads_that_complete_before_classification_count_as_hits_but_reread_keeps_its_pending_rule() {
+    fn idle_reads_that_complete_before_classification_count_as_hits_but_reread_counts_a_pending_return_as_a_hit_only_when_it_finishes_quickly() {
         assert!(is_cache_hit(false, true, 0.05, 0.05, 1.0, false));
         assert!(is_cache_hit(true, true, 0.05, 0.2, 1.0, false), "펜딩 반환 뒤 확인 전에 완료된 짧은 유휴 읽기");
         assert!(!is_cache_hit(true, false, 0.05, 0.05, 1.0, false));
         assert!(!is_cache_hit(true, true, 0.05, 1.0, 1.0, false)); // 확인까지 문턱 이상 걸렸으면 디스크 읽기
         assert!(is_cache_hit(false, true, 0.05, 0.05, 1.0, true));
-        assert!(!is_cache_hit(true, true, 0.01, 0.02, 1.0, true)); // R4 는 반환 때 대기 중이면 기존처럼 빗나감
+        assert!(is_cache_hit(true, true, 0.01, 0.02, 1.0, true), "R4: 반환 때 대기 중이어도 분류 시점까지 짧게 끝났으면 캐시 적중");
+        assert!(!is_cache_hit(true, true, 0.01, 0.2, 1.0, true), "R4: 대기 중이었고 분류 시점까지 0.1 ms 이상 걸렸으면 디스크 읽기일 수 있음");
+        assert!(!is_cache_hit(true, false, 0.01, 0.02, 1.0, true), "R4: 분류 시점에 완료되지 않았으면 빗나감");
+        // 세 구간: 0.1 ms 미만은 적중, 0.1 ms 이상 1 ms 미만에 완료가 확인되면 판정 보류, 1 ms 이상이거나 완료 미확인은 미확인
+        assert!(is_cache_hit(true, true, 0.01, 0.099, 1.0, true) && !is_undecided(true, true, true, 0.099));
+        assert!(!is_cache_hit(true, true, 0.01, 0.5, 1.0, true) && is_undecided(false, true, true, 0.5));
+        assert!(!is_undecided(false, true, true, 1.0), "1 ms 이상은 미확인");
+        assert!(!is_undecided(false, true, false, 0.5), "완료가 확인되지 않았으면 미확인");
+        assert!(!is_undecided(false, false, true, 0.5), "대기 중으로 반환하지 않은 느린 읽기는 디스크 읽기");
         assert!(!is_cache_hit(false, true, 1.0, 1.0, 1.0, true));
     }
 

@@ -61,8 +61,6 @@ pub struct Tracker {
     overlap: bool,
     /// 진행 중인 플레이의 게임 프로세스가 가장 최근의 완전한 표본에 하나라도 있었는가 (20초 유예와 별개로, 게임 시작 시 접근을 바로 멈추는 데 씀).
     present_now: bool,
-    /// 완전한 프로세스 표본에 업데이트 프로세스가 현재 있는 게임.
-    update_present: HashSet<String>,
     read_last: HashMap<Key, u64>,
     last_sample_ms: Option<u64>,
 }
@@ -80,11 +78,6 @@ impl Tracker {
     /// 진행 중인 플레이의 게임 프로세스가 가장 최근의 완전한 표본에 있었는가 (플레이가 없으면 false).
     pub fn game_present_now(&self) -> bool {
         self.play.is_some() && self.present_now
-    }
-
-    /// 시작 전부터 실행 중이던 것을 포함해, 현재 표본에 게임 업데이트 프로세스가 있는가.
-    pub fn has_update_process(&self, game: &str) -> bool {
-        self.update_present.contains(game)
     }
 
     /// 지금 등록 게임이 하나라도 실행 중인가 (진행 중인 플레이, 시작 때 이미 실행 중이던 게임, 끝난 뒤 남은 게임).
@@ -107,7 +100,6 @@ impl Tracker {
         out.elapsed_ms = self.last_sample_ms.map_or(0, |t| now_ms.saturating_sub(t));
         self.last_sample_ms = Some(now_ms);
         let running = running_games(plan, procs);
-        self.update_present = plan.games.iter().filter(|game| procs.iter().any(|proc| game.update_process_names.contains(&proc.name))).map(|game| game.name.clone()).collect();
 
         let mut new_updates = Vec::new();
         if !self.first_observed {

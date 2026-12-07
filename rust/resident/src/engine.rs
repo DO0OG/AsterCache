@@ -715,7 +715,7 @@ impl<'a> Engine<'a> {
             return;
         }
         p.update_started = true;
-        self.stop_reread(&mut p, "update_process");
+        self.stop_reread(&mut p, "update_process_started");
         self.play = Some(p);
     }
 
@@ -1064,6 +1064,11 @@ impl<'a> Engine<'a> {
         self.play = Some(play);
     }
 
+    /// 이 플레이 도중 업데이트 프로세스가 새로 시작되었는가(플레이가 시작된 표본에서 함께 발견된 경우도 포함). 게임 시작 전부터 실행 중이던 런처는 해당하지 않습니다(런처는 게임을 하는 내내 실행 중임).
+    fn update_started_during_play(&self, play: &PlayState) -> bool {
+        play.update_started || self.world.pending.iter().any(|e| matches!(e, Event::UpdateProcessStarted { game } if game == &play.game))
+    }
+
     fn reread_stop_gate(&mut self, play: &PlayState, plan: &Plan, now_ms: u64) -> Option<&'static str> {
         // 캐시에서 끝난 것으로 분류돼 청구되지 않은 요청도 플레이당 누적 상한을 넘으면 멈춥니다.
         if play.reread.requested_done >= REREAD_PLAY_TOTAL_REQUEST_CAP_BYTES {
@@ -1101,8 +1106,8 @@ impl<'a> Engine<'a> {
         if self.world.tracker.overlapping() {
             return Some("overlapping_game_processes");
         }
-        if play.update_started || self.world.tracker.has_update_process(&play.game) || self.world.pending.iter().any(|e| matches!(e, Event::UpdateProcessStarted { game } if game == &play.game)) {
-            return Some("update_process_present");
+        if self.update_started_during_play(play) {
+            return Some("update_process_started");
         }
         if play.files_changed || self.world.changed.contains_key(&play.game) || self.world.unwatched.contains(&play.game) {
             return Some("set_file_changed_or_unwatched");
@@ -2371,6 +2376,53 @@ mod tests {
         assert_eq!(engine.reread_stop_gate(&play, &plan, 0), Some("play_request_total_cap_64_gib"));
         play.reread.requested_done = REREAD_PLAY_TOTAL_REQUEST_CAP_BYTES - 1;
         assert_ne!(engine.reread_stop_gate(&play, &plan, 0), Some("play_request_total_cap_64_gib"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r4_a_launcher_running_before_the_play_does_not_stop_the_reread_but_one_started_during_it_does() {
+        let dir = temp_dir("update_gate");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), b"{}").unwrap();
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let mut plan = crate::plan::parse(EXAMPLE).unwrap();
+        plan.config_stamp = config_stamp(&dir).unwrap();
+        let plan = Arc::new(plan);
+        let game = plan.games.iter().find(|g| g.name == "Call of Duty").unwrap();
+        engine.plan_active = true;
+        engine.world.sample = SampleState::Fresh;
+        engine.world.last_poll_ms = 1_000;
+        engine.reread_gates.insert(game.name.clone(), Arc::new(PublishGate::new()));
+        let proc = |pid: u32, name: &str| crate::tracker::ProcSample { pid, create_time: 1, name: name.to_lowercase(), read_bytes: 0 };
+        let base = vec![proc(4, "system"), proc(100, "explorer.exe")];
+        let with = |extra: &[crate::tracker::ProcSample]| [base.clone(), extra.to_vec()].concat();
+        let launcher = proc(10, "steam.exe");
+        let cod = proc(20, "cod.exe");
+
+        // 런처가 게임보다 먼저 실행 중이던 플레이: 새로 시작된 업데이트 프로세스가 없으므로 업데이트 사유로 멈추지 않음
+        let _ = engine.world.tracker.observe(0, 0, &plan, &with(&[launcher.clone()]));
+        let seen = engine.world.tracker.observe(500, 0, &plan, &with(&[launcher.clone(), cod.clone()]));
+        assert!(seen.events.iter().all(|e| !matches!(e, Event::UpdateProcessStarted { .. })));
+        let new_play = || {
+            let mut play = bare_play(&game.name);
+            play.record.plan_generation = plan.generation;
+            play.plan_config_stamp = Some(plan.config_stamp);
+            play.set_fingerprint = game.set.as_ref().map(|set| set.fingerprint);
+            play.reread.started = true;
+            play
+        };
+        let play = new_play();
+        assert_eq!(engine.reread_stop_gate(&play, &plan, 1_000), None);
+
+        // 플레이 도중 다른 업데이트 프로세스가 새로 나타나면 멈춤
+        let seen = engine.world.tracker.observe(1_000, 0, &plan, &with(&[launcher.clone(), cod.clone(), proc(11, "Battle.net.exe")]));
+        engine.world.pending.extend(seen.events);
+        assert_eq!(engine.reread_stop_gate(&play, &plan, 1_000), Some("update_process_started"));
+
+        // 다음 플레이는 다시 허용됨
+        engine.world.pending.clear();
+        assert_eq!(engine.reread_stop_gate(&new_play(), &plan, 1_000), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

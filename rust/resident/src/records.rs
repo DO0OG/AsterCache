@@ -116,6 +116,15 @@ pub struct PlayRecord {
     /// 디스크로 간 것으로 분류한 요청의 바이트 합: 하루 디스크 읽기 예산에 청구한 양과 같습니다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_miss_request_bytes: Option<u64>,
+    /// 일시적인 조건으로 일시 중지한 횟수, 재개한 횟수, 마지막 일시 중지 사유, 일시 중지한 총 시간(초). 옛 기록에는 없습니다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_pause_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_resume_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_last_pause_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_paused_seconds: Option<f64>,
     /// 발행한 요청 바이트의 합: 캐시에서 끝난 것과 디스크로 간 것(`reread_miss_request_bytes`)을 함께 셉니다. 하루 디스크 읽기 예산에는 디스크로 간 것만 청구합니다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_requested_bytes: Option<u64>,
@@ -231,6 +240,10 @@ mod tests {
             reread_rechecks_survived: Some(2),
             reread_decisions: BTreeMap::from([("threshold_wait".to_string(), 7)]),
             reread_no_range_candidates_last: Some(0),
+            reread_pause_count: Some(2),
+            reread_resume_count: Some(1),
+            reread_last_pause_reason: Some("cancel_completion_over_100ms".into()),
+            reread_paused_seconds: Some(180.0),
             ..PlayRecord::default()
         };
         let value: serde_json::Value = serde_json::from_str(&record.to_line()).unwrap();
@@ -251,6 +264,9 @@ mod tests {
         assert_eq!((value["reread_rechecks"].clone(), value["reread_rechecks_survived"].clone()), (3.into(), 2.into()));
         assert_eq!(value["reread_decisions"]["threshold_wait"], 7);
         assert_eq!(value["reread_no_range_candidates_last"], 0);
+        assert_eq!((value["reread_pause_count"].clone(), value["reread_resume_count"].clone(), value["reread_paused_seconds"].clone()), (2.into(), 1.into(), 180.0.into()));
+        assert_eq!(value["reread_last_pause_reason"], "cancel_completion_over_100ms");
+        assert!(old_value.get("reread_pause_count").is_none() && old_value.get("reread_paused_seconds").is_none());
         assert!(old_value.get("reread_decisions").is_none() && old_value.get("reread_no_range_candidates_last").is_none());
         assert!(!PlayRecord::default().to_line().contains("reread_skipped_reasons"), "비어 있으면 줄에 넣지 않음");
     }

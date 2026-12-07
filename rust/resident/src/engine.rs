@@ -17,7 +17,9 @@ use crate::plan_io::{config_stamp, PlanFile, PlanRead};
 use crate::plan_watch::{Input, PlanWatch, Verdict};
 use crate::probe_rules::{lift_gained_nothing, missing_ratio, needs_rewarm, pick_samples, probe_may_request_lift};
 use crate::records::{OpLine, PlayRecord};
-use crate::reread_rules::{decide_round, CandidateCohort, RereadCandidate, RoundDecision, StandbySample};
+use crate::reread_rules::{
+    decide_round, judge_outcome, miss_bytes_in_window, pause_wait_ms, CandidateCohort, OutcomeVerdict, RereadCandidate, RoundDecision, StandbySample, REREAD_DAILY_BUDGET_REASON,
+};
 use crate::stop::{PublishGate, StopSignal};
 use crate::store::Store;
 use crate::timefmt::{day_number, utc_string};
@@ -213,6 +215,19 @@ struct RereadPlayState {
     rechecks_survived: u32,
     undecided_streak: HashMap<(usize, u64), u32>,
     miss_request_bytes: u64,
+    /// 최근 600초의 캐시 미스 요청 길이 계산용: (회차가 끝난 시각 ms, 그 회차의 미스 요청 길이).
+    miss_window: VecDeque<(u64, u64)>,
+    /// 일시 중지 중이면 시작한 시각(ms)과 재개할 수 있게 되는 시각(ms).
+    paused_since_ms: Option<u64>,
+    resume_at_ms: u64,
+    /// 캐시 적중이 있는 정상 회차 없이 이어서 일시 중지한 횟수: 다음 대기 시간을 정합니다.
+    consecutive_pauses: u32,
+    pause_count: u32,
+    resume_count: u32,
+    last_pause_reason: Option<String>,
+    paused_total_ms: u64,
+    /// 마지막 재개 때의 열기 실패 누계: 재개 뒤 열기 실패 상한은 이 값 이후로 셉니다.
+    open_failures_base: u32,
     /// 게임 시작 때 가져온, 이번 실행에서 예열이 끝난 범위 (파일 번호 → 구간).
     prewarmed: HashMap<u64, BTreeMap<u64, u64>>,
 }
@@ -233,6 +248,39 @@ impl RereadPlayState {
 
     fn note_skip(&mut self, reason: &str) {
         *self.skipped_reasons.entry(reason.to_string()).or_default() += 1;
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused_since_ms.is_some()
+    }
+
+    /// 일시 중지를 시작하고 대기 시간(ms)을 돌려줍니다.
+    fn begin_pause(&mut self, reason: &str, now_ms: u64) -> u64 {
+        let wait_ms = pause_wait_ms(self.consecutive_pauses);
+        self.consecutive_pauses = self.consecutive_pauses.saturating_add(1);
+        self.pause_count = self.pause_count.saturating_add(1);
+        self.last_pause_reason = Some(reason.to_string());
+        self.paused_since_ms = Some(now_ms);
+        self.resume_at_ms = now_ms.saturating_add(wait_ms);
+        wait_ms
+    }
+
+    /// 일시 중지한 시간을 누계에 더하고 일시 중지 상태를 끝냅니다 (재개와 플레이 종료가 함께 씁니다).
+    fn end_pause(&mut self, now_ms: u64) {
+        if let Some(since) = self.paused_since_ms.take() {
+            self.paused_total_ms = self.paused_total_ms.saturating_add(now_ms.saturating_sub(since));
+        }
+    }
+
+    /// 재개: 최초 시작 시각·예열 범위·제외 목록·누적 통계는 그대로 두고, 표본 기준과 재개 구간용 카운터(연속 미스, 열기 실패)만 새로 잡습니다.
+    fn resume(&mut self, now_ms: u64) {
+        self.end_pause(now_ms);
+        self.resume_count = self.resume_count.saturating_add(1);
+        self.consecutive_miss_rounds = 0;
+        self.open_failures_base = self.open_failures;
+        self.previous = None;
+        self.last_sample = None;
+        self.last_issue_ms = None;
     }
 }
 
@@ -916,6 +964,27 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// 일시 중지한 다시 읽기를 재개할 수 있는지 봅니다: 대기 시간이 지났고 시작 보류 해제와 같은 검사(게임 프로세스의 최근 읽기 속도와 안전 검사)를 통과하면 재개합니다.
+    /// 통과하지 못하면 다음 엔진 주기에 다시 봅니다. 안전 검사의 다른 사유가 생겼으면 그 사유로 이 플레이의 다시 읽기를 끝냅니다.
+    fn resume_reread_if_ready(&mut self, plan: &Plan, play: &mut PlayState, now_ms: u64) {
+        if now_ms < play.reread.resume_at_ms {
+            return;
+        }
+        let ambiguous = self.world.tracker.play().is_some_and(|p| p.ambiguous);
+        match self.start_blocker_for(plan, &play.game, play, ambiguous) {
+            Some("game_read_rate_already_high") => {}
+            Some(reason) => self.stop_reread(play, reason),
+            None => {
+                let paused_s = play.reread.paused_since_ms.map_or(0, |since| now_ms.saturating_sub(since) / 1000);
+                play.reread.resume(now_ms);
+                if let Some(worker) = self.reread_worker.as_ref() {
+                    worker.start_sampling();
+                }
+                self.log(&format!("{}: R4 resumed after {paused_s} s", play.game));
+            }
+        }
+    }
+
     /// 게임이 실행된 순간 게임 중 다시 읽기를 켭니다. 매핑을 만들지 않고 게임 시작 시 접근도 하지 않으며,
     /// 읽기는 작업 스레드가 파일 캐시에 있는 범위만 다시 읽습니다 (디스크로 가는 읽기는 확인용 표본뿐).
     fn start_reread(&mut self, game: &Game, play: &mut PlayState) {
@@ -980,6 +1049,12 @@ impl<'a> Engine<'a> {
 
         if let Some(reason) = self.reread_stop_gate(&play, plan, now_ms) {
             self.stop_reread(&mut play, reason);
+            self.play = Some(play);
+            return;
+        }
+        if play.reread.is_paused() {
+            self.resume_reread_if_ready(plan, &mut play, now_ms);
+            sync_reread_record(&mut play);
             self.play = Some(play);
             return;
         }
@@ -1114,11 +1189,11 @@ impl<'a> Engine<'a> {
                     file_indices.sort_unstable();
                     file_indices.dedup();
                     let files = file_indices.into_iter().filter_map(|index| set.files.get(index).cloned().map(|file| (index, file))).collect();
-                    let budget = self.ledger.read_room_of(&play.reread.disks, ReadKind::Background);
-                    let started = self
-                        .reread_worker
-                        .as_mut()
-                        .and_then(|worker| worker.start_round(game.normalized_roots(), files, ranges, budget, play.reread.miss_request_bytes, play.reread.open_failures, publish_gate));
+                    let budget = self.ledger.read_room_of(&play.reread.disks, ReadKind::InPlay);
+                    let miss_used = miss_bytes_in_window(&mut play.reread.miss_window, now_ms);
+                    let started = self.reread_worker.as_mut().and_then(|worker| {
+                        worker.start_round(game.normalized_roots(), files, ranges, budget, miss_used, play.reread.open_failures.saturating_sub(play.reread.open_failures_base), publish_gate)
+                    });
                     if let Some(ticket) = started {
                         play.reread.ticket = Some(ticket);
                         play.reread.resume_ranges = remaining_resume;
@@ -1225,6 +1300,7 @@ impl<'a> Engine<'a> {
             return;
         }
         play.reread.stopped = true;
+        play.reread.end_pause(self.now_ms());
         play.reread.active_seconds = play.reread.started_at.map(|at| at.elapsed().as_secs_f64());
         play.reread.stop_reason = Some(reason.to_string());
         if let Some(worker) = self.reread_worker.as_mut() {
@@ -1279,13 +1355,27 @@ impl<'a> Engine<'a> {
 
     fn apply_reread_outcome(&mut self, outcome: RereadOutcome, now_ms: u64) {
         let mut active_stop = None;
+        let mut pause_log = None;
         if let Some(play) = self.play.as_mut().filter(|play| play.reread.ticket.as_ref().is_some_and(|ticket| ticket.generation == outcome.generation)) {
-            active_stop = absorb_reread_outcome(play, &outcome, now_ms).map(|reason| reread_stop_reason(&self.ledger, &play.reread.disks, reason));
+            match absorb_reread_outcome(play, &outcome, now_ms) {
+                OutcomeVerdict::Stop(reason) => active_stop = Some(reread_stop_reason(&self.ledger, &play.reread.disks, reason)),
+                OutcomeVerdict::Pause(reason) => {
+                    let wait_ms = play.reread.begin_pause(reason, now_ms);
+                    if let Some(worker) = self.reread_worker.as_ref() {
+                        worker.stop_sampling();
+                    }
+                    pause_log = Some(format!("{}: R4 paused ({reason}), resumes after {} s at the earliest", play.game, wait_ms / 1000));
+                }
+                OutcomeVerdict::Continue => {}
+            }
             if let Some(worker) = self.reread_worker.as_ref() {
                 worker.discard_samples();
             }
         } else if let Some(play) = self.reread_finishing.iter_mut().find(|play| play.reread.ticket.as_ref().is_some_and(|ticket| ticket.generation == outcome.generation)) {
             let _ = absorb_reread_outcome(play, &outcome, now_ms);
+        }
+        if let Some(line) = pause_log {
+            self.log(&line);
         }
         if let Some(reason) = active_stop {
             if let Some(mut play) = self.play.take() {
@@ -2215,7 +2305,7 @@ fn bill_reread_requests(play: &mut PlayState, ledger: &mut Ledger) -> bool {
     if delta == 0 {
         return false;
     }
-    ledger.add_read_to(&play.reread.disks, delta, ReadKind::Background);
+    ledger.add_read_to(&play.reread.disks, delta, ReadKind::InPlay);
     true
 }
 
@@ -2225,13 +2315,15 @@ fn reread_summary(state: &RereadPlayState) -> String {
     let skipped = if state.skipped_reasons.is_empty() { "none".to_string() } else { state.skipped_reasons.iter().map(|(reason, n)| format!("{reason}={n}")).collect::<Vec<_>>().join(",") };
     let decisions = if state.decisions.is_empty() { "none".to_string() } else { state.decisions.iter().map(|(name, n)| format!("{name}={n}")).collect::<Vec<_>>().join(",") };
     format!(
-        "active {active:.0} s, {} rounds, cache {} MiB, disk {} KiB, undecided {}, rechecked {}/{}, skipped {skipped}, decisions {decisions}",
+        "active {active:.0} s, {} rounds, cache {} MiB, disk {} KiB, undecided {}, rechecked {}/{}, paused {}x resumed {}x, skipped {skipped}, decisions {decisions}",
         state.rounds,
         state.cache_hit_bytes >> 20,
         state.miss_request_bytes >> 10,
         state.undecided_samples,
         state.rechecks_survived,
-        state.rechecks
+        state.rechecks,
+        state.pause_count,
+        state.resume_count
     )
 }
 
@@ -2270,6 +2362,10 @@ fn sync_reread_record(play: &mut PlayState) {
     record.reread_rechecks = Some(play.reread.rechecks);
     record.reread_rechecks_survived = Some(play.reread.rechecks_survived);
     record.reread_miss_request_bytes = Some(play.reread.miss_request_bytes);
+    record.reread_pause_count = Some(play.reread.pause_count);
+    record.reread_resume_count = Some(play.reread.resume_count);
+    record.reread_last_pause_reason = play.reread.last_pause_reason.clone();
+    record.reread_paused_seconds = Some(play.reread.paused_total_ms as f64 / 1000.0);
     let in_flight = play.reread.ticket.as_ref().map_or(0, |ticket| ticket.requested_bytes.load(std::sync::atomic::Ordering::Acquire));
     record.reread_requested_bytes = Some(play.reread.requested_done.saturating_add(in_flight));
     record.reread_active_seconds = play.reread.active_seconds.or_else(|| play.reread.started_at.map(|at| at.elapsed().as_secs_f64()));
@@ -2278,22 +2374,19 @@ fn sync_reread_record(play: &mut PlayState) {
     record.reread_no_range_candidates_last = play.reread.no_range_candidates_last;
 }
 
-/// `absorb_reread_outcome` 이 하루 읽기 상한으로 멈췄다고 알리는 값: 어느 상한인지는 `reread_stop_reason` 이 정합니다.
-const REREAD_DAILY_BUDGET_REASON: &str = "daily_read_budget_exhausted";
-
-/// 하루 읽기 상한으로 멈춘 다시 읽기의 사유를 실제로 걸린 상한으로 바꿉니다: 배경 상한이면 `background_daily_read_budget_exhausted`, 디스크 전체 상한이면 `read_budget_exhausted`
-/// (예열과 같은 두 문자열). 정산이 끝난 뒤에 부르므로 장부의 남은 양이 멈춘 때의 값입니다. 다른 사유는 그대로 돌려줍니다.
+/// 하루 읽기 상한으로 멈춘 다시 읽기의 사유를 실제로 걸린 상한으로 바꿉니다. 게임 중 다시 읽기는 디스크 전체 상한에만 청구하므로 `read_budget_exhausted`
+/// (예열과 같은 문자열)입니다. 정산이 끝난 뒤에 부르므로 장부의 남은 양이 멈춘 때의 값입니다. 다른 사유는 그대로 돌려줍니다.
 fn reread_stop_reason(ledger: &Ledger, disks: &[String], reason: &'static str) -> &'static str {
     if reason == REREAD_DAILY_BUDGET_REASON {
-        ledger.read_room_and_stop(disks, ReadKind::Background).1.label()
+        ledger.read_room_and_stop(disks, ReadKind::InPlay).1.label()
     } else {
         reason
     }
 }
 
-fn absorb_reread_outcome(play: &mut PlayState, outcome: &RereadOutcome, _now_ms: u64) -> Option<&'static str> {
+fn absorb_reread_outcome(play: &mut PlayState, outcome: &RereadOutcome, now_ms: u64) -> OutcomeVerdict {
     if !play.reread.ticket.as_ref().is_some_and(|ticket| ticket.generation == outcome.generation) {
-        return None;
+        return OutcomeVerdict::Continue;
     }
     play.reread.ticket = None;
     play.reread.previous = None;
@@ -2321,6 +2414,9 @@ fn absorb_reread_outcome(play: &mut PlayState, outcome: &RereadOutcome, _now_ms:
     }
     play.reread.cache_hit_bytes = play.reread.cache_hit_bytes.saturating_add(outcome.cache_hits);
     play.reread.miss_request_bytes = play.reread.miss_request_bytes.saturating_add(outcome.miss_bytes);
+    if outcome.miss_bytes > 0 {
+        play.reread.miss_window.push_back((now_ms, outcome.miss_bytes));
+    }
     if outcome.had_miss {
         play.reread.consecutive_miss_rounds = play.reread.consecutive_miss_rounds.saturating_add(1);
     } else if !outcome.had_miss {
@@ -2330,23 +2426,13 @@ fn absorb_reread_outcome(play: &mut PlayState, outcome: &RereadOutcome, _now_ms:
     play.reread.excluded_ranges.extend(outcome.excluded_ranges.iter().copied());
     play.reread.resume_ranges.extend(outcome.resume_ranges.iter().copied());
 
-    let stop_reason = if outcome.cancel_wait_max_ms > REREAD_CANCEL_MAX_MS as f64 {
-        Some("cancel_completion_over_100ms")
-    } else if outcome.opened_files > 0 && u64::from(outcome.oplock_rejected) * 2 > u64::from(outcome.opened_files) {
-        Some("oplock_not_granted_for_most_files")
-    } else if outcome.stopped_reason == Some("play_miss_budget") {
-        Some("miss_request_budget_16_mib")
-    } else if outcome.budget_exhausted {
-        Some(REREAD_DAILY_BUDGET_REASON)
-    } else if outcome.stop_play {
-        Some(outcome.stopped_reason.unwrap_or("reread_worker_stopped"))
-    } else if play.reread.consecutive_miss_rounds >= 2 {
-        Some("two_consecutive_missed_rounds")
-    } else {
-        None
-    };
+    let verdict = judge_outcome(outcome, play.reread.consecutive_miss_rounds);
+    // 캐시 적중이 있고 일시 중지 사유 없이 끝난 회차가 나오면 다음 일시 중지의 대기 시간을 60초로 되돌립니다.
+    if verdict == OutcomeVerdict::Continue && outcome.cache_hits > 0 {
+        play.reread.consecutive_pauses = 0;
+    }
     sync_reread_record(play);
-    stop_reason
+    verdict
 }
 
 #[cfg(test)]
@@ -2606,6 +2692,68 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// 일시 중지한 플레이를 가진 엔진: 대기 시간(`resume_at_ms`)이 이미 지난 상태이고 게임 읽기 속도는 높습니다.
+    fn paused_reread_setup<'a>(dir: &std::path::Path, stop: &'a StopSignal) -> (Engine<'a>, Plan) {
+        let (mut engine, plan, mut play) = deferred_start_setup(dir, stop);
+        play.start_retry_after_load = false;
+        play.set_fingerprint = plan.games.iter().find(|g| g.name == "Call of Duty").and_then(|g| g.set.as_ref()).map(|set| set.fingerprint);
+        play.reread.started = true;
+        play.reread.begin_pause("cancel_completion_over_100ms", 0);
+        play.reread.resume_at_ms = 0;
+        engine.play = Some(play);
+        (engine, plan)
+    }
+
+    #[test]
+    fn r4_a_paused_reread_waits_for_the_wait_time_and_for_the_game_read_rate_to_fall_then_resumes() {
+        let dir = temp_dir("pause_resume");
+        let stop = StopSignal::new();
+        let (mut engine, plan) = paused_reread_setup(&dir, &stop);
+        let now = engine.now_ms();
+        engine.play.as_mut().unwrap().reread.resume_at_ms = now + 60_000;
+        engine.maintain_reread(now, &plan);
+        let reread = &engine.play.as_ref().unwrap().reread;
+        assert!(reread.is_paused() && !reread.stopped, "대기 시간 안에는 계속 일시 중지");
+
+        engine.play.as_mut().unwrap().reread.resume_at_ms = 0;
+        engine.maintain_reread(now, &plan);
+        assert!(engine.play.as_ref().unwrap().reread.is_paused(), "게임 읽기가 많으면 다음 주기에 다시 봄");
+
+        engine.play.as_mut().unwrap().load.record(7_000, 0, 6_000);
+        engine.maintain_reread(now, &plan);
+        let reread = &engine.play.as_ref().unwrap().reread;
+        assert!(!reread.is_paused() && !reread.stopped && reread.resume_count == 1);
+        assert!(reread.previous.is_none() && reread.last_issue_ms.is_none(), "표본 기준은 새로 잡음");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r4_the_safety_checks_still_end_the_whole_play_while_it_is_paused() {
+        let dir = temp_dir("pause_safety");
+        let stop = StopSignal::new();
+        let (mut engine, plan) = paused_reread_setup(&dir, &stop);
+        let now = engine.now_ms();
+        engine.play.as_mut().unwrap().update_started = true;
+        engine.maintain_reread(now, &plan);
+        let reread = &engine.play.as_ref().unwrap().reread;
+        assert!(reread.stopped && !reread.is_paused());
+        assert_eq!(reread.stop_reason.as_deref(), Some("update_process_started"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r4_a_play_ended_while_paused_counts_the_paused_time() {
+        let dir = temp_dir("pause_game_exit");
+        let stop = StopSignal::new();
+        let (mut engine, _plan) = paused_reread_setup(&dir, &stop);
+        let mut play = engine.play.take().unwrap();
+        engine.stop_reread(&mut play, "game_exit");
+        assert!(!play.reread.is_paused());
+        assert_eq!(play.record.reread_stop_reason.as_deref(), Some("game_exit"));
+        assert!(play.record.reread_paused_seconds.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn r4_a_deferred_start_is_dropped_when_an_update_process_started_while_waiting() {
         let dir = temp_dir("deferred_update");
@@ -2725,10 +2873,12 @@ mod tests {
         assert_eq!(ledger.disks["disk 1"].read_bytes_today, 7 * GUARDED_READ_BYTES, "두 번째 티켓도 이어서 청구합니다");
         assert!(!bill_reread_requests(&mut play, &mut ledger));
 
-        // R4 는 디스크 전체와 배경 합계에 들어가고 게임별 누계는 건드리지 않음
+        // 게임 중 다시 읽기는 디스크 전체 합계에만 들어가고 배경 합계와 게임별 누계는 건드리지 않음
         assert!(ledger.games.get("g").map_or(true, |game| game.read_bytes_today_by_disk.is_empty()));
-        assert_eq!(ledger.disks["disk 1"].background_bytes_today, 7 * GUARDED_READ_BYTES);
-        assert_eq!(ledger.read_room_of(&play.reread.disks, ReadKind::Background), BACKGROUND_DAILY_DISK_READ_BYTES - 7 * GUARDED_READ_BYTES);
+        assert_eq!(ledger.disks["disk 1"].read_bytes_today, 7 * GUARDED_READ_BYTES);
+        assert_eq!(ledger.disks["disk 1"].background_bytes_today, 0);
+        assert_eq!(ledger.read_room_of(&play.reread.disks, ReadKind::InPlay), DAILY_DISK_READ_BYTES - 7 * GUARDED_READ_BYTES);
+        assert_eq!(ledger.read_room_of(&play.reread.disks, ReadKind::Background), BACKGROUND_DAILY_DISK_READ_BYTES);
     }
 
     #[test]
@@ -2766,49 +2916,100 @@ mod tests {
         assert_eq!(play.reread.undecided_samples, 2 * REREAD_UNDECIDED_LIMIT - 1);
     }
 
-    #[test]
-    fn r4_two_missed_rounds_or_a_slow_cancel_stop_the_play() {
-        let miss = |generation| RereadOutcome { generation, miss_bytes: GUARDED_READ_BYTES, misses: 1, had_miss: true, ..RereadOutcome::default() };
-        let mut play = bare_play("g");
-        play.reread.started = true;
-        play.reread.ticket = Some(RereadTicket {
-            generation: 1,
+    fn ticket(generation: u64) -> Option<RereadTicket> {
+        Some(RereadTicket {
+            generation,
             requested_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             disk_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             billed_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        });
-        assert_eq!(absorb_reread_outcome(&mut play, &miss(1), 0), None);
-        assert_eq!(play.reread.consecutive_miss_rounds, 1);
-        play.reread.ticket = Some(RereadTicket {
-            generation: 2,
-            requested_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            disk_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            billed_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        });
-        assert_eq!(absorb_reread_outcome(&mut play, &miss(2), 0), Some("two_consecutive_missed_rounds"));
+        })
+    }
 
-        play.reread.ticket = Some(RereadTicket {
-            generation: 3,
-            requested_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            disk_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            billed_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        });
-        let slow = RereadOutcome { generation: 3, cancel_wait_max_ms: (REREAD_CANCEL_MAX_MS + 1) as f64, ..RereadOutcome::default() };
-        assert_eq!(absorb_reread_outcome(&mut play, &slow, 0), Some("cancel_completion_over_100ms"));
+    /// 회차 하나를 받아들여 판정을 돌려줍니다 (일시 중지 판정이면 엔진처럼 일시 중지를 시작함).
+    fn absorb_and_pause(play: &mut PlayState, outcome: &RereadOutcome, now_ms: u64) -> OutcomeVerdict {
+        play.reread.ticket = ticket(outcome.generation);
+        let verdict = absorb_reread_outcome(play, outcome, now_ms);
+        if let OutcomeVerdict::Pause(reason) = verdict {
+            play.reread.begin_pause(reason, now_ms);
+        }
+        verdict
     }
 
     #[test]
-    fn r4_stops_when_rh_is_rejected_for_most_files_in_a_round() {
+    fn r4_two_missed_rounds_or_a_slow_cancel_pause_the_play() {
+        let miss = |generation| RereadOutcome { generation, miss_bytes: GUARDED_READ_BYTES, misses: 1, had_miss: true, ..RereadOutcome::default() };
         let mut play = bare_play("g");
         play.reread.started = true;
-        play.reread.ticket = Some(RereadTicket {
-            generation: 9,
-            requested_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            disk_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            billed_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        });
+        assert_eq!(absorb_and_pause(&mut play, &miss(1), 0), OutcomeVerdict::Continue);
+        assert_eq!(play.reread.consecutive_miss_rounds, 1);
+        assert_eq!(play.reread.miss_window, [(0, GUARDED_READ_BYTES)], "최근 600초 합계용 항목이 쌓임");
+        assert_eq!(absorb_and_pause(&mut play, &miss(2), 0), OutcomeVerdict::Pause("two_consecutive_missed_rounds"));
+        play.reread.resume(60_000);
+        assert_eq!(play.reread.consecutive_miss_rounds, 0, "재개하면 연속 미스를 0 으로 되돌림");
+
+        let slow = RereadOutcome { generation: 3, cancel_wait_max_ms: (REREAD_CANCEL_MAX_MS + 1) as f64, ..RereadOutcome::default() };
+        assert_eq!(absorb_and_pause(&mut play, &slow, 60_000), OutcomeVerdict::Pause("cancel_completion_over_100ms"));
+    }
+
+    #[test]
+    fn r4_pauses_when_rh_is_rejected_for_most_files_in_a_round() {
+        let mut play = bare_play("g");
+        play.reread.started = true;
         let outcome = RereadOutcome { generation: 9, opened_files: 3, oplock_rejected: 2, ..RereadOutcome::default() };
-        assert_eq!(absorb_reread_outcome(&mut play, &outcome, 0), Some("oplock_not_granted_for_most_files"));
+        assert_eq!(absorb_and_pause(&mut play, &outcome, 0), OutcomeVerdict::Pause("oplock_not_granted_for_most_files"));
+    }
+
+    #[test]
+    fn r4_the_open_failure_limit_and_the_miss_request_limit_pause_the_play() {
+        let mut play = bare_play("g");
+        play.reread.started = true;
+        let failures = RereadOutcome { generation: 1, stopped_reason: Some("play_open_failure_limit"), stop_play: true, open_failures: 3, ..RereadOutcome::default() };
+        assert_eq!(absorb_and_pause(&mut play, &failures, 0), OutcomeVerdict::Pause("play_open_failure_limit"));
+        play.reread.resume(60_000);
+        assert_eq!((play.reread.open_failures, play.reread.open_failures_base), (3, 3), "재개 뒤 열기 실패 상한은 재개 이후로 셈");
+        let budget = RereadOutcome { generation: 2, stopped_reason: Some("play_miss_budget"), stop_play: true, ..RereadOutcome::default() };
+        assert_eq!(absorb_and_pause(&mut play, &budget, 60_000), OutcomeVerdict::Pause("miss_request_budget_16_mib"));
+    }
+
+    #[test]
+    fn r4_unconfirmed_completion_beats_a_slow_cancel_and_stops_the_whole_play() {
+        let mut play = bare_play("g");
+        play.reread.started = true;
+        let both = RereadOutcome { generation: 1, stopped_reason: Some("unconfirmed_io_completion"), stop_play: true, cancel_wait_max_ms: 500.0, ..RereadOutcome::default() };
+        assert_eq!(absorb_and_pause(&mut play, &both, 0), OutcomeVerdict::Stop("unconfirmed_io_completion"));
+        assert!(!play.reread.is_paused());
+    }
+
+    #[test]
+    fn r4_the_pause_wait_grows_to_600_s_and_a_round_with_cache_hits_resets_it() {
+        let mut play = bare_play("g");
+        play.reread.started = true;
+        let waits: Vec<u64> = (0..6).map(|i| play.reread.begin_pause("cancel_completion_over_100ms", i)).collect();
+        assert_eq!(waits, [60_000, 120_000, 240_000, 480_000, 600_000, 600_000]);
+        assert_eq!(play.reread.pause_count, 6);
+        let hit = RereadOutcome { generation: 1, cache_hits: GUARDED_READ_BYTES, ..RereadOutcome::default() };
+        assert_eq!(absorb_and_pause(&mut play, &hit, 0), OutcomeVerdict::Continue);
+        assert_eq!(play.reread.begin_pause("two_consecutive_missed_rounds", 0), 60_000);
+        let no_hit = RereadOutcome { generation: 2, ..RereadOutcome::default() };
+        absorb_and_pause(&mut play, &no_hit, 0);
+        assert_eq!(play.reread.begin_pause("two_consecutive_missed_rounds", 0), 120_000, "적중 없는 회차는 되돌리지 않음");
+    }
+
+    #[test]
+    fn r4_resume_keeps_the_play_totals_and_adds_up_the_paused_time() {
+        let mut play = bare_play("g");
+        play.reread.started = true;
+        play.reread.excluded_files.insert(4);
+        play.reread.rounds = 3;
+        play.reread.begin_pause("two_consecutive_missed_rounds", 10_000);
+        assert!(play.reread.is_paused() && play.reread.resume_at_ms == 70_000);
+        play.reread.resume(75_000);
+        assert!(!play.reread.is_paused());
+        assert_eq!((play.reread.pause_count, play.reread.resume_count, play.reread.paused_total_ms), (1, 1, 65_000));
+        assert_eq!((play.reread.excluded_files.len(), play.reread.rounds), (1, 3));
+        sync_reread_record(&mut play);
+        assert_eq!((play.record.reread_pause_count, play.record.reread_resume_count, play.record.reread_paused_seconds), (Some(1), Some(1), Some(65.0)));
+        assert_eq!(play.record.reread_last_pause_reason.as_deref(), Some("two_consecutive_missed_rounds"));
     }
 
     #[test]
@@ -3608,7 +3809,7 @@ mod tests {
         let disks = vec!["disk 1".to_string()];
         let mut background_full = Ledger::default();
         background_full.add_read_to(&disks, BACKGROUND_DAILY_DISK_READ_BYTES, ReadKind::Background);
-        assert_eq!(reread_stop_reason(&background_full, &disks, REREAD_DAILY_BUDGET_REASON), "background_daily_read_budget_exhausted");
+        assert_eq!(background_full.read_room_of(&disks, ReadKind::InPlay), DAILY_DISK_READ_BYTES - BACKGROUND_DAILY_DISK_READ_BYTES, "배경 상한만 소진돼도 게임 중 다시 읽기는 남은 양이 있음");
         let mut disk_full = Ledger::default();
         disk_full.add_read_to(&disks, DAILY_DISK_READ_BYTES, ReadKind::BeforePlay);
         assert_eq!(reread_stop_reason(&disk_full, &disks, REREAD_DAILY_BUDGET_REASON), "read_budget_exhausted");

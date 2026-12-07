@@ -151,6 +151,8 @@ struct PlayState {
     files_changed: bool,
     /// 시스템의 메모리 부족 알림 (게임 중 다시 읽기의 압박 판정에 씀).
     low_memory: Option<LowMemoryNotice>,
+    /// 시작 때 게임 읽기 속도가 높아 다시 읽기를 미뤘고, 속도가 내려가면 시작을 다시 시도해야 하는가.
+    start_retry_after_load: bool,
     reread: RereadPlayState,
 }
 
@@ -802,7 +804,6 @@ impl<'a> Engine<'a> {
 
     /// 시작을 처음 알아챈 표본부터 모은 게임 읽기 누계를 플레이의 읽기 기록으로 넘겨, 이미 큰 읽기면 접근하지 않습니다.
     fn on_play_started(&mut self, plan: &Arc<Plan>, game_name: &str, _started_ms: u64, now_ft: u64, ambiguous: bool) {
-        let now_ms = self.now_ms();
         let mut play = PlayState {
             game: game_name.to_string(),
             load: self.world.start_load.take().unwrap_or_default(),
@@ -812,11 +813,37 @@ impl<'a> Engine<'a> {
             update_started: false,
             files_changed: false,
             low_memory: None,
+            start_retry_after_load: false,
             reread: RereadPlayState::default(),
         };
 
         let game = plan.game_index(game_name).map(|i| &plan.games[i]);
-        // 게임이 실행된 것을 본 뒤 첫 파일을 열기 전에 계획 파일의 지금 상태를 한 번 봅니다: 허락이 꺼졌거나 내용이 바뀌었으면 이 플레이는 접근하지 않음.
+        let blocker = self.start_blocker_for(plan, game_name, &play, ambiguous);
+        match (game, blocker) {
+            (Some(g), None) => {
+                self.log(&format!("{game_name}: play started; re-reading the prewarmed ranges from the file cache only"));
+                self.start_reread(g, &mut play);
+            }
+            (_, why) => {
+                play.record.no_action_reason = why.map(String::from);
+                // 시작 직후의 큰 읽기(로딩)는 곧 가라앉으므로, 그 사유만은 읽기 속도가 내려간 뒤 다시 시도합니다.
+                play.start_retry_after_load = why == Some("game_read_rate_already_high");
+                self.log(&format!("{game_name}: play started; nothing done ({})", why.unwrap_or("?")));
+            }
+        }
+
+        self.play = Some(play);
+        // 시작하는 도중 온 변경 알림을 바로 처리해, 바뀐 파일을 다시 읽지 않게 함
+        if !self.world.changed.is_empty() {
+            self.process_changes(self.now_ms());
+        }
+    }
+
+    /// 게임이 실행된 것을 본 뒤 첫 파일을 열기 전에 계획 파일의 지금 상태를 한 번 보고, 다시 읽기를 시작하지 못하게 하는 사유를 돌려줍니다 (없으면 None).
+    /// 허락이 꺼졌거나 내용이 바뀌었으면 이 플레이는 접근하지 않습니다.
+    fn start_blocker_for(&mut self, plan: &Plan, game_name: &str, play: &PlayState, ambiguous: bool) -> Option<&'static str> {
+        let now_ms = self.now_ms();
+        let game = plan.game_index(game_name).map(|i| &plan.games[i]);
         self.world.recheck_plan_stamp(&mut self.plan_file, plan, PLAN_START_REREAD_MAX_BYTES);
         let gate = StartGate {
             plan_active: self.plan_active,
@@ -834,22 +861,26 @@ impl<'a> Engine<'a> {
             plan_changed: self.world.plan_dirty,
             disk_known: game.is_some_and(|g| !g.disk_numbers.is_empty()),
         };
+        start_blocker(&gate)
+    }
 
-        match (game, start_blocker(&gate)) {
-            (Some(g), None) => {
-                self.log(&format!("{game_name}: play started; re-reading the prewarmed ranges from the file cache only"));
-                self.start_reread(g, &mut play);
+    /// 시작 때 큰 읽기 때문에 미룬 다시 읽기를, 읽기 속도가 내려간 뒤 시작합니다. 다른 사유가 생기면 그 사유로 포기합니다.
+    fn retry_deferred_reread_start(&mut self, plan: &Plan, play: &mut PlayState) {
+        let ambiguous = self.world.tracker.play().is_some_and(|p| p.ambiguous);
+        match self.start_blocker_for(plan, &play.game, play, ambiguous) {
+            Some("game_read_rate_already_high") => {}
+            None => {
+                play.start_retry_after_load = false;
+                play.record.no_action_reason = None;
+                if let Some(game) = plan.game_index(&play.game).map(|i| &plan.games[i]) {
+                    self.log(&format!("{}: game read rate dropped; re-reading the prewarmed ranges from the file cache only", play.game));
+                    self.start_reread(game, play);
+                }
             }
-            (_, why) => {
+            why => {
+                play.start_retry_after_load = false;
                 play.record.no_action_reason = why.map(String::from);
-                self.log(&format!("{game_name}: play started; nothing done ({})", why.unwrap_or("?")));
             }
-        }
-
-        self.play = Some(play);
-        // 시작하는 도중 온 변경 알림을 바로 처리해, 바뀐 파일을 다시 읽지 않게 함
-        if !self.world.changed.is_empty() {
-            self.process_changes(self.now_ms());
         }
     }
 
@@ -907,6 +938,9 @@ impl<'a> Engine<'a> {
     /// R4 는 게임이 실행 중일 때만 움직입니다. 파일 읽기는 작업 스레드에 맡기고 이 루프는 표본·허락·압박만 살핍니다.
     fn maintain_reread(&mut self, now_ms: u64, plan: &Plan) {
         let Some(mut play) = self.play.take() else { return };
+        if play.start_retry_after_load {
+            self.retry_deferred_reread_start(plan, &mut play);
+        }
         if !play.reread.started || play.reread.stopped {
             self.play = Some(play);
             return;
@@ -1132,9 +1166,8 @@ impl<'a> Engine<'a> {
 
     /// 이번 회차를 건너뛸 사유 (없으면 None).
     fn reread_pressure(&self, now_ms: u64, notice: Option<&LowMemoryNotice>) -> Option<&'static str> {
-        if below_available_floor(available_mib()) {
-            return Some("available_memory_below_floor");
-        }
+        // 가용 메모리 하한은 보지 않습니다: 다시 읽기는 파일 캐시(대기 목록)에 있는 범위만 읽어 가용 메모리를 낮추지 않고,
+        // 캐시에 없는 범위는 표본 4 KiB 로 확인해 그 범위를 멈추며 플레이당 미확인 요청에 16 MiB 상한이 있습니다.
         reread_pressure_reason(notice.and_then(LowMemoryNotice::is_low), memory_status().map(|status| status.commit_headroom_mib), &self.pagefile_samples, now_ms)
     }
 
@@ -1826,11 +1859,6 @@ impl StopCheck for WalkCheck<'_> {
 
 /// 다시 읽기 회차를 건너뛸 사유 (없으면 None): 메모리 부족 알림이 켜졌거나 알 수 없음, 커밋 여유가 `REREAD_COMMIT_HEADROOM_MIN_MIB` 아래이거나 알 수 없음,
 /// 최근 `REREAD_PAGEFILE_WINDOW_MS` 동안 페이지 파일에 `REREAD_PAGEFILE_WRITE_MIN_BYTES` 이상 쓰임, 또는 창을 판정할 표본이 모자람.
-/// 가용 메모리가 하한(4,096 MiB) 아래이거나 알 수 없으면 true: 게임 중에는 디스크로 갈 수 있는 읽기(표본 포함)를 하지 않습니다.
-fn below_available_floor(available_mib: Option<u64>) -> bool {
-    available_mib.map_or(true, |available| available < AVAILABLE_FLOOR_MIB)
-}
-
 fn reread_pressure_reason(low_memory_notice: Option<bool>, commit_headroom_mib: Option<u64>, pagefile_samples: &VecDeque<(u64, Option<u64>)>, now_ms: u64) -> Option<&'static str> {
     if low_memory_notice != Some(false) {
         return Some("low_memory_notice");
@@ -2427,6 +2455,32 @@ mod tests {
     }
 
     #[test]
+    fn r4_a_start_deferred_by_a_big_game_read_is_retried_once_the_read_rate_falls() {
+        let dir = temp_dir("deferred_start");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), b"{}").unwrap();
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let mut plan = crate::plan::parse(EXAMPLE).unwrap();
+        plan.config_stamp = config_stamp(&dir).unwrap();
+        engine.plan_active = true;
+        engine.world.sample = SampleState::Fresh;
+        let mut play = bare_play("Call of Duty");
+        play.record.plan_generation = plan.generation;
+        play.plan_config_stamp = Some(plan.config_stamp);
+        play.start_retry_after_load = true;
+        // 시작 직후 5초 동안 80 MiB 를 넘게 읽는 중: 계속 미룸
+        play.load.record(1_000, 100 * MIB, 1_000);
+        engine.retry_deferred_reread_start(&plan, &mut play);
+        assert!(!play.reread.started && play.start_retry_after_load);
+        // 읽기가 가라앉아 창에서 빠지면 다시 읽기를 시작함
+        play.load.record(7_000, 0, 6_000);
+        engine.retry_deferred_reread_start(&plan, &mut play);
+        assert!(play.reread.started && !play.start_retry_after_load && play.record.no_action_reason.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn r4_ending_a_play_with_a_round_in_flight_does_not_block_the_next_play_of_the_same_game() {
         let dir = temp_dir("reread_restart");
         let stop = StopSignal::new();
@@ -2755,6 +2809,7 @@ mod tests {
             update_started: false,
             files_changed: false,
             low_memory: None,
+            start_retry_after_load: false,
             reread: RereadPlayState::default(),
         }
     }
@@ -3304,7 +3359,6 @@ mod tests {
         plan.hold_floor_mib = 8192;
         assert_eq!(plan.available_floor_mib(), 8192);
         assert!(!may_prewarm(Some(4096 + AVAIL_MARGIN_MIB), MIB, 4096), "하한 + 묶음 + 여유 아래에서는 예열하지 않음");
-        assert!(below_available_floor(Some(4095)) && below_available_floor(None) && !below_available_floor(Some(4096)));
     }
 
     #[test]

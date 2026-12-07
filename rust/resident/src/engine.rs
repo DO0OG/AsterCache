@@ -207,6 +207,9 @@ struct RereadPlayState {
     unconfirmed: u32,
     /// 판정 보류 표본 수와, 범위(파일 번호, 시작 오프셋)별 연속 보류 횟수.
     undecided_samples: u32,
+    /// 미확인 뒤 다른 위치에서 표본을 다시 읽은 횟수와, 그중 적중이 확인돼 살아난 횟수.
+    rechecks: u32,
+    rechecks_survived: u32,
     undecided_streak: HashMap<(usize, u64), u32>,
     miss_request_bytes: u64,
     /// 게임 시작 때 가져온, 이번 실행에서 예열이 끝난 범위 (파일 번호 → 구간).
@@ -2237,6 +2240,8 @@ fn sync_reread_record(play: &mut PlayState) {
     record.reread_misses = Some(play.reread.misses);
     record.reread_unconfirmed_requests = Some(play.reread.unconfirmed);
     record.reread_undecided_samples = Some(play.reread.undecided_samples);
+    record.reread_rechecks = Some(play.reread.rechecks);
+    record.reread_rechecks_survived = Some(play.reread.rechecks_survived);
     record.reread_miss_request_bytes = Some(play.reread.miss_request_bytes);
     let in_flight = play.reread.ticket.as_ref().map_or(0, |ticket| ticket.requested_bytes.load(std::sync::atomic::Ordering::Acquire));
     record.reread_requested_bytes = Some(play.reread.requested_done.saturating_add(in_flight));
@@ -2262,6 +2267,8 @@ fn absorb_reread_outcome(play: &mut PlayState, outcome: &RereadOutcome, _now_ms:
     play.reread.misses = play.reread.misses.saturating_add(outcome.misses);
     play.reread.unconfirmed = play.reread.unconfirmed.saturating_add(outcome.unconfirmed_requests);
     play.reread.undecided_samples = play.reread.undecided_samples.saturating_add(outcome.undecided_samples);
+    play.reread.rechecks = play.reread.rechecks.saturating_add(outcome.rechecks);
+    play.reread.rechecks_survived = play.reread.rechecks_survived.saturating_add(outcome.rechecks_survived);
     for key in &outcome.confirmed_ranges {
         play.reread.undecided_streak.remove(key);
     }

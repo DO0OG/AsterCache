@@ -53,6 +53,9 @@ pub struct RereadOutcome {
     pub unconfirmed_requests: u32,
     /// 그 가운데 판정 보류(캐시 적중 기준은 넘었지만 1 ms 미만에 완료)로 센 표본 수.
     pub undecided_samples: u32,
+    /// 미확인이었지만 분류 시점에 완료돼 있어 같은 범위의 다른 위치에서 표본을 한 번 더 읽은 횟수와, 그중 적중이 확인돼 범위를 계속 읽은 횟수.
+    pub rechecks: u32,
+    pub rechecks_survived: u32,
     /// 판정 보류를 받은 범위의 (파일 번호, 시작 오프셋): 제외하지 않고 엔진이 연속 횟수를 셉니다.
     pub undecided_ranges: Vec<Range>,
     /// 표본이 캐시 적중으로 확인된 범위의 (파일 번호, 시작 오프셋): 연속 판정 보류 횟수를 되돌립니다.
@@ -477,6 +480,9 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
             let end = range.offset.saturating_add(range.length);
             // 범위마다 먼저 4 KiB 표본 하나를 읽어 캐시에 있는지 봅니다: 없으면 그 범위는 더 읽지 않아 디스크로 가는 바이트가 표본 하나로 끝납니다.
             let mut sampled = end - offset <= REREAD_SAMPLE_BYTES;
+            // 첫 표본이 완료는 됐지만 미확인이면 범위의 마지막 페이지에서 한 번 더 읽어 확인합니다(같은 자리는 방금 읽은 페이지라 구별되지 않음).
+            let recheck_offset = recheck_sample_offset(offset, end);
+            let mut recheck_pending = false;
             while offset < end {
                 if !is_current(&job) {
                     outcome.stopped_reason = Some("generation_invalidated");
@@ -515,7 +521,8 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
                     round_gate: &job.round_gate,
                     issued_bytes: 0,
                 };
-                let result = reader.read_at_reread(offset, length as u32, outcome.requested_bytes, &mut stop);
+                let read_offset = if recheck_pending { recheck_offset.unwrap_or(offset) } else { offset };
+                let result = reader.read_at_reread(read_offset, length as u32, outcome.requested_bytes, &mut stop);
                 outcome.requested_bytes = outcome.requested_bytes.saturating_add(stop.issued_bytes);
                 if stop.issued_bytes == 0 {
                     round_remaining = round_remaining.saturating_add(length);
@@ -527,9 +534,17 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
                 // 요청한 길이만큼 성공하고 캐시 적중으로 판정된 것만 적중입니다. 오류·짧은 읽기·중단은 관측값이 적중이어도 확인되지 않은 요청으로 셉니다.
                 let observation = confirmed_or_unconfirmed(&result, stop.issued_bytes > 0);
                 let mut skip_range_remainder = false;
+                let mut start_recheck = false;
                 if let Some(observation) = observation {
                     let missed_range = Range { file: file_index, offset, length: end - offset, grade: range.grade };
                     skip_range_remainder = account_observation(&mut outcome, &mut daily_remaining, &mut miss_bytes_used, &observation, !sampling, length, missed_range);
+                    if recheck_pending {
+                        recheck_pending = false;
+                        finish_recheck(&mut outcome, skip_range_remainder);
+                    } else if sampling {
+                        start_recheck = begin_recheck(&mut outcome, &observation, skip_range_remainder, recheck_offset.is_some());
+                        skip_range_remainder &= !start_recheck;
+                    }
                 } else if !matches!(result, ReadResult::Stopped { .. }) {
                     outcome.open_errors += 1;
                 }
@@ -553,6 +568,11 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
                     || outcome.stopped_reason == Some("round_read_limit")
                 {
                     break;
+                }
+                if start_recheck {
+                    recheck_pending = true;
+                    round_remaining = round_remaining.saturating_add(length);
+                    continue;
                 }
                 if sampling {
                     // 표본이 캐시에 있었음: 같은 위치부터 범위를 1 MiB 씩 읽습니다 (표본 바이트는 회차 한도에서 돌려줌).
@@ -591,6 +611,30 @@ fn run_round(mut job: RereadJob) -> RereadOutcome {
     finish(outcome, started, cpu_end.map(|end| end.saturating_sub(cpu_start)))
 }
 
+/// 첫 표본이 미확인이지만 분류 시점에 완료돼 있었으면 범위를 제외하지 않고 재확인을 시작합니다(참이면 재확인). 첫 표본은 미확인 요청으로 이미 셌습니다.
+fn begin_recheck(outcome: &mut RereadOutcome, observation: &ReadObservation, skipped: bool, can_recheck: bool) -> bool {
+    if !(skipped && observation.recheckable && can_recheck) {
+        return false;
+    }
+    outcome.excluded_ranges.pop();
+    outcome.rechecks += 1;
+    true
+}
+
+/// 재확인한 둘째 표본이 적중이었으면(범위를 계속 읽음) 살아난 횟수를 셉니다. 아니면 판정 보류나 제외가 이미 집계됐습니다.
+fn finish_recheck(outcome: &mut RereadOutcome, skipped: bool) {
+    if !skipped {
+        outcome.rechecks_survived += 1;
+    }
+}
+
+/// 첫 표본(`offset` 부터 4 KiB)과 겹치지 않는 범위의 마지막 페이지 위치. 겹치지 않는 페이지가 없으면(범위가 한두 페이지) 재확인하지 않습니다.
+fn recheck_sample_offset(offset: u64, end: u64) -> Option<u64> {
+    let page = REREAD_SAMPLE_BYTES;
+    let last = end.checked_sub(page)? / page * page;
+    (last / page > (offset + page - 1) / page).then_some(last).filter(|last| *last >= offset)
+}
+
 /// 읽기 결과에서 집계에 쓸 관측값을 뽑습니다. 요청이 성공하고 캐시 적중이면 그대로, 오류·짧은 읽기·중단이면 "반환 때 대기 중" 인 확인되지 않은 관측으로 바꿉니다.
 /// 요청을 발행하지 않았으면(`issued` 가 거짓) 집계할 것이 없어 None 입니다.
 fn confirmed_or_unconfirmed(result: &ReadResult, issued: bool) -> Option<ReadObservation> {
@@ -598,7 +642,8 @@ fn confirmed_or_unconfirmed(result: &ReadResult, issued: bool) -> Option<ReadObs
         cache_hit: false,
         pending_at_return: true,
         undecided: false,
-        ..observation.unwrap_or(ReadObservation { cache_hit: false, elapsed_ms: 0.0, pending_at_return: true, issue_ms: 0.0, cancel_wait_ms: 0.0, undecided: false })
+        recheckable: false,
+        ..observation.unwrap_or(ReadObservation { cache_hit: false, elapsed_ms: 0.0, pending_at_return: true, issue_ms: 0.0, cancel_wait_ms: 0.0, undecided: false, recheckable: false })
     };
     match result {
         ReadResult::Completed(observation) => Some(*observation),
@@ -754,7 +799,7 @@ mod tests {
     }
 
     fn observation(cache_hit: bool, cancel_wait_ms: f64) -> ReadObservation {
-        ReadObservation { cache_hit, elapsed_ms: 0.5, pending_at_return: !cache_hit, issue_ms: 0.1, cancel_wait_ms, undecided: false }
+        ReadObservation { cache_hit, elapsed_ms: 0.5, pending_at_return: !cache_hit, issue_ms: 0.1, cancel_wait_ms, undecided: false, recheckable: false }
     }
 
     fn missed() -> Range {
@@ -862,7 +907,7 @@ mod tests {
 
     /// 반환 때 대기 중이 아니고 1 ms 이상 걸려 끝난 읽기: 디스크에서 읽은 것이 확인된 빗나감.
     fn slow_sync_miss() -> ReadObservation {
-        ReadObservation { cache_hit: false, elapsed_ms: 3.0, pending_at_return: false, issue_ms: 3.0, cancel_wait_ms: 0.0, undecided: false }
+        ReadObservation { cache_hit: false, elapsed_ms: 3.0, pending_at_return: false, issue_ms: 3.0, cancel_wait_ms: 0.0, undecided: false, recheckable: false }
     }
 
     #[test]
@@ -887,7 +932,7 @@ mod tests {
 
     #[test]
     fn r4_an_undecided_sample_counts_against_the_cap_but_does_not_exclude_the_range_until_the_limit() {
-        let undecided = ReadObservation { cache_hit: false, elapsed_ms: 0.5, pending_at_return: true, issue_ms: 0.01, cancel_wait_ms: 0.0, undecided: true };
+        let undecided = ReadObservation { cache_hit: false, elapsed_ms: 0.5, pending_at_return: true, issue_ms: 0.01, cancel_wait_ms: 0.0, undecided: true, recheckable: false };
         let (mut outcome, mut daily, mut used) = (RereadOutcome::default(), u64::MAX, 0u64);
         assert!(account_observation(&mut outcome, &mut daily, &mut used, &undecided, false, 4096, missed()), "이번 회차에서 그 범위의 나머지를 읽지 않음");
         assert_eq!((outcome.undecided_samples, outcome.unconfirmed_requests, used), (1, 1, 4096), "16 MiB 상한에 셈");
@@ -896,6 +941,45 @@ mod tests {
         let hit = observation(true, 0.0);
         account_observation(&mut outcome, &mut daily, &mut used, &hit, false, 4096, missed());
         assert_eq!(outcome.confirmed_ranges, [(0, 0)]);
+    }
+
+    #[test]
+    fn r4_a_completed_unconfirmed_sample_is_rechecked_at_another_page_and_only_a_second_miss_excludes_the_range() {
+        let slow_but_complete = ReadObservation { cache_hit: false, elapsed_ms: 23.0, pending_at_return: true, issue_ms: 23.0, cancel_wait_ms: 0.0, undecided: false, recheckable: true };
+        let unfinished = ReadObservation { recheckable: false, ..slow_but_complete };
+        let hit = observation(true, 0.0);
+        let (mut outcome, mut daily, mut used) = (RereadOutcome::default(), u64::MAX, 0u64);
+        // 첫 표본: 미확인(완료됨) -> 제외하지 않고 재확인, 상한에는 셈
+        let skipped = account_observation(&mut outcome, &mut daily, &mut used, &slow_but_complete, false, 4096, missed());
+        assert!(begin_recheck(&mut outcome, &slow_but_complete, skipped, true));
+        assert!(outcome.excluded_ranges.is_empty() && outcome.rechecks == 1 && used == 4096);
+        // 둘째 표본이 적중: 계속 읽음
+        let skipped = account_observation(&mut outcome, &mut daily, &mut used, &hit, false, 4096, missed());
+        finish_recheck(&mut outcome, skipped);
+        assert_eq!((outcome.rechecks_survived, outcome.excluded_ranges.len()), (1, 0));
+        // 첫 표본 미확인 뒤 둘째 표본도 미확인: 제외, 두 표본 모두 상한에 셈
+        let skipped = account_observation(&mut outcome, &mut daily, &mut used, &slow_but_complete, false, 4096, missed());
+        assert!(begin_recheck(&mut outcome, &slow_but_complete, skipped, true));
+        let skipped = account_observation(&mut outcome, &mut daily, &mut used, &slow_but_complete, false, 4096, missed());
+        finish_recheck(&mut outcome, skipped);
+        assert!(skipped && outcome.excluded_ranges == [missed()] && outcome.rechecks_survived == 1);
+        assert_eq!(used, 3 * 4096, "미확인 표본은 첫 표본과 둘째 표본 모두 16 MiB 상한에 셈(적중은 세지 않음)");
+        // 완료되지 않은 읽기와 한 페이지뿐인 범위는 재확인하지 않고 바로 제외
+        let mut outcome = RereadOutcome::default();
+        let skipped = account_observation(&mut outcome, &mut daily, &mut used, &unfinished, false, 4096, missed());
+        assert!(!begin_recheck(&mut outcome, &unfinished, skipped, true) && outcome.excluded_ranges.len() == 1 && outcome.rechecks == 0);
+        let mut outcome = RereadOutcome::default();
+        let skipped = account_observation(&mut outcome, &mut daily, &mut used, &slow_but_complete, false, 4096, missed());
+        assert!(!begin_recheck(&mut outcome, &slow_but_complete, skipped, false) && outcome.excluded_ranges.len() == 1);
+    }
+
+    #[test]
+    fn r4_the_recheck_page_is_the_last_page_and_never_the_first_samples_page() {
+        assert_eq!(recheck_sample_offset(0, 1 << 20), Some((1 << 20) - 4096));
+        assert_eq!(recheck_sample_offset(0, 8192), Some(4096));
+        assert_eq!(recheck_sample_offset(0, 4096), None, "한 페이지뿐인 범위");
+        assert_eq!(recheck_sample_offset(100, 8192), None, "첫 표본이 걸친 페이지와 겹침");
+        assert_eq!(recheck_sample_offset(100, 12288), Some(8192));
     }
 
     #[test]

@@ -54,6 +54,8 @@ fn run_with_stride(condition: &str, path: &Path, roots: &[String], samples: u64,
         Err(reason) => return say(json!({"condition": condition, "open_error": format!("{reason:?}")})),
     };
     let (mut hits, mut undecided, mut times, mut elapsed) = (0u32, 0u32, Vec::new(), Vec::new());
+    // 재확인: 미확인이지만 완료돼 있던 표본은 다른 위치에서 한 번 더 읽고, 그것도 적중이 아니거나 판정 보류가 아니면 최종 제외로 셉니다.
+    let (mut rechecks, mut survived, mut final_excluded) = (0u32, 0u32, 0u32);
     for i in 0..samples {
         // 서로 다른 4 KiB 조각을 읽습니다 (같은 곳을 되풀이해 읽지 않음).
         let offset = (i * stride) % (length - 4096) / 4096 * 4096;
@@ -67,6 +69,18 @@ fn run_with_stride(condition: &str, path: &Path, roots: &[String], samples: u64,
             times.push(o.issue_ms);
             elapsed.push(o.elapsed_ms);
             undecided += u32::from(o.undecided);
+            if !o.cache_hit && !o.undecided {
+                if o.recheckable {
+                    rechecks += 1;
+                    let second = guarded.read_at_reread((offset + (1 << 20)) % (length - 4096) / 4096 * 4096, 4096, 0, &mut Never);
+                    match &second {
+                        ReadResult::Completed(o2) if o2.cache_hit || o2.undecided => survived += 1,
+                        _ => final_excluded += 1,
+                    }
+                } else {
+                    final_excluded += 1;
+                }
+            }
             if condition.starts_with('F') {
                 say(json!({"condition": condition, "sample": i, "cache_hit": o.cache_hit, "pending_at_return": o.pending_at_return, "issue_ms": o.issue_ms, "elapsed_ms": o.elapsed_ms}));
             }
@@ -83,7 +97,7 @@ fn run_with_stride(condition: &str, path: &Path, roots: &[String], samples: u64,
     let end = |p: f64| elapsed.get(((elapsed.len() as f64 - 1.0) * p) as usize).copied().unwrap_or(0.0);
     let unconfirmed = samples as u32 - hits - undecided;
     say(
-        json!({"condition": condition, "samples": samples, "confirmed_hits": hits, "undecided": undecided, "unconfirmed": unconfirmed, "issue_ms_p50": at(0.5), "issue_ms_p90": at(0.9), "issue_ms_max": at(1.0), "elapsed_ms_p50": end(0.5), "elapsed_ms_p99": end(0.99), "elapsed_ms_max": end(1.0)}),
+        json!({"condition": condition, "samples": samples, "confirmed_hits": hits, "undecided": undecided, "unconfirmed": unconfirmed, "rechecks": rechecks, "recheck_survived": survived, "final_excluded": final_excluded, "issue_ms_p50": at(0.5), "issue_ms_p90": at(0.9), "issue_ms_max": at(1.0), "elapsed_ms_p50": end(0.5), "elapsed_ms_p99": end(0.99), "elapsed_ms_max": end(1.0)}),
     );
     guarded.close();
 }

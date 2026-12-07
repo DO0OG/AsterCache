@@ -439,11 +439,19 @@ impl GuardedFile {
         let cache_hit = is_cache_hit(pending_at_return, completed_at_check, issue_ms, checked_ms, cache_hit_max_ms, shared.reread);
         // 판정 보류: 대기 중으로 반환했고 분류 시점에 완료돼 있었지만 적중 기준은 넘은 읽기 (캐시에서 읽었어도 스레드가 밀리면 이 구간에 들 수 있음)
         let undecided = shared.reread && is_undecided(cache_hit, pending_at_return, completed_at_check, checked_ms);
-        let mut observation = ReadObservation { cache_hit, elapsed_ms: checked_ms, pending_at_return, issue_ms, cancel_wait_ms: 0.0, undecided };
+        let mut observation = ReadObservation {
+            cache_hit,
+            elapsed_ms: checked_ms,
+            pending_at_return,
+            issue_ms,
+            cancel_wait_ms: 0.0,
+            undecided,
+            recheckable: shared.reread && !cache_hit && !undecided && completed_at_check,
+        };
         if !cache_hit {
             stop.on_disk_read(u64::from(length)); // 취소 완료를 기다리다 서비스가 끝나도 이 요청은 청구되게 먼저 알립니다.
         }
-        let cancel_started = if cancel_pending && pending_at_return && !cache_hit && !undecided {
+        let cancel_started = if cancel_pending && pending_at_return && !cache_hit && !completed_at_check {
             let started = Instant::now();
             // SAFETY: 이번 읽기 하나만 그 OVERLAPPED 로 취소하며 완료까지 Shared 의 버퍼를 유지합니다.
             unsafe { CancelIoEx(shared.file(), overlapped.cast()) };

@@ -17,6 +17,8 @@ pub struct ReadObservation {
     pub cancel_wait_ms: f64,
     /// R4 전용 판정 보류: 반환 때 대기 중이었고 분류 시점에는 완료돼 있었지만 캐시 적중 기준(`REREAD_PENDING_HIT_MAX_MS`)은 넘고 1 ms 미만인 읽기. 적중으로 세지 않되 그 범위를 제외하지는 않습니다.
     pub undecided: bool,
+    /// R4 전용: 캐시 적중도 판정 보류도 아니지만 분류 시점에 읽기가 이미 완료돼 있었는가(스레드가 밀려 늦었을 수 있음). 같은 범위의 다른 위치에서 표본을 한 번 더 읽어 확인합니다.
+    pub recheckable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -618,7 +620,15 @@ mod tests {
             }
             self.read_offsets.push((*session, offset));
             let cache_hit = self.hits.pop().unwrap_or(false);
-            ReadResult::Completed(ReadObservation { cache_hit, elapsed_ms: if cache_hit { 1.0 } else { 250.0 }, pending_at_return: !cache_hit, issue_ms: 0.0, cancel_wait_ms: 0.0, undecided: false })
+            ReadResult::Completed(ReadObservation {
+                cache_hit,
+                elapsed_ms: if cache_hit { 1.0 } else { 250.0 },
+                pending_at_return: !cache_hit,
+                issue_ms: 0.0,
+                cancel_wait_ms: 0.0,
+                undecided: false,
+                recheckable: false,
+            })
         }
     }
 

@@ -2,6 +2,7 @@
 
 use crate::constants::{BACKGROUND_DAILY_DISK_READ_BYTES, DAILY_DISK_READ_BYTES, FAST_EXIT_LIMIT};
 use crate::guarded_walk::StopReason;
+use crate::rewarm_gap::RewarmGap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -39,6 +40,9 @@ pub struct GameLedger {
     /// 게임별 누적 매핑을 유지하지 않은 플레이 수.
     #[serde(default)]
     pub no_hold_plays: u32,
+    /// 배경 재예열의 최소 간격과 하루 횟수 (기본값이면 저장하지 않음).
+    #[serde(default, skip_serializing_if = "RewarmGap::is_unused")]
+    pub rewarm: RewarmGap,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,7 +70,10 @@ impl Ledger {
         self.day = day;
         self.version = Self::VERSION;
         self.disks.values_mut().for_each(|d| *d = DiskLedger::default());
-        self.games.values_mut().for_each(|g| g.read_bytes_today_by_disk.clear());
+        self.games.values_mut().for_each(|g| {
+            g.read_bytes_today_by_disk.clear();
+            g.rewarm.start_new_day();
+        });
         true
     }
 
@@ -126,6 +133,16 @@ impl Ledger {
         if no_hold {
             g.no_hold_plays = g.no_hold_plays.saturating_add(1);
         }
+    }
+
+    /// 그 게임의 배경 재예열 상태 (기록이 없으면 기본값).
+    pub fn rewarm(&self, game: &str) -> RewarmGap {
+        self.games.get(game).map(|g| g.rewarm.clone()).unwrap_or_default()
+    }
+
+    /// 그 게임의 배경 재예열 상태를 고치려고 엽니다 (기록이 없으면 만듦).
+    pub fn rewarm_mut(&mut self, game: &str) -> &mut RewarmGap {
+        &mut self.games.entry(game.to_string()).or_default().rewarm
     }
 
     pub fn no_hold_plays(&self, game: &str) -> u32 {
@@ -295,6 +312,22 @@ mod tests {
         assert!(!l.actions_paused("other"));
         l.note_play_end("g", false, false);
         assert!(!l.actions_paused("g"));
+    }
+
+    #[test]
+    fn the_rewarm_gap_state_is_saved_only_when_used_survives_the_state_file_and_only_its_count_resets_each_day() {
+        let mut l = Ledger::default();
+        l.roll_day(7);
+        l.note_play_end("g", false, false);
+        assert!(!serde_json::to_string(&l).unwrap().contains("rewarm"), "기본값이면 저장하지 않음");
+        l.rewarm_mut("g").note_prewarm_end(100, false);
+        assert_eq!(l.rewarm_mut("g").note_evicted(200), Some(0)); // 바로 밀려남: 간격이 120분으로 늘어남
+        let again: Ledger = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
+        assert_eq!(again.rewarm("g"), l.rewarm("g"));
+        assert_eq!((again.rewarm("g").gap_min(), again.rewarm("g").prewarms_today), (120, 1));
+        assert!(l.roll_day(8));
+        assert_eq!((l.rewarm("g").prewarms_today, l.rewarm("g").gap_min()), (0, 120), "날이 바뀌면 횟수만 지움");
+        assert_eq!(l.rewarm("other"), RewarmGap::default());
     }
 
     #[test]

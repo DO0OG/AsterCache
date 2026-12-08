@@ -145,6 +145,11 @@ impl Plan {
     pub fn game_index(&self, name: &str) -> Option<usize> {
         self.games.iter().position(|g| g.name == name)
     }
+
+    /// 세대 번호·서비스 버전·찍은 시각을 뺀 나머지가 같은가: 설정 표시, 가용 메모리 하한, 모든 게임의 항목(범위 목록 지문·허락·실행 파일 이름 등)입니다.
+    pub fn same_content_as(&self, other: &Plan) -> bool {
+        self.config_stamp == other.config_stamp && self.hold_floor_mib == other.hold_floor_mib && self.games == other.games
+    }
 }
 
 impl SetData {
@@ -981,6 +986,23 @@ mod tests {
         assert!(is_clean_absolute("\\\\server\\share\\a\\b.bin") && is_clean_absolute("\\\\?\\D:\\a\\b.bin") && is_clean_absolute("\\\\?\\UNC\\server\\share\\a"));
         assert!(!is_clean_absolute("\\\\?\\D:\\a\\..\\b.bin") && !is_clean_absolute("") && !is_clean_absolute("\\\\\\x"));
         assert_eq!(normalize_path("\\\\?\\UNC\\Server\\Share\\A\\"), "\\\\server\\share\\a");
+    }
+
+    #[test]
+    fn a_plan_that_differs_only_in_generation_version_or_stamp_has_the_same_content() {
+        let a = parse(EXAMPLE.as_bytes()).unwrap();
+        let mut v = example();
+        v["generation"] = json!(8);
+        v["service_version"] = json!("9.9.9");
+        v["stamped_at_filetime"] = json!(134_090_208_000_000_001u64);
+        let b = parse_value(&v).unwrap();
+        assert_ne!(a, b);
+        assert!(a.same_content_as(&b) && b.same_content_as(&a));
+        v["games"][1]["exe_names"] = json!(["valorant.exe", "x.exe"]);
+        assert!(!a.same_content_as(&parse_value(&v).unwrap()), "어느 게임이든 항목이 바뀌면 다른 내용");
+        let mut v = example();
+        v["config_stamp"]["length"] = json!(1);
+        assert!(!a.same_content_as(&parse_value(&v).unwrap()), "설정 표시가 바뀌면 다른 내용");
     }
 
     #[test]

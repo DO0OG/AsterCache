@@ -71,8 +71,12 @@ pub(super) struct IdleGame {
     /// 지금 한 바퀴의 대상 바이트와, 그동안 판정한 범위: (파일 번호, 시작) → (길이, 미스인가). 같은 범위를 여러 회차가 다시 처리해도 한 번만 셉니다.
     lap_target_bytes: Option<u64>,
     lap_judged: HashMap<(usize, u64), (u64, bool)>,
-    /// 한 바퀴의 판정이 재예열 조건에 닿았지만 아직 요청하지 못함 (한 시간에 한 번 제한).
+    /// 한 바퀴의 판정이 재예열 조건에 닿았지만 아직 요청하지 못함 (최소 간격과 하루 횟수 제한).
     rewarm_wanted: bool,
+    /// 마지막 주기에 메모리 목록을 읽을 수 있었는가: 읽을 수 있으면 재예열을 확인된 범위의 비율로 판정하고, 읽을 수 없으면 한 바퀴의 표본 판정(`evaluate_lap`)을 씁니다.
+    confirm_known: bool,
+    /// 확인된 범위가 범위 목록 전체의 75% 아래로 내려가 있는가 (로그와 재예열 표시를 넘어갈 때 한 번만 남기려는 것).
+    confirmed_low: bool,
     excluded_bytes: u64,
     /// 직전 요약 이후의 시작 값: 요약 줄에는 그 뒤로 늘어난 양을 적습니다.
     summary_at_ms: u64,
@@ -223,6 +227,9 @@ fn select_within_cap(ranges_per_game: &[FileSpans], cap: u64) -> Vec<bool> {
 fn evaluate_lap(state: &mut IdleGame, name: &str) -> Option<String> {
     let target = state.lap_target_bytes.take()?;
     let judged = std::mem::take(&mut state.lap_judged);
+    if state.confirm_known {
+        return None; // 메모리 목록을 읽을 수 있을 때의 재예열 판정은 확인된 범위의 비율이 합니다 (`step_idle_game`).
+    }
     let miss: u64 = judged.values().filter(|(_, missed)| *missed).map(|(length, _)| *length).sum();
     let hit: u64 = judged.values().filter(|(_, missed)| !*missed).map(|(length, _)| *length).sum();
     rewarm_needed(target, hit + miss, miss).then(|| {
@@ -241,6 +248,8 @@ type FileSpans = Vec<(FileKey, u64, u64)>;
 #[derive(Clone, Copy)]
 struct IdleInputs {
     sample: Option<StandbySample>,
+    /// 지금의 대기 목록 우선순위 5 값: 확인 기록과 비교해 후보를 거르는 데 씁니다. 메모리 목록을 읽지 못했으면 None (기존 표본·시간 판정).
+    confirm: Option<Confirm>,
     /// 모든 게임에 같은 보류 사유 (메모리 압박·전원 상태).
     hold: Option<&'static str>,
     /// 가용 메모리로 정한 한 회차 선택량 상한. 가용 메모리를 모르거나 여유가 없으면 사유.
@@ -341,8 +350,9 @@ impl Engine<'_> {
     }
 
     /// 계획 파일과 설정 파일이 유지 회차를 내거나 계속하기에 맞는지 봅니다: 게임 중 캐시 유지(`reread_stop_gate`)와 같은 검사로, 60초 주기의 계획 확인을 기다리지 않고 지금 파일을 봅니다.
-    fn idle_plan_gate(&mut self, plan: &Plan) -> Option<&'static str> {
-        self.world.recheck_plan_stamp(&mut self.plan_file, plan, PLAN_START_REREAD_MAX_BYTES);
+    /// 세대 번호만 바뀐 계획 파일(대상 게임 `game` 의 내용이 같음)로는 멈추지 않습니다.
+    fn idle_plan_gate(&mut self, plan: &Plan, game: &str) -> Option<&'static str> {
+        self.world.recheck_plan_stamp(&mut self.plan_file, plan, game, PLAN_START_REREAD_MAX_BYTES);
         if !self.plan_active || self.world.plan_dirty {
             return Some("plan_inactive_or_changed");
         }
@@ -380,7 +390,7 @@ impl Engine<'_> {
         let plan = self.plan.clone();
         if reason.is_none() {
             if let Some(plan) = plan.as_deref() {
-                reason = self.idle_plan_gate(plan);
+                reason = self.idle_plan_gate(plan, &name);
             }
         }
         if reason.is_none() && self.idle_keep.round_age_ms(now_ms).is_some_and(|age| age > IDLE_KEEP_ROUND_MAX_WITH_WAITING_WARM_MS) && self.warm_request_waiting(now_ms) {
@@ -457,6 +467,7 @@ impl Engine<'_> {
         let available = available_mib();
         let inputs = IdleInputs {
             sample: standby_sample(now_ms),
+            confirm: Confirm::from_lists(crate::os::memory::memory_lists()),
             hold: self.reread_pressure(now_ms, self.idle_keep.low_memory.as_ref()).or_else(|| power_hold_reason(on_ac_power())),
             round_cap: idle_round_cap_bytes(available, plan.available_floor_mib()).ok_or(if available.is_some() { "available_memory_low" } else { "available_memory_unknown" }),
         };
@@ -499,6 +510,8 @@ impl Engine<'_> {
             lap_target_bytes: None,
             lap_judged: HashMap::new(),
             rewarm_wanted: false,
+            confirm_known: false,
+            confirmed_low: false,
             excluded_bytes: 0,
             summary_at_ms: now_ms,
             summary_base: SummaryBase::default(),
@@ -514,7 +527,7 @@ impl Engine<'_> {
         if plan.generation != self.plan.as_ref().map_or(plan.generation, |current| current.generation) {
             return Some("plan_inactive_or_changed");
         }
-        if let Some(reason) = self.idle_plan_gate(plan) {
+        if let Some(reason) = self.idle_plan_gate(plan, &game.name) {
             return Some(reason);
         }
         let world = &self.world;
@@ -568,10 +581,24 @@ impl Engine<'_> {
             }
             return false;
         }
-        let candidates = reread_candidates_of(&state.reread, set);
+        // 캐시에 있다고 확인된 범위만 후보로 삼습니다: 확인 기록이 없는 범위(예열이 끝내지 못했거나, 캐시에 없다고 판정돼 확인 기록이 지워진 범위)는 다음 예열이 끝날 때까지 다시 읽지도 표본을 내지도 않습니다.
+        let mut confirmed = confirmed_candidates(&state.reread.seqs, reread_candidates_of(&state.reread, set), inputs.confirm, &state.reread.zero_reuse_streak);
+        let candidates = std::mem::take(&mut confirmed.candidates);
+        state.confirm_known = inputs.confirm.is_some();
         // 한 바퀴가 진행 중이면 이어 읽을 후보만 회차 대상으로 삼습니다: 이미 읽은 범위로 빈자리를 채우지 않습니다. 이어 읽을 후보가 하나도 없으면 한 바퀴를 끝냅니다.
         if state.reread.lap_active() && !candidates.iter().any(|candidate| candidate.resume) {
             state.reread.end_lap();
+        }
+        if let Some(line) = self.judge_confirmed_ratio(state, &game.name, set, &candidates) {
+            self.log(&line);
+        }
+        // 모든 후보의 확인 뒤 재사용량이 0 이면 페이지가 재사용된 적이 없어 다시 읽을 이유가 없으므로 회차를 내지 않습니다 (시간 기준으로 나가던 회차도 마찬가지).
+        if state.confirm_known && !candidates.is_empty() && candidates.iter().all(|candidate| confirmed.zero.contains(candidate.range.file, candidate.range.offset)) {
+            state.reread.note_decision("no_reuse_since_confirmation");
+            if !state.reread.search_pending {
+                state.reread.previous = Some(current);
+            }
+            return false;
         }
         let round_candidates: Cow<[RereadCandidate]> =
             if state.reread.lap_active() { Cow::Owned(candidates.iter().filter(|candidate| candidate.resume).copied().collect()) } else { Cow::Borrowed(&candidates) };
@@ -582,7 +609,9 @@ impl Engine<'_> {
                 None => state.reread.previous = Some(current),
                 Some(previous) if current.at_ms.saturating_sub(previous.at_ms) >= REREAD_MIN_ROUND_GAP_MS => {
                     state.reread.search_pending = false;
-                    self.start_idle_search(state, game, set, &candidates, now_ms);
+                    // 확인 뒤 재사용량이 0 인 범위는 밀려났는지 찾을 이유가 없으므로 경계 찾기 후보에서 뺍니다.
+                    let search_target: Vec<RereadCandidate> = candidates.iter().filter(|candidate| !confirmed.zero.contains(candidate.range.file, candidate.range.offset)).copied().collect();
+                    self.start_idle_search(state, game, set, &search_target, now_ms);
                     if state.reread.ticket.is_none() {
                         // 탐색에 넘길 후보가 없으면 결과가 돌아오지 않으므로, 지금까지 판정한 결과로 한 바퀴의 재예열 판정을 끝냅니다.
                         if let Some(line) = evaluate_lap(state, &game.name) {
@@ -619,16 +648,15 @@ impl Engine<'_> {
             RoundDecision::Issue { ranges, deferred, s0_bytes, reused_bytes, trigger } => {
                 let files = round_files(set, ranges.iter().map(|range| range.file));
                 let lap_ranges = ranges.clone();
-                // 확인 기록의 시작 값은 작업을 넘기기 전에 읽습니다: 작업이 먼저 읽은 페이지가 시작 값을 읽기 전에 재사용되는 일을 막습니다.
-                let start_lists = Confirm::from_lists(crate::os::memory::memory_lists());
+                // 확인 기록의 시작 값은 작업을 넘기기 전에 읽습니다: 작업이 먼저 읽은 페이지가 시작 값을 읽기 전에 재사용되는 일을 막습니다 (이 주기의 입력을 모을 때 읽은 값).
+                let start_lists = inputs.confirm;
                 let target_bytes: u64 = cohort_bytes(&candidates).iter().sum();
                 let (budget, miss_used, open_failures) = self.idle_round_limits(state, now_ms);
                 let Some(gate) = self.reread_gates.get(&game.name).cloned() else { return false };
                 self.stop.register_publish_gate(&gate);
-                let started = self
-                    .reread_worker
-                    .as_mut()
-                    .and_then(|worker| worker.start_round_capped(game.normalized_roots(), files, ranges, Vec::new(), budget, miss_used, IDLE_KEEP_MISS_CAP_BYTES, open_failures, gate));
+                let started = self.reread_worker.as_mut().and_then(|worker| {
+                    worker.start_round_capped(game.normalized_roots(), files, ranges, Vec::new(), budget, miss_used, IDLE_KEEP_MISS_CAP_BYTES, open_failures, gate, confirmed.zero.clone())
+                });
                 if let Some(ticket) = started {
                     self.begin_idle_round(state, &game.name, ticket, now_ms);
                     state.reread.round_start_lists = start_lists;
@@ -647,6 +675,26 @@ impl Engine<'_> {
             }
         }
         false
+    }
+
+    /// 확인된 범위(캐시에 있다고 확인된 바이트)가 범위 목록 전체 바이트의 75% 아래로 내려가면 재예열이 필요하다고 표시하고 로그 줄을 돌려줍니다.
+    /// 메모리 목록을 읽지 못한 주기에는 판정하지 않습니다 (한 바퀴의 표본 판정을 씀). 75% 아래인 동안 한 번만 표시하고, 다시 75% 이상이 되면 표시를 풉니다.
+    fn judge_confirmed_ratio(&self, state: &mut IdleGame, name: &str, set: &SetData, candidates: &[RereadCandidate]) -> Option<String> {
+        if !state.confirm_known {
+            return None;
+        }
+        let total: u64 = warm_ranges(&set.files, &set.ranges, &set.match_ranges).iter().filter(|range| set.files.get(range.file).is_some_and(|file| file.in_roots)).map(|range| range.length).sum();
+        let confirmed: u64 = candidates.iter().map(|candidate| candidate.range.length).sum();
+        let low = total > 0 && confirmed.saturating_mul(100) < total.saturating_mul(IDLE_KEEP_CONFIRMED_MIN_PERCENT);
+        if !low {
+            state.confirmed_low = false;
+            return None;
+        }
+        if std::mem::replace(&mut state.confirmed_low, true) {
+            return None;
+        }
+        state.rewarm_wanted = true;
+        Some(format!("{name}: idle keep: {} MiB of the {} MiB range list are confirmed to be in the file cache (under {IDLE_KEEP_CONFIRMED_MIN_PERCENT}%)", confirmed >> 20, total >> 20))
     }
 
     /// 이 게임의 회차를 낼 수 없게 하는 보류 사유 (없으면 None): 공통 사유(메모리 압박·전원·가용 메모리), 디스크 부하, 디스크로 가는 양의 상한, 하루 배경 읽기 상한.
@@ -714,18 +762,24 @@ impl Engine<'_> {
         let started = self
             .reread_worker
             .as_mut()
-            .and_then(|worker| worker.start_round_capped(game.normalized_roots(), files, Vec::new(), ranges, budget, miss_used, IDLE_KEEP_MISS_CAP_BYTES, open_failures, gate));
+            .and_then(|worker| worker.start_round_capped(game.normalized_roots(), files, Vec::new(), ranges, budget, miss_used, IDLE_KEEP_MISS_CAP_BYTES, open_failures, gate, Intervals::default()));
         if let Some(ticket) = started {
             self.begin_idle_round(state, &game.name, ticket, now_ms);
             state.reread.last_search_ms = Some(now_ms);
         }
     }
 
-    /// 재예열이 필요하다고 판정된 게임에 기존 배경 예열 요청을 한 건 넣습니다 (게임마다 한 시간에 한 번까지, 효과 없던 예열 뒤의 쉼도 지킴).
+    /// 재예열이 필요하다고 판정된 게임에 기존 배경 예열 요청을 한 건 넣습니다 (게임마다 한 시간에 한 번까지, 최소 간격과 하루 횟수, 효과 없던 예열 뒤의 일시 중지도 지킴).
     fn request_idle_rewarms(&mut self, now_ms: u64) {
         let wanted: Vec<String> = self.idle_keep.games.iter().filter(|(_, state)| state.rewarm_wanted && !state.stale).map(|(name, _)| name.clone()).collect();
         for name in wanted {
+            self.note_evicted(&name); // 재예열이 필요하다는 판정은 예열한 범위가 밀려났다는 뜻이므로 남아 있던 시간을 기록합니다 (같은 예열에는 한 번만).
             if !self.idle_keep.rewarm_allowed_for(&name, now_ms) || !probe_may_request_lift(self.lift_no_gain_until_ms.get(&name).copied(), now_ms) {
+                continue;
+            }
+            // 남아 있던 시간에 따라 늘어나는 최소 간격과 하루 횟수 상한: 막혀 있는 동안 표시는 그대로 두고 간격이 지나면 요청합니다.
+            if let Some(why) = self.rewarm_request_blocker(&name) {
+                self.log_limited(&name, WaitAction::Lift, why, &format!("{name}: idle keep re-prewarm request waits ({why})"));
                 continue;
             }
             // 같은 게임의 요청이 이미 대기 중이면 필요가 충족된 것이므로 표시만 지우고, 시각과 로그는 실제로 대기열에 넣었을 때만 남깁니다.
@@ -1112,7 +1166,7 @@ mod tests {
         };
         let reason = |engine: &mut Engine, hold: Option<&'static str>, cap: Result<u64, &'static str>| {
             let state = engine.idle_keep.games.remove(COD).unwrap();
-            let reason = engine.idle_hold_reason(&state, game, IdleInputs { sample: None, hold, round_cap: cap }, 1_000);
+            let reason = engine.idle_hold_reason(&state, game, IdleInputs { sample: None, confirm: None, hold, round_cap: cap }, 1_000);
             engine.idle_keep.games.insert(COD.to_string(), state);
             reason
         };
@@ -1253,7 +1307,7 @@ mod tests {
         let mut probe = DiskProbe::new();
         probe.state = DiskState::Idle;
         engine.idle_keep.probes.insert(vec![1], probe);
-        let at = |at_ms| IdleInputs { sample: Some(sample(at_ms, 262_144, 0)), hold: None, round_cap: Ok(GIB) };
+        let at = |at_ms| IdleInputs { sample: Some(sample(at_ms, 262_144, 0)), confirm: None, hold: None, round_cap: Ok(GIB) };
         assert!(!engine.run_idle_round(&plan, 1_000, at(1_000)), "첫 표본은 기준만 잡음");
         assert!(!engine.run_idle_round(&plan, 2_000, at(2_000)), "최소 간격(2초) 전에는 내지 않음");
         assert!(engine.run_idle_round(&plan, 3_000, at(3_000)), "예열 뒤 첫 회차는 재사용량과 관계없이 최소 간격 뒤 바로");
@@ -1281,7 +1335,7 @@ mod tests {
         let mut probe = DiskProbe::new();
         probe.state = DiskState::Idle;
         engine2.idle_keep.probes.insert(vec![1], probe);
-        let held = |at_ms| IdleInputs { sample: Some(sample(at_ms, 262_144, 0)), hold: Some("on_battery"), round_cap: Ok(GIB) };
+        let held = |at_ms| IdleInputs { sample: Some(sample(at_ms, 262_144, 0)), confirm: None, hold: Some("on_battery"), round_cap: Ok(GIB) };
         assert!(!engine2.run_idle_round(&plan2, 1_000, held(1_000)) && !engine2.run_idle_round(&plan2, 3_000, held(3_000)));
         let state = &engine2.idle_keep.games[COD];
         assert!(state.reread.ticket.is_none() && state.reread.skipped_reasons.get("on_battery") == Some(&2), "{:?}", state.reread.skipped_reasons);
@@ -1388,7 +1442,7 @@ mod tests {
         let mut probe = DiskProbe::new();
         probe.state = DiskState::Idle;
         engine.idle_keep.probes.insert(vec![1], probe);
-        let inputs = IdleInputs { sample: Some(sample(3_000, 262_144, 0)), hold: None, round_cap: Ok(GIB) };
+        let inputs = IdleInputs { sample: Some(sample(3_000, 262_144, 0)), confirm: None, hold: None, round_cap: Ok(GIB) };
         assert!(!engine.step_idle_game(&mut state, &plan, game, set, 3_000, inputs));
         assert!(!state.reread.search_pending && state.rewarm_wanted, "후보가 없어도 누적 결과로 재예열 판정을 마침");
         std::fs::remove_dir_all(dir).unwrap();
@@ -1404,7 +1458,7 @@ mod tests {
         let mut state = engine.new_idle_game(game, set, 0);
         state.reread.search_pending = true;
         state.reread.previous = Some(sample(0, 262_144, 0));
-        let held = IdleInputs { sample: Some(sample(5_000, 262_144, 0)), hold: Some("disk_busy"), round_cap: Ok(GIB) };
+        let held = IdleInputs { sample: Some(sample(5_000, 262_144, 0)), confirm: None, hold: Some("disk_busy"), round_cap: Ok(GIB) };
         assert!(!engine.step_idle_game(&mut state, &plan, game, set, 5_000, held));
         assert!(state.reread.search_pending, "보류 중에는 경계 찾기 요청을 지우지 않음");
         assert_eq!(state.reread.previous, Some(sample(0, 262_144, 0)));
@@ -1645,6 +1699,162 @@ mod tests {
         engine.bill_all_reread_requests();
         let disk = &engine.ledger.disks["disk 1"];
         assert_eq!((disk.read_bytes_today, disk.background_bytes_today), (GUARDED_READ_BYTES, GUARDED_READ_BYTES));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // ---- 확인된 범위만 읽기, 확인된 비율로 재예열 판정 (이슈 #537) ----
+
+    fn confirm_of(reused_pages: u64) -> Option<Confirm> {
+        Some(Confirm { reused_pages, standby_pages: 100 })
+    }
+
+    /// 1 MiB 범위 가운데 앞 `confirmed_bytes` 만 확인 기록(재사용 누계 `confirmed_at`)과 함께 두고 나머지는 순번만 있는 상태로 만듭니다.
+    fn state_with_confirmed(engine: &mut Engine, confirmed_bytes: u64, confirmed_at: u64) {
+        let state = engine.idle_keep.games.get_mut(COD).unwrap();
+        state.reread.seqs = SeqMap::default();
+        if confirmed_bytes > 0 {
+            state.reread.seqs.assign_confirmed(0, 0, confirmed_bytes, confirm_of(confirmed_at));
+        }
+        if confirmed_bytes < MIB {
+            state.reread.seqs.assign_next(0, confirmed_bytes, MIB - confirmed_bytes);
+        }
+    }
+
+    /// 디스크가 유휴 상태인 것으로 두고, 그 게임의 상태로 한 주기를 돌립니다 (`confirm` 은 지금의 대기 목록 우선순위 5 값).
+    fn step(engine: &mut Engine, plan: &Plan, confirm: Option<Confirm>, at_ms: u64) -> bool {
+        let mut probe = DiskProbe::new();
+        probe.state = DiskState::Idle;
+        engine.idle_keep.probes.insert(vec![1], probe);
+        let game = &plan.games[0];
+        let set = game.set.as_ref().unwrap();
+        let mut state = engine.idle_keep.games.remove(COD).unwrap();
+        let inputs = IdleInputs { sample: Some(sample(at_ms, 262_144, 0)), confirm, hold: None, round_cap: Ok(GIB) };
+        let issued = engine.step_idle_game(&mut state, plan, game, set, at_ms, inputs);
+        engine.idle_keep.games.insert(COD.to_string(), state);
+        issued
+    }
+
+    #[test]
+    fn a_round_is_not_issued_while_no_page_was_reused_since_the_confirmation_even_by_the_time_basis() {
+        let dir = temp_dir("zero_reuse");
+        let stop = StopSignal::new();
+        let (mut engine, plan) = engine_with_idle_round(&dir, &stop);
+        // 확인 때 재사용 누계가 10 이고 지금도 10: 확인 뒤 재사용량 0 이라 첫 회차도 시간 기준(300초) 회차도 내지 않음
+        state_with_confirmed(&mut engine, MIB, 10);
+        assert!(!step(&mut engine, &plan, confirm_of(10), 1_000));
+        assert!(!step(&mut engine, &plan, confirm_of(10), 400_000));
+        let state = &engine.idle_keep.games[COD];
+        assert_eq!(state.reread.decisions.get("no_reuse_since_confirmation"), Some(&2));
+        assert!(state.confirm_known && !state.rewarm_wanted && state.reread.ticket.is_none());
+        assert_eq!(state.reread.previous, Some(sample(400_000, 262_144, 0)), "기준 표본은 계속 새로 잡음");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_round_is_issued_when_pages_were_reused_since_the_confirmation_and_it_starts_from_the_gathered_value() {
+        let dir = temp_dir("reuse_issue");
+        let stop = StopSignal::new();
+        let (mut engine, plan) = engine_with_idle_round(&dir, &stop);
+        state_with_confirmed(&mut engine, MIB, 10);
+        let now = confirm_of(50); // 확인 뒤 40 페이지가 재사용됨
+        assert!(!step(&mut engine, &plan, now, 1_000), "첫 표본은 기준만 잡음");
+        assert!(!step(&mut engine, &plan, now, 2_000), "최소 간격(2초) 전에는 내지 않음");
+        assert!(step(&mut engine, &plan, now, 3_000));
+        let state = &engine.idle_keep.games[COD];
+        assert!(state.reread.ticket.is_some() && state.reread.round_start_lists == now);
+        // 회차는 파일을 열지 못해도 끝나므로 취소하고 결과를 받아 정산함
+        engine.idle_forget_all("test");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let outcome = loop {
+            if let Some(outcome) = engine.reread_worker.as_mut().unwrap().try_outcome() {
+                break outcome;
+            }
+            assert!(Instant::now() < deadline, "회차가 끝나지 않음");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        engine.apply_reread_outcome(outcome, 4_000);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_range_without_a_confirmation_is_not_a_candidate_and_a_failed_memory_list_keeps_the_old_rule() {
+        let dir = temp_dir("unconfirmed");
+        let stop = StopSignal::new();
+        let (mut engine, plan) = engine_with_idle_round(&dir, &stop);
+        // 확인 기록이 없는 범위만 있으면 후보가 없어 회차도 재사용 판정도 없고, 확인된 비율이 0% 이므로 재예열이 필요하다고 표시함
+        state_with_confirmed(&mut engine, 0, 10);
+        assert!(!step(&mut engine, &plan, confirm_of(10), 1_000));
+        let state = &engine.idle_keep.games[COD];
+        assert!(state.reread.decisions.get("no_reuse_since_confirmation").is_none() && state.rewarm_wanted);
+        // 메모리 목록을 읽지 못한 주기: 순번이 있는 범위가 모두 후보이고 확인된 비율로 판정하지 않음 (기존 표본·시간 판정)
+        let (mut engine2, plan2) = engine_with_idle_round(&temp_dir("unconfirmed_none"), &stop);
+        state_with_confirmed(&mut engine2, MIB / 4, 10);
+        assert!(!step(&mut engine2, &plan2, None, 1_000));
+        let state = &engine2.idle_keep.games[COD];
+        assert!(!state.confirm_known && !state.rewarm_wanted, "조회에 실패하면 비율로 재예열을 요청하지 않음");
+        assert_eq!(state.reread.decisions.get("baseline_reset"), Some(&1));
+        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(temp_dir("unconfirmed_none"));
+    }
+
+    #[test]
+    fn a_re_prewarm_is_wanted_once_when_the_confirmed_share_falls_under_75_percent_and_released_at_75() {
+        let dir = temp_dir("confirmed_share");
+        let stop = StopSignal::new();
+        let (mut engine, plan) = engine_with_idle_round(&dir, &stop);
+        state_with_confirmed(&mut engine, MIB / 4, 10); // 확인된 범위 25%
+        assert!(!step(&mut engine, &plan, confirm_of(10), 1_000));
+        assert!(engine.idle_keep.games[COD].rewarm_wanted && engine.idle_keep.games[COD].confirmed_low);
+        let log = std::fs::read_to_string(engine.store.dir().join("resident.log")).unwrap_or_default();
+        assert_eq!(log.matches("0 MiB of the 1 MiB range list are confirmed to be in the file cache (under 75%)").count(), 1, "{log}");
+        // 요청이 대기열에 들어가 표시를 지운 뒤에도 같은 상태에서는 다시 표시하지 않음
+        engine.idle_keep.games.get_mut(COD).unwrap().rewarm_wanted = false;
+        assert!(!step(&mut engine, &plan, confirm_of(10), 3_000));
+        assert!(!engine.idle_keep.games[COD].rewarm_wanted);
+        // 정확히 75% 는 아래가 아니므로 표시를 풀고, 다시 50% 로 내려가면 새로 표시함
+        state_with_confirmed(&mut engine, MIB * 3 / 4, 10);
+        step(&mut engine, &plan, confirm_of(10), 5_000);
+        assert!(!engine.idle_keep.games[COD].rewarm_wanted && !engine.idle_keep.games[COD].confirmed_low);
+        state_with_confirmed(&mut engine, MIB / 2, 10);
+        step(&mut engine, &plan, confirm_of(10), 7_000);
+        assert!(engine.idle_keep.games[COD].rewarm_wanted);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_lap_sample_judgment_is_not_used_when_the_confirmed_share_decides() {
+        let dir = temp_dir("lap_not_used");
+        let stop = StopSignal::new();
+        let (mut engine, _plan) = engine_with_idle_round(&dir, &stop);
+        let range = |offset, length| Range { file: 0, offset, length, grade: 1 };
+        let state = engine.idle_keep.games.get_mut(COD).unwrap();
+        state.confirm_known = true;
+        state.lap_target_bytes = Some(MIB);
+        arm(&mut engine, 1);
+        let lap = RereadOutcome { generation: 1, hit_ranges: vec![range(0, MIB / 2)], excluded_ranges: vec![range(MIB / 2, MIB / 4)], ..RereadOutcome::default() };
+        engine.apply_reread_outcome(lap, 1_000);
+        let state = &engine.idle_keep.games[COD];
+        assert!(!state.rewarm_wanted && state.lap_target_bytes.is_none(), "표본 판정(미스 25%)이 아니라 확인된 비율로만 재예열을 요청함");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_re_prewarm_request_waits_for_the_minimum_gap_that_grows_with_a_short_stay() {
+        let dir = temp_dir("rewarm_gap");
+        let stop = StopSignal::new();
+        let (mut engine, _plan) = engine_with_idle_round(&dir, &stop);
+        engine.warm_requests.clear();
+        engine.note_prewarm_ended(COD, false); // 이번 실행에서 방금 끝난 예열이 바로 밀려난 것으로 판정됨
+        engine.idle_keep.games.get_mut(COD).unwrap().rewarm_wanted = true;
+        engine.request_idle_rewarms(2_000);
+        assert!(engine.warm_requests.is_empty() && engine.idle_keep.games[COD].rewarm_wanted, "간격이 지나기 전에는 요청하지 않고 표시는 그대로 둠");
+        assert_eq!(engine.ledger.rewarm(COD).gap_min(), 120, "남아 있던 시간이 60분 미만이라 간격이 두 배로 늘어남");
+        let log = std::fs::read_to_string(engine.store.dir().join("resident.log")).unwrap_or_default();
+        assert!(log.contains("idle keep re-prewarm request waits (rewarm_gap_not_elapsed)"), "{log}");
+        // 그 예열이 이번 실행 이전의 것이면(재부팅 뒤) 막지 않음
+        engine.run_start_ft = filetime_now() + 10_000_000;
+        engine.request_idle_rewarms(3_000);
+        assert_eq!(engine.warm_requests.len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -2,17 +2,28 @@
 //! 디스크 유휴 상태 판정은 `Prewarm.DiskGate.cs`·`SystemProbes.cs` 의 `DiskActivity` 를 옮긴 것입니다.
 
 use crate::constants::{
-    AVAIL_MARGIN_MIB, DISK_BUSY_BYTES_PER_SEC, DISK_BUSY_IDLE_PERCENT, DISK_OBSERVE_EVERY_MS, FOREIGN_BUSY_BYTES_PER_SEC, FOREIGN_WINDOW_MAX_MS, FOREIGN_WINDOW_MIN_MS, MIB, PROBE_EVERY_MS,
-    PROBE_RETRY_MS, READ_DELAY_LIMIT, READ_DELAY_LIMIT_MS, READ_DELAY_WINDOW,
+    AVAIL_MARGIN_MIB, BUSY_RETRY_FIRST_MS, BUSY_RETRY_MAX_MS, BUSY_RETRY_PROGRESS_BYTES, DISK_BUSY_BYTES_PER_SEC, DISK_BUSY_IDLE_PERCENT, DISK_OBSERVE_EVERY_MS, FOREIGN_BUSY_BYTES_PER_SEC,
+    FOREIGN_WINDOW_MAX_MS, FOREIGN_WINDOW_MIN_MS, MIB, PROBE_EVERY_MS, READ_DELAY_LIMIT, READ_DELAY_LIMIT_MS, READ_DELAY_WINDOW,
 };
 use crate::guarded_walk::StopReason;
 use crate::plan::{Game, Plan};
 use std::cmp::Reverse;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 /// 예열 묶음을 읽기 전에: `가용 >= 하한 + 묶음 + 1,024 MiB`. 조회 실패는 거짓.
 pub fn may_prewarm(available_mib: Option<u64>, bundle_bytes: u64, floor_mib: u64) -> bool {
     available_mib.is_some_and(|avail| avail >= floor_mib + bundle_bytes.div_ceil(MIB) + AVAIL_MARGIN_MIB)
+}
+
+/// 디스크가 바빠 멈춘 뒤 다시 시도하기까지의 대기(ms): 연속으로 멈춘 횟수(`streak`, 처음은 0)마다 5초 → 10초 → 20초 → 40초 → 60초(최대)입니다.
+pub fn busy_retry_ms(streak: u32) -> u64 {
+    BUSY_RETRY_FIRST_MS.saturating_mul(1u64 << streak.min(16)).min(BUSY_RETRY_MAX_MS)
+}
+
+/// 이번 멈춤의 재시도 대기(ms)와 다음 멈춤에 쓸 연속 횟수. 멈추기 전에 16 MiB 이상 읽었으면 진전이 있었으므로 연속 횟수를 0 으로 되돌려 5초부터 다시 셉니다.
+pub fn next_busy_retry(streak: u32, read_bytes: u64) -> (u64, u32) {
+    let streak = if read_bytes >= BUSY_RETRY_PROGRESS_BYTES { 0 } else { streak };
+    (busy_retry_ms(streak), streak.saturating_add(1))
 }
 
 /// 예열할 게임 하나: 가장 최근에 한 게임. 예열할 범위 목록과 `idle_warm` 이 있는 게임 가운데 `usable`(변경 감시가 서 있고 일시 중지 중이 아님 등)인 것만 후보입니다.
@@ -42,7 +53,7 @@ pub fn probe_order(plan: &Plan, usable: &dyn Fn(&Game) -> bool) -> Vec<usize> {
 
 /// 캐시 점검 회차의 진행: 회차를 시작할 때 게임 순서를 받아 두고 호출마다 하나씩 꺼냅니다.
 /// 다음 회차는 이번 회차를 시작한 때부터 `PROBE_EVERY_MS` 뒤입니다. 디스크가 바쁘거나 관측하지 못해 확인을 시작하지 못한 게임은 그 회차의 끝으로 되돌려
-/// `PROBE_RETRY_MS` 뒤에 다시 시도하고 (그 시각 전에는 다른 게임을 먼저 보며, 다음 회차가 시작되면 남은 것은 버림), 예산이 없어 건너뛴 게임은 되돌리지 않고 다음 회차에서 봅니다.
+/// 5초(연속이면 60초까지 늘려) 뒤에 다시 시도하고 (그 시각 전에는 다른 게임을 먼저 보며, 다음 회차가 시작되면 남은 것은 버림), 예산이 없어 건너뛴 게임은 되돌리지 않고 다음 회차에서 봅니다.
 #[derive(Debug, Default)]
 pub struct ProbeRound {
     pending: VecDeque<usize>,
@@ -51,6 +62,8 @@ pub struct ProbeRound {
     next_start_ms: u64,
     /// 점검 회차 번호: 회차를 시작할 때마다 1 늘고, 표본 위치를 회차마다 바꾸는 데 씁니다.
     number: u64,
+    /// 게임마다 디스크가 바빠 시작하지 못한 연속 횟수: 다시 시도하기까지의 대기를 5초에서 60초까지 늘리는 데 씁니다.
+    busy_streak: HashMap<usize, u32>,
 }
 
 impl ProbeRound {
@@ -72,6 +85,7 @@ impl ProbeRound {
     /// 회차를 시작합니다: 순서를 받아 두고 다음 회차 시각을 정합니다.
     pub fn begin(&mut self, now_ms: u64, order: Vec<usize>) {
         self.pending = order.into();
+        self.busy_streak.clear();
         self.retry.clear(); // 지난 회차에서 되돌려진 채 남은 게임은 이번 회차의 순서에서 봄
         self.number = self.number.wrapping_add(1);
         self.next_start_ms = now_ms.saturating_add(PROBE_EVERY_MS);
@@ -86,9 +100,17 @@ impl ProbeRound {
         self.retry.remove(ready).map(|(game, _)| game)
     }
 
-    /// 확인을 시작하지 못한 게임을 회차의 끝으로 되돌립니다: `PROBE_RETRY_MS` 뒤에 다시 꺼내집니다.
+    /// 확인을 시작하지 못한 게임을 회차의 끝으로 되돌립니다: 5초 뒤에 다시 꺼내지고, 연속으로 못 하면 10초, 20초, 40초, 60초(최대) 뒤입니다.
     pub fn defer(&mut self, game: usize, now_ms: u64) {
-        self.retry.push_back((game, now_ms.saturating_add(PROBE_RETRY_MS)));
+        let streak = self.busy_streak.entry(game).or_insert(0);
+        let wait_ms = busy_retry_ms(*streak);
+        *streak = streak.saturating_add(1);
+        self.retry.push_back((game, now_ms.saturating_add(wait_ms)));
+    }
+
+    /// 그 게임의 점검을 시작했으면 연속으로 못 한 횟수를 지웁니다.
+    pub fn note_started(&mut self, game: usize) {
+        self.busy_streak.remove(&game);
     }
 
     /// 다음 회차 시작을 `at_ms` 보다 늦지 않게 예약합니다 (이미 더 이른 시작이 예약돼 있으면 그대로 둠).
@@ -99,6 +121,7 @@ impl ProbeRound {
     /// 서비스 시작·새 계획 파일 세대·날짜 바뀜: 진행 중인 회차를 버리고 다음 호출에서 바로 새 회차를 시작하게 합니다.
     pub fn restart_now(&mut self, now_ms: u64) {
         self.pending.clear();
+        self.busy_streak.clear();
         self.retry.clear();
         self.next_start_ms = now_ms;
     }
@@ -158,6 +181,11 @@ impl ForeignLoadWindow {
 
     /// `push` 의 값: 지난 창에서 다른 프로그램이 일으킨 디스크 읽기·쓰기(바이트/초). 판정할 수 없으면 None (문턱을 정하는 실측에도 씁니다).
     pub fn push_rate(&mut self, now: LoadSample) -> Option<f64> {
+        self.push_detail(now).map(|rates| rates.total_per_s())
+    }
+
+    /// `push_rate` 와 같고, 읽기와 쓰기를 나누고 창 길이를 함께 돌려줍니다 (`disk_busy` 로 멈출 때 로그 줄에 판정에 쓴 값을 적는 데 씀).
+    pub fn push_detail(&mut self, now: LoadSample) -> Option<ForeignRates> {
         self.samples.push_back(now);
         while self.samples.front().is_some_and(|s| now.at_ms.saturating_sub(s.at_ms) > FOREIGN_WINDOW_MAX_MS) {
             self.samples.pop_front();
@@ -175,8 +203,28 @@ impl ForeignLoadWindow {
             self.samples.clear();
             return None;
         };
-        let foreign = read.saturating_sub(own).saturating_add(write);
-        Some(foreign as f64 * 1000.0 / span_ms as f64)
+        let per_s = |bytes: u64| bytes as f64 * 1000.0 / span_ms as f64;
+        Some(ForeignRates { read_per_s: per_s(read.saturating_sub(own)), write_per_s: per_s(write), window_ms: span_ms })
+    }
+}
+
+/// 다른 프로그램의 디스크 작업을 재는 창의 결과: 그 창에서 디스크가 읽은 바이트에서 우리가 센 바이트를 뺀 읽기 속도, 쓰기 속도(바이트/초), 창 길이(ms).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ForeignRates {
+    pub read_per_s: f64,
+    pub write_per_s: f64,
+    pub window_ms: u64,
+}
+
+impl ForeignRates {
+    /// 멈춤 판정에 쓰는 값: 다른 읽기와 쓰기의 합(바이트/초).
+    pub fn total_per_s(&self) -> f64 {
+        self.read_per_s + self.write_per_s
+    }
+
+    /// 로그 줄에 붙이는 측정값.
+    pub fn label(&self) -> String {
+        format!("other reads {:.2} MiB/s, writes {:.2} MiB/s, window {} ms", self.read_per_s / MIB as f64, self.write_per_s / MIB as f64, self.window_ms)
     }
 }
 
@@ -347,21 +395,43 @@ mod tests {
     }
 
     #[test]
-    fn a_game_that_could_not_start_returns_to_the_end_of_the_round_and_is_taken_again_after_sixty_seconds() {
+    fn a_game_that_could_not_start_returns_to_the_end_of_the_round_and_is_taken_again_after_five_seconds_growing_to_sixty() {
         let mut round = ProbeRound::default();
         round.begin(0, vec![0, 1, 2]);
         assert_eq!(round.take_next(1_000), Some(0));
         round.defer(0, 1_000); // 디스크가 바빠 시작하지 못함
                                // 되돌린 게임의 시각이 되기 전에는 다른 게임을 먼저 보고, 모두 기다리는 중이면 아무것도 꺼내지 않음
         assert_eq!((round.take_next(2_000), round.take_next(3_000)), (Some(1), Some(2)));
-        assert_eq!(round.take_next(1_000 + PROBE_RETRY_MS - 1), None);
-        assert!(!round.due(1_000 + PROBE_RETRY_MS), "되돌린 게임이 남아 있어도 다음 회차는 회차 시작 10분 뒤");
-        assert_eq!(round.take_next(1_000 + PROBE_RETRY_MS), Some(0), "60초 뒤 그 회차 안에서 다시 시도");
-        assert_eq!(round.take_next(1_000 + PROBE_RETRY_MS), None);
-        // 다시 시작하지 못하면 다시 되돌릴 수 있고, 새 회차가 시작되면 되돌려진 채 남은 게임은 버려 새 순서에서 봄
+        assert_eq!(round.take_next(1_000 + BUSY_RETRY_FIRST_MS - 1), None);
+        assert!(!round.due(1_000 + BUSY_RETRY_FIRST_MS), "되돌린 게임이 남아 있어도 다음 회차는 회차 시작 10분 뒤");
+        assert_eq!(round.take_next(1_000 + BUSY_RETRY_FIRST_MS), Some(0), "5초 뒤 그 회차 안에서 다시 시도");
+        assert_eq!(round.take_next(1_000 + BUSY_RETRY_FIRST_MS), None);
+        // 연속으로 시작하지 못하면 대기가 10초, 20초로 늘고, 시작하면 연속 횟수를 지움
+        round.defer(0, 10_000);
+        assert_eq!((round.take_next(19_999), round.take_next(20_000)), (None, Some(0)), "두 번째는 10초");
+        round.defer(0, 30_000);
+        assert_eq!((round.take_next(49_999), round.take_next(50_000)), (None, Some(0)), "세 번째는 20초");
+        round.note_started(0);
+        round.defer(0, 60_000);
+        assert_eq!(round.take_next(65_000), Some(0), "시작한 뒤에는 다시 5초부터");
+        // 새 회차가 시작되면 되돌려진 채 남은 게임은 버려 새 순서에서 봄
         round.defer(0, 70_000);
         round.begin(PROBE_EVERY_MS, vec![1]);
-        assert_eq!((round.take_next(PROBE_EVERY_MS), round.take_next(PROBE_EVERY_MS + PROBE_RETRY_MS * 5)), (Some(1), None));
+        assert_eq!((round.take_next(PROBE_EVERY_MS), round.take_next(PROBE_EVERY_MS + BUSY_RETRY_MAX_MS * 5)), (Some(1), None));
+    }
+
+    #[test]
+    fn the_busy_retry_wait_doubles_from_five_to_sixty_seconds_and_a_walk_that_read_16_mib_starts_over() {
+        let waits: Vec<u64> = (0..7).map(busy_retry_ms).collect();
+        assert_eq!(waits, [5_000, 10_000, 20_000, 40_000, 60_000, 60_000, 60_000]);
+        assert_eq!(busy_retry_ms(u32::MAX), BUSY_RETRY_MAX_MS, "아주 큰 횟수에서도 넘치지 않음");
+        // 진전 없이 멈추면 대기가 늘고, 16 MiB 이상 읽고 멈추면 연속 횟수가 0 으로 돌아가 5초부터
+        let (first, streak) = next_busy_retry(0, 0);
+        let (second, streak) = next_busy_retry(streak, 16 * MIB - 1);
+        let (third, streak) = next_busy_retry(streak, 0);
+        assert_eq!((first, second, third, streak), (5_000, 10_000, 20_000, 3));
+        let (after_progress, streak) = next_busy_retry(streak, 16 * MIB);
+        assert_eq!((after_progress, streak), (5_000, 1), "정확히 16 MiB 를 읽고 멈추면 5초부터 다시");
     }
 
     #[test]
@@ -369,7 +439,7 @@ mod tests {
         let mut round = ProbeRound::default();
         round.begin(0, vec![0]);
         assert_eq!(round.take_next(0), Some(0)); // 예산이 없어 건너뜀: defer 를 부르지 않음
-        assert_eq!(round.take_next(PROBE_RETRY_MS * 3), None);
+        assert_eq!(round.take_next(BUSY_RETRY_MAX_MS * 3), None);
     }
 
     #[test]

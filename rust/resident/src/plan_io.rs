@@ -72,11 +72,12 @@ impl PlanFile {
         now != self.cached.as_ref().map(|(stamp, _)| *stamp)
     }
 
-    /// 길이·수정 시각이 바뀐 파일을 `max_bytes` 까지만 다시 읽어, `plan` 과 세대·설정 표시·가용 메모리 하한·게임마다의 모든 항목(실행 파일 이름, 업데이트 프로세스 목록, 허락, 범위 목록)이 같은
-    /// 새로 찍기인지 봅니다 (옛 서비스가 10분마다 시각만 새로 찍음). 다시 읽은 것은 캐시에 남으므로 다음 `read` 가 새로 찍힌 시각을 그대로 받습니다.
+    /// 길이·수정 시각이 바뀐 파일을 `max_bytes` 까지만 다시 읽어, 대상 게임 `game` 에 대해 `plan` 과 같은 내용인지 봅니다: 설정 표시·가용 메모리 하한과 그 게임의 모든 항목
+    /// (실행 파일 이름, 업데이트 프로세스 목록, 허락, 범위 목록: 지문에 파일별 `hold`·등급·허용 폴더가 듦)이 같으면 세대 번호나 찍은 시각, 다른 게임의 항목이 달라도 같은 내용으로 봅니다
+    /// (서비스가 내용이 같은 계획 파일을 세대만 올려 다시 쓰는 일이 있음). 다시 읽은 것은 캐시에 남으므로 다음 `read` 가 새 세대를 그대로 받습니다.
     /// 하나라도 다르거나, 읽지 못하거나, 파일이 `max_bytes` 를 넘으면 false (넘은 파일은 읽지도 캐시하지도 않음).
-    pub fn is_restamp_of(&mut self, plan: &Plan, max_bytes: u64) -> bool {
-        matches!(self.read_within(max_bytes), Some(PlanRead::Ok(p)) if same_plan(&p, plan))
+    pub fn is_restamp_of(&mut self, plan: &Plan, game: &str, max_bytes: u64) -> bool {
+        matches!(self.read_within(max_bytes), Some(PlanRead::Ok(p)) if same_plan_for(&p, plan, game))
     }
 
     /// 열린 핸들에서 크기를 보고 읽기 자체도 `max_bytes + 1` 바이트까지만 합니다 (경로의 크기를 본 뒤 파일이 바뀌어도 상한을 넘겨 읽지 않음).
@@ -119,9 +120,10 @@ fn read_capped(reader: impl Read, length: u64, max: u64) -> Result<Vec<u8>, std:
     Ok(bytes)
 }
 
-/// 새로 찍기만 한 것인가: 찍은 시각 말고는 다 같음 (세대·설정 표시·하한, 게임마다 실행 파일·업데이트 프로세스·허락·범위 목록(지문에 파일별 `hold`·등급·허용 폴더가 듦)·하한 포함 모든 항목).
-fn same_plan(a: &Plan, b: &Plan) -> bool {
-    a.generation == b.generation && a.config_stamp == b.config_stamp && a.hold_floor_mib == b.hold_floor_mib && a.games == b.games
+/// 대상 게임 `game` 에 대해 같은 내용인가: 설정 표시·가용 메모리 하한이 같고, 두 계획에 모두 있는 그 게임의 항목(범위 목록 지문·허락·실행 파일 이름 등 전부)이 같음. 세대와 찍은 시각은 보지 않습니다.
+fn same_plan_for(a: &Plan, b: &Plan, game: &str) -> bool {
+    let (Some(x), Some(y)) = (a.game_index(game), b.game_index(game)) else { return false };
+    a.config_stamp == b.config_stamp && a.hold_floor_mib == b.hold_floor_mib && a.games[x] == b.games[y]
 }
 
 fn to_read(result: &Result<Arc<Plan>, Failure>) -> PlanRead {
@@ -162,12 +164,15 @@ mod tests {
     }
 
     /// 예제 계획 파일의 한 값만 바꾼 내용 (바꾼 값의 길이가 달라 수정 시각이 같은 눈금이어도 변경으로 보임).
+    /// 예제 계획의 첫 게임.
+    const GAME: &str = "Call of Duty";
+
     fn example_with(from: &str, to: &str) -> Vec<u8> {
         String::from_utf8(include_bytes!("../tests/data/plan_v3_example.json").to_vec()).unwrap().replacen(from, to, 1).into_bytes()
     }
 
     #[test]
-    fn r7_a_restamp_is_recognized_but_a_changed_floor_allow_hold_grade_or_generation_is_not() {
+    fn r7_a_restamp_is_recognized_but_a_changed_floor_allow_hold_or_grade_of_the_game_is_not() {
         let dir = temp_dir("restamp");
         let path = dir.join("resident_plan.json");
         std::fs::write(&path, include_bytes!("../tests/data/plan_v3_example.json")).unwrap();
@@ -176,23 +181,55 @@ mod tests {
         let cap = crate::constants::PLAN_START_REREAD_MAX_BYTES;
         // 시각만 새로 찍힘 (값은 같고 길이만 다름). 아래 바꿈들은 앞의 것과 길이가 겹치지 않게 둠: 수정 시각이 같은 눈금이어도 변경으로 보이게
         std::fs::write(&path, example_with("134090208000000000", "1340902080000000000")).unwrap();
-        assert!(f.is_restamp_of(&plan, cap));
+        assert!(f.is_restamp_of(&plan, GAME, cap));
         assert!(!f.changed_since_read(), "다시 읽은 것이 캐시에 남음");
         for (from, to) in [
             ("\"hold_floor_mib\": 4096", "\"hold_floor_mib\": 204800"),
             ("\"hold\": true}", "\"hold\": false}"),
             ("1048576, 7]", "1048576, 6]"),
-            ("\"generation\": 7", "\"generation\": 7000"),
             ("\"idle_warm\": true, \"start_touch\"", "\"idle_warm\": false, \"start_touch\""),
         ] {
             let bytes = example_with(from, to);
             assert_ne!(bytes, include_bytes!("../tests/data/plan_v3_example.json"), "{from}");
             std::fs::write(&path, bytes).unwrap();
-            assert!(!f.is_restamp_of(&plan, cap), "{from}");
+            assert!(!f.is_restamp_of(&plan, GAME, cap), "{from}");
         }
 
         std::fs::write(&path, b"nope").unwrap();
-        assert!(!f.is_restamp_of(&plan, cap));
+        assert!(!f.is_restamp_of(&plan, GAME, cap));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_generation_with_the_same_content_for_the_game_is_a_restamp_but_a_change_of_that_games_content_is_not() {
+        let dir = temp_dir("generation_only");
+        let path = dir.join("resident_plan.json");
+        let mut base: serde_json::Value = serde_json::from_slice(include_bytes!("../tests/data/plan_v3_example.json")).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&base).unwrap()).unwrap();
+        let mut f = PlanFile::new(&dir);
+        let PlanRead::Ok(plan) = f.read() else { panic!("plan should read") };
+        let cap = crate::constants::PLAN_START_REREAD_MAX_BYTES;
+        // 세대와 찍은 시각만 바뀜
+        base["generation"] = serde_json::json!(7000);
+        base["stamped_at_filetime"] = serde_json::json!(134_090_208_000_000_001u64);
+        std::fs::write(&path, serde_json::to_vec(&base).unwrap()).unwrap();
+        assert!(f.is_restamp_of(&plan, GAME, cap), "세대만 바뀐 같은 내용은 멈추지 않음");
+        assert!(!f.changed_since_read() && matches!(f.read(), PlanRead::Ok(p) if p.generation == 7000), "다시 읽은 새 세대가 캐시에 남음");
+        // 다른 게임의 항목이 바뀌어도 대상 게임에는 같은 내용이지만, 그 게임에는 아님
+        base["generation"] = serde_json::json!(7001);
+        base["games"][1]["exe_names"] = serde_json::json!(["valorant.exe", "other.exe"]);
+        std::fs::write(&path, serde_json::to_vec(&base).unwrap()).unwrap();
+        assert!(f.is_restamp_of(&plan, GAME, cap), "다른 게임의 변경은 대상 게임을 멈추지 않음");
+        let other = &plan.games[1].name;
+        assert!(!f.is_restamp_of(&plan, other, cap), "바뀐 게임 자신은 멈춤");
+        // 대상 게임의 범위 목록·설정 표시가 바뀌면 세대가 같아도 멈춤
+        base["games"][0]["set"]["files"][0]["hold"] = serde_json::json!(false);
+        std::fs::write(&path, serde_json::to_vec(&base).unwrap()).unwrap();
+        assert!(!f.is_restamp_of(&plan, GAME, cap));
+        base["config_stamp"]["length"] = serde_json::json!(999_999);
+        std::fs::write(&path, serde_json::to_vec(&base).unwrap()).unwrap();
+        assert!(!f.is_restamp_of(&plan, "VALORANT", cap), "설정 표시가 바뀌면 어느 게임이든 멈춤");
+        assert!(!f.is_restamp_of(&plan, "Unknown", cap), "계획에 없는 게임은 같은 내용으로 보지 않음");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -208,7 +245,7 @@ mod tests {
 
         base["games"][0]["set"]["match_ranges"] = serde_json::json!([[0, 8_388_608, 4096, 1]]);
         std::fs::write(&path, serde_json::to_vec(&base).unwrap()).unwrap();
-        assert!(!file.is_restamp_of(&plan, crate::constants::PLAN_START_REREAD_MAX_BYTES));
+        assert!(!file.is_restamp_of(&plan, GAME, crate::constants::PLAN_START_REREAD_MAX_BYTES));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -229,7 +266,7 @@ mod tests {
             let bytes = example_with(from, to);
             assert_ne!(bytes, include_bytes!("../tests/data/plan_v3_example.json"), "{from}");
             std::fs::write(&path, bytes).unwrap();
-            assert!(!f.is_restamp_of(&plan, cap), "{from}");
+            assert!(!f.is_restamp_of(&plan, GAME, cap), "{from}");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -260,7 +297,7 @@ mod tests {
         let mut padded = example_with("134090208000000000", "1340902080000000000");
         padded.resize(padded.len() + 5 * 1024 * 1024, b' '); // 같은 내용이지만 4 MiB 를 넘음
         std::fs::write(&path, padded).unwrap();
-        assert!(!f.is_restamp_of(&plan, crate::constants::PLAN_START_REREAD_MAX_BYTES));
+        assert!(!f.is_restamp_of(&plan, GAME, crate::constants::PLAN_START_REREAD_MAX_BYTES));
         assert!(f.changed_since_read(), "상한을 넘어 읽지 않았으므로 캐시는 그대로");
         assert!(matches!(f.read(), PlanRead::Ok(p) if p.stamped_at_filetime == 1_340_902_080_000_000_000), "형식 상한 안이므로 보통 읽기는 받음");
         std::fs::remove_dir_all(dir).unwrap();

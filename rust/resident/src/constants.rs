@@ -152,7 +152,7 @@ pub const READ_DELAY_WINDOW: usize = 64;
 pub const READ_DELAY_LIMIT: usize = 2;
 /// 게임이 실행 중이 아닐 때 캐시 점검 회차를 시작하는 주기 (R-3): 한 회차에 예열할 범위 목록이 있는 게임을 모두 차례로 점검합니다.
 pub const PROBE_EVERY_MS: u64 = 10 * 60_000;
-/// 디스크가 바쁘거나 관측하지 못해 시작하지 못한 캐시 점검을 같은 회차 안에서 다시 시도하는 간격 (예열의 디스크 재시도 간격과 같음).
+/// 디스크가 바쁘거나 관측하지 못해 시작하지 못한 캐시 점검을 같은 회차 안에서 다시 시도하는 간격의 최대값 (예열의 디스크 재시도 간격 최대값과 같음). 실제 대기는 `BUSY_RETRY_FIRST_MS` 에서 시작해 이 값까지 늘어납니다.
 pub const PROBE_RETRY_MS: u64 = 60_000;
 /// 점검에서 캐시 미스가 나와 예열했지만 끝까지 가고도 디스크에서 읽은 것이 없었던 게임은 이 시간 동안 점검이 예열 요청을 내지 않습니다:
 /// 캐시에 없는 표본이 예열이 읽을 수 없는 곳에 있는 경우이고, 전부 캐시에 있어도 4 GiB 범위 목록을 한 번 도는 데 64 KiB 읽기 호출이 65,536번 들며
@@ -160,11 +160,30 @@ pub const PROBE_RETRY_MS: u64 = 60_000;
 pub const NO_GAIN_LIFT_PAUSE_MS: u64 = 60 * 60_000;
 /// 플레이가 끝난 뒤 캐시 점검 회차를 시작하기까지의 기다림: 게임 종료 직후 서비스의 종료 뒤 처리와 다시 읽기 정산(PR #482)이 끝날 시간을 줍니다.
 pub const PLAY_END_PROBE_DELAY_MS: u64 = 60_000;
+/// 디스크가 바빠 멈춘 예열·캐시 점검의 재시도 간격: 5초에서 시작해 연속으로 멈출 때마다 두 배로 늘려 `BUSY_RETRY_MAX_MS`(60초)까지입니다.
+/// 멈추기 전에 `BUSY_RETRY_PROGRESS_BYTES` 이상 읽었으면 다음 재시도는 다시 5초입니다. 멈춤 판정 기준(다른 입출력 초당 2 MiB)은 그대로입니다.
+pub const BUSY_RETRY_FIRST_MS: u64 = 5_000;
+pub const BUSY_RETRY_MAX_MS: u64 = 60_000;
+pub const BUSY_RETRY_PROGRESS_BYTES: u64 = 16 * MIB;
+/// 같은 게임·같은 작업이 같은 사유로 이만큼 연속으로 멈추면 개별 줄 대신 요약 줄만 남깁니다.
+pub const BUSY_STOP_LOG_STREAK: u32 = 10;
 /// 표본 수와 표본 크기 (R-3).
 pub const PROBE_SAMPLES: usize = 64;
 pub const PROBE_BYTES: u64 = 4 * KIB;
 /// 캐시에 없던 4 KiB 표본 하나는 미리 읽기까지 합쳐 이만큼의 디스크 읽기로 예산에 답니다 (W262: 캐시에 없는 읽기 하나가 주변 64 KiB 까지 예열함).
 pub const PROBE_MISS_COST_BYTES: u64 = GUARDED_READ_BYTES;
+
+// ---- 배경 재예열 간격 (같은 범위를 밀려날 때마다 다시 읽어 하루 읽기 상한을 쓰는 일을 막음) ----
+/// 같은 게임의 배경 재예열 사이 최소 간격(분)의 기본값과 최대값.
+pub const REWARM_GAP_BASE_MIN: u64 = 60;
+pub const REWARM_GAP_MAX_MIN: u64 = 480;
+/// 예열한 범위가 캐시에 남아 있던 시간이 이 값(분) 미만이면 최소 간격을 두 배로 늘리고, `REWARM_LONG_STAY_MIN` 이상이면 기본값으로 되돌립니다.
+pub const REWARM_SHORT_STAY_MIN: u64 = 60;
+pub const REWARM_LONG_STAY_MIN: u64 = 120;
+/// 게임마다 하루에 할 수 있는 배경 예열 횟수(그날의 첫 예열 포함). 플레이 직전 예열은 세지 않습니다.
+pub const BACKGROUND_PREWARMS_PER_DAY: u32 = 4;
+/// 캐시 점검에서 캐시에 없는 표본의 비율이 이 값(%) 이상이면 예열한 범위가 밀려난 것으로 봅니다.
+pub const REWARM_EVICTED_MISS_PERCENT: u64 = 25;
 
 // ---- 게임이 실행 중이 아닐 때의 캐시 유지 (예열한 범위를 캐시에서만 다시 읽어 대기 목록에서 늦게 재사용되게 함) ----
 /// 대상으로 삼는 범위의 합 상한: 가장 최근에 플레이한 게임부터 겹치는 범위를 뺀 합계가 이 값에 닿을 때까지 고릅니다. 넘는 게임은 대상에서 빠지고 10분 캐시 점검을 받습니다.
@@ -183,6 +202,8 @@ pub const IDLE_KEEP_REWARM_MISS_PERCENT: u64 = 25;
 pub const IDLE_KEEP_REWARM_MIN_INTERVAL_MS: u64 = 60 * 60_000;
 /// 정상 회차를 게임마다 묶어 로그로 남기는 간격.
 pub const IDLE_KEEP_SUMMARY_EVERY_MS: u64 = 10 * 60_000;
+/// 확인된 범위(캐시에 있다고 확인된 바이트)가 범위 목록 전체의 이 비율(%) 아래로 내려가면 재예열을 요청합니다.
+pub const IDLE_KEEP_CONFIRMED_MIN_PERCENT: u64 = 75;
 /// 대상 게임 목록을 다시 계산하는 최소 간격(바뀐 일이 있으면 바로 다시 계산).
 pub const IDLE_KEEP_TARGET_REFRESH_MS: u64 = 10_000;
 /// 마지막으로 유지 회차가 정상 종료한 뒤 이 시간이 지나면 그 게임에 10분 캐시 점검을 다시 허용합니다 (유지가 계속 보류되거나 실패하는 게임이 점검도 못 받는 일을 막음).

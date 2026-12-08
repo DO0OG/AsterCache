@@ -97,6 +97,10 @@ pub const REREAD_BOUNDARY_MIN_INTERVAL_MS: u64 = 30_000;
 pub const REREAD_MISS_TIME_CAP_MS: u64 = 2_000;
 pub const REREAD_MISS_TIME_REFILL_MS_PER_S: u64 = 20;
 pub const REREAD_MISS_TIME_RESUME_MS: u64 = 200;
+/// 한도 대기에서 재개한 뒤의 첫 회차가 캐시에서 이 양(1 MiB) 미만을 읽고 다시 한도를 다 쓰는 일이 이 횟수만큼 연속으로 나오면, 다음 한도 대기는 한도가 가득 찰 때까지(100초)로 늘립니다.
+/// 한 번이라도 이 양 이상을 읽으면 원래 대기(200 ms 까지)로 돌아갑니다.
+pub const REREAD_STARVED_RESUME_LIMIT: u32 = 3;
+pub const REREAD_STARVED_HIT_BYTES: u64 = MIB;
 /// 게임 중 경계 찾기는 이 플레이에서 한 적이 없거나, 마지막 경계 찾기 뒤 시스템 전체 재사용량이 그때 대기 목록 크기의 이 비율(분자/분모) 이상 늘었을 때만 합니다.
 /// 아니면 연속 4개 범위가 미스여도 회차를 멈추지 않고 미스가 난 범위만 제외하며 계속 읽습니다.
 pub const REREAD_SEARCH_REUSE_NUMERATOR: u64 = 1;

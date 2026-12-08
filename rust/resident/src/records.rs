@@ -152,6 +152,25 @@ pub struct PlayRecord {
     pub reread_miss_time_charged_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_miss_time_waits: Option<u32>,
+    /// 캐시에 있다고 확인된 적이 없어 게임 중 후보에서 뺀 바이트(마지막 판단 때 값)와, 발행한 범위 가운데 확인 뒤 재사용량이 0 인 바이트·0 보다 큰 바이트·목록 크기 이상인 바이트의 합. 옛 기록에는 없습니다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_unconfirmed_dropped_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_target_zero_reuse_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_target_reused_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_target_late_bytes: Option<u64>,
+    /// 확인 뒤 재사용량이 0 인 범위에서 느린 완료로 그 범위의 나머지만 건너뛴 횟수와 그 요청이 청구한 시간(ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_zero_reuse_skips: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_zero_reuse_charged_ms: Option<u64>,
+    /// 보호 장치가 한 바퀴를 끝낸 횟수와, 한도 대기에서 재개한 뒤 첫 회차의 수.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_lap_guard_ends: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_resume_rounds: Option<u32>,
 }
 
 /// 게임 중 회차나 경계 찾기가 끝날 때마다 `reread_rounds.jsonl` 에 한 줄.
@@ -188,6 +207,18 @@ pub struct RereadRoundLine {
     pub search_excluded_bytes: u64,
     /// 이 플레이의 제외 목록 크기.
     pub excluded_ranges: u64,
+    /// 후보에서 뺀 확인 기록 없는 바이트, 고른 범위 가운데 확인 뒤 재사용량이 0 인 바이트·0 보다 큰 바이트·목록 크기 이상인 바이트.
+    pub unconfirmed_dropped_bytes: u64,
+    pub target_zero_reuse_bytes: u64,
+    pub target_reused_bytes: u64,
+    pub target_late_bytes: u64,
+    /// 확인 뒤 재사용량이 0 인 범위에서 느린 완료로 건너뛴 횟수와 그 요청이 청구한 시간(ms).
+    pub zero_reuse_skips: u32,
+    pub zero_reuse_charged_ms: u64,
+    /// 한 바퀴의 대상 바이트, 그 바퀴에서 지금까지 처리한 바이트, 보호 장치가 한 바퀴를 끝낸 횟수 (플레이 누계).
+    pub lap_target_bytes: u64,
+    pub lap_processed_bytes: u64,
+    pub lap_guard_ends: u32,
     /// 경계 찾기를 하지 않는 때라 연속 미스에서 멈추지 않고 계속 읽은 횟수.
     pub surge_continued: u32,
     /// 대기 목록의 우선순위(0~7)별 페이지 수와 재사용 누계: 기록만 하고 판정에는 쓰지 않습니다. 조회에 실패하면 없음.
@@ -367,6 +398,15 @@ mod tests {
             search_steps: 0,
             search_excluded_bytes: 0,
             excluded_ranges: 11,
+            unconfirmed_dropped_bytes: 12,
+            target_zero_reuse_bytes: 13,
+            target_reused_bytes: 14,
+            target_late_bytes: 15,
+            zero_reuse_skips: 2,
+            zero_reuse_charged_ms: 3,
+            lap_target_bytes: 100,
+            lap_processed_bytes: 40,
+            lap_guard_ends: 1,
             surge_continued: 1,
             standby_pages_by_priority: Some([1; 8]),
             repurposed_pages_by_priority: None,
@@ -395,6 +435,15 @@ mod tests {
             "elapsed_ms",
             "stopped",
             "excluded_ranges",
+            "unconfirmed_dropped_bytes",
+            "target_zero_reuse_bytes",
+            "target_reused_bytes",
+            "target_late_bytes",
+            "zero_reuse_skips",
+            "zero_reuse_charged_ms",
+            "lap_target_bytes",
+            "lap_processed_bytes",
+            "lap_guard_ends",
             "standby_pages_by_priority",
             "repurposed_pages_by_priority",
         ] {
@@ -405,5 +454,9 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&record.to_line()).unwrap();
         assert_eq!((value["reread_miss_time_charged_ms"].clone(), value["reread_miss_time_waits"].clone()), (120.into(), 2.into()));
         assert!(serde_json::from_str::<serde_json::Value>(&PlayRecord::default().to_line()).unwrap().get("reread_miss_time_waits").is_none(), "옛 기록에는 없음");
+        let record = PlayRecord { reread_zero_reuse_skips: Some(4), reread_lap_guard_ends: Some(1), reread_unconfirmed_dropped_bytes: Some(9), ..PlayRecord::default() };
+        let value: serde_json::Value = serde_json::from_str(&record.to_line()).unwrap();
+        assert_eq!((value["reread_zero_reuse_skips"].clone(), value["reread_lap_guard_ends"].clone(), value["reread_unconfirmed_dropped_bytes"].clone()), (4.into(), 1.into(), 9.into()));
+        assert!(serde_json::from_str::<serde_json::Value>(&PlayRecord::default().to_line()).unwrap().get("reread_lap_guard_ends").is_none(), "옛 기록에는 없음");
     }
 }

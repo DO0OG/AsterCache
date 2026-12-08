@@ -8,7 +8,7 @@ use crate::guarded_walk::{ReadObservation, ReadResult};
 use crate::guarded_walk::{SkipReason, StopCheck, StopReason};
 use crate::os::memory::standby_sample;
 use crate::plan::{Range, SetFile};
-use crate::reread_rules::{update_miss_streak, BoundarySearch, StandbySample};
+use crate::reread_rules::{update_miss_streak, BoundarySearch, Intervals, StandbySample};
 use crate::stop::PublishGate;
 use std::collections::HashMap;
 use std::io;
@@ -21,7 +21,7 @@ use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
 enum Command {
-    Run(RereadJob),
+    Run(Box<RereadJob>),
     Stop,
 }
 
@@ -48,6 +48,8 @@ struct RereadJob {
     /// 연속 미스 범위가 `REREAD_SURGE_MISS_RANGES` 개 나오면 회차를 멈추고 엔진이 경계를 찾게 해도 되는가(엔진이 정함). 거짓이면 미스가 난 범위만 제외하고 계속 읽습니다.
     stop_on_surge: bool,
     open_failures_used: u32,
+    /// 확인 뒤 재사용량이 0 인 범위: 이 범위의 느린 완료(판정 보류·미확인)는 미스로 보지 않고 그 범위의 나머지만 이번 회차에서 건너뜁니다.
+    zero_reuse: Intervals,
 }
 
 /// 요청 하나의 미스 시간 청구량(ms): 요청을 낸 때부터 완료를 확인했거나 확인을 포기한 때까지를 모든 반환 경로에서 한 번 잰 값이며 최소 1 ms 입니다.
@@ -102,6 +104,8 @@ pub struct RereadOutcome {
     pub excluded_files: Vec<usize>,
     pub excluded_ranges: Vec<Range>,
     pub resume_ranges: Vec<Range>,
+    /// 이 회차가 실제로 처리한 구간: 끝까지 읽었거나 미스·판정 보류로 나머지를 건너뛴 범위입니다. 한도로 멈춘 범위는 읽은 앞부분만 들어갑니다. 엔진이 한 바퀴의 이어 읽을 구간을 셀 때 씁니다.
+    pub processed_ranges: Vec<Range>,
     /// 캐시 적중이 확인돼 읽은 범위(읽은 부분만): 엔진이 마지막으로 캐시에 있다고 확인된 순번을 새로 줍니다.
     pub hit_ranges: Vec<Range>,
     /// 연속으로 `REREAD_SURGE_MISS_RANGES` 개 범위에서 캐시 미스가 나와 이 회차의 나머지 읽기를 멈췄는가.
@@ -126,6 +130,9 @@ pub struct RereadOutcome {
     pub completion_buckets: [[u32; 5]; 2],
     /// 연속 미스 범위가 나왔지만 경계 찾기를 하지 않는 때라 회차를 멈추지 않고 계속 읽은 횟수.
     pub surge_continued: u32,
+    /// 확인 뒤 재사용량이 0 인 범위에서 느리게 끝나 그 범위의 나머지만 건너뛴 횟수와, 그 요청들이 미스 시간 한도에서 청구한 시간(ms).
+    pub zero_reuse_skips: u32,
+    pub zero_reuse_charged_ms: u64,
 }
 
 pub struct RereadWorker {
@@ -172,7 +179,7 @@ impl RereadWorker {
             while let Ok(command) = command_rx.recv() {
                 match command {
                     Command::Run(job) => {
-                        let result = run_round(job);
+                        let result = run_round(*job);
                         let _ = outcome_tx.send(result);
                     }
                     Command::Stop => break,
@@ -271,7 +278,25 @@ impl RereadWorker {
         open_failures_used: u32,
         publish_gate: Arc<PublishGate>,
     ) -> Option<RereadTicket> {
-        self.start_job(roots, files, ranges, search_candidates, daily_disk_budget, (0, u64::MAX, Some(miss_time_ms)), stop_on_surge, open_failures_used, publish_gate)
+        self.start_job(roots, files, ranges, search_candidates, daily_disk_budget, (0, u64::MAX, Some(miss_time_ms)), stop_on_surge, open_failures_used, publish_gate, Intervals::default())
+    }
+
+    /// `start_round` 와 같고, 확인 뒤 재사용량이 0 인 범위(`zero_reuse`)의 느린 완료를 미스로 보지 않게 합니다.
+    #[allow(clippy::too_many_arguments)] // `start_round` 와 같은 입력에 확인 뒤 재사용량이 0 인 범위만 더한 것
+    pub fn start_round_with_reuse(
+        &mut self,
+        roots: Vec<String>,
+        files: Vec<(usize, SetFile)>,
+        ranges: Vec<Range>,
+        search_candidates: Vec<Range>,
+        daily_disk_budget: u64,
+        miss_time_ms: u64,
+        stop_on_surge: bool,
+        open_failures_used: u32,
+        publish_gate: Arc<PublishGate>,
+        zero_reuse: Intervals,
+    ) -> Option<RereadTicket> {
+        self.start_job(roots, files, ranges, search_candidates, daily_disk_budget, (0, u64::MAX, Some(miss_time_ms)), stop_on_surge, open_failures_used, publish_gate, zero_reuse)
     }
 
     /// 최근 구간의 캐시 미스 요청 바이트 상한(`miss_cap_bytes`)으로 도는 회차입니다 (게임이 실행 중이 아닐 때의 유지가 씀).
@@ -288,7 +313,7 @@ impl RereadWorker {
         open_failures_used: u32,
         publish_gate: Arc<PublishGate>,
     ) -> Option<RereadTicket> {
-        self.start_job(roots, files, ranges, search_candidates, daily_disk_budget, (miss_bytes_used, miss_cap_bytes, None), true, open_failures_used, publish_gate)
+        self.start_job(roots, files, ranges, search_candidates, daily_disk_budget, (miss_bytes_used, miss_cap_bytes, None), true, open_failures_used, publish_gate, Intervals::default())
     }
 
     /// 회차 작업을 만들어 작업 스레드에 맡깁니다. `miss_limits` 는 (최근 미스 요청 바이트, 그 상한, 이 회차가 쓸 수 있는 미스 시간 한도)입니다.
@@ -304,6 +329,7 @@ impl RereadWorker {
         stop_on_surge: bool,
         open_failures_used: u32,
         publish_gate: Arc<PublishGate>,
+        zero_reuse: Intervals,
     ) -> Option<RereadTicket> {
         if self.cancelled.is_some() || publish_gate.is_blocked() {
             return None;
@@ -333,8 +359,9 @@ impl RereadWorker {
             miss_time_ms,
             stop_on_surge,
             open_failures_used,
+            zero_reuse,
         };
-        match self.commands.try_send(Command::Run(job)) {
+        match self.commands.try_send(Command::Run(Box::new(job))) {
             Ok(()) => {
                 self.cancelled = Some(cancelled);
                 self.requested_bytes = Some(Arc::clone(&requested_bytes));
@@ -514,6 +541,9 @@ fn read_range(ctx: &mut RoundCtx, outcome: &mut RereadOutcome, reader: &mut dyn 
     // 재확인을 위해 거둔 첫 표본의 제외: 둘째 표본을 발행하지 못하면 되돌립니다.
     let mut held_exclusion: Option<Range> = None;
     let (mut range_hit, mut range_undecided, mut range_missed) = (false, false, false);
+    // 미스·판정 보류·확인 뒤 재사용량 0 의 느린 완료로 이 범위의 나머지를 건너뛰었는가: 건너뛴 범위는 이 한 바퀴에서 처리한 것으로 셉니다.
+    let mut range_skipped = false;
+    let zero_reuse = job.zero_reuse.contains(file_index, range.offset);
     let mut result_end = RangeEnd::Done;
     while offset < end {
         if !is_current(job) {
@@ -585,11 +615,13 @@ fn read_range(ctx: &mut RoundCtx, outcome: &mut RereadOutcome, reader: &mut dyn 
         }
         // 요청한 길이만큼 성공하고 캐시 적중으로 판정된 것만 적중입니다. 오류·짧은 읽기·중단은 관측값이 적중이어도 확인되지 않은 요청으로 셉니다.
         let observation = confirmed_or_unconfirmed(&result, stop.issued_bytes > 0);
+        let mut request_charge = 0u64;
         if let Some(observed) = observation.as_ref() {
             note_request_stats(outcome, observed, sampling || length <= REREAD_SAMPLE_BYTES);
             if !observed.cache_hit {
                 // 적중으로 확인되지 않은 요청(미확인·판정 보류·경계 찾기 표본 포함)마다 디스크에 머문 시간을 청구합니다.
                 let charge = miss_time_charge_ms(call_elapsed);
+                request_charge = charge;
                 outcome.charged_ms = outcome.charged_ms.saturating_add(charge);
                 ctx.time_remaining_ms = ctx.time_remaining_ms.saturating_sub(charge);
             }
@@ -608,16 +640,27 @@ fn read_range(ctx: &mut RoundCtx, outcome: &mut RereadOutcome, reader: &mut dyn 
         let mut start_recheck = false;
         if let Some(observation) = observation {
             let missed_range = Range { file: file_index, offset, length: end - offset, grade: range.grade };
+            let (excluded_before, undecided_before) = (outcome.excluded_ranges.len(), outcome.undecided_samples);
             skip_range_remainder = account_observation(outcome, &mut ctx.daily_remaining, &mut ctx.miss_bytes_used, &observation, !sampling, length, missed_range);
-            range_missed |= skip_range_remainder && !observation.undecided;
             range_hit |= observation.cache_hit;
-            range_undecided |= observation.undecided;
-            if second_sample {
-                finish_recheck(outcome, skip_range_remainder);
-            } else if sampling && !recheck_pending {
-                held_exclusion = begin_recheck(outcome, &observation, skip_range_remainder, recheck_offset.is_some());
-                start_recheck = held_exclusion.is_some();
-                skip_range_remainder &= !start_recheck;
+            if zero_reuse && !observation.cache_hit && (observation.undecided || observation.pending_at_return) {
+                // 확인 뒤 재사용량이 0 인 범위의 느린 완료: 캐시에서 밀려났다는 근거가 없으므로 미스로 보지 않고 이 범위의 나머지만 건너뜁니다.
+                // 요청 바이트와 시간은 위에서 이미 청구했고, 제외 목록·판정 보류 횟수·재확인에는 반영하지 않으므로 집계를 되돌립니다.
+                outcome.excluded_ranges.truncate(excluded_before);
+                outcome.undecided_samples = undecided_before;
+                outcome.zero_reuse_skips = outcome.zero_reuse_skips.saturating_add(1);
+                outcome.zero_reuse_charged_ms = outcome.zero_reuse_charged_ms.saturating_add(request_charge);
+                skip_range_remainder = true;
+            } else {
+                range_missed |= skip_range_remainder && !observation.undecided;
+                range_undecided |= observation.undecided;
+                if second_sample {
+                    finish_recheck(outcome, skip_range_remainder);
+                } else if sampling && !recheck_pending {
+                    held_exclusion = begin_recheck(outcome, &observation, skip_range_remainder, recheck_offset.is_some());
+                    start_recheck = held_exclusion.is_some();
+                    skip_range_remainder &= !start_recheck;
+                }
             }
         } else if !matches!(result, ReadResult::Stopped { .. }) {
             outcome.open_errors += 1;
@@ -634,6 +677,7 @@ fn read_range(ctx: &mut RoundCtx, outcome: &mut RereadOutcome, reader: &mut dyn 
             break;
         }
         if skip_range_remainder {
+            range_skipped = true;
             break;
         }
         if outcome.stop_play || outcome.stopped_reason == Some("generation_invalidated") || outcome.stopped_reason == Some("round_cpu_limit") || outcome.stopped_reason == Some("round_read_limit") {
@@ -660,6 +704,11 @@ fn read_range(ctx: &mut RoundCtx, outcome: &mut RereadOutcome, reader: &mut dyn 
     // 둘째 표본을 발행하기 전에 멈췄으면 첫 표본의 판정(제외)이 유지됩니다.
     if let Some(held) = held_exclusion {
         outcome.excluded_ranges.push(held);
+    }
+    // 이 회차가 처리한 구간: 건너뛴 범위는 전체, 그 밖에는 읽은 앞부분입니다 (한도로 멈춘 나머지는 `resume_ranges` 로 돌려줍니다).
+    let processed_end = if range_skipped { end } else { offset.min(end) };
+    if processed_end > range.offset {
+        outcome.processed_ranges.push(Range { file: file_index, offset: range.offset, length: processed_end - range.offset, grade: range.grade });
     }
     // 범위 전체를 적중으로 읽었을 때만 순번을 새로 받습니다: 일부만 읽었거나 재확인 표본만 적중한 범위는 옛 순번을 유지합니다.
     if range_hit && !range_undecided && !range_missed && offset >= end {
@@ -821,6 +870,8 @@ fn search_boundary(job: &RereadJob, files: &HashMap<usize, SetFile>, outcome: &m
     outcome.searched = true;
     let candidates = &job.search_candidates;
     let mut search = BoundarySearch::new(candidates.len());
+    // 표본을 실제로 읽어 미스로 판정된 후보: 탐색이 끊겨도 이 후보들은 제외할 근거가 있습니다.
+    let mut missed_candidates: Vec<Range> = Vec::new();
     while let Some(index) = search.next_probe() {
         // 파일을 열기 전에 취소와 CPU 상한을 봅니다: 일반 회차와 같습니다.
         if !is_current(job) {
@@ -846,9 +897,10 @@ fn search_boundary(job: &RereadJob, files: &HashMap<usize, SetFile>, outcome: &m
         };
         let probe = Range { length: candidate.length.min(REREAD_SAMPLE_BYTES), ..candidate };
         let mut ctx = RoundCtx { job, cpu_start, daily_remaining: *daily_remaining, round_remaining: *round_remaining, miss_bytes_used: *miss_bytes_used, time_remaining_ms: *time_remaining };
-        let (excluded_before, hits_before, hit_ranges_before) = (outcome.excluded_ranges.len(), outcome.cache_hits, outcome.hit_ranges.len());
+        let (excluded_before, hits_before, hit_ranges_before, processed_before) = (outcome.excluded_ranges.len(), outcome.cache_hits, outcome.hit_ranges.len(), outcome.processed_ranges.len());
         read_range(&mut ctx, outcome, reader.as_mut(), candidate.file, probe);
         outcome.hit_ranges.truncate(hit_ranges_before); // 표본 하나가 적중한 것으로는 범위의 순번을 새로 주지 않습니다.
+        outcome.processed_ranges.truncate(processed_before); // 표본 하나를 읽은 것으로는 범위를 처리한 것으로 세지 않습니다.
         (*daily_remaining, *round_remaining, *miss_bytes_used, *time_remaining) = (ctx.daily_remaining, ctx.round_remaining, ctx.miss_bytes_used, ctx.time_remaining_ms);
         if reader.close() {
             outcome.stopped_reason = Some("unconfirmed_io_completion");
@@ -857,13 +909,17 @@ fn search_boundary(job: &RereadJob, files: &HashMap<usize, SetFile>, outcome: &m
         let verdict = if outcome.excluded_ranges.len() > excluded_before { Some(false) } else { (outcome.cache_hits > hits_before).then_some(true) };
         // 판정 보류나 발행 전에 중단된 표본은 적중도 미스도 아니므로 반영하지 않고 거기서 멈춥니다.
         let Some(hit) = verdict else { break };
+        if !hit {
+            missed_candidates.push(candidate);
+        }
         search.record(hit);
         if outcome.stop_play || outcome.stopped_reason.is_some() {
             break;
         }
     }
     outcome.search_steps = search.steps();
-    outcome.search_excluded = candidates[..search.boundary()].to_vec();
+    // 경계가 끝까지 좁혀지고 미스 표본이 2건 이상이면 경계 앞의 후보 전체를 제외합니다. 시간 한도·CPU 상한·열기 실패·취소로 끊겼거나 미스 표본이 1건뿐이면 실제로 미스로 판정된 후보만 제외합니다.
+    outcome.search_excluded = if search.settled() && missed_candidates.len() >= 2 { candidates[..search.boundary()].to_vec() } else { missed_candidates };
 }
 
 /// 파일 열기 실패를 집계하고 분류별 후속 조치를 합니다. 회차를 멈춰야 하면 true.
@@ -1304,6 +1360,7 @@ mod tests {
             miss_time_ms: None,
             stop_on_surge: true,
             open_failures_used: 0,
+            zero_reuse: Intervals::default(),
         }
     }
 
@@ -1599,9 +1656,10 @@ mod tests {
 
     #[test]
     fn r4_a_search_job_excludes_exactly_the_older_candidates_and_each_step_reads_one_sample() {
-        let outcome = run_search_job(5, |hit| if hit { observation(true, 0.0) } else { slow_sync_miss() });
+        // 앞 6개가 밀려난 경우: 끝까지 좁혀지고 미스 표본이 2건(후보 4, 5)이라 경계 앞의 후보 전체를 제외함
+        let outcome = run_search_job(6, |hit| if hit { observation(true, 0.0) } else { slow_sync_miss() });
         assert!(outcome.searched && !outcome.surge);
-        let expected: Vec<Range> = (0..5).map(|file| Range { file, offset: 0, length: MIB, grade: 1 }).collect();
+        let expected: Vec<Range> = (0..6).map(|file| Range { file, offset: 0, length: MIB, grade: 1 }).collect();
         assert_eq!(outcome.search_excluded, expected);
         assert!(outcome.search_steps <= 4 && outcome.requested_bytes <= u64::from(outcome.search_steps) * REREAD_SAMPLE_BYTES);
         assert!(outcome.hit_ranges.is_empty(), "탐색 표본의 적중으로 순번을 새로 주지 않음");
@@ -1680,5 +1738,78 @@ mod tests {
         let mut open = |_: &SetFile, _: &[String]| Ok(Box::new(script(vec![ReadObservation { cancel_wait_ms: 500.0, ..miss_taking(1.5) }], None)) as Box<dyn RereadSource>);
         let outcome = run_round_with(job, &mut open);
         assert!(outcome.stopped_reason != Some("play_miss_budget") && outcome.stopped_reason != Some("cancel_completion_over_100ms") && !outcome.stop_play);
+    }
+
+    /// 확인 뒤 재사용량이 0 인 구간(`zero_reuse`)을 가진, 파일 하나의 4 MiB 범위를 읽는 작업을 만듭니다.
+    fn zero_reuse_job(zero_reuse: bool) -> RereadJob {
+        let mut job = test_job(&Arc::new(AtomicBool::new(false)));
+        job.miss_cap_bytes = u64::MAX;
+        job.miss_time_ms = Some(2_000);
+        job.files = vec![(0, dummy_file(0))];
+        job.ranges = vec![Range { file: 0, offset: 0, length: 4 * MIB, grade: 1 }];
+        if zero_reuse {
+            job.zero_reuse.insert(0, 0, 4 * MIB);
+        }
+        job
+    }
+
+    #[test]
+    fn a_slow_completion_in_a_range_with_zero_reuse_since_the_confirmation_only_skips_the_rest_of_that_range() {
+        for observation_of in [slow_but_complete as fn() -> ReadObservation, undecided] {
+            let mut open = |_: &SetFile, _: &[String]| Ok(Box::new(script(vec![observation_of()], None)) as Box<dyn RereadSource>);
+            let outcome = run_round_with(zero_reuse_job(true), &mut open);
+            assert!(outcome.excluded_ranges.is_empty() && outcome.undecided_ranges.is_empty() && outcome.undecided_samples == 0, "제외·판정 보류에 넣지 않음");
+            assert!(!outcome.surge && outcome.stopped_reason.is_none() && !outcome.stop_play && outcome.rechecks == 0, "연속 미스·경계 찾기·재확인을 일으키지 않음");
+            assert!(outcome.hit_ranges.is_empty() && outcome.confirmed_ranges.is_empty(), "순번을 갱신하지 않음");
+            assert_eq!(outcome.zero_reuse_skips, 1);
+            assert!(outcome.charged_ms >= 1 && outcome.zero_reuse_charged_ms == outcome.charged_ms, "요청 시간은 지금처럼 청구함");
+            assert!(outcome.requested_bytes == REREAD_SAMPLE_BYTES && outcome.miss_bytes == REREAD_SAMPLE_BYTES, "요청 바이트도 지금처럼 셈");
+            assert_eq!(outcome.processed_ranges, [Range { file: 0, offset: 0, length: 4 * MIB, grade: 1 }], "나머지를 건너뛴 범위는 처리한 것으로 셈");
+            assert!(outcome.resume_ranges.is_empty());
+        }
+        // 확인 뒤 재사용량이 0 보다 큰 범위(종류 없음)는 기존 판정: 미확인 표본이 같으면 둘째 표본을 읽거나 제외함
+        let mut open = |_: &SetFile, _: &[String]| Ok(Box::new(script(vec![slow_but_complete(), slow_but_complete()], None)) as Box<dyn RereadSource>);
+        let outcome = run_round_with(zero_reuse_job(false), &mut open);
+        assert_eq!((outcome.zero_reuse_skips, outcome.excluded_ranges.len(), outcome.rechecks), (0, 1, 1));
+    }
+
+    #[test]
+    fn a_range_that_was_read_completely_is_reported_as_processed_and_one_stopped_by_a_limit_only_up_to_what_was_read() {
+        let mut job = zero_reuse_job(false);
+        job.ranges = vec![Range { file: 0, offset: 0, length: 2 * MIB, grade: 1 }];
+        job.miss_time_ms = None;
+        let mut open = |_: &SetFile, _: &[String]| Ok(Box::new(script(Vec::new(), None)) as Box<dyn RereadSource>);
+        let outcome = run_round_with(job, &mut open);
+        assert_eq!(outcome.processed_ranges, [Range { file: 0, offset: 0, length: 2 * MIB, grade: 1 }]);
+        assert!(outcome.resume_ranges.is_empty());
+    }
+
+    /// 후보 8개 가운데 앞 `evicted` 개는 미스이고, `stop_after_probes` 번째 표본 뒤에는 취소되는 탐색 작업을 돌립니다.
+    fn run_cancelled_search(evicted: u64, stop_after_probes: usize) -> RereadOutcome {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut job = test_job(&cancelled);
+        job.files = (0..8).map(|index| (index, dummy_file(index))).collect();
+        job.search_candidates = (0..8).map(|file| Range { file, offset: 0, length: MIB, grade: 1 }).collect();
+        let mut opened = 0usize;
+        let mut open = |expected: &SetFile, _: &[String]| {
+            opened += 1;
+            let observed = if expected.file_ref >= evicted { observation(true, 0.0) } else { slow_sync_miss() };
+            if opened > stop_after_probes {
+                cancelled.store(true, Ordering::Release);
+            }
+            Ok(Box::new(script(vec![observed], None)) as Box<dyn RereadSource>)
+        };
+        run_round_with(job, &mut open)
+    }
+
+    #[test]
+    fn an_interrupted_boundary_search_excludes_only_the_candidates_it_read_as_missed() {
+        // 가운데 후보(4) 한 건만 미스로 읽고 둘째 표본을 내기 전에 끊김: 앞쪽 후보 5개 전체가 아니라 후보 4 만 제외함
+        let outcome = run_cancelled_search(6, 1);
+        assert!(outcome.searched && outcome.stopped_reason == Some("generation_invalidated"));
+        assert_eq!(outcome.search_excluded, [Range { file: 4, offset: 0, length: MIB, grade: 1 }], "제외 대상은 실제로 읽은 미스 후보뿐");
+        // 끝까지 간 탐색도 미스 표본이 1건뿐이면 그 후보만 제외함 (앞 5개가 밀려났어도 읽은 미스는 후보 4 하나)
+        let one_miss = run_search_job(5, |hit| if hit { observation(true, 0.0) } else { slow_sync_miss() });
+        assert_eq!(one_miss.search_excluded, [Range { file: 4, offset: 0, length: MIB, grade: 1 }]);
     }
 }

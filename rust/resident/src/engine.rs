@@ -1891,6 +1891,7 @@ impl<'a> Engine<'a> {
 
     /// 예열할 요청과 그 게임: 기한이 된 게임 요청(런처·캐시 점검에서 온 것), 기한이 된 일반 요청, 아직 기다리는 요청 순입니다.
     /// 기다리는 요청의 게임도 돌려주므로 호출한 쪽이 그 게임을 캐시 점검에서 뺄 수 있습니다.
+    #[cfg(test)]
     fn warm_candidate(&self, plan: &Plan, now_ms: u64) -> Option<(usize, usize)> {
         self.warm_candidate_excluding(plan, now_ms, &[])
     }

@@ -25,8 +25,10 @@ use crate::stop::{PublishGate, StopSignal};
 use crate::store::Store;
 use crate::timefmt::{day_number, utc_string};
 use crate::tracker::{Event, Tracker};
-use crate::walk_stops::{idle_may_start, start_blocker, stop_label, stop_reason, BusyCause, IdleGate, SampleState, Signals, StartGate};
-use crate::warm_rules::{allowance_stop, choose_target, disk_state, may_prewarm, observe_due, probe_order, warm_allowance, DiskReadDelayWindow, DiskState, ForeignLoadWindow, ProbeRound};
+use crate::walk_stops::{idle_may_start, start_blocker, stop_label_with_load, stop_reason, BusyCause, IdleGate, SampleState, Signals, StartGate};
+use crate::warm_rules::{
+    allowance_stop, choose_target, disk_state, may_prewarm, observe_due, probe_order, warm_allowance, DiskReadDelayWindow, DiskState, ForeignLoadWindow, ForeignRates, ProbeRound,
+};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -35,10 +37,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod idle_keep;
+mod rewarm;
 use idle_keep::IdleKeep;
+use rewarm::StopStreak;
 
-/// 멈춘 뒤 다시 시도하기까지의 대기.
-const BUSY_RETRY_MS: u64 = 60_000;
+/// 디스크 상태를 알 수 없어 멈춘 뒤 다시 시도하기까지의 대기. 디스크가 바빠 멈춘 경우의 대기는 5초에서 이 값까지 늘어납니다 (`warm_rules::next_busy_retry`).
+const BUSY_RETRY_MS: u64 = BUSY_RETRY_MAX_MS;
 const NO_MEMORY_RETRY_MS: u64 = 5 * 60_000;
 const WAIT_LOG_INTERVAL_MS: u64 = 10 * 60_000;
 /// 모아 둔 회차 진단 기록을 파일에 쓰는 간격.
@@ -102,6 +106,10 @@ struct WarmRequest {
     retry_at_ms: u64,
     retries: u32,
     waiting: bool,
+    /// 디스크가 바빠 이어서 멈춘 횟수: 다시 시도하기까지의 대기를 5초에서 60초까지 늘리는 데 씁니다.
+    busy_streak: u32,
+    /// 이 요청이 디스크가 바빠 멈추기 전까지 재시도로 읽은 누적 바이트 (배경 요청 하나의 상한 판정용).
+    read_total: u64,
     /// 런처 실행이나 제어 코드 128 로 걸린 플레이 직전 예열 요청이면 참. 같은 게임의 요청은 하나로 합치고, 합친 요청에 플레이 직전 요청이 섞였으면 플레이 직전 예열로 처리합니다.
     /// 이 표시는 그 요청에만 붙고 요청이 끝나면 함께 사라지므로, 같은 게임의 다른 요청(일반 요청, 캐시 점검에서 온 요청)의 읽기 종류에는 영향을 주지 않습니다.
     before_play: bool,
@@ -155,6 +163,10 @@ pub struct Engine<'a> {
     bad_idle_only_logged: HashSet<(String, u64)>,
     /// 게임이 실행 중이 아닐 때 예열한 범위를 캐시에서만 다시 읽어 유지하는 상태 (`engine/idle_keep.rs`).
     idle_keep: IdleKeep,
+    /// 이 서비스가 시작된 시각 (FILETIME): 배경 재예열 간격은 이번 실행에서 끝난 예열만 기준으로 합니다.
+    run_start_ft: u64,
+    /// 게임·작업마다 같은 사유로 이어서 멈춘 기록: 같은 줄이 로그를 채우지 않게 요약만 남기는 데 씁니다.
+    stop_streaks: HashMap<(String, WaitAction), StopStreak>,
 }
 
 /// 진행 중인 플레이 하나의 상태.
@@ -203,6 +215,8 @@ struct RereadPlayState {
     last_issue_ms: Option<u64>,
     /// 플레이를 시작하거나 재개한 뒤 발행한 회차 수: 0 이면 다음 회차는 재사용량 문턱을 기다리지 않습니다.
     rounds_since_start: u32,
+    /// 플레이를 시작할 때의 가용 메모리 하한(MiB): 계획이 이 값을 바꾸면 이 플레이의 다시 읽기를 멈춥니다 (하한은 읽을 수 있는 양을 정함).
+    start_floor_mib: Option<u64>,
     /// 범위가 마지막으로 캐시에 있다고 확인된 순번(예열 순서 < 게임 중 회차의 적중 확인 순서).
     seqs: SeqMap,
     /// 연속 미스로 회차가 멈춰 밀려난 경계 찾기를 할 차례인가, 마지막으로 찾기를 시작한 시각(ms).
@@ -571,20 +585,20 @@ impl World {
     }
 
     /// 계획 파일의 길이·수정 시각이 바뀌었는지 1초에 한 번 이하로 봅니다 (가벼운 메타데이터 조회).
-    /// 바뀌었으면 한 번 `reread_max_bytes` 까지만 다시 읽어, 세대·설정 표시·하한·범위 목록(파일별 `hold`·등급 포함)·허락이 `plan` 과 같은 새로 찍기는 멈추지 않는 변경으로 보지 않습니다
-    /// (새로 찍힌 시각은 다음 계획 파일 확인이 캐시에서 받음). 다르거나 읽지 못하거나 상한을 넘으면 멈춥니다.
+    /// 바뀌었으면 한 번 `reread_max_bytes` 까지만 다시 읽어, 대상 게임 `game` 의 항목(범위 목록 지문·허락·실행 파일 이름 등)과 설정 표시·하한이 `plan` 과 같은 새로 찍기는 멈추지 않는 변경으로 봅니다
+    /// (세대 번호만 바뀐 경우와 다른 게임만 바뀐 경우 포함. 새로 찍힌 시각은 다음 계획 파일 확인이 캐시에서 받음). 다르거나 읽지 못하거나 상한을 넘으면 멈춥니다.
     /// 게임이 실행된 순간의 게임 시작 시 접근은 시작을 늦추지 않으려고 작은 상한(4 MiB)을, 게임이 실행 중이 아닐 때의 단계는 형식 상한을 씁니다.
-    fn watch_plan_stamp(&mut self, file: &mut PlanFile, plan: &Plan, reread_max_bytes: u64) {
+    fn watch_plan_stamp(&mut self, file: &mut PlanFile, plan: &Plan, game: &str, reread_max_bytes: u64) {
         let now_ms = self.now_ms();
         if now_ms.saturating_sub(self.last_stamp_ms) >= PLAN_STAMP_CHECK_MS {
             self.last_stamp_ms = now_ms;
-            self.recheck_plan_stamp(file, plan, reread_max_bytes);
+            self.recheck_plan_stamp(file, plan, game, reread_max_bytes);
         }
     }
 
     /// `watch_plan_stamp` 의 1초 간격을 기다리지 않고 지금 한 번 봅니다 (게임이 실행된 것을 본 뒤 첫 파일을 열기 전).
-    fn recheck_plan_stamp(&mut self, file: &mut PlanFile, plan: &Plan, reread_max_bytes: u64) {
-        self.plan_dirty |= file.changed_since_read() && !file.is_restamp_of(plan, reread_max_bytes);
+    fn recheck_plan_stamp(&mut self, file: &mut PlanFile, plan: &Plan, game: &str, reread_max_bytes: u64) {
+        self.plan_dirty |= file.differs_from(plan, game, reread_max_bytes);
     }
 }
 
@@ -620,7 +634,7 @@ impl<'a> Engine<'a> {
             changes_tx,
             pause_until_ms: HashMap::new(),
             pause_files_until_ms: HashMap::new(),
-            warm_requests: VecDeque::from([WarmRequest { game: None, requested_at_ms: 0, retry_at_ms: 0, retries: 0, waiting: false, before_play: false }]),
+            warm_requests: VecDeque::from([WarmRequest { game: None, requested_at_ms: 0, retry_at_ms: 0, retries: 0, waiting: false, busy_streak: 0, read_total: 0, before_play: false }]),
             probe_round: ProbeRound::with_start_number(filetime_now()),
             lift_no_gain_until_ms: HashMap::new(),
             next_watch_retry_ms: PROBE_EVERY_MS,
@@ -633,6 +647,8 @@ impl<'a> Engine<'a> {
             bad_match_ranges_logged: HashSet::new(),
             bad_idle_only_logged: HashSet::new(),
             idle_keep: IdleKeep::default(),
+            run_start_ft: filetime_now(),
+            stop_streaks: HashMap::new(),
         })
     }
 
@@ -1013,6 +1029,7 @@ impl<'a> Engine<'a> {
 
     /// 시작을 처음 알아챈 표본부터 모은 게임 읽기 누계를 플레이의 읽기 기록으로 넘겨, 이미 큰 읽기면 접근하지 않습니다.
     fn on_play_started(&mut self, plan: &Arc<Plan>, game_name: &str, _started_ms: u64, now_ft: u64, ambiguous: bool) {
+        self.note_play_for_rewarm(game_name); // 플레이한 게임의 배경 재예열 간격은 기본값(60분)으로 되돌림
         let mut play = PlayState {
             game: game_name.to_string(),
             load: self.world.start_load.take().unwrap_or_default(),
@@ -1026,6 +1043,7 @@ impl<'a> Engine<'a> {
             reread: RereadPlayState::default(),
         };
 
+        play.reread.start_floor_mib = Some(plan.hold_floor_mib);
         let game = plan.game_index(game_name).map(|i| &plan.games[i]);
         let blocker = self.start_blocker_for(plan, game_name, &play, ambiguous);
         match (game, blocker) {
@@ -1053,7 +1071,7 @@ impl<'a> Engine<'a> {
     fn start_blocker_for(&mut self, plan: &Plan, game_name: &str, play: &PlayState, ambiguous: bool) -> Option<&'static str> {
         let now_ms = self.now_ms();
         let game = plan.game_index(game_name).map(|i| &plan.games[i]);
-        self.world.recheck_plan_stamp(&mut self.plan_file, plan, PLAN_START_REREAD_MAX_BYTES);
+        self.world.recheck_plan_stamp(&mut self.plan_file, plan, game_name, PLAN_START_REREAD_MAX_BYTES);
         let gate = StartGate {
             plan_active: self.plan_active,
             game_in_plan: game.is_some(),
@@ -1576,18 +1594,22 @@ impl<'a> Engine<'a> {
         if play.reread.requested_done >= REREAD_PLAY_TOTAL_REQUEST_CAP_BYTES {
             return Some("play_request_total_cap_64_gib");
         }
-        self.world.recheck_plan_stamp(&mut self.plan_file, plan, PLAN_START_REREAD_MAX_BYTES);
+        self.world.recheck_plan_stamp(&mut self.plan_file, plan, &play.game, PLAN_START_REREAD_MAX_BYTES);
         if self.stop.is_stopped() {
             return Some("service_stopping");
         }
         if !self.plan_active || self.world.plan_dirty {
             return Some("plan_inactive_or_changed");
         }
-        if plan.generation != play.record.plan_generation || Some(plan.config_stamp) != play.plan_config_stamp {
+        // 세대 번호는 보지 않습니다: 이 게임의 범위 목록 지문(아래 `set_changed`)·허락·설정 표시가 같으면 세대만 바뀐 계획 파일로는 멈추지 않습니다.
+        if Some(plan.config_stamp) != play.plan_config_stamp {
             return Some("plan_generation_or_config_changed");
         }
         if config_stamp(&self.data_dir) != Some(plan.config_stamp) {
             return Some("config_stamp_changed");
+        }
+        if play.reread.start_floor_mib.is_some_and(|floor| floor != plan.hold_floor_mib) {
+            return Some("plan_floor_changed");
         }
         if self.world.sample != SampleState::Fresh || now_ms.saturating_sub(self.world.last_poll_ms) > REREAD_PROCESS_SAMPLE_MAX_AGE_MS {
             return Some("process_sample_unavailable_or_stale");
@@ -1595,6 +1617,10 @@ impl<'a> Engine<'a> {
         let Some(game) = plan.game_index(&play.game).map(|i| &plan.games[i]) else { return Some("game_removed_from_plan") };
         if !game.allow.idle_warm {
             return Some("prewarm_permission_revoked");
+        }
+        // 청구하는 물리 디스크는 플레이를 시작할 때 정했으므로, 계획이 디스크 번호를 바꾸면 멈춥니다 (시작 전에는 비어 있음).
+        if !play.reread.disks.is_empty() && game.disk_keys() != play.reread.disks {
+            return Some("game_disks_changed");
         }
         if game.set.as_ref().map(|set| set.fingerprint) != play.set_fingerprint {
             return Some("set_changed");
@@ -1817,13 +1843,21 @@ impl<'a> Engine<'a> {
         }
         self.refresh_idle_targets(plan, now_ms);
 
-        let warm_candidate = self.warm_candidate(plan, now_ms);
-        if let Some((request_index, target)) = warm_candidate {
+        // 유지가 넣은 재예열 요청은 실행 직전에 전원 상태를 다시 확인합니다 (배터리로 바뀌었으면 실행하지 않음). 그런 요청은 건너뛰고 지금 실행할 수 있는 다른 요청 안에서 고릅니다.
+        let mut skipped: Vec<usize> = Vec::new();
+        let warm_candidate = loop {
+            let Some((request_index, target)) = self.warm_candidate_excluding(plan, now_ms, &skipped) else { break None };
             let request_game = self.warm_requests[request_index].game.clone();
             let queued: Vec<&str> = self.warm_requests.iter().filter_map(|request| request.game.as_deref()).collect();
-            // 유지가 넣은 재예열 요청은 실행 직전에 전원 상태를 다시 확인합니다 (배터리로 바뀌었으면 실행하지 않음).
-            let on_battery = self.idle_keep.rewarm_blocked_by_power(&queued, request_game.as_deref());
-            if !on_battery && now_ms >= self.warm_requests[request_index].retry_at_ms && self.can_start_idle(&plan.games[target], now_ms) {
+            if self.idle_keep.rewarm_blocked_by_power(&queued, request_game.as_deref()) {
+                skipped.push(request_index);
+                continue;
+            }
+            break Some((request_index, target));
+        };
+        if let Some((request_index, target)) = warm_candidate {
+            let request_game = self.warm_requests[request_index].game.clone();
+            if now_ms >= self.warm_requests[request_index].retry_at_ms && self.can_start_idle(&plan.games[target], now_ms) {
                 self.warm(plan, target, request_game, now_ms);
                 return;
             }
@@ -1845,8 +1879,10 @@ impl<'a> Engine<'a> {
         let exclude = warm_candidate.map(|(_, target)| target);
         while let Some(target) = self.probe_round.take_next(now_ms) {
             if Some(target) != exclude && plan.games.get(target).is_some_and(|g| self.usable(g, now_ms) && !self.idle_keep.is_target(&g.name, now_ms) && self.can_start_idle(g, now_ms)) {
-                if self.probe_game(plan, target, now_ms) == ProbeStart::DiskBusy {
-                    self.probe_round.defer(target, self.world.now_ms()); // 그 회차의 끝으로 되돌려 60초 뒤에 다시 시도
+                match self.probe_game(plan, target, now_ms) {
+                    ProbeStart::DiskBusy => self.probe_round.defer(target, self.world.now_ms()), // 그 회차의 끝으로 되돌려 5초(연속이면 60초까지 늘려) 뒤에 다시 시도
+                    ProbeStart::Started => self.probe_round.note_started(target),
+                    ProbeStart::Skipped => {}
                 }
                 break;
             }
@@ -1855,15 +1891,28 @@ impl<'a> Engine<'a> {
 
     /// 예열할 요청과 그 게임: 기한이 된 게임 요청(런처·캐시 점검에서 온 것), 기한이 된 일반 요청, 아직 기다리는 요청 순입니다.
     /// 기다리는 요청의 게임도 돌려주므로 호출한 쪽이 그 게임을 캐시 점검에서 뺄 수 있습니다.
+    #[cfg(test)]
     fn warm_candidate(&self, plan: &Plan, now_ms: u64) -> Option<(usize, usize)> {
+        self.warm_candidate_excluding(plan, now_ms, &[])
+    }
+
+    /// `warm_candidate` 와 같고, 지금 실행할 수 없어 건너뛴 요청(`skipped`: 대기열 위치)은 고르지 않습니다.
+    fn warm_candidate_excluding(&self, plan: &Plan, now_ms: u64, skipped: &[usize]) -> Option<(usize, usize)> {
         let usable = |game: &Game| self.usable(game, now_ms);
         let resolve = |request: &WarmRequest| match request.game.as_deref() {
             Some(name) => plan.game_index(name).filter(|&target| plan.games[target].warm_set().is_some() && usable(&plan.games[target])),
             None => choose_target(plan, &usable),
         };
         let find = |game_request: bool, due_only: bool| {
-            let wanted = self.warm_requests.iter().enumerate().filter(|(_, request)| request.game.is_some() == game_request && (!due_only || request.retry_at_ms <= now_ms));
-            wanted.into_iter().find_map(|(index, request)| resolve(request).map(|target| (index, target)))
+            let wanted =
+                self.warm_requests.iter().enumerate().filter(|(index, request)| request.game.is_some() == game_request && !skipped.contains(index) && (!due_only || request.retry_at_ms <= now_ms));
+            let mut resolved = wanted.filter_map(|(index, request)| resolve(request).map(|target| (index, target)));
+            if game_request {
+                // 여러 게임이 기다리면 플레이 직전 요청을 먼저, 그다음 가장 최근에 플레이한 게임부터 하고, 같으면 대기열에 들어온 순서입니다.
+                resolved.max_by_key(|&(index, target)| (self.warm_requests[index].before_play, plan.games[target].last_play_end_filetime, std::cmp::Reverse(index)))
+            } else {
+                resolved.next()
+            }
         };
         find(true, true).or_else(|| find(false, true)).or_else(|| find(true, false)).or_else(|| find(false, false))
     }
@@ -1902,7 +1951,7 @@ impl<'a> Engine<'a> {
             request.retry_at_ms = now_ms;
             return false;
         }
-        let request = WarmRequest { game: game.clone(), requested_at_ms: now_ms, retry_at_ms: now_ms, retries: 0, waiting: false, before_play: false };
+        let request = WarmRequest { game: game.clone(), requested_at_ms: now_ms, retry_at_ms: now_ms, retries: 0, waiting: false, busy_streak: 0, read_total: 0, before_play: false };
         if game.is_some() {
             let index = self.warm_requests.iter().position(|request| request.game.is_none()).unwrap_or(self.warm_requests.len());
             self.warm_requests.insert(index, request);
@@ -1918,6 +1967,7 @@ impl<'a> Engine<'a> {
             world: &mut self.world,
             plan,
             plan_file: &mut self.plan_file,
+            data_dir: &self.data_dir,
             game,
             stop: self.stop,
             spend: Spend { ledger: &mut self.ledger, store: &self.store, game, disks, kind, accounted: 0, saved: 0, save_failed: false },
@@ -1928,6 +1978,7 @@ impl<'a> Engine<'a> {
             next_foreign_ms: 0,
             own_read_bytes: 0,
             busy_cause: None,
+            busy_load: None,
             idle_from: None,
             idle_paths: Vec::new(),
         }
@@ -1943,6 +1994,16 @@ impl<'a> Engine<'a> {
         }
         let game_name = game.name.clone();
 
+        // 배경 예열(런처·트레이의 플레이 직전 예열이 아닌 모든 요청)은 게임마다 하루 4번과 저장된 최소 간격을 읽기 직전에 한 번 더 확인합니다 (일반·자동 요청도 같음).
+        let kind = self.warm_read_kind(&request_game);
+        if kind == ReadKind::Background {
+            if let Some(why) = self.rewarm_request_blocker(&game_name) {
+                self.finish_warm_request(&request_game, &game_name);
+                self.log_limited(&game_name, WaitAction::Lift, why, &format!("{game_name}: lifting skipped, {why}"));
+                return;
+            }
+        }
+
         // 디스크 번호를 모르거나 디스크를 열지 못하는 게임은 하루 읽기 예산을 매길 수 없고 기다려도 나아지지 않으므로, 예산 확인보다 먼저 요청을 끝냅니다.
         let Some(monitor) = DiskMonitor::open(&game.disk_numbers) else {
             self.finish_warm_request(&request_game, &game_name);
@@ -1951,7 +2012,6 @@ impl<'a> Engine<'a> {
         };
 
         let disks = game.disk_keys();
-        let kind = self.warm_read_kind(&request_game);
         let (room, budget_stop) = self.ledger.read_room_and_stop(&disks, kind);
         if room == 0 {
             self.finish_warm_request(&request_game, &game_name);
@@ -1974,8 +2034,9 @@ impl<'a> Engine<'a> {
         // 시작 전에 읽기를 멈춘 구간을 한 번 재서 유휴 상태일 때만 읽습니다.
         let disk_state = observe_disk(&monitor, self.stop);
         if disk_state != DiskState::Idle {
-            let reason = if disk_state == DiskState::Busy { WaitReason::DiskBusy(BusyCause::Observation) } else { WaitReason::DiskUnknown };
-            self.defer_warm_request(&request_game, &game_name, reason, now_ms, BUSY_RETRY_MS);
+            let (reason, delay) =
+                if disk_state == DiskState::Busy { (WaitReason::DiskBusy(BusyCause::Observation), self.busy_retry_delay(&request_game, 0)) } else { (WaitReason::DiskUnknown, BUSY_RETRY_MS) };
+            self.defer_warm_request(&request_game, &game_name, reason, now_ms, delay);
             return;
         }
 
@@ -2006,8 +2067,8 @@ impl<'a> Engine<'a> {
         let report = guarded_lift(&mut reader, set, allowance, budget_stop, &mut check);
         let lists_end = Confirm::from_lists(crate::os::memory::memory_lists());
         check.spend.settle(report.read_bytes);
-        let (save_failed, busy_cause) = (check.spend.save_failed, check.busy_cause);
-        self.after_idle_walk(&format!("lift source={}", set.source.label()), &game_name, &disks, &report, busy_cause, started.elapsed().as_secs_f64(), save_failed, kind);
+        let (save_failed, busy_cause, busy_load) = (check.spend.save_failed, check.busy_cause, check.busy_load);
+        self.after_idle_walk(&format!("lift source={}", set.source.label()), &game_name, &disks, &report, (busy_cause, busy_load), started.elapsed().as_secs_f64(), save_failed, kind);
         // 재시도 시각은 읽기를 시작한 때가 아니라 멈춘 때부터 셉니다 (긴 순회가 끝난 뒤 이미 만료돼 있지 않게).
         let stopped_at_ms = self.world.now_ms();
         if request_game.is_some() && lift_gained_nothing(report.stop == StopReason::Completed, report.read_bytes) {
@@ -2018,6 +2079,7 @@ impl<'a> Engine<'a> {
         match report.stop {
             StopReason::Completed => {
                 self.note_prewarmed(plan, &game_name, set, &report, pick_confirm(lists_start, lists_end));
+                self.note_prewarm_ended(&game_name, kind == ReadKind::BeforePlay);
                 self.finish_lifted_requests(plan, target, &request_game, stopped_at_ms)
             }
             StopReason::BudgetExhausted | StopReason::BackgroundBudgetExhausted => {
@@ -2026,7 +2088,15 @@ impl<'a> Engine<'a> {
             }
             StopReason::DiskBusy => {
                 self.note_partial_prewarm(&game_name, set, &report, pick_confirm(lists_start, lists_end));
-                self.defer_warm_request(&request_game, &game_name, WaitReason::DiskBusy(busy_cause.unwrap_or(BusyCause::Observation)), stopped_at_ms, BUSY_RETRY_MS)
+                // 배경 요청 하나가 재시도로 읽을 수 있는 누적량은 그 요청 범위 크기의 2배까지입니다: 넘으면 그 요청을 끝내고 하루 횟수 1번으로 셉니다.
+                if kind == ReadKind::Background && self.add_request_read(&request_game, report.read_bytes) > set.bytes.saturating_mul(REWARM_REQUEST_READ_LIMIT_FACTOR) {
+                    self.finish_warm_request(&request_game, &game_name);
+                    self.note_prewarm_ended(&game_name, false);
+                    self.log(&format!("{game_name}: lifting request ended, it kept stopping by disk_busy and read more than {REWARM_REQUEST_READ_LIMIT_FACTOR} times its ranges"));
+                    return;
+                }
+                let delay = self.busy_retry_delay(&request_game, report.read_bytes);
+                self.defer_warm_request(&request_game, &game_name, WaitReason::DiskBusy(busy_cause.unwrap_or(BusyCause::Observation)), stopped_at_ms, delay)
             }
             StopReason::LowMemory => {
                 self.note_partial_prewarm(&game_name, set, &report, pick_confirm(lists_start, lists_end));
@@ -2218,21 +2288,24 @@ impl<'a> Engine<'a> {
         check.last_observed_ms = observed_at;
         let result = guarded_probe(&mut reader, &samples, room, budget_stop, &mut check);
         check.spend.settle(result.read_bytes);
-        let (save_failed, busy_cause) = (check.spend.save_failed, check.busy_cause);
+        let (save_failed, busy_cause, busy_load) = (check.spend.save_failed, check.busy_cause, check.busy_load);
         let ratio = missing_ratio(&result.samples);
-        self.log(&format!(
-            "probe {} source={}: {} samples, missing share {}, cache hits {}, cache misses {}, read {} KiB, {} files skipped, {:.2} s, stopped: {}",
-            game_name,
-            set.source.label(),
-            result.samples.iter().flatten().count(),
-            ratio.map_or("unknown".to_string(), |r| format!("{:.1}%", r * 100.0)),
-            result.cache_hits,
-            result.cache_misses,
-            result.read_bytes >> 10,
-            result.skipped.len(),
-            started.elapsed().as_secs_f64(),
-            stop_label(result.stop, busy_cause)
-        ));
+        let reason = (result.stop == StopReason::DiskBusy).then(|| stop_label_with_load(result.stop, busy_cause, None));
+        if self.note_stop_streak(&game_name, WaitAction::Probe, reason.as_deref(), result.read_bytes) {
+            self.log(&format!(
+                "probe {} source={}: {} samples, missing share {}, cache hits {}, cache misses {}, read {} KiB, {} files skipped, {:.2} s, stopped: {}",
+                game_name,
+                set.source.label(),
+                result.samples.iter().flatten().count(),
+                ratio.map_or("unknown".to_string(), |r| format!("{:.1}%", r * 100.0)),
+                result.cache_hits,
+                result.cache_misses,
+                result.read_bytes >> 10,
+                result.skipped.len(),
+                started.elapsed().as_secs_f64(),
+                stop_label_with_load(result.stop, busy_cause, busy_load)
+            ));
+        }
         if save_failed {
             self.log("state file write failed");
         }
@@ -2242,12 +2315,23 @@ impl<'a> Engine<'a> {
         }
 
         // 중간에 멈춘 점검의 일부 표본으로는 예열할지 정하지 않습니다.
+        if result.stop == StopReason::Completed && ratio.is_some_and(|r| r * 100.0 >= REWARM_EVICTED_MISS_PERCENT as f64) {
+            self.note_evicted(&game_name);
+        }
         if result.stop == StopReason::Completed && needs_rewarm(ratio) {
             let now = self.world.now_ms();
             if probe_may_request_lift(self.lift_no_gain_until_ms.get(&game_name).copied(), now) {
                 // 유지가 요청한 시각과 같은 시각을 씁니다: 자동 재예열 요청은 게임마다 한 시간에 한 번이고, 대기열에 실제로 넣었을 때만 기록합니다.
-                if self.idle_keep.rewarm_allowed_for(&game_name, now) && self.enqueue_warm_from_probe(game_name.clone(), now) {
-                    self.idle_keep.note_rewarm(&game_name, now);
+                // 거기에 남아 있던 시간에 따라 늘어나는 최소 간격과 하루 횟수 상한이 더해집니다.
+                if self.idle_keep.rewarm_allowed_for(&game_name, now) {
+                    match self.rewarm_request_blocker(&game_name) {
+                        Some(why) => self.log_limited(&game_name, WaitAction::Probe, why, &format!("{game_name}: probe found missing samples, re-prewarm request skipped ({why})")),
+                        None => {
+                            if self.enqueue_warm_from_probe(game_name.clone(), now) {
+                                self.idle_keep.note_rewarm(&game_name, now);
+                            }
+                        }
+                    }
                 }
             } else {
                 self.log_limited(
@@ -2263,21 +2347,36 @@ impl<'a> Engine<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn after_idle_walk(&mut self, operation: &str, game: &str, disks: &[String], report: &GuardedReport, busy_cause: Option<BusyCause>, seconds: f64, save_failed: bool, kind: ReadKind) {
-        let stopped_because = stop_label(report.stop, busy_cause);
-        let line = OpLine {
-            op: operation,
-            game,
-            read_bytes: report.read_bytes,
-            cache_hits: report.cache_hits,
-            cache_misses: report.cache_misses,
-            seconds,
-            stopped_because: &stopped_because,
-            budget_left_bytes: self.ledger.read_room_of(disks, kind),
-        };
-        self.log(&format!("{} (processed {} MiB, {} files skipped, {} retries)", line.format(), report.processed_bytes >> 20, report.skipped.len(), report.retries));
-        for (file, why) in &report.skipped {
-            self.log(&format!("{game}: file #{file} skipped ({})", why.label()));
+    fn after_idle_walk(
+        &mut self,
+        operation: &str,
+        game: &str,
+        disks: &[String],
+        report: &GuardedReport,
+        busy: (Option<BusyCause>, Option<ForeignRates>),
+        seconds: f64,
+        save_failed: bool,
+        kind: ReadKind,
+    ) {
+        let stopped_because = stop_label_with_load(report.stop, busy.0, busy.1);
+        // 디스크가 바빠 같은 사유로 이어서 멈추면 열 번째부터 개별 줄 대신 요약만 남깁니다.
+        let reason = (report.stop == StopReason::DiskBusy).then(|| stop_label_with_load(report.stop, busy.0, None));
+        let individual = self.note_stop_streak(game, WaitAction::Lift, reason.as_deref(), report.read_bytes);
+        if individual {
+            let line = OpLine {
+                op: operation,
+                game,
+                read_bytes: report.read_bytes,
+                cache_hits: report.cache_hits,
+                cache_misses: report.cache_misses,
+                seconds,
+                stopped_because: &stopped_because,
+                budget_left_bytes: self.ledger.read_room_of(disks, kind),
+            };
+            self.log(&format!("{} (processed {} MiB, {} files skipped, {} retries)", line.format(), report.processed_bytes >> 20, report.skipped.len(), report.retries));
+            for (file, why) in &report.skipped {
+                self.log(&format!("{game}: file #{file} skipped ({})", why.label()));
+            }
         }
 
         if save_failed {
@@ -2357,6 +2456,7 @@ struct WalkCheck<'a> {
     world: &'a mut World,
     plan: &'a Plan,
     plan_file: &'a mut PlanFile,
+    data_dir: &'a std::path::Path,
     game: &'a str,
     stop: &'a StopSignal,
     spend: Spend<'a>,
@@ -2368,8 +2468,9 @@ struct WalkCheck<'a> {
     foreign: ForeignLoadWindow,
     next_foreign_ms: u64,
     own_read_bytes: u64,
-    /// 마지막으로 `disk_busy` 를 돌려준 사유 (로그 줄용).
+    /// 마지막으로 `disk_busy` 를 돌려준 사유 (로그 줄용)와, 다른 프로그램의 입출력 때문이면 그 판정에 쓴 측정값.
     busy_cause: Option<BusyCause>,
+    busy_load: Option<ForeignRates>,
     /// 예열만: 예열 범위 목록에서 게임이 실행 중이 아닐 때만 예열하는 파일이 시작하는 파일 번호와 그 파일들의 정규화한 경로 (없으면 그런 파일이 없음).
     idle_from: Option<usize>,
     idle_paths: Vec<String>,
@@ -2383,9 +2484,13 @@ impl WalkCheck<'_> {
     }
 
     fn signals_stop(&mut self, next_bundle_bytes: u64, include_memory: bool) -> Option<StopReason> {
+        // 설정 파일(`config.json`)이 계획의 설정 표시와 달라졌으면 읽는 도중에도 멈춥니다.
+        if config_stamp(self.data_dir) != Some(self.plan.config_stamp) {
+            self.world.plan_dirty = true;
+        }
         self.world.poll(self.plan, TOUCH_POLL_MS);
         self.world.drain_notices();
-        self.world.watch_plan_stamp(self.plan_file, self.plan, PLAN_MAX_BYTES);
+        self.world.watch_plan_stamp(self.plan_file, self.plan, self.game, PLAN_MAX_BYTES);
         let available = available_mib();
         let (w, game) = (&*self.world, self.game);
         let signals = Signals {
@@ -2413,7 +2518,8 @@ impl StopCheck for WalkCheck<'_> {
             // 10초 관측 사이에도 100 ms 마다 디스크 성능 누계를 읽어(읽기를 멈추지 않음) 다른 프로그램의 읽기·쓰기를 알아챕니다.
             if now >= self.next_foreign_ms {
                 self.next_foreign_ms = now + FOREIGN_SAMPLE_EVERY_MS;
-                if monitor.foreign_busy(&mut self.foreign, now, self.own_read_bytes) {
+                if let Some(rates) = monitor.foreign_detail(&mut self.foreign, now, self.own_read_bytes).filter(|rates| rates.total_per_s() >= FOREIGN_BUSY_BYTES_PER_SEC) {
+                    self.busy_load = Some(rates);
                     return Some(self.busy(BusyCause::OtherIo));
                 }
             }
@@ -3322,6 +3428,24 @@ mod tests {
         };
         let play = new_play();
         assert_eq!(engine.reread_stop_gate(&play, &plan, 1_000), None);
+        // 세대 번호만 바뀐 계획(범위 목록 지문·허락·설정 표시가 같음)으로는 멈추지 않음
+        let mut newer = (*plan).clone();
+        newer.generation += 1;
+        assert_eq!(engine.reread_stop_gate(&play, &newer, 1_000), None);
+        // 설정 표시가 바뀌면 멈춤
+        newer.config_stamp.length += 1;
+        assert_eq!(engine.reread_stop_gate(&play, &newer, 1_000), Some("plan_generation_or_config_changed"));
+        // 플레이를 시작할 때의 가용 메모리 하한과 디스크 번호가 바뀌면 설정 표시와 지문이 같아도 멈춤
+        let mut guarded = new_play();
+        guarded.reread.start_floor_mib = Some(plan.hold_floor_mib);
+        guarded.reread.disks = game.disk_keys();
+        assert_eq!(engine.reread_stop_gate(&guarded, &plan, 1_000), None);
+        let mut floor_changed = (*plan).clone();
+        floor_changed.hold_floor_mib += 1024;
+        assert_eq!(engine.reread_stop_gate(&guarded, &floor_changed, 1_000), Some("plan_floor_changed"));
+        let mut disks_changed = (*plan).clone();
+        disks_changed.games.iter_mut().find(|g| g.name == "Call of Duty").unwrap().disk_numbers = vec![9];
+        assert_eq!(engine.reread_stop_gate(&guarded, &disks_changed, 1_000), Some("game_disks_changed"));
 
         // 플레이 도중 다른 업데이트 프로세스가 새로 나타나면 멈춤
         let seen = engine.world.tracker.observe(1_000, 0, &plan, &with(&[launcher.clone(), cod.clone(), proc(11, "Battle.net.exe")]));
@@ -4064,7 +4188,7 @@ mod tests {
     }
 
     #[test]
-    fn r1_a_restamp_with_the_same_generation_does_not_stop_a_walk_but_a_new_generation_or_a_broken_file_does() {
+    fn r1_a_restamp_or_a_generation_only_change_does_not_stop_a_walk_but_a_changed_set_config_or_broken_file_does() {
         let dir = temp_dir("restamp");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("resident_plan.json");
@@ -4076,38 +4200,39 @@ mod tests {
 
         // 옛 서비스가 시각만 새로 찍음: 멈추지 않고, 새로 찍힌 시각은 다음 계획 파일 읽기가 캐시에서 받음
         std::fs::write(&path, plan_bytes_with("134090208000000000", "1340902080000000000")).unwrap();
-        world.watch_plan_stamp(&mut file, &plan, PLAN_MAX_BYTES);
+        world.watch_plan_stamp(&mut file, &plan, "Call of Duty", PLAN_MAX_BYTES);
         assert!(!world.plan_dirty);
         assert!(matches!(file.read(), PlanRead::Ok(p) if p.generation == 7 && p.stamped_at_filetime == 1_340_902_080_000_000_000));
         world.last_stamp_ms = 0;
-        world.watch_plan_stamp(&mut file, &plan, PLAN_MAX_BYTES);
+        world.watch_plan_stamp(&mut file, &plan, "Call of Duty", PLAN_MAX_BYTES);
         assert!(!world.plan_dirty);
 
-        // 세대가 바뀜 (아래 쓰기들은 바로 앞에 읽은 파일과 길이가 다르게 둠: 수정 시각이 같은 눈금에 찍혀도 변경으로 보이게)
+        // 세대만 바뀜 (아래 쓰기들은 바로 앞에 읽은 파일과 길이가 다르게 둠: 수정 시각이 같은 눈금에 찍혀도 변경으로 보이게)
         world.last_stamp_ms = 0;
         std::fs::write(&path, plan_bytes_with("\"generation\": 7", "\"generation\": 800")).unwrap();
-        world.watch_plan_stamp(&mut file, &plan, PLAN_MAX_BYTES);
-        assert!(world.plan_dirty);
+        world.watch_plan_stamp(&mut file, &plan, "Call of Duty", PLAN_MAX_BYTES);
+        assert!(!world.plan_dirty, "세대만 바뀌고 그 게임의 내용이 같으면 멈추지 않음");
+        assert!(matches!(file.read(), PlanRead::Ok(p) if p.generation == 800), "다시 읽은 새 세대는 다음 계획 파일 읽기가 캐시에서 받음");
 
         // 세대는 같지만 범위 목록이 달라짐 (지문이 바뀜)
         world.plan_dirty = false;
         world.last_stamp_ms = 0;
         std::fs::write(&path, plan_bytes_with("134090150000000000", "1340901500000000000")).unwrap();
-        world.watch_plan_stamp(&mut file, &plan, PLAN_MAX_BYTES);
+        world.watch_plan_stamp(&mut file, &plan, "Call of Duty", PLAN_MAX_BYTES);
         assert!(world.plan_dirty);
 
         // 설정 표시가 바뀜
         world.plan_dirty = false;
         world.last_stamp_ms = 0;
         std::fs::write(&path, plan_bytes_with("\"length\": 12034", "\"length\": 1203456")).unwrap();
-        world.watch_plan_stamp(&mut file, &plan, PLAN_MAX_BYTES);
+        world.watch_plan_stamp(&mut file, &plan, "Call of Duty", PLAN_MAX_BYTES);
         assert!(world.plan_dirty);
 
         // 읽을 수 없음
         world.plan_dirty = false;
         world.last_stamp_ms = 0;
         std::fs::write(&path, b"nope").unwrap();
-        world.watch_plan_stamp(&mut file, &plan, PLAN_MAX_BYTES);
+        world.watch_plan_stamp(&mut file, &plan, "Call of Duty", PLAN_MAX_BYTES);
         assert!(world.plan_dirty);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -4475,6 +4600,63 @@ mod tests {
         assert_eq!(waiting, 0, "기다리는 요청의 게임도 알려 줌");
         assert_eq!(probe_order(&plan, &|_| true), [1, 0], "빠짐 확인 순서: 가장 최근에 한 VALORANT 가 먼저");
         assert_ne!(Some(waiting), probe_order(&plan, &|_| true).first().copied(), "기다리는 게임은 호출 쪽에서 회차 안에서 건너뜀");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn several_waiting_game_requests_go_before_play_first_then_by_the_most_recent_play() {
+        let dir = temp_dir("warm_recency");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = two_game_plan();
+        engine.warm_requests.clear();
+        engine.enqueue_warm(Some("Call of Duty".to_string()), 0); // 먼저 들어온 요청
+        engine.enqueue_warm(Some("VALORANT".to_string()), 0);
+        assert_eq!(engine.warm_candidate(&plan, 0), Some((1, 1)), "대기열에 늦게 들어와도 더 최근에 플레이한 VALORANT 가 먼저");
+        engine.mark_before_play("Call of Duty");
+        assert_eq!(engine.warm_candidate(&plan, 0), Some((0, 0)), "플레이 직전 요청이 가장 먼저");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_plan_is_always_applied_by_the_engine_even_when_the_game_in_progress_is_unchanged() {
+        let dir = temp_dir("generation_applied");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("resident_plan.json");
+        std::fs::write(&path, EXAMPLE).unwrap();
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        engine.check_plan(0, filetime_now());
+        assert_eq!(engine.plan.as_ref().map(|plan| plan.generation), Some(7));
+        let plan = engine.plan.clone().unwrap();
+        engine.warm_requests.clear();
+        // 다른 게임(VALORANT)의 허락만 바뀐 새 세대를 대상 게임(Call of Duty)의 검사가 읽어 둠: 그 게임은 멈추지 않지만 바뀐 게임의 검사는 그 변경을 놓치지 않음
+        let changed = String::from_utf8(EXAMPLE.to_vec()).unwrap().replacen("\"generation\": 7", "\"generation\": 800", 1).replacen("\"idle_warm\": false", "\"idle_warm\": true", 1);
+        std::fs::write(&path, changed).unwrap();
+        engine.world.plan_dirty = false;
+        engine.world.recheck_plan_stamp(&mut engine.plan_file, &plan, "Call of Duty", PLAN_MAX_BYTES);
+        assert!(!engine.world.plan_dirty, "대상 게임의 내용이 같으면 세대만 달라도 멈추지 않음");
+        engine.world.recheck_plan_stamp(&mut engine.plan_file, &plan, "VALORANT", PLAN_MAX_BYTES);
+        assert!(engine.world.plan_dirty, "이미 읽어 둔 새 계획이어도 바뀐 게임에는 적용 전 계획을 쓰지 않음");
+        // 엔진은 새 세대를 적용하고 지금처럼 다시 시작함
+        engine.check_plan(60_000, filetime_now());
+        assert_eq!(engine.plan.as_ref().map(|plan| plan.generation), Some(800));
+        assert!(engine.warm_requests.iter().any(|request| request.game.is_none()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn several_waiting_requests_skip_one_that_cannot_run_now_and_pick_among_the_rest() {
+        let dir = temp_dir("warm_skip");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = two_game_plan();
+        engine.warm_requests.clear();
+        engine.enqueue_warm(Some("Call of Duty".to_string()), 0);
+        engine.enqueue_warm(Some("VALORANT".to_string()), 0);
+        assert_eq!(engine.warm_candidate_excluding(&plan, 0, &[]), Some((1, 1)));
+        assert_eq!(engine.warm_candidate_excluding(&plan, 0, &[1]), Some((0, 0)), "실행할 수 없는 요청을 건너뛰면 다른 요청이 선택됨");
+        assert_eq!(engine.warm_candidate_excluding(&plan, 0, &[0, 1]), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

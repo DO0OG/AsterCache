@@ -2,6 +2,7 @@
 //! 서비스가 상태(프로세스 표본·알림·가용 메모리)를 모아 `Signals` 로 넘기면 어떤 사유로 멈출지 돌려줍니다.
 
 use crate::guarded_walk::StopReason;
+use crate::warm_rules::ForeignRates;
 
 /// 예열·캐시 점검이 `disk_busy` 로 멈추거나 시작을 미룰 때의 사유: 다른 프로그램의 디스크 읽기·쓰기(100 ms 표본 창),
 /// 디스크 관측(800 ms 관측에서 바쁨), 느린 읽기(250 ms 이상 두 번).
@@ -30,6 +31,15 @@ pub fn stop_label(stop: StopReason, cause: Option<BusyCause>) -> String {
     match (stop, cause) {
         (StopReason::DiskBusy, Some(cause)) => format!("{} ({})", stop.label(), cause.label()),
         _ => stop.label().to_string(),
+    }
+}
+
+/// `stop_label` 에, 다른 프로그램의 입출력 때문에 멈췄으면 판정에 쓴 측정값(창에서의 다른 읽기·쓰기 속도와 창 길이)을 붙입니다.
+pub fn stop_label_with_load(stop: StopReason, cause: Option<BusyCause>, load: Option<ForeignRates>) -> String {
+    let label = stop_label(stop, cause);
+    match (stop, cause, load) {
+        (StopReason::DiskBusy, Some(BusyCause::OtherIo), Some(rates)) => format!("{label}: {}", rates.label()),
+        _ => label,
     }
 }
 
@@ -293,6 +303,15 @@ mod tests {
         assert_eq!(stop_reason(&Signals { files_changed: true, ..busy }), Some(StopReason::FilesChanged));
         assert_eq!(stop_reason(&Signals { plan_changed: true, ..busy }), Some(StopReason::PlanChanged));
         assert_eq!(stop_reason(&Signals { service_stopping: true, files_changed: true, ..busy }), Some(StopReason::ServiceStopping));
+    }
+
+    #[test]
+    fn a_stop_for_other_io_carries_the_measured_rates_and_other_stops_do_not() {
+        let rates = ForeignRates { read_per_s: 1.5 * 1048576.0, write_per_s: 0.25 * 1048576.0, window_ms: 640 };
+        assert_eq!(stop_label_with_load(StopReason::DiskBusy, Some(BusyCause::OtherIo), Some(rates)), "disk_busy (other_io): other reads 1.50 MiB/s, writes 0.25 MiB/s, window 640 ms");
+        assert_eq!(stop_label_with_load(StopReason::DiskBusy, Some(BusyCause::SlowRead), Some(rates)), "disk_busy (slow_read)");
+        assert_eq!(stop_label_with_load(StopReason::DiskBusy, Some(BusyCause::OtherIo), None), "disk_busy (other_io)");
+        assert_eq!(stop_label_with_load(StopReason::Completed, None, Some(rates)), "completed");
     }
 
     #[test]

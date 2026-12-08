@@ -4,7 +4,7 @@
 
 use super::wide;
 use crate::constants::FOREIGN_BUSY_BYTES_PER_SEC;
-use crate::warm_rules::{DiskCounters, ForeignLoadWindow, LoadSample};
+use crate::warm_rules::{DiskCounters, ForeignLoadWindow, ForeignRates, LoadSample};
 use std::mem::zeroed;
 use std::sync::atomic::{AtomicU32, Ordering};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
@@ -61,6 +61,12 @@ impl DiskMonitor {
     pub fn foreign_rate(&self, window: &mut ForeignLoadWindow, at_ms: u64, own_read_bytes: u64) -> Option<f64> {
         let (disk_read_bytes, disk_write_bytes) = self.byte_totals()?;
         window.push_rate(LoadSample { at_ms, disk_read_bytes, disk_write_bytes, own_read_bytes })
+    }
+
+    /// `foreign_rate` 와 같고, 읽기·쓰기와 창 길이를 나눠 돌려줍니다 (멈출 때 로그에 판정에 쓴 측정값을 적는 데 씀).
+    pub fn foreign_detail(&self, window: &mut ForeignLoadWindow, at_ms: u64, own_read_bytes: u64) -> Option<ForeignRates> {
+        let (disk_read_bytes, disk_write_bytes) = self.byte_totals()?;
+        window.push_detail(LoadSample { at_ms, disk_read_bytes, disk_write_bytes, own_read_bytes })
     }
 }
 

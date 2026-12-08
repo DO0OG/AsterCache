@@ -302,6 +302,7 @@ impl RereadWorker {
     }
 
     /// 최근 구간의 캐시 미스 요청 바이트 상한(`miss_cap_bytes`)으로 도는 회차입니다 (게임이 실행 중이 아닐 때의 유지가 씀).
+    /// 확인 뒤 재사용량이 0 인 범위(`zero_reuse`)의 느린 완료는 게임 중과 같이 미스로 보지 않습니다.
     #[allow(clippy::too_many_arguments)] // 회차 입력을 한 구조체로 묶는 것은 이 변경 범위 밖
     pub fn start_round_capped(
         &mut self,
@@ -314,8 +315,9 @@ impl RereadWorker {
         miss_cap_bytes: u64,
         open_failures_used: u32,
         publish_gate: Arc<PublishGate>,
+        zero_reuse: Intervals,
     ) -> Option<RereadTicket> {
-        self.start_job(roots, files, ranges, search_candidates, daily_disk_budget, (miss_bytes_used, miss_cap_bytes, None), true, open_failures_used, publish_gate, Intervals::default())
+        self.start_job(roots, files, ranges, search_candidates, daily_disk_budget, (miss_bytes_used, miss_cap_bytes, None), true, open_failures_used, publish_gate, zero_reuse)
     }
 
     /// 회차 작업을 만들어 작업 스레드에 맡깁니다. `miss_limits` 는 (최근 미스 요청 바이트, 그 상한, 이 회차가 쓸 수 있는 미스 시간 한도)입니다.

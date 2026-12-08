@@ -4875,20 +4875,20 @@ mod tests {
         for generation in 1..=3u64 {
             play.reread.ticket = ticket(generation);
             play.reread.round_after_resume = true;
-            absorb_reread_outcome(&mut play, &starved(generation), 0);
+            absorb_reread_outcome(&mut play, &starved(generation), generation * 100_000);
             assert_eq!(play.reread.starved_resumes, generation as u32);
         }
         assert_eq!(play.reread.resume_rounds, 3);
-        assert_eq!(play.reread.begin_budget_pause(0), 100_000, "한도가 가득 찰 때까지(100초)");
+        assert_eq!(play.reread.begin_budget_pause(300_000), 100_000, "한도가 가득 찰 때까지(100초)");
         // 한 번이라도 1 MiB 이상 읽으면 원래 대기로 돌아감
         play.reread.ticket = ticket(4);
         play.reread.round_after_resume = true;
-        absorb_reread_outcome(&mut play, &RereadOutcome { generation: 4, time_budgeted: true, charged_ms: 2_000, cache_hits: MIB, ..RereadOutcome::default() }, 100_000);
+        absorb_reread_outcome(&mut play, &RereadOutcome { generation: 4, time_budgeted: true, charged_ms: 2_000, cache_hits: MIB, ..RereadOutcome::default() }, 400_000);
         assert_eq!(play.reread.starved_resumes, 0);
-        assert_eq!(play.reread.begin_budget_pause(100_000), 10_000, "200 ms 까지 채워질 때까지");
+        assert_eq!(play.reread.begin_budget_pause(400_000), 10_000, "200 ms 까지 채워질 때까지");
         // 재개 뒤 첫 회차가 아니면 세지 않음
         play.reread.ticket = ticket(5);
-        absorb_reread_outcome(&mut play, &starved(5), 200_000);
+        absorb_reread_outcome(&mut play, &starved(5), 500_000);
         assert_eq!((play.reread.starved_resumes, play.reread.resume_rounds), (0, 4));
     }
 

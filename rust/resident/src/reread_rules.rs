@@ -400,6 +400,24 @@ impl SeqMap {
         self.files.get(&file).and_then(|spans| spans.range(..=offset).next_back()).filter(|(_, (end, _, _))| *end > offset).map_or(0, |(_, (_, seq, _))| *seq)
     }
 
+    /// `assign_confirmed` 와 같지만 `confirm` 이 None 이면(메모리 목록 조회 실패) 그 구간의 기존 확인 기록을 지우지 않고 조각마다 보존합니다.
+    pub fn assign_keeping_confirm(&mut self, file: usize, offset: u64, length: u64, confirm: Option<Confirm>) -> u64 {
+        if confirm.is_some() {
+            return self.assign_confirmed(file, offset, length, confirm);
+        }
+        let pieces = self.pieces(file, offset, length);
+        self.last += 1;
+        let (start, end) = (offset, offset.saturating_add(length));
+        if start < end {
+            let spans = self.files.entry(file).or_default();
+            carve(spans, start, end);
+            for piece in pieces {
+                spans.insert(piece.start, (piece.end, self.last, piece.confirm));
+            }
+        }
+        self.last
+    }
+
     /// `[offset, offset + length)` 를 순번·확인 기록이 같은 조각으로 나눕니다. 순서대로 빈틈 없이 이어지고, 순번을 준 적이 없는 곳은 순번 0 입니다.
     pub fn pieces(&self, file: usize, offset: u64, length: u64) -> Vec<SeqPiece> {
         let end = offset.saturating_add(length);

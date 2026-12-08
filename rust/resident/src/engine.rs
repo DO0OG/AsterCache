@@ -293,6 +293,8 @@ struct RereadPlayState {
     /// 확인 뒤 재사용량이 0 인 범위에서 느린 완료로 건너뛴 횟수와 그 요청이 청구한 시간(ms).
     zero_reuse_skips: u32,
     zero_reuse_charged_ms: u64,
+    /// 범위(파일 번호, 시작 오프셋)별로 확인 뒤 재사용량 0 의 느린 완료가 이어진 횟수: `REREAD_UNDECIDED_LIMIT` 번 이어지면 그 범위는 기존 판정(미스로 봄)으로 돌아갑니다. 적중이 확인되면 지웁니다.
+    zero_reuse_streak: HashMap<(usize, u64), u32>,
     /// 진행 중인 회차(또는 경계 찾기)를 발행할 때의 진단 기록 입력: 결과를 받으면 `reread_rounds.jsonl` 에 한 줄로 남깁니다.
     round_issue: Option<RoundIssue>,
 }
@@ -1331,9 +1333,23 @@ impl<'a> Engine<'a> {
         }
 
         // 후보: 예열이 끝난 범위 가운데 제외하지 않은 것. 한 바퀴의 대상은 고정 순서로 대기 메모리의 1/3 까지로 줄입니다 (대상 밖의 범위는 이번 회차에서 넘기지도 읽지도 않음).
+        // 회차를 낼 수 없는 주기에는 후보를 나누고 분류하지 않습니다: 한 바퀴가 진행 중이 아니고 검색 예약도 없으며 압박도 없을 때, 기준 표본 뒤 재사용량이 0 이고
+        // 시간 기준도 아직이면 어떤 후보 목록이어도 판정은 문턱 대기입니다.
+        if !play.reread.lap_active() && !play.reread.search_pending && pressure.is_none() && play.reread.rounds_since_start > 0 && current.standby_pages > 0 {
+            let last_issue = play.reread.last_issue_ms.unwrap_or(current.at_ms);
+            if play.reread.previous.is_some_and(|previous| current.repurposed_pages == previous.repurposed_pages && current.at_ms.saturating_sub(previous.at_ms) >= REREAD_MIN_ROUND_GAP_MS)
+                && current.at_ms.saturating_sub(last_issue) < REREAD_MAX_IDLE_MS
+            {
+                play.reread.note_decision("threshold_wait");
+                sync_reread_record(&mut play);
+                self.play = Some(play);
+                return;
+            }
+        }
         // 캐시에 있다고 확인된 범위만 후보로 삼습니다: 확인 기록이 없는 범위(예열이 끝내지 못했거나 게임이 없을 때의 유지에서 캐시에 없다고 판정된 범위)는 게임 중에 읽지도 표본을 내지도 않습니다.
         let confirm_now = Confirm::from_lists(crate::os::memory::memory_lists());
-        let ConfirmedCandidates { candidates, zero, positive, late, dropped_bytes } = confirmed_candidates(&play.reread.seqs, reread_candidates(&play, set), confirm_now);
+        let ConfirmedCandidates { candidates, zero, positive, late, dropped_bytes } =
+            confirmed_candidates(&play.reread.seqs, reread_candidates(&play, set), confirm_now, &play.reread.zero_reuse_streak);
         let confirmed = ConfirmedCandidates { candidates: Vec::new(), zero, positive, late, dropped_bytes };
         play.reread.unconfirmed_dropped_bytes = dropped_bytes;
         // 한 바퀴가 진행 중이면 이어 읽을 후보만 대상으로 삼습니다: 이미 읽은 범위로 빈자리를 채우지 않습니다. 이어 읽을 후보가 하나도 없으면 한 바퀴를 끝냅니다.
@@ -2004,10 +2020,22 @@ impl<'a> Engine<'a> {
                 self.note_prewarmed(plan, &game_name, set, &report, pick_confirm(lists_start, lists_end));
                 self.finish_lifted_requests(plan, target, &request_game, stopped_at_ms)
             }
-            StopReason::BudgetExhausted | StopReason::BackgroundBudgetExhausted => self.finish_warm_request(&request_game, &game_name),
-            StopReason::DiskBusy => self.defer_warm_request(&request_game, &game_name, WaitReason::DiskBusy(busy_cause.unwrap_or(BusyCause::Observation)), stopped_at_ms, BUSY_RETRY_MS),
-            StopReason::LowMemory => self.defer_warm_request(&request_game, &game_name, WaitReason::MemoryLow, stopped_at_ms, NO_MEMORY_RETRY_MS),
-            StopReason::MemoryUnknown => self.defer_warm_request(&request_game, &game_name, WaitReason::MemoryUnknown, stopped_at_ms, NO_MEMORY_RETRY_MS),
+            StopReason::BudgetExhausted | StopReason::BackgroundBudgetExhausted => {
+                self.note_partial_prewarm(&game_name, set, &report, pick_confirm(lists_start, lists_end));
+                self.finish_warm_request(&request_game, &game_name)
+            }
+            StopReason::DiskBusy => {
+                self.note_partial_prewarm(&game_name, set, &report, pick_confirm(lists_start, lists_end));
+                self.defer_warm_request(&request_game, &game_name, WaitReason::DiskBusy(busy_cause.unwrap_or(BusyCause::Observation)), stopped_at_ms, BUSY_RETRY_MS)
+            }
+            StopReason::LowMemory => {
+                self.note_partial_prewarm(&game_name, set, &report, pick_confirm(lists_start, lists_end));
+                self.defer_warm_request(&request_game, &game_name, WaitReason::MemoryLow, stopped_at_ms, NO_MEMORY_RETRY_MS)
+            }
+            StopReason::MemoryUnknown => {
+                self.note_partial_prewarm(&game_name, set, &report, pick_confirm(lists_start, lists_end));
+                self.defer_warm_request(&request_game, &game_name, WaitReason::MemoryUnknown, stopped_at_ms, NO_MEMORY_RETRY_MS)
+            }
             _ => {} // 게임이 실행되거나 멈춤·변경: 일시 중지가 끝나거나 게임이 끝난 뒤 이어서
         }
     }
@@ -2028,6 +2056,38 @@ impl<'a> Engine<'a> {
         // 새 예열 결과로 유지 상태(제외 목록과 순번)를 다시 잡고, 이 예열이 어떤 계획 위에서 끝났는지 적어 둡니다.
         let roots = plan.game_index(game).map(|i| plan.games[i].allowed_roots.clone()).unwrap_or_default();
         self.idle_note_prewarmed(game, set.fingerprint, plan.config_stamp, roots);
+    }
+
+    /// 중간에 멈춘 예열에서 끝까지 읽은 범위(`completed_ranges`)만 예열이 끝난 범위로 기록하고 기존 기록과 합칩니다. 나머지는 어디까지 갔는지 알 수 없으므로 기록하지 않습니다.
+    /// 확인 기록은 합친 범위 전체에 하나만 붙으므로, 기존 기록이 있으면 재사용 누계가 더 작은(더 이른) 쪽을 씁니다.
+    fn note_partial_prewarm(&mut self, game: &str, set: &SetData, report: &GuardedReport, confirm: Option<Confirm>) {
+        let completed = completed_intervals(set, report);
+        if completed.is_empty() {
+            return;
+        }
+        let done = self.prewarmed.entry(game.to_string()).or_default();
+        for (file_ref, spans) in completed {
+            for (start, end) in spans {
+                insert_interval(done.entry(file_ref).or_default(), start, end);
+            }
+        }
+        let added = report.completed_ranges.iter().filter(|range| set.files.get(range.file).is_some_and(|file| file.in_roots) && !report.skipped.contains_key(&range.file)).copied();
+        let entry = self.prewarm_order.entry(game.to_string()).or_insert_with(|| (set.fingerprint, Vec::new()));
+        if entry.0 != set.fingerprint {
+            *entry = (set.fingerprint, Vec::new());
+            self.prewarm_confirm.remove(game);
+        }
+        let had_earlier = !entry.1.is_empty();
+        entry.1.extend(added);
+        let merged = if had_earlier {
+            match (self.prewarm_confirm.get(game).copied().flatten(), confirm) {
+                (Some(old), Some(new)) => Some(if new.reused_pages < old.reused_pages { new } else { old }),
+                _ => None,
+            }
+        } else {
+            confirm
+        };
+        self.prewarm_confirm.insert(game.to_string(), merged);
     }
 
     fn defer_warm_request(&mut self, request_game: &Option<String>, game: &str, reason: WaitReason, now_ms: u64, delay_ms: u64) {
@@ -2591,6 +2651,17 @@ fn prioritize_resume_candidates(candidates: Vec<RereadCandidate>, resume_ranges:
     output
 }
 
+/// 예열 보고서에서 끝까지 읽은 범위를 파일 식별자별 구간으로 모읍니다: 열기에 실패해 건너뛴 파일과 범위 밖 파일은 뺍니다.
+fn completed_intervals(set: &SetData, report: &GuardedReport) -> HashMap<u64, BTreeMap<u64, u64>> {
+    let mut done: HashMap<u64, BTreeMap<u64, u64>> = HashMap::new();
+    for range in &report.completed_ranges {
+        let Some(file) = set.files.get(range.file).filter(|file| file.in_roots && !report.skipped.contains_key(&range.file)) else { continue };
+        let Some(end) = range.offset.checked_add(range.length).filter(|end| range.length > 0 && *end > range.offset) else { continue };
+        insert_interval(done.entry(file.file_ref).or_default(), range.offset, end);
+    }
+    done
+}
+
 /// 한 바퀴 대상에서 처리한 구간(`done`)과 제외한 구간(`excluded`, 제외한 파일 포함)을 뺀, 이어 읽을 구간.
 fn lap_pending(target: &[Range], done: &[Range], excluded: &[Range], excluded_files: &HashSet<usize>) -> Vec<Range> {
     let mut covered: HashMap<usize, BTreeMap<u64, u64>> = HashMap::new();
@@ -2629,7 +2700,7 @@ impl ConfirmedCandidates {
 
 /// 캐시에 있다고 확인된 범위만 게임 중 유지의 후보로 남기고, 후보를 확인 기록의 경계에서 나눠 확인 뒤 재사용량(`now` 와 비교)으로 종류를 정합니다.
 /// 지금의 메모리 목록(`now`)을 읽을 수 있으면 확인 기록이 있는 조각만 남깁니다. 읽을 수 없는 환경에서는 확인 기록 없이 순번이 있는 조각만 남기고 종류는 정하지 않습니다 (기존 표본·시간 판정).
-fn confirmed_candidates(seqs: &SeqMap, candidates: Vec<RereadCandidate>, now: Option<Confirm>) -> ConfirmedCandidates {
+fn confirmed_candidates(seqs: &SeqMap, candidates: Vec<RereadCandidate>, now: Option<Confirm>, repeated: &HashMap<(usize, u64), u32>) -> ConfirmedCandidates {
     let mut output = ConfirmedCandidates::default();
     for candidate in candidates {
         let range = candidate.range;
@@ -2641,6 +2712,8 @@ fn confirmed_candidates(seqs: &SeqMap, candidates: Vec<RereadCandidate>, now: Op
                 continue;
             }
             let reused = piece.confirm.and_then(|confirm| confirm.reused_since(now).map(|pages| (pages, confirm.standby_pages)));
+            // 같은 범위에서 느린 완료가 되풀이되면 확인 뒤 재사용량 0 의 근거가 틀렸을 수 있으므로 기존 판정으로 돌아갑니다.
+            let reused = reused.filter(|(pages, _)| *pages > 0 || repeated.get(&(range.file, piece.start)).map_or(true, |count| *count < REREAD_UNDECIDED_LIMIT));
             match reused {
                 Some((0, _)) => output.zero.insert(range.file, piece.start, piece.end),
                 Some(_) => output.positive.insert(range.file, piece.start, piece.end),
@@ -2953,13 +3026,16 @@ fn absorb_reread_outcome(play: &mut PlayState, outcome: &RereadOutcome, now_ms: 
     }
     let verdict = absorb_outcome_into(&mut play.reread, outcome, now_ms);
     let state = &mut play.reread;
-    if state.round_after_resume && outcome.time_budgeted {
-        // 재개 뒤 첫 회차가 캐시에서 1 MiB 미만을 읽고 다시 한도를 다 썼는지 셉니다: 연속으로 반복되면 다음 한도 대기를 늘립니다.
-        state.resume_rounds = state.resume_rounds.saturating_add(1);
+    if outcome.time_budgeted {
         if outcome.cache_hits >= REREAD_STARVED_HIT_BYTES {
+            // 순서와 관계없이 1 MiB 이상을 캐시에서 읽은 회차가 나오면 부족 횟수를 처음부터 다시 셉니다.
             state.starved_resumes = 0;
-        } else if state.miss_time.exhausted() {
+        } else if state.round_after_resume && state.last_pause_reason.as_deref() == Some("miss_time_budget") && state.miss_time.exhausted() {
+            // 미스 시간 한도 대기에서 재개한 첫 회차가 거의 읽지 못하고 한도를 다시 다 썼습니다 (다른 사유로 일시 중지했다 돌아온 회차는 세지 않음).
             state.starved_resumes = state.starved_resumes.saturating_add(1);
+        }
+        if state.round_after_resume {
+            state.resume_rounds = state.resume_rounds.saturating_add(1);
         }
     }
     state.round_after_resume = false;
@@ -2988,6 +3064,10 @@ fn absorb_outcome_into(state: &mut RereadPlayState, outcome: &RereadOutcome, now
     state.rechecks_survived = state.rechecks_survived.saturating_add(outcome.rechecks_survived);
     for key in &outcome.confirmed_ranges {
         state.undecided_streak.remove(key);
+        state.zero_reuse_streak.remove(key);
+    }
+    for range in &outcome.zero_reuse_ranges {
+        *state.zero_reuse_streak.entry((range.file, range.offset)).or_default() += 1;
     }
     for range in &outcome.undecided_ranges {
         let streak = state.undecided_streak.entry((range.file, range.offset)).or_default();
@@ -3005,7 +3085,7 @@ fn absorb_outcome_into(state: &mut RereadPlayState, outcome: &RereadOutcome, now
     // 적중으로 읽힌 범위는 새 순번과 확인 기록을 받고, 캐시에 없다고 판정된 범위는 확인 기록이 지워집니다 (순번은 그대로).
     let confirm = pick_confirm(state.round_start_lists.take(), state.round_end_lists.take());
     for range in &outcome.hit_ranges {
-        state.seqs.assign_confirmed(range.file, range.offset, range.length, confirm);
+        state.seqs.assign_keeping_confirm(range.file, range.offset, range.length, confirm);
     }
     for range in outcome.excluded_ranges.iter().chain(&outcome.search_excluded) {
         state.seqs.clear_confirm(range.file, range.offset, range.length);
@@ -4791,11 +4871,11 @@ mod tests {
         seqs.assign_confirmed(0, 0, 2 * MIB, confirm(100, 1000));
         seqs.assign_next(1, 0, MIB); // 기본 순서로 순번만 받은 범위
         let candidates = vec![plain_candidate(0, 0, 2 * MIB), plain_candidate(1, 0, MIB), plain_candidate(2, 0, MIB)];
-        let output = confirmed_candidates(&seqs, candidates.clone(), confirm(100, 1000));
+        let output = confirmed_candidates(&seqs, candidates.clone(), confirm(100, 1000), &HashMap::new());
         assert_eq!(output.candidates.iter().map(|candidate| (candidate.range.file, candidate.range.length)).collect::<Vec<_>>(), [(0, 2 * MIB)]);
         assert_eq!(output.dropped_bytes, 2 * MIB, "확인 기록이 없거나 순번이 없는 범위는 읽지도 표본을 내지도 않음");
         // 메모리 목록을 읽을 수 없는 환경에서는 순번이 있는 범위만 후보이고 종류는 정하지 않음
-        let fallback = confirmed_candidates(&seqs, candidates, None);
+        let fallback = confirmed_candidates(&seqs, candidates, None, &HashMap::new());
         assert_eq!(fallback.candidates.iter().map(|candidate| candidate.range.file).collect::<Vec<_>>(), [0, 1]);
         assert_eq!(fallback.dropped_bytes, MIB);
         assert_eq!(fallback.class_bytes(&[fallback.candidates[0].range]), (0, 0, 0));
@@ -4807,20 +4887,20 @@ mod tests {
         seqs.assign_confirmed(0, 0, 4 * MIB, confirm(100, 50));
         seqs.assign_confirmed(0, MIB, MIB, confirm(120, 50)); // 가운데 1 MiB 만 나중에 다시 확인됨
         let now = confirm(150, 60);
-        let output = confirmed_candidates(&seqs, vec![plain_candidate(0, 0, 4 * MIB)], now);
+        let output = confirmed_candidates(&seqs, vec![plain_candidate(0, 0, 4 * MIB)], now, &HashMap::new());
         let pieces: Vec<(u64, u64, bool)> = output.candidates.iter().map(|candidate| (candidate.range.offset, candidate.range.length, candidate.late)).collect();
         // 앞 조각: 150-100=50 >= 목록 크기 50 → 가장 나중에 읽음, 가운데: 150-120=30 < 50, 뒤 조각: 50 >= 50
         assert_eq!(pieces, [(0, MIB, true), (MIB, MIB, false), (2 * MIB, 2 * MIB, true)]);
         assert_eq!(output.class_bytes(&[Range { file: 0, offset: 0, length: 4 * MIB, grade: 7 }]), (0, 4 * MIB, 3 * MIB));
         // 지금 재사용 누계가 확인 때와 같으면 확인 뒤 재사용량이 0
-        let same = confirmed_candidates(&seqs, vec![plain_candidate(0, 0, MIB)], confirm(100, 50));
+        let same = confirmed_candidates(&seqs, vec![plain_candidate(0, 0, MIB)], confirm(100, 50), &HashMap::new());
         assert_eq!(same.class_bytes(&[Range { file: 0, offset: 0, length: MIB, grade: 7 }]), (MIB, 0, 0));
         assert!(same.zero.contains(0, 0) && !same.candidates[0].late);
         // 누계가 거꾸로 갔거나 확인 때의 목록 크기가 0 이면 기존 판정을 씀 (어느 종류도 아님)
-        let backwards = confirmed_candidates(&seqs, vec![plain_candidate(0, 0, MIB)], confirm(99, 50));
+        let backwards = confirmed_candidates(&seqs, vec![plain_candidate(0, 0, MIB)], confirm(99, 50), &HashMap::new());
         assert_eq!(backwards.class_bytes(&[Range { file: 0, offset: 0, length: MIB, grade: 7 }]), (0, 0, 0));
         seqs.assign_confirmed(3, 0, MIB, confirm(100, 0));
-        assert_eq!(confirmed_candidates(&seqs, vec![plain_candidate(3, 0, MIB)], confirm(100, 50)).class_bytes(&[Range { file: 3, offset: 0, length: MIB, grade: 7 }]), (0, 0, 0));
+        assert_eq!(confirmed_candidates(&seqs, vec![plain_candidate(3, 0, MIB)], confirm(100, 50), &HashMap::new()).class_bytes(&[Range { file: 3, offset: 0, length: MIB, grade: 7 }]), (0, 0, 0));
     }
 
     #[test]
@@ -4828,7 +4908,7 @@ mod tests {
         let mut seqs = SeqMap::default();
         seqs.assign_confirmed(0, 0, MIB, confirm(0, 10));
         seqs.assign_confirmed(1, 0, MIB, confirm(95, 10));
-        let output = confirmed_candidates(&seqs, vec![plain_candidate(0, 0, MIB), plain_candidate(1, 0, MIB)], confirm(100, 10));
+        let output = confirmed_candidates(&seqs, vec![plain_candidate(0, 0, MIB), plain_candidate(1, 0, MIB)], confirm(100, 10), &HashMap::new());
         let ranges = crate::reread_rules::choose_ranges(&output.candidates, 90 * MIB, false, 10 * MIB, 10);
         assert_eq!(ranges.iter().map(|range| range.file).collect::<Vec<_>>(), [1, 0], "목록 크기 이상 재사용된 파일 0 은 같은 등급의 맨 뒤");
     }
@@ -4871,6 +4951,7 @@ mod tests {
     fn three_resumes_in_a_row_that_read_under_1_mib_and_spend_the_budget_again_lengthen_the_next_wait() {
         let mut play = bare_play("g");
         play.reread.started = true;
+        play.reread.last_pause_reason = Some("miss_time_budget".to_string());
         let starved = |generation| RereadOutcome { generation, time_budgeted: true, charged_ms: 2_000, cache_hits: 100 * 1024, ..RereadOutcome::default() };
         for generation in 1..=3u64 {
             play.reread.ticket = ticket(generation);
@@ -4901,5 +4982,81 @@ mod tests {
         let small_previous = StandbySample { at_ms: 0, standby_pages: 256, repurposed_pages: 0 };
         assert_eq!(decide_round(Some(small_previous), Some(sample(2_000, 0)), &ranges, false, false, 0, false), RoundDecision::WaitThreshold);
         assert!(matches!(decide_round(Some(small_previous), Some(sample(2_000, 1)), &ranges, false, false, 0, false), RoundDecision::Issue { trigger: IssueTrigger::Reuse, .. }));
+    }
+
+    #[test]
+    fn a_round_that_reads_1_mib_resets_the_starved_count_in_any_order_and_other_pauses_are_not_counted() {
+        let mut play = bare_play("g");
+        play.reread.started = true;
+        play.reread.starved_resumes = 3;
+        // 재개 첫 회차가 아니어도 1 MiB 이상 읽은 회차는 횟수를 지움
+        play.reread.ticket = ticket(1);
+        absorb_reread_outcome(&mut play, &RereadOutcome { generation: 1, time_budgeted: true, charged_ms: 2_000, cache_hits: 2 * MIB, ..RereadOutcome::default() }, 100_000);
+        assert_eq!(play.reread.starved_resumes, 0);
+        // 다른 사유로 일시 중지했다가 돌아온 첫 회차는 부족 횟수로 세지 않음
+        play.reread.last_pause_reason = Some("cancel_completion_over_100ms".to_string());
+        play.reread.ticket = ticket(2);
+        play.reread.round_after_resume = true;
+        absorb_reread_outcome(&mut play, &RereadOutcome { generation: 2, time_budgeted: true, charged_ms: 2_000, ..RereadOutcome::default() }, 200_000);
+        assert_eq!((play.reread.starved_resumes, play.reread.resume_rounds), (0, 1));
+    }
+
+    #[test]
+    fn a_range_whose_zero_reuse_skips_repeat_goes_back_to_the_ordinary_judgment() {
+        let mut play = bare_play("g");
+        play.reread.started = true;
+        play.reread.seqs.assign_confirmed(0, 0, MIB, confirm(100, 50));
+        let skipped = Range { file: 0, offset: 0, length: MIB, grade: 7 };
+        for generation in 1..=REREAD_UNDECIDED_LIMIT as u64 {
+            let before = confirmed_candidates(&play.reread.seqs, vec![plain_candidate(0, 0, MIB)], confirm(100, 50), &play.reread.zero_reuse_streak);
+            assert!(before.zero.contains(0, 0), "{generation} 번째 전까지는 재사용량 0 으로 봄");
+            play.reread.ticket = ticket(generation);
+            absorb_reread_outcome(&mut play, &RereadOutcome { generation, zero_reuse_ranges: vec![skipped], ..RereadOutcome::default() }, 0);
+        }
+        let after = confirmed_candidates(&play.reread.seqs, vec![plain_candidate(0, 0, MIB)], confirm(100, 50), &play.reread.zero_reuse_streak);
+        assert!(!after.zero.contains(0, 0) && after.candidates.len() == 1, "되풀이되면 기존 판정으로 돌아가고 후보는 그대로");
+        // 적중이 확인되면 횟수를 지움
+        play.reread.ticket = ticket(9);
+        absorb_reread_outcome(&mut play, &RereadOutcome { generation: 9, confirmed_ranges: vec![(0, 0)], ..RereadOutcome::default() }, 0);
+        assert!(play.reread.zero_reuse_streak.is_empty());
+    }
+
+    #[test]
+    fn a_failed_memory_list_lookup_does_not_erase_the_confirmation_of_a_range_that_hit() {
+        let mut play = bare_play("g");
+        play.reread.started = true;
+        play.reread.seqs.assign_confirmed(0, 0, 2 * MIB, confirm(5, 10));
+        let seq_before = play.reread.seqs.seq_at(0, 0);
+        play.reread.ticket = ticket(1);
+        play.reread.round_start_lists = None;
+        play.reread.round_end_lists = confirm(9, 11);
+        absorb_reread_outcome(&mut play, &RereadOutcome { generation: 1, hit_ranges: vec![Range { file: 0, offset: 0, length: MIB, grade: 1 }], ..RereadOutcome::default() }, 0);
+        let pieces = play.reread.seqs.pieces(0, 0, 2 * MIB);
+        assert_eq!(pieces.iter().map(|piece| piece.confirm).collect::<Vec<_>>(), [confirm(5, 10), confirm(5, 10)], "기존 확인 기록을 보존함");
+        assert!(pieces[0].seq > seq_before, "순번은 새로 받음");
+    }
+
+    #[test]
+    fn only_the_ranges_a_stopped_prewarm_read_to_the_end_are_collected() {
+        let file = |index: u64, in_roots| crate::plan::SetFile { path: format!("f{index}"), file_ref: 40 + index, length: 8 * MIB, mtime_filetime: 0, in_roots, hold: false, change_time: None };
+        let set = SetData {
+            source: crate::plan::SetSource::LoadPhases,
+            built_at_filetime: 0,
+            plays: 0,
+            cap_bytes: 16 * MIB,
+            bytes: 4 * MIB,
+            files: vec![file(0, true), file(1, true), file(2, false)],
+            ranges: Vec::new(),
+            match_ranges: Vec::new(),
+            match_ranges_problem: None,
+            idle: Default::default(),
+            fingerprint: 0,
+        };
+        let range = |file| Range { file, offset: 0, length: 2 * MIB, grade: 1 };
+        let mut report = GuardedReport { completed_ranges: vec![range(0), range(1), range(2)], ..GuardedReport::default() };
+        report.skipped.insert(1, SkipReason::IdentityChanged);
+        let done = completed_intervals(&set, &report);
+        assert_eq!(done.len(), 1, "열기에 실패한 파일과 범위 밖 파일은 뺌");
+        assert_eq!(done[&40].get(&0), Some(&(2 * MIB)));
     }
 }

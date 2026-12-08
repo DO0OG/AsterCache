@@ -133,6 +133,8 @@ pub struct RereadOutcome {
     /// 확인 뒤 재사용량이 0 인 범위에서 느리게 끝나 그 범위의 나머지만 건너뛴 횟수와, 그 요청들이 미스 시간 한도에서 청구한 시간(ms).
     pub zero_reuse_skips: u32,
     pub zero_reuse_charged_ms: u64,
+    /// 그렇게 건너뛴 범위: 엔진이 같은 범위에서 되풀이되면 기존 판정으로 돌아가는 데 씁니다.
+    pub zero_reuse_ranges: Vec<Range>,
 }
 
 pub struct RereadWorker {
@@ -413,7 +415,20 @@ impl RereadWorker {
                 self.current_round_gate = None;
                 Some(outcome)
             }
-            Err(_) => None,
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                // 작업 스레드가 결과를 보내기 전에 끝났습니다: 진행 중이던 회차를 중단 결과로 돌려줘 엔진이 티켓과 한 바퀴 상태를 정리하게 합니다.
+                let requested = self.requested_bytes.take().map_or(0, |value| value.load(Ordering::Acquire));
+                self.cancelled.take()?;
+                self.current_round_gate = None;
+                Some(RereadOutcome {
+                    generation: self.generation.load(Ordering::Acquire),
+                    requested_bytes: requested,
+                    stopped_reason: Some("worker_thread_ended"),
+                    stop_play: true,
+                    ..RereadOutcome::default()
+                })
+            }
         }
     }
 }
@@ -650,6 +665,7 @@ fn read_range(ctx: &mut RoundCtx, outcome: &mut RereadOutcome, reader: &mut dyn 
                 outcome.undecided_samples = undecided_before;
                 outcome.zero_reuse_skips = outcome.zero_reuse_skips.saturating_add(1);
                 outcome.zero_reuse_charged_ms = outcome.zero_reuse_charged_ms.saturating_add(request_charge);
+                outcome.zero_reuse_ranges.push(Range { file: file_index, offset: range.offset, length: range.length, grade: range.grade });
                 skip_range_remainder = true;
             } else {
                 range_missed |= skip_range_remainder && !observation.undecided;
@@ -797,6 +813,8 @@ fn run_round_with(mut job: RereadJob, open: &mut OpenSource) -> RereadOutcome {
         }
         let Some(expected) = files.get(&file_index) else {
             outcome.open_errors += 1;
+            // 열 수 없는 파일의 범위는 이 한 바퀴에서 건너뛴 것으로 셉니다: 같은 파일의 열기 실패만 되풀이돼 한 바퀴가 끝나지 않는 일을 막습니다.
+            outcome.processed_ranges.extend(ranges.iter().copied());
             if record_open_failure(&mut outcome, &mut open_failures_used) {
                 outcome.stopped_reason = Some("play_open_failure_limit");
                 outcome.stop_play = true;
@@ -808,6 +826,10 @@ fn run_round_with(mut job: RereadJob, open: &mut OpenSource) -> RereadOutcome {
         let mut reader = match open(expected, &job.roots) {
             Ok(reader) => reader,
             Err(reason) => {
+                // 열기에 실패한 파일의 범위는 이 한 바퀴에서 건너뛴 것으로 셉니다. 메모리 부족이나 입출력 완료 미확인으로 멈추는 경우는 다음에 다시 시도합니다.
+                if !matches!(reason, SkipReason::OutOfMemory | SkipReason::IoCompletionUnconfirmed) {
+                    outcome.processed_ranges.extend(ranges.iter().copied());
+                }
                 if handle_open_error(&mut outcome, &mut open_failures_used, &reason, file_index) {
                     break;
                 }
@@ -905,6 +927,11 @@ fn search_boundary(job: &RereadJob, files: &HashMap<usize, SetFile>, outcome: &m
         if reader.close() {
             outcome.stopped_reason = Some("unconfirmed_io_completion");
             outcome.stop_play = true;
+        }
+        // 표본을 발행한 뒤 취소된 요청은 적중도 미스도 아니므로, 미스로 세지 않고 제외 목록에서도 되돌리고 거기서 멈춥니다.
+        if outcome.stopped_reason == Some("generation_invalidated") {
+            outcome.excluded_ranges.truncate(excluded_before);
+            break;
         }
         let verdict = if outcome.excluded_ranges.len() > excluded_before { Some(false) } else { (outcome.cache_hits > hits_before).then_some(true) };
         // 판정 보류나 발행 전에 중단된 표본은 적중도 미스도 아니므로 반영하지 않고 거기서 멈춥니다.
@@ -1811,5 +1838,87 @@ mod tests {
         // 끝까지 간 탐색도 미스 표본이 1건뿐이면 그 후보만 제외함 (앞 5개가 밀려났어도 읽은 미스는 후보 4 하나)
         let one_miss = run_search_job(5, |hit| if hit { observation(true, 0.0) } else { slow_sync_miss() });
         assert_eq!(one_miss.search_excluded, [Range { file: 4, offset: 0, length: MIB, grade: 1 }]);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_opened_is_skipped_for_the_lap_so_the_files_behind_it_are_reached() {
+        let mut job = test_job(&Arc::new(AtomicBool::new(false)));
+        job.files = (0..3).map(|index| (index, dummy_file(index))).collect();
+        job.ranges = (0..3).map(|file| Range { file, offset: 0, length: MIB, grade: 1 }).collect();
+        let mut open = |expected: &SetFile, _: &[String]| {
+            if expected.file_ref == 0 {
+                Err(SkipReason::OplockNotGranted(0))
+            } else {
+                Ok(Box::new(script(Vec::new(), None)) as Box<dyn RereadSource>)
+            }
+        };
+        let outcome = run_round_with(job, &mut open);
+        assert_eq!(outcome.oplock_rejected, 1);
+        let processed: Vec<usize> = outcome.processed_ranges.iter().map(|range| range.file).collect();
+        assert_eq!(processed, [0, 1, 2], "열기에 실패한 파일의 범위도 이 한 바퀴에서 건너뛴 것으로 셈");
+        // 열기 실패 상한에 닿아 멈추는 회차도 실패한 파일을 처리한 것으로 보고함
+        let mut job = test_job(&Arc::new(AtomicBool::new(false)));
+        job.files = vec![(0, dummy_file(0)), (1, dummy_file(1))];
+        job.ranges = (0..2).map(|file| Range { file, offset: 0, length: MIB, grade: 1 }).collect();
+        job.open_failures_used = REREAD_PLAY_OPEN_FAILURE_CAP - 1;
+        let mut always_fail = |_: &SetFile, _: &[String]| Err::<Box<dyn RereadSource>, _>(SkipReason::OplockNotGranted(0));
+        let outcome = run_round_with(job, &mut always_fail);
+        assert!(outcome.stop_play && outcome.processed_ranges.iter().map(|range| range.file).collect::<Vec<_>>() == [0]);
+    }
+
+    /// 표본을 발행한 뒤 읽는 도중 회차를 취소하고 확인되지 않은 관측값을 돌려주는 대역.
+    struct CancelWhileReading {
+        cancelled: Arc<AtomicBool>,
+    }
+
+    impl RereadSource for CancelWhileReading {
+        fn read(&mut self, _offset: u64, length: u32, _processed: u64, stop: &mut RereadStopCheck) -> ReadResult {
+            assert!(stop.with_read_issue(u64::from(length), &mut || true));
+            self.cancelled.store(true, Ordering::Release);
+            ReadResult::Stopped { reason: StopReason::ServiceStopping, observation: Some(slow_sync_miss()) }
+        }
+
+        fn completion_unconfirmed(&self) -> bool {
+            false
+        }
+
+        fn close(self: Box<Self>) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_sample_cancelled_after_it_was_issued_does_not_move_the_boundary_or_exclude_unread_candidates() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut job = test_job(&cancelled);
+        job.files = (0..8).map(|index| (index, dummy_file(index))).collect();
+        job.search_candidates = (0..8).map(|file| Range { file, offset: 0, length: MIB, grade: 1 }).collect();
+        let flag = Arc::clone(&cancelled);
+        // 후보 4 는 미스, 6 은 적중이고, 마지막 후보 5 의 표본은 발행 뒤 취소됨
+        let mut open = |expected: &SetFile, _: &[String]| -> Result<Box<dyn RereadSource>, SkipReason> {
+            Ok(match expected.file_ref {
+                4 => Box::new(script(vec![slow_sync_miss()], None)) as Box<dyn RereadSource>,
+                5 => Box::new(CancelWhileReading { cancelled: Arc::clone(&flag) }) as Box<dyn RereadSource>,
+                _ => Box::new(script(vec![observation(true, 0.0)], None)) as Box<dyn RereadSource>,
+            })
+        };
+        let outcome = run_round_with(job, &mut open);
+        assert_eq!(outcome.stopped_reason, Some("generation_invalidated"));
+        assert_eq!(outcome.search_excluded, [Range { file: 4, offset: 0, length: MIB, grade: 1 }], "취소 전에 미스로 읽은 후보만 제외함");
+        assert!(outcome.excluded_ranges.iter().all(|range| range.file != 5), "취소된 표본은 미스로 세지 않음");
+    }
+
+    #[test]
+    fn a_worker_thread_that_ended_before_sending_a_result_hands_back_a_stopped_outcome() {
+        let started = Instant::now();
+        let mut worker = RereadWorker::spawn(started).expect("작업 스레드");
+        worker.cancelled = Some(Arc::new(AtomicBool::new(false)));
+        worker.requested_bytes = Some(Arc::new(AtomicU64::new(4096)));
+        worker.commands.send(Command::Stop).unwrap();
+        worker.thread.take().unwrap().join().unwrap();
+        let outcome = worker.try_outcome().expect("끊긴 회차의 결과");
+        assert_eq!((outcome.stopped_reason, outcome.stop_play, outcome.requested_bytes), (Some("worker_thread_ended"), true, 4096));
+        assert!(!worker.has_round_in_flight(), "진행 중 표시를 지움");
+        assert!(worker.try_outcome().is_none(), "같은 결과를 두 번 돌려주지 않음");
     }
 }

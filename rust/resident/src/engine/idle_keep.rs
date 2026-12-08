@@ -573,7 +573,8 @@ impl Engine<'_> {
         if state.reread.lap_active() && !candidates.iter().any(|candidate| candidate.resume) {
             state.reread.end_lap();
         }
-        let round_candidates: Vec<RereadCandidate> = if state.reread.lap_active() { candidates.iter().filter(|candidate| candidate.resume).copied().collect() } else { candidates.clone() };
+        let round_candidates: Cow<[RereadCandidate]> =
+            if state.reread.lap_active() { Cow::Owned(candidates.iter().filter(|candidate| candidate.resume).copied().collect()) } else { Cow::Borrowed(&candidates) };
 
         if state.reread.search_pending {
             // 경계 찾기도 일반 회차처럼 새 표본으로 기준을 잡고 최소 간격이 지난 뒤에 맡깁니다.
@@ -618,6 +619,8 @@ impl Engine<'_> {
             RoundDecision::Issue { ranges, deferred, s0_bytes, reused_bytes, trigger } => {
                 let files = round_files(set, ranges.iter().map(|range| range.file));
                 let lap_ranges = ranges.clone();
+                // 확인 기록의 시작 값은 작업을 넘기기 전에 읽습니다: 작업이 먼저 읽은 페이지가 시작 값을 읽기 전에 재사용되는 일을 막습니다.
+                let start_lists = Confirm::from_lists(crate::os::memory::memory_lists());
                 let target_bytes: u64 = cohort_bytes(&candidates).iter().sum();
                 let (budget, miss_used, open_failures) = self.idle_round_limits(state, now_ms);
                 let Some(gate) = self.reread_gates.get(&game.name).cloned() else { return false };
@@ -628,6 +631,7 @@ impl Engine<'_> {
                     .and_then(|worker| worker.start_round_capped(game.normalized_roots(), files, ranges, Vec::new(), budget, miss_used, IDLE_KEEP_MISS_CAP_BYTES, open_failures, gate));
                 if let Some(ticket) = started {
                     self.begin_idle_round(state, &game.name, ticket, now_ms);
+                    state.reread.round_start_lists = start_lists;
                     // 새 한 바퀴의 대상은 첫 회차가 고른 범위와 상한 때문에 넘긴 범위입니다. 한 바퀴가 끝났는지는 결과를 정산한 뒤에 판단합니다.
                     if !state.reread.lap_active() {
                         state.reread.begin_lap(&lap_ranges, &deferred);
@@ -689,7 +693,6 @@ impl Engine<'_> {
     /// 회차를 낸 뒤의 기록: 티켓과 회차 수, 시작 줄(처음 발행할 때 한 번).
     fn begin_idle_round(&mut self, state: &mut IdleGame, game: &str, ticket: RereadTicket, now_ms: u64) {
         state.reread.ticket = Some(ticket);
-        state.reread.round_start_lists = Confirm::from_lists(crate::os::memory::memory_lists());
         state.round_started_ms = now_ms;
         state.cancel_logged = false;
         state.reread.rounds = state.reread.rounds.saturating_add(1);

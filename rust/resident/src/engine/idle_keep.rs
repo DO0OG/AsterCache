@@ -75,6 +75,11 @@ pub(super) struct IdleGame {
     rewarm_wanted: bool,
     /// 마지막 주기에 메모리 목록을 읽을 수 있었는가: 읽을 수 있으면 재예열을 확인된 범위의 비율로 판정하고, 읽을 수 없으면 한 바퀴의 표본 판정(`evaluate_lap`)을 씁니다.
     confirm_known: bool,
+    /// 예열이 확인 기록(예열 시작·끝의 메모리 목록 값)을 남겼거나 회차가 적중을 확인해 기록을 만든 적이 있는가: 조회 실패로 기록이 처음부터 없는 상태를 캐시에서 밀려난 것으로 보지 않으려는 것입니다.
+    /// 거짓이면 이 게임은 확인 기록에 의한 거르기·비율 판정 대신 기존 표본·시간 판정을 씁니다.
+    confirm_seeded: bool,
+    /// 확인된 비율의 분모(범위 목록 전체 바이트)와 그 값을 구한 입력(범위 목록 지문, 열 수 있는 파일 수): 계획이나 파일 제외 상태가 바뀔 때만 다시 구합니다.
+    total_cache: Option<((u64, usize), u64)>,
     /// 확인된 범위가 범위 목록 전체의 75% 아래로 내려가 있는가 (로그와 재예열 표시를 넘어갈 때 한 번만 남기려는 것).
     confirmed_low: bool,
     excluded_bytes: u64,
@@ -485,7 +490,7 @@ impl Engine<'_> {
             let Some(full_set) = game.warm_set() else { continue };
             let live = self.live_set(&name, full_set, now_ms);
             let mut state = match self.idle_keep.games.remove(&name) {
-                Some(state) if state.fingerprint == full_set.fingerprint && !state.stale => state,
+                Some(state) if state.fingerprint == full_set.fingerprint && !state.stale && state.reread.disks == game.disk_keys() => state,
                 _ => self.new_idle_game(game, full_set, now_ms),
             };
             let issued = self.step_idle_game(&mut state, plan, game, &live, now_ms, inputs);
@@ -498,6 +503,9 @@ impl Engine<'_> {
     }
 
     fn new_idle_game(&self, game: &Game, full_set: &SetData, now_ms: u64) -> IdleGame {
+        // 예열이 같은 범위 목록 위에서 확인 기록을 남겼는지 (`assign_prewarm_seqs` 가 기록을 붙이는 조건과 같음)
+        let confirm_seeded =
+            self.prewarm_order.get(&game.name).is_some_and(|(fingerprint, _)| *fingerprint == full_set.fingerprint) && self.prewarm_confirm.get(&game.name).copied().flatten().is_some();
         let mut reread = RereadPlayState { disks: game.disk_keys(), prewarmed: self.prewarmed.get(&game.name).cloned().unwrap_or_default(), ..RereadPlayState::default() };
         self.assign_prewarm_seqs(&game.name, full_set, &mut reread.seqs);
         IdleGame {
@@ -511,6 +519,8 @@ impl Engine<'_> {
             lap_judged: HashMap::new(),
             rewarm_wanted: false,
             confirm_known: false,
+            confirm_seeded,
+            total_cache: None,
             confirmed_low: false,
             excluded_bytes: 0,
             summary_at_ms: now_ms,
@@ -582,9 +592,10 @@ impl Engine<'_> {
             return false;
         }
         // 캐시에 있다고 확인된 범위만 후보로 삼습니다: 확인 기록이 없는 범위(예열이 끝내지 못했거나, 캐시에 없다고 판정돼 확인 기록이 지워진 범위)는 다음 예열이 끝날 때까지 다시 읽지도 표본을 내지도 않습니다.
-        let mut confirmed = confirmed_candidates(&state.reread.seqs, reread_candidates_of(&state.reread, set), inputs.confirm, &state.reread.zero_reuse_streak);
+        let confirm_now = if state.confirm_seeded { inputs.confirm } else { None };
+        let mut confirmed = confirmed_candidates(&state.reread.seqs, reread_candidates_of(&state.reread, set), confirm_now, &state.reread.zero_reuse_streak);
         let candidates = std::mem::take(&mut confirmed.candidates);
-        state.confirm_known = inputs.confirm.is_some();
+        state.confirm_known = confirm_now.is_some();
         // 한 바퀴가 진행 중이면 이어 읽을 후보만 회차 대상으로 삼습니다: 이미 읽은 범위로 빈자리를 채우지 않습니다. 이어 읽을 후보가 하나도 없으면 한 바퀴를 끝냅니다.
         if state.reread.lap_active() && !candidates.iter().any(|candidate| candidate.resume) {
             state.reread.end_lap();
@@ -683,7 +694,16 @@ impl Engine<'_> {
         if !state.confirm_known {
             return None;
         }
-        let total: u64 = warm_ranges(&set.files, &set.ranges, &set.match_ranges).iter().filter(|range| set.files.get(range.file).is_some_and(|file| file.in_roots)).map(|range| range.length).sum();
+        let key = (set.fingerprint, set.files.iter().filter(|file| file.in_roots).count());
+        let total = match state.total_cache {
+            Some((cached_key, total)) if cached_key == key => total,
+            _ => {
+                let total: u64 =
+                    warm_ranges(&set.files, &set.ranges, &set.match_ranges).iter().filter(|range| set.files.get(range.file).is_some_and(|file| file.in_roots)).map(|range| range.length).sum();
+                state.total_cache = Some((key, total));
+                total
+            }
+        };
         let confirmed: u64 = candidates.iter().map(|candidate| candidate.range.length).sum();
         let low = total > 0 && confirmed.saturating_mul(100) < total.saturating_mul(IDLE_KEEP_CONFIRMED_MIN_PERCENT);
         if !low {
@@ -803,6 +823,8 @@ impl Engine<'_> {
         };
         let Some(mut state) = self.idle_keep.games.remove(&name) else { return };
         state.reread.round_end_lists = Confirm::from_lists(crate::os::memory::memory_lists());
+        // 시작과 끝의 값이 모두 있는 회차가 적중을 확인하면 그 범위에 확인 기록이 생깁니다.
+        state.confirm_seeded |= state.reread.round_start_lists.is_some() && state.reread.round_end_lists.is_some() && !outcome.hit_ranges.is_empty();
         let verdict = absorb_outcome_into(&mut state.reread, outcome, now_ms);
         // 디스크로 간 요청 길이는 게임이 걸친 물리 디스크마다 최근 600초 창에 더합니다 (게임 중 경로의 게임별 창은 쓰지 않음).
         state.reread.miss_window.clear();
@@ -1711,6 +1733,7 @@ mod tests {
     /// 1 MiB 범위 가운데 앞 `confirmed_bytes` 만 확인 기록(재사용 누계 `confirmed_at`)과 함께 두고 나머지는 순번만 있는 상태로 만듭니다.
     fn state_with_confirmed(engine: &mut Engine, confirmed_bytes: u64, confirmed_at: u64) {
         let state = engine.idle_keep.games.get_mut(COD).unwrap();
+        state.confirm_seeded = true;
         state.reread.seqs = SeqMap::default();
         if confirmed_bytes > 0 {
             state.reread.seqs.assign_confirmed(0, 0, confirmed_bytes, confirm_of(confirmed_at));
@@ -1855,6 +1878,63 @@ mod tests {
         engine.run_start_ft = filetime_now() + 10_000_000;
         engine.request_idle_rewarms(3_000);
         assert_eq!(engine.warm_requests.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_game_with_four_background_prewarms_blocks_general_and_automatic_requests_but_lets_a_launcher_request_reach_the_read() {
+        let dir = temp_dir("daily_gate_warm");
+        let stop = StopSignal::new();
+        let plan = Arc::new(two_prewarmed_games(&dir, MIB));
+        let mut engine = idle_engine(&dir, &stop, &plan);
+        engine.warm_requests.clear();
+        for _ in 0..BACKGROUND_PREWARMS_PER_DAY {
+            engine.note_prewarm_ended(COD, false);
+        }
+        engine.run_start_ft = filetime_now() + 10_000_000; // 간격은 지난 것으로 두고 하루 횟수만 봄
+        let blocked = |engine: &Engine| std::fs::read_to_string(engine.store.dir().join("resident.log")).unwrap_or_default().matches("lifting skipped, background_prewarm_daily_limit").count();
+        // 일반 요청(서비스 시작·새 세대·날짜 변경)과 캐시 점검·유지가 낸 자동 요청은 읽기 직전에 막힘
+        for request in [None, Some(COD.to_string())] {
+            engine.enqueue_warm(request.clone(), 0);
+            let now = engine.now_ms();
+            engine.warm(&plan, 0, request.clone(), now);
+            assert!(!engine.warm_requests.iter().any(|queued| queued.game == request), "막힌 요청은 끝남");
+        }
+        assert_eq!(blocked(&engine), 1, "같은 게임·사유의 줄은 10분에 한 번만 남김");
+        // 런처·트레이의 플레이 직전 요청은 이 검사를 지나 읽기 단계(디스크를 열 수 없는 환경에서는 디스크 확인)에 닿음
+        engine.enqueue_before_play_warm(COD.to_string(), 0);
+        let now = engine.now_ms();
+        engine.warm(&plan, 0, Some(COD.to_string()), now);
+        assert_eq!(blocked(&engine), 1, "플레이 직전 요청은 하루 횟수로 막지 않음");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_game_whose_prewarm_left_no_confirmation_record_keeps_the_sample_rule_instead_of_a_zero_percent_share() {
+        let dir = temp_dir("unseeded");
+        let stop = StopSignal::new();
+        let (mut engine, plan) = engine_with_idle_round(&dir, &stop);
+        assert!(!engine.idle_keep.games[COD].confirm_seeded, "예열이 확인 기록을 남기지 못했음(메모리 목록 조회 실패)");
+        engine.idle_keep.games.get_mut(COD).unwrap().reread.seqs.assign_next(0, 0, MIB);
+        assert!(!step(&mut engine, &plan, confirm_of(10), 1_000));
+        let state = &engine.idle_keep.games[COD];
+        assert!(!state.confirm_known && !state.rewarm_wanted && !state.confirmed_low, "0% 로 보고 재예열을 요청하지 않음");
+        assert_eq!(state.reread.decisions.get("baseline_reset"), Some(&1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_denominator_of_the_confirmed_share_is_computed_once_per_plan_and_file_state() {
+        let dir = temp_dir("total_cache");
+        let stop = StopSignal::new();
+        let (mut engine, plan) = engine_with_idle_round(&dir, &stop);
+        state_with_confirmed(&mut engine, MIB, 10);
+        step(&mut engine, &plan, confirm_of(10), 1_000);
+        let cached = engine.idle_keep.games[COD].total_cache;
+        assert_eq!(cached.map(|(_, total)| total), Some(MIB));
+        engine.idle_keep.games.get_mut(COD).unwrap().total_cache = cached.map(|(key, _)| (key, 7 * MIB)); // 같은 입력이면 다시 계산하지 않고 이 값을 씀
+        step(&mut engine, &plan, confirm_of(10), 3_000);
+        assert_eq!(engine.idle_keep.games[COD].total_cache.map(|(_, total)| total), Some(7 * MIB));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -21,6 +21,13 @@ impl Engine<'_> {
         wait_ms
     }
 
+    /// 그 요청이 디스크가 바빠 멈추기까지 읽은 양을 누적하고 합계를 돌려줍니다 (요청이 없으면 0).
+    pub(super) fn add_request_read(&mut self, request_game: &Option<String>, read_bytes: u64) -> u64 {
+        let Some(request) = self.warm_requests.iter_mut().find(|request| request.game == *request_game) else { return 0 };
+        request.read_total = request.read_total.saturating_add(read_bytes);
+        request.read_total
+    }
+
     /// 자동 재예열 요청(캐시 점검, 게임이 없을 때의 유지)을 지금 낼 수 없는 사유 (없으면 None): 오늘 배경 예열 횟수를 다 썼거나,
     /// 이번 실행에서 끝난 마지막 예열 뒤 최소 간격(남아 있던 시간에 따라 60분에서 480분까지)이 지나지 않았을 때입니다.
     pub(super) fn rewarm_request_blocker(&self, game: &str) -> Option<&'static str> {
@@ -136,6 +143,19 @@ mod tests {
         // 날이 바뀌면 횟수를 지움
         assert!(engine.ledger.roll_day(engine.ledger.day + 1));
         assert_eq!(engine.rewarm_request_blocker("A"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_read_total_of_one_request_accumulates_and_a_missing_request_adds_nothing() {
+        let dir = temp_dir("read_total");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        engine.enqueue_warm(Some("A".to_string()), 0);
+        let a = Some("A".to_string());
+        assert_eq!(engine.add_request_read(&a, 3 * MIB), 3 * MIB);
+        assert_eq!(engine.add_request_read(&a, 4 * MIB), 7 * MIB, "재시도마다 읽은 양이 쌓여 요청 범위의 2배 상한과 비교됨");
+        assert_eq!(engine.add_request_read(&Some("none".to_string()), MIB), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

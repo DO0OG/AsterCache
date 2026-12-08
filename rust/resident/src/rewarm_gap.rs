@@ -63,7 +63,8 @@ impl RewarmGap {
         if self.last_prewarm_end_filetime == 0 || self.evicted_filetime != 0 {
             return None;
         }
-        let stay_min = now_filetime.saturating_sub(self.last_prewarm_end_filetime) / TICKS_PER_MIN;
+        // 시계가 마지막 예열 끝보다 과거로 돌아갔으면 남아 있던 시간을 알 수 없으므로 판정하지 않습니다 (0분으로 확정해 간격을 늘리지 않음).
+        let stay_min = now_filetime.checked_sub(self.last_prewarm_end_filetime)? / TICKS_PER_MIN;
         self.evicted_filetime = now_filetime.max(1);
         let gap = self.gap_min();
         if stay_min < REWARM_SHORT_STAY_MIN {
@@ -142,6 +143,14 @@ mod tests {
         assert_eq!(gap.gap_min(), 120);
         gap.note_prewarm_end(40 * MIN, false);
         assert_eq!(gap.note_evicted(50 * MIN), Some(10), "새 예열이 끝나면 다시 판정함");
+    }
+
+    #[test]
+    fn a_clock_set_back_before_the_prewarm_end_does_not_judge_the_stay_as_zero_minutes() {
+        let mut gap = after_prewarm();
+        assert_eq!(gap.note_evicted(999 * MIN), None, "마지막 예열 끝보다 과거이면 판정하지 않음");
+        assert_eq!((gap.gap_min(), gap.evicted_filetime), (60, 0));
+        assert_eq!(gap.note_evicted(1_100 * MIN), Some(100), "시계가 돌아오면 그때 판정함");
     }
 
     #[test]

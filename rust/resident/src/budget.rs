@@ -64,7 +64,8 @@ impl Ledger {
 
     /// 날이 바뀌었으면 읽기 합계를 비우고 true 를 돌려줍니다 (빠른 종료 횟수는 그대로).
     pub fn roll_day(&mut self, day: u64) -> bool {
-        if self.day == day {
+        // 날짜가 같거나 시계가 뒤로 갔으면(전날로 돌림) 누계를 지우지 않습니다. 복구되면 같은 날짜로 이어집니다.
+        if day <= self.day {
             return false;
         }
         self.day = day;
@@ -328,6 +329,19 @@ mod tests {
         assert!(l.roll_day(8));
         assert_eq!((l.rewarm("g").prewarms_today, l.rewarm("g").gap_min()), (0, 120), "날이 바뀌면 횟수만 지움");
         assert_eq!(l.rewarm("other"), RewarmGap::default());
+    }
+
+    #[test]
+    fn a_clock_set_back_to_an_earlier_day_keeps_the_counts_and_the_return_does_not_clear_them_either() {
+        let mut l = Ledger::default();
+        l.roll_day(8);
+        l.add_read("disk 1", 5 * MIB, Background);
+        l.rewarm_mut("g").note_prewarm_end(1, false);
+        assert!(!l.roll_day(7), "전날로 돌아간 시계는 날짜 바뀜이 아님");
+        assert!(!l.roll_day(8), "복구돼도 다시 지우지 않음");
+        assert_eq!((l.disks["disk 1"].read_bytes_today, l.rewarm("g").prewarms_today), (5 * MIB, 1));
+        assert!(l.roll_day(9));
+        assert_eq!(l.disks["disk 1"].read_bytes_today, 0);
     }
 
     #[test]

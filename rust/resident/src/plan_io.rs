@@ -80,6 +80,19 @@ impl PlanFile {
         matches!(self.read_within(max_bytes), Some(PlanRead::Ok(p)) if same_plan_for(&p, plan, game))
     }
 
+    /// 마지막으로 읽은(캐시한) 계획이 엔진이 적용한 `plan` 과 대상 게임에서 다른가: 길이·수정 시각이 바뀌었으면 `max_bytes` 까지 다시 읽어 비교하고(읽지 못하거나 상한을 넘으면 다름),
+    /// 바뀌지 않았어도 이미 읽어 둔 계획이 적용한 계획과 다르면 다릅니다. 다른 게임을 점검하던 중 읽어 둔 새 계획이 이 게임의 허락·설정 변경을 가리지 않게 하려는 것입니다.
+    /// 아직 읽은 적이 없고 파일도 없으면 다르지 않습니다.
+    pub fn differs_from(&mut self, plan: &Plan, game: &str, max_bytes: u64) -> bool {
+        if self.changed_since_read() {
+            return !self.is_restamp_of(plan, game, max_bytes);
+        }
+        match &self.cached {
+            Some((_, Ok(latest))) => !same_plan_for(latest, plan, game),
+            _ => false,
+        }
+    }
+
     /// 열린 핸들에서 크기를 보고 읽기 자체도 `max_bytes + 1` 바이트까지만 합니다 (경로의 크기를 본 뒤 파일이 바뀌어도 상한을 넘겨 읽지 않음).
     /// 형식 상한보다 작은 `max_bytes` 를 넘는 파일은 None (형식 오류로 보지 않음).
     fn load(&self, max_bytes: u64) -> Option<Result<Arc<Plan>, Failure>> {
@@ -230,6 +243,26 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&base).unwrap()).unwrap();
         assert!(!f.is_restamp_of(&plan, "VALORANT", cap), "설정 표시가 바뀌면 어느 게임이든 멈춤");
         assert!(!f.is_restamp_of(&plan, "Unknown", cap), "계획에 없는 게임은 같은 내용으로 보지 않음");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_plan_read_for_one_game_still_differs_for_the_game_whose_content_it_changed() {
+        let dir = temp_dir("differs_cached");
+        let path = dir.join("resident_plan.json");
+        let mut base: serde_json::Value = serde_json::from_slice(include_bytes!("../tests/data/plan_v3_example.json")).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&base).unwrap()).unwrap();
+        let mut f = PlanFile::new(&dir);
+        let PlanRead::Ok(plan) = f.read() else { panic!("plan should read") };
+        let cap = crate::constants::PLAN_START_REREAD_MAX_BYTES;
+        assert!(!f.differs_from(&plan, GAME, cap), "바뀐 것이 없으면 다르지 않음");
+        base["generation"] = serde_json::json!(7000);
+        base["games"][1]["allow"]["idle_warm"] = serde_json::json!(true);
+        std::fs::write(&path, serde_json::to_vec(&base).unwrap()).unwrap();
+        assert!(!f.differs_from(&plan, GAME, cap), "다른 게임의 변경은 이 게임을 멈추지 않음");
+        // 위 검사가 새 파일을 이미 캐시에 읽어 두었어도, 바뀐 게임의 검사는 적용된 계획과 달라서 멈춤
+        assert!(!f.changed_since_read());
+        assert!(f.differs_from(&plan, "VALORANT", cap));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

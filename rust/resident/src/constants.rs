@@ -182,6 +182,8 @@ pub const REWARM_SHORT_STAY_MIN: u64 = 60;
 pub const REWARM_LONG_STAY_MIN: u64 = 120;
 /// 게임마다 하루에 할 수 있는 배경 예열 횟수(그날의 첫 예열 포함). 플레이 직전 예열은 세지 않습니다.
 pub const BACKGROUND_PREWARMS_PER_DAY: u32 = 4;
+/// 배경 예열 요청 하나가 디스크가 바빠 멈추는 재시도로 읽을 수 있는 누적량의 상한: 그 요청 범위 크기의 이 배수입니다.
+pub const REWARM_REQUEST_READ_LIMIT_FACTOR: u64 = 2;
 /// 캐시 점검에서 캐시에 없는 표본의 비율이 이 값(%) 이상이면 예열한 범위가 밀려난 것으로 봅니다.
 pub const REWARM_EVICTED_MISS_PERCENT: u64 = 25;
 

@@ -1785,7 +1785,7 @@ mod tests {
         state_with_confirmed(&mut engine, 0, 10);
         assert!(!step(&mut engine, &plan, confirm_of(10), 1_000));
         let state = &engine.idle_keep.games[COD];
-        assert!(state.reread.decisions.get("no_reuse_since_confirmation").is_none() && state.rewarm_wanted);
+        assert!(!state.reread.decisions.contains_key("no_reuse_since_confirmation") && state.rewarm_wanted);
         // 메모리 목록을 읽지 못한 주기: 순번이 있는 범위가 모두 후보이고 확인된 비율로 판정하지 않음 (기존 표본·시간 판정)
         let (mut engine2, plan2) = engine_with_idle_round(&temp_dir("unconfirmed_none"), &stop);
         state_with_confirmed(&mut engine2, MIB / 4, 10);

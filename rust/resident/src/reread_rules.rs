@@ -6,6 +6,7 @@ use crate::constants::{
     REREAD_MISS_WINDOW_MS, REREAD_PAUSE_INITIAL_MS, REREAD_PAUSE_MAX_MS, REREAD_ROUND_CAP_BYTES, REREAD_ROUND_MAX_OPENS, REREAD_SAMPLE_BYTES, REREAD_SEARCH_REUSE_DENOMINATOR,
     REREAD_SEARCH_REUSE_NUMERATOR, REREAD_SURGE_MISS_RANGES,
 };
+use crate::os::memory::MemoryLists;
 use crate::os::reread::RereadOutcome;
 use crate::plan::Range;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -96,6 +97,8 @@ pub struct RereadCandidate {
     pub cohort: CandidateCohort,
     /// 직전 회차가 상한에 닿아 남긴 구간은 다음 회차에서 먼저 잇습니다.
     pub resume: bool,
+    /// 확인 뒤 재사용량이 확인 때의 우선순위 5 목록 크기 이상이라 이미 재사용됐을 가능성이 높은 범위: 같은 등급 안에서 가장 나중에 읽습니다.
+    pub late: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +137,20 @@ pub enum IssueTrigger {
 }
 
 impl IssueTrigger {
+    /// 한도 대기에서 재개한 뒤의 첫 회차(`after_resume`)는 플레이 시작 때의 첫 회차와 따로 세는 이름을 씁니다.
+    pub fn decision_name_after(self, after_resume: bool) -> &'static str {
+        if after_resume && self == Self::FirstRound {
+            "issue_after_resume"
+        } else {
+            self.decision_name()
+        }
+    }
+
+    /// 재사용량 문턱이나 시간 기준을 거치지 않고 낸 회차인가: 한 바퀴 보호 장치가 이런 회차의 요청 바이트를 합산합니다.
+    pub fn skips_threshold(self) -> bool {
+        matches!(self, Self::FirstRound | Self::ResumedRanges)
+    }
+
     /// 판정 집계에 쓰는 이름.
     pub fn decision_name(self) -> &'static str {
         match self {
@@ -217,7 +234,8 @@ pub fn decide_round_with_limits(
         Some(IssueTrigger::FirstRound)
     } else if candidates.iter().any(|candidate| candidate.resume) {
         Some(IssueTrigger::ResumedRanges)
-    } else if reused_bytes as f64 >= REREAD_ALPHA * required_bytes as f64 {
+    } else if reused_bytes > 0 && reused_bytes as f64 >= REREAD_ALPHA * required_bytes as f64 {
+        // 재사용량이 0 이면 `required_bytes` 가 0 이어도 문턱을 통과하지 않습니다.
         Some(IssueTrigger::Reuse)
     } else if current.at_ms.saturating_sub(last_issue_ms) >= limits.max_idle_ms {
         Some(IssueTrigger::Time)
@@ -261,42 +279,184 @@ pub fn rewarm_allowed(last_requested_ms: Option<u64>, now_ms: u64) -> bool {
     last_requested_ms.map_or(true, |last| now_ms.saturating_sub(last) >= IDLE_KEEP_REWARM_MIN_INTERVAL_MS)
 }
 
+/// 대기 목록 우선순위 5 의 목록 번호(`os::memory::MemoryLists` 의 배열 위치).
+const CONFIRM_PRIORITY: usize = 5;
+
+/// 확인 기록: 어떤 범위가 캐시에 있다고 마지막으로 확인됐을 때의 대기 목록 우선순위 5 의 재사용 누계(`reused_pages`)와 목록 크기(`standby_pages`)입니다. 단위는 페이지입니다.
+/// 대기 목록의 페이지는 우선순위가 낮은 목록부터, 같은 목록 안에서는 오래된 것부터 재사용됩니다. 그래서 확인 뒤 재사용량(지금의 재사용 누계에서 확인 때의 누계를 뺀 값)이 0 이면
+/// 우선순위 5 목록에 있던 그 범위의 페이지는 재사용될 수 없었습니다. 한계: 파일이 바뀌어 캐시가 비워졌거나 페이지가 다른 우선순위 목록에 있었다면 이 판단이 맞지 않습니다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Confirm {
+    pub reused_pages: u64,
+    pub standby_pages: u64,
+}
+
+impl Confirm {
+    /// 메모리 목록 조회 결과에서 우선순위 5 의 값을 뽑습니다 (조회에 실패했으면 None).
+    pub fn from_lists(lists: Option<MemoryLists>) -> Option<Self> {
+        lists.map(|lists| Self { reused_pages: lists.repurposed_pages[CONFIRM_PRIORITY], standby_pages: lists.standby_pages[CONFIRM_PRIORITY] })
+    }
+
+    /// 이 확인 기록을 적은 뒤 `now` 까지의 재사용량(페이지). 지금 값이 없거나, 확인 때의 목록 크기가 0 이라 표본으로 쓸 수 없거나, 누계가 거꾸로 갔으면 None (기존 표본·시간 판정을 씁니다).
+    pub fn reused_since(self, now: Option<Confirm>) -> Option<u64> {
+        if self.standby_pages == 0 {
+            return None;
+        }
+        now?.reused_pages.checked_sub(self.reused_pages)
+    }
+}
+
+/// 한 회차의 확인 기록 값을 고릅니다: 회차 시작과 끝의 값이 모두 있어야 하고, 그 사이에 재사용 누계가 늘지 않았으면 끝의 값을, 늘었으면 시작의 값을 씁니다.
+/// 더 이른 값은 확인 뒤 재사용량을 크게 보게 하므로 안전한 쪽입니다.
+pub fn pick_confirm(start: Option<Confirm>, end: Option<Confirm>) -> Option<Confirm> {
+    let (start, end) = (start?, end?);
+    Some(if end.reused_pages > start.reused_pages { start } else { end })
+}
+
+/// 파일 번호별 구간 모음 (시작 → 끝): 확인 뒤 재사용량으로 나눈 범위의 종류를 회차 작업과 진단에 넘길 때 씁니다.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Intervals {
+    files: HashMap<usize, BTreeMap<u64, u64>>,
+}
+
+impl Intervals {
+    /// 구간을 더합니다. 같은 종류의 구간은 서로 겹치지 않게 들어옵니다 (후보를 확인 기록의 경계에서 나눈 조각).
+    pub fn insert(&mut self, file: usize, start: u64, end: u64) {
+        if start < end {
+            self.files.entry(file).or_default().insert(start, end);
+        }
+    }
+
+    pub fn contains(&self, file: usize, offset: u64) -> bool {
+        self.files.get(&file).and_then(|spans| spans.range(..=offset).next_back()).is_some_and(|(_, end)| *end > offset)
+    }
+
+    /// `range` 와 겹치는 바이트 수.
+    pub fn overlap_bytes(&self, range: &Range) -> u64 {
+        let (start, end) = (range.offset, range.offset.saturating_add(range.length));
+        let Some(spans) = self.files.get(&range.file) else { return 0 };
+        let before = spans.range(..start).next_back().into_iter();
+        before.chain(spans.range(start..end)).map(|(span_start, span_end)| (*span_end).min(end).saturating_sub((*span_start).max(start))).sum()
+    }
+}
+
+/// 순번 구간 하나: 시작은 맵의 키이고, (끝, 순번, 확인 기록) 을 값으로 둡니다.
+type Span = (u64, u64, Option<Confirm>);
+
+/// 순번 구간의 한 조각 (`SeqMap::pieces` 의 결과). 순번이 0 이면 순번을 준 적이 없는 빈 구간입니다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeqPiece {
+    pub start: u64,
+    pub end: u64,
+    pub seq: u64,
+    pub confirm: Option<Confirm>,
+}
+
 /// 범위가 마지막으로 캐시에 있다고 확인된 순번: 파일 번호별로 구간마다 순번을 둡니다. 순번이 작을수록 대기 목록에서 오래된 페이지입니다.
 /// 예열은 읽은 순서대로 작은 순번을 받고, 게임 중 회차에서 적중이 확인돼 읽힌 범위는 그때마다 늘어나는 더 큰 순번을 받습니다.
+/// 구간마다 선택 항목으로 확인 기록(`Confirm`)을 붙입니다. 구간을 나눌 때 기존 조각의 순번과 확인 기록은 그대로 보존합니다.
 #[derive(Debug, Default)]
 pub struct SeqMap {
-    /// 파일 번호 -> (구간 시작 -> (구간 끝, 순번)). 구간은 서로 겹치지 않습니다.
-    files: HashMap<usize, BTreeMap<u64, (u64, u64)>>,
+    /// 파일 번호 -> (구간 시작 -> (구간 끝, 순번, 확인 기록)). 구간은 서로 겹치지 않습니다.
+    files: HashMap<usize, BTreeMap<u64, Span>>,
     last: u64,
 }
 
+/// `[start, end)` 와 겹치는 기존 구간을 떼어 내고, 그 밖에 남는 앞뒤 조각은 원래 값으로 되돌립니다.
+fn carve(spans: &mut BTreeMap<u64, Span>, start: u64, end: u64) {
+    let mut overlapping: Vec<u64> = spans.range(..start).next_back().filter(|(_, (span_end, _, _))| *span_end > start).map(|(span_start, _)| *span_start).into_iter().collect();
+    overlapping.extend(spans.range(start..end).map(|(span_start, _)| *span_start));
+    for span_start in overlapping {
+        let Some((span_end, seq, confirm)) = spans.remove(&span_start) else { continue };
+        if span_start < start {
+            spans.insert(span_start, (start, seq, confirm));
+        }
+        if span_end > end {
+            spans.insert(end, (span_end, seq, confirm));
+        }
+    }
+}
+
 impl SeqMap {
-    /// `[offset, offset + length)` 에 지금까지 준 것보다 큰 순번을 주고 그 순번을 돌려줍니다.
+    /// `[offset, offset + length)` 에 지금까지 준 것보다 큰 순번을 주고 그 순번을 돌려줍니다 (확인 기록은 붙이지 않음).
     pub fn assign_next(&mut self, file: usize, offset: u64, length: u64) -> u64 {
+        self.assign_confirmed(file, offset, length, None)
+    }
+
+    /// `assign_next` 와 같고, 그 구간에 확인 기록을 함께 붙입니다.
+    pub fn assign_confirmed(&mut self, file: usize, offset: u64, length: u64, confirm: Option<Confirm>) -> u64 {
         self.last += 1;
         let (start, end) = (offset, offset.saturating_add(length));
         if start < end {
             let spans = self.files.entry(file).or_default();
-            // 새 구간과 겹치는 기존 구간을 떼어 내고, 새 구간 밖에 남는 앞뒤 조각은 원래 순번으로 되돌립니다.
-            let mut overlapping: Vec<u64> = spans.range(..start).next_back().filter(|(_, (span_end, _))| *span_end > start).map(|(span_start, _)| *span_start).into_iter().collect();
-            overlapping.extend(spans.range(start..end).map(|(span_start, _)| *span_start));
-            for span_start in overlapping {
-                let Some((span_end, seq)) = spans.remove(&span_start) else { continue };
-                if span_start < start {
-                    spans.insert(span_start, (start, seq));
-                }
-                if span_end > end {
-                    spans.insert(end, (span_end, seq));
-                }
-            }
-            spans.insert(start, (end, self.last));
+            carve(spans, start, end);
+            spans.insert(start, (end, self.last, confirm));
         }
         self.last
     }
 
     /// `offset` 가 속한 구간의 순번. 순번을 준 적이 없으면 0(가장 오래됨)입니다.
     pub fn seq_at(&self, file: usize, offset: u64) -> u64 {
-        self.files.get(&file).and_then(|spans| spans.range(..=offset).next_back()).filter(|(_, (end, _))| *end > offset).map_or(0, |(_, (_, seq))| *seq)
+        self.files.get(&file).and_then(|spans| spans.range(..=offset).next_back()).filter(|(_, (end, _, _))| *end > offset).map_or(0, |(_, (_, seq, _))| *seq)
+    }
+
+    /// `assign_confirmed` 와 같지만 `confirm` 이 None 이면(메모리 목록 조회 실패) 그 구간의 기존 확인 기록을 지우지 않고 조각마다 보존합니다.
+    pub fn assign_keeping_confirm(&mut self, file: usize, offset: u64, length: u64, confirm: Option<Confirm>) -> u64 {
+        if confirm.is_some() {
+            return self.assign_confirmed(file, offset, length, confirm);
+        }
+        let pieces = self.pieces(file, offset, length);
+        self.last += 1;
+        let (start, end) = (offset, offset.saturating_add(length));
+        if start < end {
+            let spans = self.files.entry(file).or_default();
+            carve(spans, start, end);
+            for piece in pieces {
+                spans.insert(piece.start, (piece.end, self.last, piece.confirm));
+            }
+        }
+        self.last
+    }
+
+    /// `[offset, offset + length)` 를 순번·확인 기록이 같은 조각으로 나눕니다. 순서대로 빈틈 없이 이어지고, 순번을 준 적이 없는 곳은 순번 0 입니다.
+    pub fn pieces(&self, file: usize, offset: u64, length: u64) -> Vec<SeqPiece> {
+        let end = offset.saturating_add(length);
+        let mut output = Vec::new();
+        let mut cursor = offset;
+        if cursor >= end {
+            return output;
+        }
+        if let Some(spans) = self.files.get(&file) {
+            let before = spans.range(..offset).next_back().into_iter();
+            for (span_start, (span_end, seq, confirm)) in before.chain(spans.range(offset..end)) {
+                let (start, stop) = ((*span_start).max(cursor), (*span_end).min(end));
+                if start >= stop {
+                    continue;
+                }
+                if cursor < start {
+                    output.push(SeqPiece { start: cursor, end: start, seq: 0, confirm: None });
+                }
+                output.push(SeqPiece { start, end: stop, seq: *seq, confirm: *confirm });
+                cursor = stop;
+            }
+        }
+        if cursor < end {
+            output.push(SeqPiece { start: cursor, end, seq: 0, confirm: None });
+        }
+        output
+    }
+
+    /// `[offset, offset + length)` 의 확인 기록을 지웁니다 (캐시에 없다고 판정된 범위). 순번은 그대로 둡니다.
+    pub fn clear_confirm(&mut self, file: usize, offset: u64, length: u64) {
+        let pieces = self.pieces(file, offset, length);
+        if !pieces.iter().any(|piece| piece.confirm.is_some()) {
+            return;
+        }
+        let Some(spans) = self.files.get_mut(&file) else { return };
+        carve(spans, offset, offset.saturating_add(length));
+        for piece in pieces.into_iter().filter(|piece| piece.seq > 0) {
+            spans.insert(piece.start, (piece.end, piece.seq, None));
+        }
     }
 }
 
@@ -343,6 +503,12 @@ impl MissTimeBudget {
     /// 다음 회차를 낼 수 있을 만큼(`REREAD_MISS_TIME_RESUME_MS` 이상) 채워졌는가.
     pub fn ready(&self) -> bool {
         self.level_us >= (REREAD_MISS_TIME_RESUME_MS * 1000) as i64
+    }
+
+    /// 지금부터 한도가 가득 찰 때까지 걸리는 시간(ms): 한도 대기가 재개 뒤 거의 읽지 못하고 반복될 때 쓰는 긴 대기입니다.
+    pub fn wait_until_full_ms(&self) -> u64 {
+        let missing_us = (REREAD_MISS_TIME_CAP_MS * 1000) as i64 - self.level_us;
+        u64::try_from(missing_us).unwrap_or(0).div_ceil(REREAD_MISS_TIME_REFILL_MS_PER_S)
     }
 
     /// 지금부터 `ready` 가 될 때까지 걸리는 시간(ms): 채워지는 속도가 일정하므로 정확히 셀 수 있습니다.
@@ -415,6 +581,11 @@ impl BoundarySearch {
     pub fn steps(&self) -> u32 {
         self.steps
     }
+
+    /// 더 읽을 위치가 없어 경계가 정해졌는가 (최대 단계에 닿았지만 아직 좁혀지지 않은 경우는 아님).
+    pub fn settled(&self) -> bool {
+        self.low >= self.high
+    }
 }
 
 /// 낮은 등급부터 잘라낼 때의 역순이 되도록 높은 등급과 보호 우선순위를 먼저 고릅니다.
@@ -445,7 +616,7 @@ pub fn select_round_target(candidates: &[RereadCandidate], first_long_load_ended
         return candidates.to_vec();
     }
     let mut ordered = candidates.to_vec();
-    ordered.sort_by_key(|c| (cohort_rank(first_long_load_ended, c.cohort), std::cmp::Reverse(c.range.grade), c.range.file, c.range.offset));
+    ordered.sort_by_key(|c| (cohort_rank(first_long_load_ended, c.cohort), std::cmp::Reverse(c.range.grade), c.late, c.range.file, c.range.offset));
     let mut total = 0u64;
     let mut target = Vec::new();
     for candidate in ordered {
@@ -462,7 +633,7 @@ pub fn select_round_target(candidates: &[RereadCandidate], first_long_load_ended
 pub fn choose_ranges_with_deferred(candidates: &[RereadCandidate], standby_bytes: u64, first_long_load_ended: bool, round_bytes: u64, max_files: usize) -> RangeSelection {
     let beta_bytes = standby_bytes.saturating_mul(REREAD_BETA_NUMERATOR) / REREAD_BETA_DENOMINATOR;
     let mut ordered = candidates.to_vec();
-    ordered.sort_by_key(|c| (!c.resume, cohort_rank(first_long_load_ended, c.cohort), std::cmp::Reverse(c.range.grade), c.range.file, c.range.offset));
+    ordered.sort_by_key(|c| (!c.resume, cohort_rank(first_long_load_ended, c.cohort), std::cmp::Reverse(c.range.grade), c.late, c.range.file, c.range.offset));
 
     let byte_limit = beta_bytes.min(round_bytes);
     let (mut picked, mut deferred, mut total, mut files) = (Vec::new(), Vec::new(), 0u64, HashSet::new());
@@ -502,7 +673,7 @@ mod tests {
     }
 
     fn candidate(file: usize, offset: u64, length: u64, grade: u8, cohort: CandidateCohort) -> RereadCandidate {
-        RereadCandidate { range: Range { file, offset, length, grade }, cohort, resume: false }
+        RereadCandidate { range: Range { file, offset, length, grade }, cohort, resume: false, late: false }
     }
 
     #[test]
@@ -575,8 +746,10 @@ mod tests {
 
     #[test]
     fn ranges_left_by_a_round_cap_resume_before_new_high_grade_candidates() {
-        let candidates =
-            [candidate(0, 0, MIB, 7, CandidateCohort::FirstLoad), RereadCandidate { range: Range { file: 1, offset: 0, length: MIB, grade: 1 }, cohort: CandidateCohort::Match, resume: true }];
+        let candidates = [
+            candidate(0, 0, MIB, 7, CandidateCohort::FirstLoad),
+            RereadCandidate { range: Range { file: 1, offset: 0, length: MIB, grade: 1 }, cohort: CandidateCohort::Match, resume: true, late: false },
+        ];
         assert_eq!(choose_ranges(&candidates, 6 * MIB, false, MIB, 1), [Range { file: 1, offset: 0, length: MIB, grade: 1 }]);
     }
 
@@ -831,5 +1004,111 @@ mod tests {
         let mut idle = outcome();
         idle.cancel_wait_max_ms = 500.0;
         assert_eq!(judge_outcome(&idle), OutcomeVerdict::Pause("cancel_completion_over_100ms"), "게임이 없을 때는 기존 규칙 그대로");
+    }
+
+    fn confirm(reused_pages: u64, standby_pages: u64) -> Option<Confirm> {
+        Some(Confirm { reused_pages, standby_pages })
+    }
+
+    #[test]
+    fn a_confirmation_is_stored_with_its_seq_and_kept_on_the_pieces_left_when_a_span_is_split() {
+        let mut seqs = SeqMap::default();
+        let first = seqs.assign_confirmed(0, 0, 4 * MIB, confirm(10, 100));
+        let second = seqs.assign_confirmed(0, MIB, MIB, confirm(20, 100));
+        let pieces = seqs.pieces(0, 0, 4 * MIB);
+        assert_eq!(
+            pieces,
+            [
+                SeqPiece { start: 0, end: MIB, seq: first, confirm: confirm(10, 100) },
+                SeqPiece { start: MIB, end: 2 * MIB, seq: second, confirm: confirm(20, 100) },
+                SeqPiece { start: 2 * MIB, end: 4 * MIB, seq: first, confirm: confirm(10, 100) },
+            ],
+            "가운데에 새 값을 주면 앞뒤 조각은 원래 순번과 확인 기록을 유지함"
+        );
+        // 순번을 준 적 없는 곳은 순번 0 의 빈 조각으로 이어짐
+        assert_eq!(seqs.pieces(0, 3 * MIB, 3 * MIB).last(), Some(&SeqPiece { start: 4 * MIB, end: 6 * MIB, seq: 0, confirm: None }));
+        // 확인 기록 없이 순번만 주면 그 구간의 확인 기록은 없어짐
+        seqs.assign_next(0, 0, MIB);
+        assert_eq!(seqs.pieces(0, 0, MIB)[0].confirm, None);
+    }
+
+    #[test]
+    fn clearing_a_confirmation_keeps_the_seq_and_leaves_the_neighbouring_pieces_alone() {
+        let mut seqs = SeqMap::default();
+        let seq = seqs.assign_confirmed(0, 0, 4 * MIB, confirm(10, 100));
+        seqs.clear_confirm(0, MIB, 2 * MIB);
+        let pieces = seqs.pieces(0, 0, 4 * MIB);
+        assert_eq!(
+            pieces.iter().map(|piece| (piece.start, piece.end, piece.seq, piece.confirm.is_some())).collect::<Vec<_>>(),
+            [(0, MIB, seq, true), (MIB, 3 * MIB, seq, false), (3 * MIB, 4 * MIB, seq, true)]
+        );
+        seqs.clear_confirm(9, 0, MIB); // 구간이 없는 파일은 무시함
+        assert_eq!(seqs.seq_at(0, 2 * MIB), seq);
+    }
+
+    #[test]
+    fn the_reuse_since_a_confirmation_is_unknown_when_the_sample_cannot_be_trusted() {
+        let at_confirm = Confirm { reused_pages: 100, standby_pages: 50 };
+        assert_eq!(at_confirm.reused_since(confirm(100, 40)), Some(0));
+        assert_eq!(at_confirm.reused_since(confirm(130, 40)), Some(30));
+        assert_eq!(at_confirm.reused_since(confirm(99, 40)), None, "누계가 거꾸로 감");
+        assert_eq!(at_confirm.reused_since(None), None, "지금 값이 없음");
+        assert_eq!(Confirm { reused_pages: 100, standby_pages: 0 }.reused_since(confirm(100, 40)), None, "확인 때의 목록 크기가 0 이면 표본으로 쓰지 않음");
+    }
+
+    #[test]
+    fn a_rounds_confirmation_takes_the_end_value_unless_the_reuse_counter_grew_during_the_round() {
+        assert_eq!(pick_confirm(confirm(10, 5), confirm(10, 6)), confirm(10, 6), "누계가 늘지 않았으면 끝의 값");
+        assert_eq!(pick_confirm(confirm(10, 5), confirm(12, 6)), confirm(10, 5), "늘었으면 시작의 값 (더 이른 값이 안전한 쪽)");
+        assert_eq!(pick_confirm(None, confirm(10, 6)), None);
+        assert_eq!(pick_confirm(confirm(10, 5), None), None);
+    }
+
+    #[test]
+    fn interval_sets_find_a_point_and_count_overlapping_bytes_per_file() {
+        let mut spans = Intervals::default();
+        spans.insert(0, MIB, 3 * MIB);
+        spans.insert(0, 5 * MIB, 6 * MIB);
+        spans.insert(1, 0, MIB);
+        assert!(spans.contains(0, MIB) && spans.contains(0, 3 * MIB - 1) && !spans.contains(0, 3 * MIB) && !spans.contains(0, 0) && spans.contains(1, 0) && !spans.contains(2, 0));
+        let range = |file, offset, length| Range { file, offset, length, grade: 1 };
+        assert_eq!(spans.overlap_bytes(&range(0, 0, 10 * MIB)), 3 * MIB);
+        assert_eq!(spans.overlap_bytes(&range(0, 2 * MIB, MIB)), MIB);
+        assert_eq!(spans.overlap_bytes(&range(0, 3 * MIB, 2 * MIB)), 0);
+        assert_eq!(spans.overlap_bytes(&range(1, 0, MIB / 2)), MIB / 2);
+    }
+
+    #[test]
+    fn a_boundary_search_is_settled_only_when_no_position_is_left_to_read() {
+        let mut search = BoundarySearch::new(8);
+        assert!(!search.settled());
+        while search.next_probe().is_some() {
+            search.record(true);
+        }
+        assert!(search.settled());
+        // 최대 단계에 닿았지만 좁혀지지 않은 경우는 끝난 것이 아님
+        let mut wide = BoundarySearch::new(1 << 20);
+        while wide.next_probe().is_some() {
+            wide.record(false);
+        }
+        assert!(wide.steps() == REREAD_BOUNDARY_MAX_STEPS && !wide.settled());
+    }
+
+    #[test]
+    fn the_budget_wait_until_full_is_100_seconds_from_empty() {
+        let mut budget = MissTimeBudget::default();
+        budget.charge(2_000);
+        assert_eq!(budget.wait_until_full_ms(), 100_000);
+        budget.refill(40_000);
+        assert_eq!(budget.wait_until_full_ms(), 60_000);
+        budget.refill(1_000_000);
+        assert_eq!(budget.wait_until_full_ms(), 0);
+    }
+
+    #[test]
+    fn a_late_candidate_is_picked_after_the_others_of_its_grade_but_before_a_lower_grade() {
+        let late = RereadCandidate { late: true, ..candidate(0, 0, MIB, 7, CandidateCohort::FirstLoad) };
+        let candidates = [late, candidate(1, 0, MIB, 7, CandidateCohort::FirstLoad), candidate(2, 0, MIB, 3, CandidateCohort::FirstLoad)];
+        assert_eq!(choose_ranges(&candidates, 90 * MIB, false, 90 * MIB, 10).iter().map(|range| range.file).collect::<Vec<_>>(), [1, 0, 2]);
     }
 }

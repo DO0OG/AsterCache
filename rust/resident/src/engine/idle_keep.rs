@@ -569,6 +569,12 @@ impl Engine<'_> {
             return false;
         }
         let candidates = reread_candidates_of(&state.reread, set);
+        // 한 바퀴가 진행 중이면 이어 읽을 후보만 회차 대상으로 삼습니다: 이미 읽은 범위로 빈자리를 채우지 않습니다. 이어 읽을 후보가 하나도 없으면 한 바퀴를 끝냅니다.
+        if state.reread.lap_active() && !candidates.iter().any(|candidate| candidate.resume) {
+            state.reread.end_lap();
+        }
+        let round_candidates: Cow<[RereadCandidate]> =
+            if state.reread.lap_active() { Cow::Owned(candidates.iter().filter(|candidate| candidate.resume).copied().collect()) } else { Cow::Borrowed(&candidates) };
 
         if state.reread.search_pending {
             // 경계 찾기도 일반 회차처럼 새 표본으로 기준을 잡고 최소 간격이 지난 뒤에 맡깁니다.
@@ -591,7 +597,7 @@ impl Engine<'_> {
 
         let last_issue_ms = *state.reread.last_issue_ms.get_or_insert(current.at_ms);
         let limits = RoundLimits { max_idle_ms: IDLE_KEEP_MAX_IDLE_MS, round_cap_bytes: inputs.round_cap.unwrap_or(0) };
-        let decision = decide_round_with_limits(state.reread.previous, Some(current), &candidates, false, hold.is_some(), last_issue_ms, state.reread.rounds_since_start == 0, limits);
+        let decision = decide_round_with_limits(state.reread.previous, Some(current), &round_candidates, false, hold.is_some(), last_issue_ms, state.reread.rounds_since_start == 0, limits);
         match &decision {
             RoundDecision::Reset(_) => state.reread.note_decision("baseline_reset"),
             RoundDecision::SkipPressure(_) => state.reread.note_decision("pressure_skip"),
@@ -612,7 +618,9 @@ impl Engine<'_> {
             RoundDecision::WaitMinGap | RoundDecision::WaitThreshold => {}
             RoundDecision::Issue { ranges, deferred, s0_bytes, reused_bytes, trigger } => {
                 let files = round_files(set, ranges.iter().map(|range| range.file));
-                let remaining_resume = remaining_resume_ranges(&candidates, deferred, &ranges, &set.files);
+                let lap_ranges = ranges.clone();
+                // 확인 기록의 시작 값은 작업을 넘기기 전에 읽습니다: 작업이 먼저 읽은 페이지가 시작 값을 읽기 전에 재사용되는 일을 막습니다.
+                let start_lists = Confirm::from_lists(crate::os::memory::memory_lists());
                 let target_bytes: u64 = cohort_bytes(&candidates).iter().sum();
                 let (budget, miss_used, open_failures) = self.idle_round_limits(state, now_ms);
                 let Some(gate) = self.reread_gates.get(&game.name).cloned() else { return false };
@@ -623,7 +631,12 @@ impl Engine<'_> {
                     .and_then(|worker| worker.start_round_capped(game.normalized_roots(), files, ranges, Vec::new(), budget, miss_used, IDLE_KEEP_MISS_CAP_BYTES, open_failures, gate));
                 if let Some(ticket) = started {
                     self.begin_idle_round(state, &game.name, ticket, now_ms);
-                    state.reread.resume_ranges = remaining_resume;
+                    state.reread.round_start_lists = start_lists;
+                    // 새 한 바퀴의 대상은 첫 회차가 고른 범위와 상한 때문에 넘긴 범위입니다. 한 바퀴가 끝났는지는 결과를 정산한 뒤에 판단합니다.
+                    if !state.reread.lap_active() {
+                        state.reread.begin_lap(&lap_ranges, &deferred);
+                    }
+                    state.reread.round_free = trigger.skips_threshold();
                     state.reread.s0_bytes_last = s0_bytes;
                     state.reread.reused_bytes_last = reused_bytes;
                     state.reread.note_decision(trigger.decision_name());
@@ -735,6 +748,7 @@ impl Engine<'_> {
             return;
         };
         let Some(mut state) = self.idle_keep.games.remove(&name) else { return };
+        state.reread.round_end_lists = Confirm::from_lists(crate::os::memory::memory_lists());
         let verdict = absorb_outcome_into(&mut state.reread, outcome, now_ms);
         // 디스크로 간 요청 길이는 게임이 걸친 물리 디스크마다 최근 600초 창에 더합니다 (게임 중 경로의 게임별 창은 쓰지 않음).
         state.reread.miss_window.clear();
@@ -1043,7 +1057,7 @@ mod tests {
     #[test]
     fn the_first_round_is_issued_at_once_the_time_basis_is_300_s_and_the_threshold_applies_after_a_lap() {
         let limits = RoundLimits { max_idle_ms: IDLE_KEEP_MAX_IDLE_MS, round_cap_bytes: GIB };
-        let candidates = [RereadCandidate { range: Range { file: 0, offset: 0, length: 4 * MIB, grade: 3 }, cohort: crate::reread_rules::CandidateCohort::FirstLoad, resume: false }];
+        let candidates = [RereadCandidate { range: Range { file: 0, offset: 0, length: 4 * MIB, grade: 3 }, cohort: crate::reread_rules::CandidateCohort::FirstLoad, resume: false, late: false }];
         let base = sample(0, 262_144, 0); // 대기 목록 1 GiB
         let decide = |current: StandbySample, last_issue: u64, first_round: bool| decide_round_with_limits(Some(base), Some(current), &candidates, false, false, last_issue, first_round, limits);
         assert!(matches!(decide(sample(2_000, 262_144, 0), 0, true), RoundDecision::Issue { trigger: IssueTrigger::FirstRound, .. }), "예열 뒤 첫 회차는 재사용이 없어도 최소 간격 뒤 바로");

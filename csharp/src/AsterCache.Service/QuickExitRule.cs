@@ -30,6 +30,12 @@ public static class QuickExitRule
     /// 기록하는 최근 실행 길이의 개수.
     public const int MaxRuns = 5;
 
+    /// 자동 등록 항목이 연속으로 금방 끝난 횟수가 이 값 이상이면 다음 실행부터 휴면 (플레이로 다루지 않음).
+    public const int DormantStreak = 5;
+
+    /// 휴면 실행이 이 시간 이상 이어지면 휴면을 풀고 그 실행부터 다시 플레이로 다룸.
+    public static readonly TimeSpan DormantPromoteAfter = TimeSpan.FromMinutes(10);
+
     /// 다시 시작된 프로그램 앞의 실행이 이보다 짧으면 세션을 나누지 않음 (스스로 다시 실행하는 구조의 첫 프로세스를 짧은 종료로 세지 않기 위함).
     public static readonly TimeSpan MinSplitRun = TimeSpan.FromSeconds(5);
 

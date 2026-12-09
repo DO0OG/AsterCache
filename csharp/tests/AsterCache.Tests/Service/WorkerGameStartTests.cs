@@ -183,6 +183,58 @@ public sealed class WorkerGameStartTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task AutoRegisteredGameAfterFiveQuickExitsIsNotTreatedAsPlayUntilItRunsTenMinutes()
+    {
+        GameSettings game = Games.Make("dormant", "dormant-game.exe") with { Source = "auto", OriginRoot = @"D:\Games\dormant" };
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        DateTimeOffset clock = now;
+        _quickExit = new QuickExitGuard(new QuickExitEnv { Now = () => clock, Background = action => { action(); return Task.CompletedTask; } }, _log);
+        for (int i = 0; i < QuickExitRule.DormantStreak; i++)
+        {
+            _ = _quickExit.BeginSession(game.Name, autoRegistered: true);
+            clock = clock.AddSeconds(20);
+            _ = _quickExit.EndSession(game.Name);
+            clock = clock.AddMinutes(1);
+        }
+
+        _workerNow = clock;
+        Worker worker = await StartWorker(game);
+        _watcher.OnStart!(new ProcessStart(1, "dormant-game.exe", Stopwatch.GetTimestamp()) { DetectedAt = clock });
+
+        Assert.True(_quickExit.IsDormant(game.Name));
+        Assert.False(_coordinator.IsRegistered(game.Name)); // 배경 프로세스 처리(디스크 양보) 없음
+        Assert.DoesNotContain(_log.Lines, line => line.Contains("start stream skipped", StringComparison.Ordinal));
+        clock = clock.AddMinutes(11);
+        _workerNow = clock;
+        worker.NoteGameExits(); // 10분 넘게 이어진 실행은 이 주기에 플레이로 다시 다룸
+
+        Assert.False(_quickExit.IsDormant(game.Name));
+        Assert.True(_coordinator.IsRegistered(game.Name));
+    }
+
+    [Fact]
+    public async Task ManuallyRegisteredGameAfterFiveQuickExitsIsStillTreatedAsPlay()
+    {
+        GameSettings game = Games.Make("manual", "manual-game.exe") with { OriginRoot = @"D:\Games\manual" };
+        DateTimeOffset clock = DateTimeOffset.UtcNow;
+        _quickExit = new QuickExitGuard(new QuickExitEnv { Now = () => clock, Background = action => { action(); return Task.CompletedTask; } }, _log);
+        for (int i = 0; i < QuickExitRule.DormantStreak; i++)
+        {
+            _ = _quickExit.BeginSession(game.Name, autoRegistered: false);
+            clock = clock.AddSeconds(20);
+            _ = _quickExit.EndSession(game.Name);
+            clock = clock.AddMinutes(1);
+        }
+
+        _workerNow = clock;
+        _ = await StartWorker(game);
+        _watcher.OnStart!(new ProcessStart(1, "manual-game.exe", Stopwatch.GetTimestamp()) { DetectedAt = clock });
+
+        Assert.False(_quickExit.IsDormant(game.Name));
+        Assert.True(_coordinator.IsRegistered(game.Name));
+    }
+
+    [Fact]
     public async Task SameProgramStartedAgainAfterItVanishedStartsANewSessionSoTheQuickExitIsCounted()
     {
         GameSettings game = Games.Make("relaunch", "relaunch-game.exe");

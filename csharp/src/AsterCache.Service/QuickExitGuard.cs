@@ -52,7 +52,7 @@ public sealed record QuickExitEnv
 public sealed class QuickExitGuard
 {
     private sealed record Session(Guid Id, DateTimeOffset Start, DateTimeOffset RunStarted, bool BackOff,
-        IReadOnlyList<KernelDriver>? Drivers, string? Exe, int Pid);
+        IReadOnlyList<KernelDriver>? Drivers, string? Exe, int Pid, bool Dormant = false);
 
     private sealed class GameState
     {
@@ -69,6 +69,8 @@ public sealed class QuickExitGuard
         public Session? Open { get; set; }
 
         public long EffectVersion { get; set; }
+
+        public bool DormantLogged { get; set; } // 이번 연속에서 휴면 진입을 로그에 남겼는가 (진입·해제를 한 번씩만 남김)
     }
 
     private readonly QuickExitEnv _env;
@@ -89,17 +91,25 @@ public sealed class QuickExitGuard
     }
 
     /// 세션이 시작됨 (게임 시작 이벤트에서, 그 게임이 실행 중이 아니었을 때만). 이번 실행에서 서비스가 물러나야 하면 true.
-    public bool BeginSession(string game, string? exe = null, int pid = 0, DateTimeOffset? startedAt = null)
+    /// autoRegistered: 자동 찾기로 등록된 항목인가. 연속으로 금방 끝난 횟수가 QuickExitRule.DormantStreak 이상이면 이 실행은 휴면 (플레이로 다루지 않고 시작·종료 시각만 봄). 직접 등록한 항목은 휴면이 아님.
+    public bool BeginSession(string game, string? exe = null, int pid = 0, DateTimeOffset? startedAt = null, bool autoRegistered = false)
     {
         Session session;
         string? warning = null;
+        string? notice = null;
         lock (_lock)
         {
             GameState state = State(game);
             DateTimeOffset now = startedAt ?? _env.Now();
-            bool backOff = QuickExitRule.ShouldBackOff(state.LastQuickAt, state.BackedOff, now);
-            session = new Session(Guid.NewGuid(), now, now, backOff, null, exe, pid);
+            bool dormant = autoRegistered && state.Count >= QuickExitRule.DormantStreak;
+            bool backOff = !dormant && QuickExitRule.ShouldBackOff(state.LastQuickAt, state.BackedOff, now);
+            session = new Session(Guid.NewGuid(), now, now, backOff, null, exe, pid, dormant);
             state.Open = session;
+            if (dormant && !state.DormantLogged)
+            {
+                state.DormantLogged = true;
+                notice = $"{game}: quick exit {state.Count} in a row; treated as not a game until a run lasts {(int)QuickExitRule.DormantPromoteAfter.TotalMinutes} min (only start and end times are watched)";
+            }
             if (backOff)
             {
                 int lastSeconds = state.Runs.Count > 0 ? state.Runs[^1] : 0;
@@ -113,8 +123,13 @@ public sealed class QuickExitGuard
             SafeLog(LogLevel.Warn, warning);
         }
 
+        if (notice is not null)
+        {
+            SafeLog(LogLevel.Info, notice);
+        }
+
         QueueBackground(() => AttachDrivers(game, session.Id));
-        return session.BackOff;
+        return session.BackOff || session.Dormant;
     }
 
     /// 다시 시작된 프로그램 앞의 실행이 5초 이상이었는지 확인합니다. 실제 분리는 StartedAgain 에서만 확정합니다.
@@ -160,7 +175,68 @@ public sealed class QuickExitGuard
     {
         lock (_lock)
         {
-            return _games.TryGetValue(game, out GameState? state) && state.Open?.BackOff == true;
+            return _games.TryGetValue(game, out GameState? state) && state.Open is { } open && (open.BackOff || open.Dormant);
+        }
+    }
+
+    /// 지금 열린 세션이 휴면 실행인가 (플레이 처리를 하지 않는 실행).
+    public bool IsDormant(string game)
+    {
+        lock (_lock)
+        {
+            return _games.TryGetValue(game, out GameState? state) && state.Open?.Dormant == true;
+        }
+    }
+
+    /// 휴면 실행이 DormantPromoteAfter 이상 이어졌으면 휴면을 풀고 연속 횟수를 지웁니다 (이 실행부터 다시 플레이로 다룸). 풀었으면 true.
+    public bool Promote(string game)
+    {
+        string? stateText = null;
+        long stateVersion = 0;
+        QuickExitEffect effect;
+        DateTimeOffset now = _env.Now();
+        lock (_lock)
+        {
+            if (!_games.TryGetValue(game, out GameState? state) || state.Open is not { Dormant: true } open || now - open.Start < QuickExitRule.DormantPromoteAfter)
+            {
+                return false;
+            }
+
+            state.Open = open with { Dormant = false };
+            state.Count = 0;
+            state.Runs.Clear();
+            state.LastQuickAt = null;
+            state.BackedOff = null;
+            state.DormantLogged = false;
+            effect = new QuickExitEffect(game, ++state.EffectVersion, now, 0, [], null, state.NormalDrivers, FirstQuick: false, Clear: true);
+            try
+            {
+                stateText = SerializeLocked();
+                stateVersion = ++_saveVersion;
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                SafeLog(LogLevel.Error, "quick exit guard state serialization failed", e);
+            }
+        }
+
+        SafeLog(LogLevel.Info, $"{game}: run lasted {(int)QuickExitRule.DormantPromoteAfter.TotalMinutes} min or more; treated as a game again");
+        if (stateText is not null)
+        {
+            QueueBackground(() => WriteState(stateVersion, stateText));
+        }
+
+        QueueBackground(() => ApplyEffect(effect));
+        return true;
+    }
+
+    /// 이 게임이 지금 시작하면 휴면 실행이 될 상태인가 (읽기 전용, 트리거 경로가 거를 때). 열린 세션이 있으면 그 세션의 값.
+    public bool WouldBeDormant(string game, bool autoRegistered)
+    {
+        lock (_lock)
+        {
+            return _games.TryGetValue(game, out GameState? state)
+                && (state.Open is { } open ? open.Dormant : autoRegistered && state.Count >= QuickExitRule.DormantStreak);
         }
     }
 
@@ -178,6 +254,7 @@ public sealed class QuickExitGuard
     public bool EndSession(string game, DateTimeOffset? exitedAt = null)
     {
         bool quick = false;
+        string? notice = null;
         string? stateText = null;
         long stateVersion = 0;
         long effectVersion = 0;
@@ -249,6 +326,12 @@ public sealed class QuickExitGuard
                     state.Runs.Clear();
                     state.LastQuickAt = null;
                     state.BackedOff = null;
+                    if (state.DormantLogged)
+                    {
+                        state.DormantLogged = false;
+                        notice = $"{game}: a normal run ended; treated as a game again";
+                    }
+
                     state.NormalDrivers = session.Drivers ?? state.NormalDrivers; // 시작 조회가 늦었거나 실패했으면 이전 기준을 보존
                     break;
             }
@@ -262,6 +345,11 @@ public sealed class QuickExitGuard
             {
                 SafeLog(LogLevel.Error, "quick exit guard state serialization failed", e);
             }
+        }
+
+        if (notice is not null)
+        {
+            SafeLog(LogLevel.Info, notice);
         }
 
         if (stateText is not null)

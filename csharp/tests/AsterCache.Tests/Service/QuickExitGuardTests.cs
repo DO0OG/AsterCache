@@ -43,6 +43,72 @@ public sealed class QuickExitGuardTests
 
     private bool Logged(string text) => _log.Lines.Any(l => l.Contains(text, StringComparison.Ordinal));
 
+    // 자동 등록 여부와 함께 짧은 종료를 count 번 반복 (실행 사이는 1분).
+    private void QuickRuns(QuickExitGuard guard, int count, bool auto)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            _ = guard.BeginSession(Game, autoRegistered: auto);
+            _now = _now.AddSeconds(20);
+            _ = guard.EndSession(Game);
+            _now = _now.AddMinutes(1);
+        }
+    }
+
+    [Fact]
+    public void AutoRegisteredGameGoesDormantAfterFiveQuickExitsAndIsLoggedOnce()
+    {
+        QuickExitGuard guard = Make();
+        QuickRuns(guard, QuickExitRule.DormantStreak - 1, auto: true);
+        Assert.False(guard.BeginSession(Game, autoRegistered: true) && guard.IsDormant(Game)); // 4번까지는 휴면이 아님
+        _now = _now.AddSeconds(20);
+        _ = guard.EndSession(Game);
+        _now = _now.AddMinutes(1);
+
+        Assert.True(guard.WouldBeDormant(Game, autoRegistered: true));
+        Assert.True(guard.BeginSession(Game, autoRegistered: true));
+        Assert.True(guard.IsDormant(Game));
+        Assert.True(guard.IsBackingOff(Game));
+        _now = _now.AddSeconds(20);
+        _ = guard.EndSession(Game);
+        _now = _now.AddMinutes(1);
+        _ = guard.BeginSession(Game, autoRegistered: true); // 휴면 실행이 또 시작돼도 진입 로그는 반복하지 않음
+
+        Assert.Single(_log.Lines, line => line.Contains("treated as not a game", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ManuallyRegisteredGameNeverGoesDormant()
+    {
+        QuickExitGuard guard = Make();
+        QuickRuns(guard, QuickExitRule.DormantStreak + 3, auto: false);
+
+        _ = guard.BeginSession(Game, autoRegistered: false);
+
+        Assert.False(guard.IsDormant(Game));
+        Assert.False(guard.WouldBeDormant(Game, autoRegistered: false));
+    }
+
+    [Fact]
+    public void DormantRunBecomesAGameAgainAfterTenMinutesAndClearsTheStreak()
+    {
+        QuickExitGuard guard = Make();
+        QuickRuns(guard, QuickExitRule.DormantStreak, auto: true);
+        _ = guard.BeginSession(Game, autoRegistered: true);
+        _now = _now.AddMinutes(9);
+        Assert.False(guard.Promote(Game)); // 10분 전에는 그대로
+        Assert.True(guard.IsDormant(Game));
+        _now = _now.AddMinutes(1);
+
+        Assert.True(guard.Promote(Game));
+
+        Assert.False(guard.IsDormant(Game));
+        Assert.False(guard.IsBackingOff(Game));
+        Assert.True(Logged("treated as a game again"));
+        _ = guard.EndSession(Game);
+        Assert.False(guard.BeginSession(Game, autoRegistered: true) && guard.IsDormant(Game)); // 횟수가 지워져 다음 실행은 다시 플레이
+    }
+
     [Fact]
     public void FirstQuickExitOnlyCountsAndLogsOneInfoLine()
     {

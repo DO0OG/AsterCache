@@ -165,6 +165,8 @@ pub struct Engine<'a> {
     idle_keep: IdleKeep,
     /// 이 서비스가 시작된 시각 (FILETIME): 배경 재예열 간격은 이번 실행에서 끝난 예열만 기준으로 합니다.
     run_start_ft: u64,
+    /// 마지막으로 어떤 게임이든 플레이가 끝난 시각(FILETIME, 0 이면 이번 실행에서 없음): 배경 재예열을 다시 허용하는 조건에 씁니다.
+    last_play_end_ft: u64,
     /// 게임·작업마다 같은 사유로 이어서 멈춘 기록: 같은 줄이 로그를 채우지 않게 요약만 남기는 데 씁니다.
     stop_streaks: HashMap<(String, WaitAction), StopStreak>,
 }
@@ -648,6 +650,7 @@ impl<'a> Engine<'a> {
             bad_idle_only_logged: HashSet::new(),
             idle_keep: IdleKeep::default(),
             run_start_ft: filetime_now(),
+            last_play_end_ft: 0,
             stop_streaks: HashMap::new(),
         })
     }
@@ -1029,7 +1032,6 @@ impl<'a> Engine<'a> {
 
     /// 시작을 처음 알아챈 표본부터 모은 게임 읽기 누계를 플레이의 읽기 기록으로 넘겨, 이미 큰 읽기면 접근하지 않습니다.
     fn on_play_started(&mut self, plan: &Arc<Plan>, game_name: &str, _started_ms: u64, now_ft: u64, ambiguous: bool) {
-        self.note_play_for_rewarm(game_name); // 플레이한 게임의 배경 재예열 간격은 기본값(60분)으로 되돌림
         let mut play = PlayState {
             game: game_name.to_string(),
             load: self.world.start_load.take().unwrap_or_default(),
@@ -1224,6 +1226,7 @@ impl<'a> Engine<'a> {
         play.record.fast_exit = fast_exit;
         play.record.ran_seconds = ran_ms as f64 / 1000.0;
         self.ledger.note_play_end(game, fast_exit, false);
+        self.note_play_end_for_rewarm();
         self.bill_reread_requests(&mut play);
         self.save_ledger();
         let has_in_flight = self.reread_worker.as_ref().is_some_and(RereadWorker::has_round_in_flight);
@@ -1999,10 +2002,10 @@ impl<'a> Engine<'a> {
         }
         let game_name = game.name.clone();
 
-        // 배경 예열(런처·트레이의 플레이 직전 예열이 아닌 모든 요청)은 게임마다 하루 4번과 저장된 최소 간격을 읽기 직전에 한 번 더 확인합니다 (일반·자동 요청도 같음).
+        // 배경 예열(런처·트레이의 플레이 직전 예열이 아닌 모든 요청)은 게임마다 하루 4번과 완료 뒤 재허용 조건을 읽기 직전에 한 번 더 확인합니다 (일반·자동 요청도 같음).
         let kind = self.warm_read_kind(&request_game);
         if kind == ReadKind::Background {
-            if let Some(why) = self.rewarm_request_blocker(&game_name) {
+            if let Some(why) = self.rewarm_request_blocker(&game_name, base_set.fingerprint) {
                 self.finish_warm_request(&request_game, &game_name);
                 self.log_limited(&game_name, WaitAction::Lift, why, &format!("{game_name}: lifting skipped, {why}"));
                 return;
@@ -2084,7 +2087,7 @@ impl<'a> Engine<'a> {
         match report.stop {
             StopReason::Completed => {
                 self.note_prewarmed(plan, &game_name, set, &report, pick_confirm(lists_start, lists_end));
-                self.note_prewarm_ended(&game_name, kind == ReadKind::BeforePlay);
+                self.note_prewarm_ended(&game_name, set.fingerprint, kind == ReadKind::BeforePlay);
                 self.finish_lifted_requests(plan, target, &request_game, stopped_at_ms)
             }
             StopReason::BudgetExhausted | StopReason::BackgroundBudgetExhausted => {
@@ -2096,7 +2099,7 @@ impl<'a> Engine<'a> {
                 // 배경 요청 하나가 재시도로 읽을 수 있는 누적량은 그 요청 범위 크기의 2배까지입니다: 넘으면 그 요청을 끝내고 하루 횟수 1번으로 셉니다.
                 if kind == ReadKind::Background && self.add_request_read(&request_game, report.read_bytes) > set.bytes.saturating_mul(REWARM_REQUEST_READ_LIMIT_FACTOR) {
                     self.finish_warm_request(&request_game, &game_name);
-                    self.note_prewarm_ended(&game_name, false);
+                    self.note_background_prewarm_unfinished(&game_name);
                     self.log(&format!("{game_name}: lifting request ended, it kept stopping by disk_busy and read more than {REWARM_REQUEST_READ_LIMIT_FACTOR} times its ranges"));
                     return;
                 }
@@ -2320,16 +2323,13 @@ impl<'a> Engine<'a> {
         }
 
         // 중간에 멈춘 점검의 일부 표본으로는 예열할지 정하지 않습니다.
-        if result.stop == StopReason::Completed && ratio.is_some_and(|r| r * 100.0 >= REWARM_EVICTED_MISS_PERCENT as f64) {
-            self.note_evicted(&game_name);
-        }
         if result.stop == StopReason::Completed && needs_rewarm(ratio) {
             let now = self.world.now_ms();
             if probe_may_request_lift(self.lift_no_gain_until_ms.get(&game_name).copied(), now) {
                 // 유지가 요청한 시각과 같은 시각을 씁니다: 자동 재예열 요청은 게임마다 한 시간에 한 번이고, 대기열에 실제로 넣었을 때만 기록합니다.
-                // 거기에 남아 있던 시간에 따라 늘어나는 최소 간격과 하루 횟수 상한이 더해집니다.
+                // 거기에 하루 횟수 상한과 완료 뒤 재허용 조건이 더해집니다.
                 if self.idle_keep.rewarm_allowed_for(&game_name, now) {
-                    match self.rewarm_request_blocker(&game_name) {
+                    match self.rewarm_request_blocker(&game_name, set.fingerprint) {
                         Some(why) => self.log_limited(&game_name, WaitAction::Probe, why, &format!("{game_name}: probe found missing samples, re-prewarm request skipped ({why})")),
                         None => {
                             if self.enqueue_warm_from_probe(game_name.clone(), now) {
@@ -5085,6 +5085,17 @@ mod tests {
         // 누계가 늘면 다시 후보가 됨
         let grown = confirmed_candidates(&seqs, candidates, confirm(101, 50), &HashMap::new());
         assert_eq!(grown.rereadable().len(), 2);
+    }
+
+    #[test]
+    fn a_range_whose_reuse_cannot_be_read_or_went_backwards_stays_a_candidate() {
+        let mut seqs = SeqMap::default();
+        seqs.assign_confirmed(0, 0, MIB, confirm(100, 50));
+        let candidates = vec![plain_candidate(0, 0, MIB)];
+        // 지금의 재사용 누계를 읽지 못함: 기존 판정을 씀
+        assert_eq!(confirmed_candidates(&seqs, candidates.clone(), None, &HashMap::new()).rereadable().len(), 1);
+        // 누계가 확인 때보다 줄어듦(되돌려진 값): 0 으로 단정하지 않고 후보로 남김
+        assert_eq!(confirmed_candidates(&seqs, candidates, confirm(90, 50), &HashMap::new()).rereadable().len(), 1);
     }
 
     #[test]

@@ -176,13 +176,7 @@ pub const PROBE_BYTES: u64 = 4 * KIB;
 /// 캐시에 없던 4 KiB 표본 하나는 미리 읽기까지 합쳐 이만큼의 디스크 읽기로 예산에 답니다 (W262: 캐시에 없는 읽기 하나가 주변 64 KiB 까지 예열함).
 pub const PROBE_MISS_COST_BYTES: u64 = GUARDED_READ_BYTES;
 
-// ---- 배경 재예열 간격 (같은 범위를 밀려날 때마다 다시 읽어 하루 읽기 상한을 쓰는 일을 막음) ----
-/// 같은 게임의 배경 재예열 사이 최소 간격(분)의 기본값과 최대값.
-pub const REWARM_GAP_BASE_MIN: u64 = 60;
-pub const REWARM_GAP_MAX_MIN: u64 = 480;
-/// 예열한 범위가 캐시에 남아 있던 시간이 이 값(분) 미만이면 최소 간격을 두 배로 늘리고, `REWARM_LONG_STAY_MIN` 이상이면 기본값으로 되돌립니다.
-pub const REWARM_SHORT_STAY_MIN: u64 = 60;
-pub const REWARM_LONG_STAY_MIN: u64 = 120;
+// ---- 배경 재예열 횟수 (같은 범위를 밀려날 때마다 다시 읽어 하루 읽기 상한을 쓰는 일을 막음) ----
 /// 게임마다 하루에 할 수 있는 배경 예열 횟수(그날의 첫 예열 포함). 플레이 직전 예열은 세지 않습니다.
 pub const BACKGROUND_PREWARMS_PER_DAY: u32 = 4;
 /// 배경 예열 요청 하나가 디스크가 바빠 멈추는 재시도로 읽을 수 있는 누적량의 상한: 그 요청 범위 크기의 이 배수입니다.

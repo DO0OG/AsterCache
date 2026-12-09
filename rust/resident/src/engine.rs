@@ -18,8 +18,8 @@ use crate::plan_watch::{Input, PlanWatch, Verdict};
 use crate::probe_rules::{lift_gained_nothing, missing_ratio, needs_rewarm, pick_samples, probe_may_request_lift};
 use crate::records::{OpLine, PlayRecord, RereadRoundLine};
 use crate::reread_rules::{
-    decide_round, issue_gap_elapsed, judge_outcome, miss_bytes_in_window, pause_wait_ms, pick_confirm, round_baseline, search_allowed, select_round_target, CandidateCohort, Confirm, Intervals,
-    MissTimeBudget, OutcomeVerdict, RereadCandidate, RoundDecision, SeqMap, StandbySample, REREAD_DAILY_BUDGET_REASON,
+    decide_round, issue_gap_elapsed, judge_outcome, miss_bytes_in_window, pause_wait_ms, pick_confirm, play_request_cap_bytes, round_baseline, search_allowed, select_round_target, CandidateCohort,
+    Confirm, Intervals, MissTimeBudget, OutcomeVerdict, RereadCandidate, RoundDecision, SeqMap, StandbySample, REREAD_DAILY_BUDGET_REASON,
 };
 use crate::stop::{PublishGate, StopSignal};
 use crate::store::Store;
@@ -165,6 +165,8 @@ pub struct Engine<'a> {
     idle_keep: IdleKeep,
     /// 이 서비스가 시작된 시각 (FILETIME): 배경 재예열 간격은 이번 실행에서 끝난 예열만 기준으로 합니다.
     run_start_ft: u64,
+    /// 마지막으로 어떤 게임이든 플레이가 끝난 시각(FILETIME, 0 이면 이번 실행에서 없음): 배경 재예열을 다시 허용하는 조건에 씁니다.
+    last_play_end_ft: u64,
     /// 게임·작업마다 같은 사유로 이어서 멈춘 기록: 같은 줄이 로그를 채우지 않게 요약만 남기는 데 씁니다.
     stop_streaks: HashMap<(String, WaitAction), StopStreak>,
 }
@@ -648,6 +650,7 @@ impl<'a> Engine<'a> {
             bad_idle_only_logged: HashSet::new(),
             idle_keep: IdleKeep::default(),
             run_start_ft: filetime_now(),
+            last_play_end_ft: 0,
             stop_streaks: HashMap::new(),
         })
     }
@@ -1029,7 +1032,6 @@ impl<'a> Engine<'a> {
 
     /// 시작을 처음 알아챈 표본부터 모은 게임 읽기 누계를 플레이의 읽기 기록으로 넘겨, 이미 큰 읽기면 접근하지 않습니다.
     fn on_play_started(&mut self, plan: &Arc<Plan>, game_name: &str, _started_ms: u64, now_ft: u64, ambiguous: bool) {
-        self.note_play_for_rewarm(game_name); // 플레이한 게임의 배경 재예열 간격은 기본값(60분)으로 되돌림
         let mut play = PlayState {
             game: game_name.to_string(),
             load: self.world.start_load.take().unwrap_or_default(),
@@ -1224,6 +1226,7 @@ impl<'a> Engine<'a> {
         play.record.fast_exit = fast_exit;
         play.record.ran_seconds = ran_ms as f64 / 1000.0;
         self.ledger.note_play_end(game, fast_exit, false);
+        self.note_play_end_for_rewarm();
         self.bill_reread_requests(&mut play);
         self.save_ledger();
         let has_in_flight = self.reread_worker.as_ref().is_some_and(RereadWorker::has_round_in_flight);
@@ -1366,8 +1369,9 @@ impl<'a> Engine<'a> {
         }
         // 캐시에 있다고 확인된 범위만 후보로 삼습니다: 확인 기록이 없는 범위(예열이 끝내지 못했거나 게임이 없을 때의 유지에서 캐시에 없다고 판정된 범위)는 게임 중에 읽지도 표본을 내지도 않습니다.
         let confirm_now = Confirm::from_lists(crate::os::memory::memory_lists());
-        let ConfirmedCandidates { candidates, zero, positive, late, dropped_bytes } =
-            confirmed_candidates(&play.reread.seqs, reread_candidates(&play, set), confirm_now, &play.reread.zero_reuse_streak);
+        let all_confirmed = confirmed_candidates(&play.reread.seqs, reread_candidates(&play, set), confirm_now, &play.reread.zero_reuse_streak);
+        let candidates = all_confirmed.rereadable();
+        let ConfirmedCandidates { zero, positive, late, dropped_bytes, .. } = all_confirmed;
         let confirmed = ConfirmedCandidates { candidates: Vec::new(), zero, positive, late, dropped_bytes };
         play.reread.unconfirmed_dropped_bytes = dropped_bytes;
         // 한 바퀴가 진행 중이면 이어 읽을 후보만 대상으로 삼습니다: 이미 읽은 범위로 빈자리를 채우지 않습니다. 이어 읽을 후보가 하나도 없으면 한 바퀴를 끝냅니다.
@@ -1593,6 +1597,10 @@ impl<'a> Engine<'a> {
         // 캐시에서 끝난 것으로 분류돼 청구되지 않은 요청도 플레이당 누적 상한을 넘으면 멈춥니다.
         if play.reread.requested_done >= REREAD_PLAY_TOTAL_REQUEST_CAP_BYTES {
             return Some("play_request_total_cap_64_gib");
+        }
+        let list_bytes = plan.game_index(&play.game).and_then(|i| plan.games[i].set.as_ref()).map_or(0, |set| set.bytes);
+        if play.reread.requested_done >= play_request_cap_bytes(list_bytes) {
+            return Some("play_request_total_cap_8x_list");
         }
         self.world.recheck_plan_stamp(&mut self.plan_file, plan, &play.game, PLAN_START_REREAD_MAX_BYTES);
         if self.stop.is_stopped() {
@@ -1994,10 +2002,10 @@ impl<'a> Engine<'a> {
         }
         let game_name = game.name.clone();
 
-        // 배경 예열(런처·트레이의 플레이 직전 예열이 아닌 모든 요청)은 게임마다 하루 4번과 저장된 최소 간격을 읽기 직전에 한 번 더 확인합니다 (일반·자동 요청도 같음).
+        // 배경 예열(런처·트레이의 플레이 직전 예열이 아닌 모든 요청)은 게임마다 하루 4번과 완료 뒤 재허용 조건을 읽기 직전에 한 번 더 확인합니다 (일반·자동 요청도 같음).
         let kind = self.warm_read_kind(&request_game);
         if kind == ReadKind::Background {
-            if let Some(why) = self.rewarm_request_blocker(&game_name) {
+            if let Some(why) = self.rewarm_request_blocker(&game_name, base_set.fingerprint) {
                 self.finish_warm_request(&request_game, &game_name);
                 self.log_limited(&game_name, WaitAction::Lift, why, &format!("{game_name}: lifting skipped, {why}"));
                 return;
@@ -2079,7 +2087,7 @@ impl<'a> Engine<'a> {
         match report.stop {
             StopReason::Completed => {
                 self.note_prewarmed(plan, &game_name, set, &report, pick_confirm(lists_start, lists_end));
-                self.note_prewarm_ended(&game_name, kind == ReadKind::BeforePlay);
+                self.note_prewarm_ended(&game_name, set.fingerprint, kind == ReadKind::BeforePlay);
                 self.finish_lifted_requests(plan, target, &request_game, stopped_at_ms)
             }
             StopReason::BudgetExhausted | StopReason::BackgroundBudgetExhausted => {
@@ -2091,7 +2099,7 @@ impl<'a> Engine<'a> {
                 // 배경 요청 하나가 재시도로 읽을 수 있는 누적량은 그 요청 범위 크기의 2배까지입니다: 넘으면 그 요청을 끝내고 하루 횟수 1번으로 셉니다.
                 if kind == ReadKind::Background && self.add_request_read(&request_game, report.read_bytes) > set.bytes.saturating_mul(REWARM_REQUEST_READ_LIMIT_FACTOR) {
                     self.finish_warm_request(&request_game, &game_name);
-                    self.note_prewarm_ended(&game_name, false);
+                    self.note_background_prewarm_unfinished(&game_name);
                     self.log(&format!("{game_name}: lifting request ended, it kept stopping by disk_busy and read more than {REWARM_REQUEST_READ_LIMIT_FACTOR} times its ranges"));
                     return;
                 }
@@ -2315,16 +2323,13 @@ impl<'a> Engine<'a> {
         }
 
         // 중간에 멈춘 점검의 일부 표본으로는 예열할지 정하지 않습니다.
-        if result.stop == StopReason::Completed && ratio.is_some_and(|r| r * 100.0 >= REWARM_EVICTED_MISS_PERCENT as f64) {
-            self.note_evicted(&game_name);
-        }
         if result.stop == StopReason::Completed && needs_rewarm(ratio) {
             let now = self.world.now_ms();
             if probe_may_request_lift(self.lift_no_gain_until_ms.get(&game_name).copied(), now) {
                 // 유지가 요청한 시각과 같은 시각을 씁니다: 자동 재예열 요청은 게임마다 한 시간에 한 번이고, 대기열에 실제로 넣었을 때만 기록합니다.
-                // 거기에 남아 있던 시간에 따라 늘어나는 최소 간격과 하루 횟수 상한이 더해집니다.
+                // 거기에 하루 횟수 상한과 완료 뒤 재허용 조건이 더해집니다.
                 if self.idle_keep.rewarm_allowed_for(&game_name, now) {
-                    match self.rewarm_request_blocker(&game_name) {
+                    match self.rewarm_request_blocker(&game_name, set.fingerprint) {
                         Some(why) => self.log_limited(&game_name, WaitAction::Probe, why, &format!("{game_name}: probe found missing samples, re-prewarm request skipped ({why})")),
                         None => {
                             if self.enqueue_warm_from_probe(game_name.clone(), now) {
@@ -2798,6 +2803,11 @@ struct ConfirmedCandidates {
 }
 
 impl ConfirmedCandidates {
+    /// 다시 읽을 후보: 확인 뒤 재사용 누계가 늘지 않은 구간은 밀려난 페이지가 없으므로 뺍니다 (되풀이 읽기 방지). 모두 빠지면 회차를 내지 않습니다.
+    fn rereadable(&self) -> Vec<RereadCandidate> {
+        self.candidates.iter().filter(|candidate| !self.zero.contains(candidate.range.file, candidate.range.offset)).copied().collect()
+    }
+
     /// 고른 범위 가운데 (확인 뒤 재사용량 0, 0 보다 큼, 목록 크기 이상) 인 바이트.
     fn class_bytes(&self, ranges: &[Range]) -> (u64, u64, u64) {
         ranges.iter().fold((0, 0, 0), |(zero, positive, late), range| (zero + self.zero.overlap_bytes(range), positive + self.positive.overlap_bytes(range), late + self.late.overlap_bytes(range)))
@@ -5061,6 +5071,50 @@ mod tests {
         assert_eq!(fallback.candidates.iter().map(|candidate| candidate.range.file).collect::<Vec<_>>(), [0, 1]);
         assert_eq!(fallback.dropped_bytes, MIB);
         assert_eq!(fallback.class_bytes(&[fallback.candidates[0].range]), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_range_with_no_reuse_since_its_confirmation_is_not_read_again_until_the_reuse_grows() {
+        let mut seqs = SeqMap::default();
+        seqs.assign_confirmed(0, 0, MIB, confirm(100, 50));
+        seqs.assign_confirmed(1, 0, MIB, confirm(100, 50));
+        let candidates = vec![plain_candidate(0, 0, MIB), plain_candidate(1, 0, MIB)];
+        // 재사용 누계가 확인 때와 같으면 두 범위 모두 후보에서 빠져 회차를 낼 대상이 없음
+        let same = confirmed_candidates(&seqs, candidates.clone(), confirm(100, 50), &HashMap::new());
+        assert!(same.rereadable().is_empty());
+        // 누계가 늘면 다시 후보가 됨
+        let grown = confirmed_candidates(&seqs, candidates, confirm(101, 50), &HashMap::new());
+        assert_eq!(grown.rereadable().len(), 2);
+    }
+
+    #[test]
+    fn a_range_whose_reuse_cannot_be_read_or_went_backwards_stays_a_candidate() {
+        let mut seqs = SeqMap::default();
+        seqs.assign_confirmed(0, 0, MIB, confirm(100, 50));
+        let candidates = vec![plain_candidate(0, 0, MIB)];
+        // 지금의 재사용 누계를 읽지 못함: 기존 판정을 씀
+        assert_eq!(confirmed_candidates(&seqs, candidates.clone(), None, &HashMap::new()).rereadable().len(), 1);
+        // 누계가 확인 때보다 줄어듦(되돌려진 값): 0 으로 단정하지 않고 후보로 남김
+        assert_eq!(confirmed_candidates(&seqs, candidates, confirm(90, 50), &HashMap::new()).rereadable().len(), 1);
+    }
+
+    #[test]
+    fn a_play_stops_its_reread_at_eight_times_the_range_list_but_not_below_four_gib() {
+        let dir = temp_dir("request_cap_list");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        let plan = example_plan();
+        let game = plan.games[0].name.clone();
+        let list = plan.games[0].set.as_ref().unwrap().bytes;
+        let mut play = bare_play(&game);
+        play.reread.started = true;
+        let cap = play_request_cap_bytes(list);
+        assert!((4 * 1024 * MIB..=REREAD_PLAY_TOTAL_REQUEST_CAP_BYTES).contains(&cap));
+        play.reread.requested_done = cap;
+        assert_eq!(engine.reread_stop_gate(&play, &plan, 0), Some("play_request_total_cap_8x_list"));
+        play.reread.requested_done = cap - 1;
+        assert_ne!(engine.reread_stop_gate(&play, &plan, 0), Some("play_request_total_cap_8x_list"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

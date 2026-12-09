@@ -29,39 +29,33 @@ impl Engine<'_> {
     }
 
     /// 자동 재예열 요청(캐시 점검, 게임이 없을 때의 유지)을 지금 낼 수 없는 사유 (없으면 None): 오늘 배경 예열 횟수를 다 썼거나,
-    /// 이번 실행에서 끝난 마지막 예열 뒤 최소 간격(남아 있던 시간에 따라 60분에서 480분까지)이 지나지 않았을 때입니다.
-    pub(super) fn rewarm_request_blocker(&self, game: &str) -> Option<&'static str> {
+    /// 마지막으로 완료한 예열 뒤 서비스가 다시 시작되지도, 범위 목록(`set_fingerprint`)이 바뀌지도, 플레이가 끝나지도 않았을 때입니다.
+    pub(super) fn rewarm_request_blocker(&self, game: &str, set_fingerprint: u64) -> Option<&'static str> {
         let state = self.ledger.rewarm(game);
         if state.daily_limit_reached() {
             Some("background_prewarm_daily_limit")
-        } else if !state.gap_allows(filetime_now(), self.run_start_ft) {
-            Some("rewarm_gap_not_elapsed")
+        } else if !state.may_prewarm_again(self.run_start_ft, self.last_play_end_ft, set_fingerprint) {
+            Some("rewarm_done_since_last_play")
         } else {
             None
         }
     }
 
-    /// 예열한 범위가 캐시에서 밀려난 것으로 판정됐을 때(캐시 점검의 캐시 미스 25% 이상, 또는 게임이 없을 때의 유지가 재예열을 요청함):
-    /// 그 예열에 대한 첫 판정이면 남아 있던 시간으로 최소 간격을 바꾸고 한 줄 남깁니다.
-    pub(super) fn note_evicted(&mut self, game: &str) {
-        let Some(stay_min) = self.ledger.rewarm_mut(game).note_evicted(filetime_now()) else { return };
-        let gap_min = self.ledger.rewarm(game).gap_min();
-        self.log(&format!("{game}: prewarmed ranges were evicted from the file cache after {stay_min} min; the minimum gap before the next background re-prewarm is {gap_min} min"));
+    /// 예열이 끝까지 갔을 때: 마지막 완료 시각과 범위 목록 지문을 적습니다. 배경 예열이면 오늘 횟수에도 세고, 플레이 직전 예열이면 세지 않습니다(완료 시각은 둘 다 갱신).
+    pub(super) fn note_prewarm_ended(&mut self, game: &str, set_fingerprint: u64, before_play: bool) {
+        self.ledger.rewarm_mut(game).note_prewarm_end(filetime_now(), set_fingerprint, before_play);
         self.save_ledger();
     }
 
-    /// 예열이 끝까지 갔을 때: 마지막 예열 시각을 적습니다. 플레이 직전 예열이면 간격을 기본값으로 되돌리고, 배경 예열이면 오늘 횟수에 셉니다.
-    pub(super) fn note_prewarm_ended(&mut self, game: &str, before_play: bool) {
-        self.ledger.rewarm_mut(game).note_prewarm_end(filetime_now(), before_play);
+    /// 디스크가 바빠 여러 번 멈추다 요청이 끝난 배경 예열: 오늘 횟수에만 세고 완료로 기록하지 않습니다.
+    pub(super) fn note_background_prewarm_unfinished(&mut self, game: &str) {
+        self.ledger.rewarm_mut(game).note_unfinished_attempt();
         self.save_ledger();
     }
 
-    /// 그 게임을 플레이하기 시작했을 때: 간격이 늘어나 있었다면 기본값으로 되돌립니다.
-    pub(super) fn note_play_for_rewarm(&mut self, game: &str) {
-        if self.ledger.rewarm(game).gap_min != 0 {
-            self.ledger.rewarm_mut(game).note_play();
-            self.save_ledger();
-        }
+    /// 플레이가 끝났음을 적습니다: 그 뒤에는 모든 게임의 배경 재예열이 한 번씩 다시 허용됩니다.
+    pub(super) fn note_play_end_for_rewarm(&mut self) {
+        self.last_play_end_ft = filetime_now();
     }
 
     /// 예열·캐시 점검이 끝났을 때 개별 로그 줄을 남길지 정합니다. `reason` 은 `disk_busy` 로 멈춘 사유이고, 다른 결과이면 None 입니다.
@@ -120,29 +114,49 @@ mod tests {
     }
 
     #[test]
-    fn a_request_is_blocked_by_the_daily_count_and_by_the_gap_after_a_prewarm_of_this_run() {
+    fn a_request_is_blocked_by_the_daily_count_and_after_a_completed_prewarm_until_a_new_run_list_or_play() {
         let dir = temp_dir("blocker");
         let stop = StopSignal::new();
         let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
-        assert_eq!(engine.rewarm_request_blocker("A"), None, "기록이 없으면 허용");
-        // 이번 실행에서 방금 끝난 배경 예열: 최소 간격(60분)이 지나기 전에는 막음
-        engine.note_prewarm_ended("A", false);
-        assert_eq!(engine.rewarm_request_blocker("A"), Some("rewarm_gap_not_elapsed"));
-        assert_eq!(engine.rewarm_request_blocker("B"), None, "다른 게임에는 영향 없음");
+        assert_eq!(engine.rewarm_request_blocker("A", 1), None, "기록이 없으면 허용");
+        engine.note_prewarm_ended("A", 1, false);
+        assert_eq!(engine.rewarm_request_blocker("A", 1), Some("rewarm_done_since_last_play"));
+        assert_eq!(engine.rewarm_request_blocker("B", 1), None, "다른 게임에는 영향 없음");
+        // 범위 목록이 바뀌면 다시 허용
+        assert_eq!(engine.rewarm_request_blocker("A", 2), None);
+        // 마지막 완료 뒤 어떤 게임이든 플레이가 끝나면 다시 허용
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        engine.note_play_end_for_rewarm();
+        assert_eq!(engine.rewarm_request_blocker("A", 1), None);
+        // 다시 완료하면 또 막힘
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        engine.note_prewarm_ended("A", 1, false);
+        assert_eq!(engine.rewarm_request_blocker("A", 1), Some("rewarm_done_since_last_play"));
         // 서비스가 시작되기 전에 끝난 예열은 막지 않음 (재부팅 뒤 캐시가 비었음)
         engine.run_start_ft = filetime_now() + 10_000_000;
-        assert_eq!(engine.rewarm_request_blocker("A"), None);
+        assert_eq!(engine.rewarm_request_blocker("A", 1), None);
         // 오늘 4번을 채우면 막음
-        for _ in 0..3 {
-            engine.note_prewarm_ended("A", false);
+        for _ in 0..2 {
+            engine.note_prewarm_ended("A", 1, false);
         }
-        assert_eq!(engine.rewarm_request_blocker("A"), Some("background_prewarm_daily_limit"));
-        // 플레이 직전 예열은 세지 않고 간격을 되돌리지만 오늘 횟수는 그대로
-        engine.note_prewarm_ended("A", true);
+        assert_eq!(engine.rewarm_request_blocker("A", 1), Some("background_prewarm_daily_limit"));
+        // 플레이 직전 예열은 오늘 횟수에 세지 않음
+        engine.note_prewarm_ended("A", 1, true);
         assert_eq!(engine.ledger.rewarm("A").prewarms_today, 4);
         // 날이 바뀌면 횟수를 지움
         assert!(engine.ledger.roll_day(engine.ledger.day + 1));
-        assert_eq!(engine.rewarm_request_blocker("A"), None);
+        assert_eq!(engine.rewarm_request_blocker("A", 1), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_background_request_that_ended_by_disk_busy_counts_for_the_day_but_does_not_block_the_next_one() {
+        let dir = temp_dir("unfinished");
+        let stop = StopSignal::new();
+        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
+        engine.note_background_prewarm_unfinished("A");
+        assert_eq!(engine.ledger.rewarm("A").prewarms_today, 1);
+        assert_eq!(engine.rewarm_request_blocker("A", 1), None, "완료하지 못했으므로 배경 예열이 다시 허용됨");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -160,26 +174,14 @@ mod tests {
     }
 
     #[test]
-    fn a_short_stay_doubles_the_gap_a_play_resets_it_and_the_state_survives_a_restart() {
+    fn the_completed_prewarm_survives_a_restart() {
         let dir = temp_dir("gap_state");
         let stop = StopSignal::new();
         let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
-        engine.note_prewarm_ended("A", false);
-        engine.note_evicted("A"); // 방금 끝난 예열이 바로 밀려남: 남아 있던 시간 0분
-        assert_eq!(engine.ledger.rewarm("A").gap_min(), 120);
-        engine.note_evicted("A");
-        assert_eq!(engine.ledger.rewarm("A").gap_min(), 120, "같은 예열의 두 번째 판정은 또 늘리지 않음");
-        let text = log_text(&engine);
-        assert!(text.contains("A: prewarmed ranges were evicted from the file cache after 0 min") && text.contains("is 120 min"), "{text}");
-        drop(engine);
-        // 서비스를 다시 시작해도 장부에서 이어짐
-        let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
-        assert_eq!(engine.ledger.rewarm("A").gap_min(), 120);
-        engine.note_play_for_rewarm("A");
-        assert_eq!(engine.ledger.rewarm("A").gap_min(), 60, "플레이하면 기본값");
+        engine.note_prewarm_ended("A", 5, false);
         drop(engine);
         let engine = Engine::new(dir.clone(), false, &stop).unwrap();
-        assert_eq!(engine.ledger.rewarm("A").gap_min(), 60);
+        assert_eq!((engine.ledger.rewarm("A").set_fingerprint, engine.ledger.rewarm("A").prewarms_today), (5, 1));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

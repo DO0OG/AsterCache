@@ -75,11 +75,10 @@ impl RewarmGap {
         Some(stay_min)
     }
 
-    /// 배경 재예열 요청을 지금 내도 되는가. 마지막 예열이 이번 실행(`run_start_filetime` 이후)에서 끝난 경우에만 그 뒤 최소 간격이 지나야 합니다:
-    /// 재부팅 뒤에는 파일 캐시가 비었으므로 이전 실행의 예열 기록으로 막지 않습니다.
-    pub fn gap_allows(&self, now_filetime: u64, run_start_filetime: u64) -> bool {
-        let end = self.last_prewarm_end_filetime;
-        end == 0 || end < run_start_filetime || now_filetime.saturating_sub(end) >= self.gap_min().saturating_mul(TICKS_PER_MIN)
+    /// 이번 실행(`run_start_filetime` 이후)에서 이미 예열이 끝까지 갔는가: 그렇다면 배경 재예열 요청을 내지 않습니다.
+    /// 같은 게임을 부팅 뒤 한 번만 배경 예열하고, 그 뒤의 예열은 런처 실행으로 시작하는 플레이 직전 예열이 맡습니다. 재부팅 뒤에는 파일 캐시가 비었으므로 이전 실행의 기록은 세지 않습니다.
+    pub fn prewarmed_in_run(&self, run_start_filetime: u64) -> bool {
+        self.last_prewarm_end_filetime != 0 && self.last_prewarm_end_filetime >= run_start_filetime
     }
 
     /// 오늘 할 수 있는 배경 예열(그날의 첫 예열 포함)을 다 썼는가.
@@ -164,14 +163,12 @@ mod tests {
     }
 
     #[test]
-    fn the_gap_blocks_a_request_only_after_a_prewarm_of_this_run() {
-        let mut gap = RewarmGap { gap_min: 120, ..RewarmGap::default() };
+    fn a_prewarm_of_this_run_blocks_another_request_but_one_before_the_run_does_not() {
+        let mut gap = RewarmGap::default();
+        assert!(!gap.prewarmed_in_run(0), "기록이 없으면 허용");
         gap.note_prewarm_end(500 * MIN, false);
-        let run_start = 400 * MIN;
-        assert!(!gap.gap_allows(500 * MIN + 119 * MIN, run_start), "120분이 지나기 전에는 막음");
-        assert!(gap.gap_allows(500 * MIN + 120 * MIN, run_start));
-        assert!(gap.gap_allows(500 * MIN + MIN, 501 * MIN), "이번 실행 이전의 예열 기록은 막지 않음(재부팅 뒤 캐시가 비었음)");
-        assert!(RewarmGap::default().gap_allows(0, 0), "기록이 없으면 허용");
+        assert!(gap.prewarmed_in_run(400 * MIN), "이번 실행에서 끝난 예열이 있으면 시간이 얼마나 지나도 막음");
+        assert!(!gap.prewarmed_in_run(501 * MIN), "이번 실행 이전의 예열 기록은 막지 않음(재부팅 뒤 캐시가 비었음)");
     }
 
     #[test]

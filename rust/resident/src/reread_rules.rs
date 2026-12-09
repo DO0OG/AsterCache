@@ -3,8 +3,8 @@
 use crate::constants::{
     AVAILABLE_FLOOR_MIB, AVAIL_MARGIN_MIB, IDLE_KEEP_REWARM_MIN_INTERVAL_MS, IDLE_KEEP_REWARM_MISS_PERCENT, MIB, REREAD_ALPHA, REREAD_BETA_DENOMINATOR, REREAD_BETA_NUMERATOR,
     REREAD_BOUNDARY_MAX_STEPS, REREAD_CANCEL_MAX_MS, REREAD_MAX_IDLE_MS, REREAD_MIN_ROUND_GAP_MS, REREAD_MISS_TIME_CAP_MS, REREAD_MISS_TIME_REFILL_MS_PER_S, REREAD_MISS_TIME_RESUME_MS,
-    REREAD_MISS_WINDOW_MS, REREAD_PAUSE_INITIAL_MS, REREAD_PAUSE_MAX_MS, REREAD_ROUND_CAP_BYTES, REREAD_ROUND_MAX_OPENS, REREAD_SAMPLE_BYTES, REREAD_SEARCH_REUSE_DENOMINATOR,
-    REREAD_SEARCH_REUSE_NUMERATOR, REREAD_SURGE_MISS_RANGES,
+    REREAD_MISS_WINDOW_MS, REREAD_PAUSE_INITIAL_MS, REREAD_PAUSE_MAX_MS, REREAD_PLAY_LIST_CAP_MIN_BYTES, REREAD_PLAY_LIST_CAP_MULTIPLE, REREAD_PLAY_TOTAL_REQUEST_CAP_BYTES, REREAD_ROUND_CAP_BYTES,
+    REREAD_ROUND_MAX_OPENS, REREAD_SAMPLE_BYTES, REREAD_SEARCH_REUSE_DENOMINATOR, REREAD_SEARCH_REUSE_NUMERATOR, REREAD_SURGE_MISS_RANGES,
 };
 use crate::os::memory::MemoryLists;
 use crate::os::reread::RereadOutcome;
@@ -246,6 +246,11 @@ pub fn decide_round_with_limits(
         Some(trigger) => RoundDecision::Issue { ranges, deferred, s0_bytes, reused_bytes, trigger },
         None => RoundDecision::WaitThreshold,
     }
+}
+
+/// 한 플레이에서 캐시를 다시 읽는 요청 총량의 상한: 범위 목록 크기의 8배(최소 4 GiB)이고 64 GiB 를 넘지 않습니다.
+pub fn play_request_cap_bytes(list_bytes: u64) -> u64 {
+    list_bytes.saturating_mul(REREAD_PLAY_LIST_CAP_MULTIPLE).clamp(REREAD_PLAY_LIST_CAP_MIN_BYTES, REREAD_PLAY_TOTAL_REQUEST_CAP_BYTES)
 }
 
 /// 게임이 실행 중이 아닐 때 한 회차에 고를 수 있는 바이트 상한: 회차 상한(1 GiB)과 `가용 메모리 − 가용 메모리 하한(최소 4,096 MiB) − 1,024 MiB` 가운데 작은 값입니다.
@@ -674,6 +679,13 @@ mod tests {
 
     fn candidate(file: usize, offset: u64, length: u64, grade: u8, cohort: CandidateCohort) -> RereadCandidate {
         RereadCandidate { range: Range { file, offset, length, grade }, cohort, resume: false, late: false }
+    }
+
+    #[test]
+    fn the_play_request_cap_is_eight_times_the_list_between_four_gib_and_the_safety_limit() {
+        assert_eq!(play_request_cap_bytes(400 * MIB), 4 * 1024 * MIB, "작은 목록은 최소 4 GiB");
+        assert_eq!(play_request_cap_bytes(1024 * MIB), 8 * 1024 * MIB);
+        assert_eq!(play_request_cap_bytes(100 * 1024 * MIB), 64 * 1024 * MIB, "큰 목록도 64 GiB 를 넘지 않음");
     }
 
     #[test]

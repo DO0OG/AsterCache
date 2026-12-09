@@ -111,6 +111,9 @@ pub const REREAD_ROUNDS_LOG_MAX_BYTES: u64 = 4 * MIB;
 /// 회차당 최대 1 GiB, 첫 긴 로딩에 10~13회차, 한 플레이 수십 회차를 포함하는 값입니다. 장치에서 읽혔는데 1 ms 안에 끝나 캐시로 분류된 요청이
 /// 하루 예산과 빗나감 한도를 피해 끝없이 반복되는 것을 막습니다.
 pub const REREAD_PLAY_TOTAL_REQUEST_CAP_BYTES: u64 = 64 * 1024 * MIB;
+/// 한 플레이의 요청 총량 상한은 범위 목록 크기의 이 배수(최소 `REREAD_PLAY_LIST_CAP_MIN_BYTES`)이고, 64 GiB 는 그 위의 안전장치입니다.
+pub const REREAD_PLAY_LIST_CAP_MULTIPLE: u64 = 8;
+pub const REREAD_PLAY_LIST_CAP_MIN_BYTES: u64 = 4 * 1024 * MIB;
 /// 서비스 종료 때 취소한 회차의 마지막 결과를 기다리는 최대 시간.
 pub const REREAD_SHUTDOWN_SETTLE_MS: u64 = 1000;
 /// 회차당 읽기·파일 열기·작업 스레드 CPU 상한.

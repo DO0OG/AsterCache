@@ -29,13 +29,13 @@ impl Engine<'_> {
     }
 
     /// 자동 재예열 요청(캐시 점검, 게임이 없을 때의 유지)을 지금 낼 수 없는 사유 (없으면 None): 오늘 배경 예열 횟수를 다 썼거나,
-    /// 이번 실행에서 끝난 마지막 예열 뒤 최소 간격(남아 있던 시간에 따라 60분에서 480분까지)이 지나지 않았을 때입니다.
+    /// 이번 실행(부팅 뒤)에서 이미 그 게임의 예열이 끝났을 때입니다.
     pub(super) fn rewarm_request_blocker(&self, game: &str) -> Option<&'static str> {
         let state = self.ledger.rewarm(game);
         if state.daily_limit_reached() {
             Some("background_prewarm_daily_limit")
-        } else if !state.gap_allows(filetime_now(), self.run_start_ft) {
-            Some("rewarm_gap_not_elapsed")
+        } else if state.prewarmed_in_run(self.run_start_ft) {
+            Some("rewarm_done_this_boot")
         } else {
             None
         }
@@ -120,14 +120,14 @@ mod tests {
     }
 
     #[test]
-    fn a_request_is_blocked_by_the_daily_count_and_by_the_gap_after_a_prewarm_of_this_run() {
+    fn a_request_is_blocked_by_the_daily_count_and_after_a_prewarm_of_this_run() {
         let dir = temp_dir("blocker");
         let stop = StopSignal::new();
         let mut engine = Engine::new(dir.clone(), false, &stop).unwrap();
         assert_eq!(engine.rewarm_request_blocker("A"), None, "기록이 없으면 허용");
-        // 이번 실행에서 방금 끝난 배경 예열: 최소 간격(60분)이 지나기 전에는 막음
+        // 이번 실행에서 끝난 배경 예열이 있으면 다음 부팅까지 막음
         engine.note_prewarm_ended("A", false);
-        assert_eq!(engine.rewarm_request_blocker("A"), Some("rewarm_gap_not_elapsed"));
+        assert_eq!(engine.rewarm_request_blocker("A"), Some("rewarm_done_this_boot"));
         assert_eq!(engine.rewarm_request_blocker("B"), None, "다른 게임에는 영향 없음");
         // 서비스가 시작되기 전에 끝난 예열은 막지 않음 (재부팅 뒤 캐시가 비었음)
         engine.run_start_ft = filetime_now() + 10_000_000;

@@ -1862,7 +1862,7 @@ mod tests {
     }
 
     #[test]
-    fn a_re_prewarm_request_waits_for_the_minimum_gap_that_grows_with_a_short_stay() {
+    fn a_re_prewarm_request_waits_after_a_prewarm_of_this_run_until_the_next_boot() {
         let dir = temp_dir("rewarm_gap");
         let stop = StopSignal::new();
         let (mut engine, _plan) = engine_with_idle_round(&dir, &stop);
@@ -1870,10 +1870,9 @@ mod tests {
         engine.note_prewarm_ended(COD, false); // 이번 실행에서 방금 끝난 예열이 바로 밀려난 것으로 판정됨
         engine.idle_keep.games.get_mut(COD).unwrap().rewarm_wanted = true;
         engine.request_idle_rewarms(2_000);
-        assert!(engine.warm_requests.is_empty() && engine.idle_keep.games[COD].rewarm_wanted, "간격이 지나기 전에는 요청하지 않고 표시는 그대로 둠");
-        assert_eq!(engine.ledger.rewarm(COD).gap_min(), 120, "남아 있던 시간이 60분 미만이라 간격이 두 배로 늘어남");
+        assert!(engine.warm_requests.is_empty() && engine.idle_keep.games[COD].rewarm_wanted, "이번 실행에서 예열이 끝났으면 요청하지 않고 표시는 그대로 둠");
         let log = std::fs::read_to_string(engine.store.dir().join("resident.log")).unwrap_or_default();
-        assert!(log.contains("idle keep re-prewarm request waits (rewarm_gap_not_elapsed)"), "{log}");
+        assert!(log.contains("idle keep re-prewarm request waits (rewarm_done_this_boot)"), "{log}");
         // 그 예열이 이번 실행 이전의 것이면(재부팅 뒤) 막지 않음
         engine.run_start_ft = filetime_now() + 10_000_000;
         engine.request_idle_rewarms(3_000);

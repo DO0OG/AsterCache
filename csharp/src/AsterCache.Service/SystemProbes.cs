@@ -720,6 +720,37 @@ public static partial class DiskActivity
         public void Dispose() => _ = PdhCloseQuery(_query);
     }
 
+    /// CPU 성능 비율 (`Processor Information(_Total)` 의 `% Processor Performance`, 100 이 기본 클록 기준, 절전·열 제한이면 낮고 부스트면 높음): 쿼리를 열어 두고 부를 때마다 수집합니다. 프로세스를 열지 않습니다.
+    public sealed class ProcessorPerformance : IDisposable
+    {
+        private readonly nint _query;
+        private readonly nint _counter;
+
+        private ProcessorPerformance(nint query, nint counter) => (_query, _counter) = (query, counter);
+
+        /// 이 PC 에 카운터가 없거나 열지 못하면 null.
+        public static ProcessorPerformance? Open()
+        {
+            if (PdhOpenQueryW(null, 0, out nint query) != 0)
+            {
+                return null;
+            }
+
+            if (PdhAddEnglishCounterW(query, @"\Processor Information(_Total)\% Processor Performance", 0, out nint counter) != 0 || PdhCollectQueryData(query) != 0)
+            {
+                _ = PdhCloseQuery(query);
+                return null;
+            }
+
+            return new ProcessorPerformance(query, counter);
+        }
+
+        /// 지금 값 (%). 읽지 못하면 null.
+        public double? Percent() => PdhCollectQueryData(_query) == 0 && ReadInstances(_counter) is { Count: > 0 } values ? values.Values.First() : null;
+
+        public void Dispose() => _ = PdhCloseQuery(_query);
+    }
+
     /// 시스템 전체 그래픽 값 둘: `GPU Adapter Memory` 의 Shared Usage 합계 (모든 어댑터, MiB) 와 `GPU Engine` 의 3D 엔진 사용률 (%).
     /// 엔진 카운터는 프로세스 × 엔진마다 인스턴스가 하나라 전체는 수백 개이므로 `engtype_3D` 인스턴스만 와일드카드로 받습니다. 쿼리를 한 번 열어 두고 부를 때마다 수집하며 프로세스를 열지 않습니다.
     /// 수집은 매초 인스턴스 목록을 새로 받으므로 (PDH 가 와일드카드를 그때 펼침) 그 비용은 남지만, 읽는 쪽의 네이티브 버퍼와 엔진별 합산 사전은 재사용해 매초 할당하지 않습니다.
@@ -732,12 +763,13 @@ public static partial class DiskActivity
         private readonly nint _query;
         private readonly nint _shared; // 0 이면 이 PC 에 그 카운터가 없음
         private readonly nint _engine;
+        private readonly nint _processMemory; // 0 이면 이 PC 에 그 카운터가 없음 (프로세스별 값만 빔)
         private readonly Dictionary<string, double> _sums = new(StringComparer.OrdinalIgnoreCase); // 어댑터·엔진별 사용률 합 (키는 처음 보일 때만 만듦)
         private readonly List<string> _keys = [];
         private nint _buffer;
         private uint _bufferSize;
 
-        private GpuSystemLoad(nint query, nint shared, nint engine) => (_query, _shared, _engine) = (query, shared, engine);
+        private GpuSystemLoad(nint query, nint shared, nint engine, nint processMemory) => (_query, _shared, _engine, _processMemory) = (query, shared, engine, processMemory);
 
         /// 두 카운터가 모두 없거나 쿼리를 열지 못하면 null.
         public static GpuSystemLoad? Open()
@@ -749,13 +781,14 @@ public static partial class DiskActivity
 
             nint shared = PdhAddEnglishCounterW(query, @"\GPU Adapter Memory(*)\Shared Usage", 0, out nint sharedCounter) == 0 ? sharedCounter : 0;
             nint engine = PdhAddEnglishCounterW(query, @"\GPU Engine(*engtype_3D)\Utilization Percentage", 0, out nint engineCounter) == 0 ? engineCounter : 0;
+            nint processMemory = PdhAddEnglishCounterW(query, @"\GPU Process Memory(*)\Dedicated Usage", 0, out nint processMemoryCounter) == 0 ? processMemoryCounter : 0;
             if ((shared == 0 && engine == 0) || PdhCollectQueryData(query) != 0)
             {
                 _ = PdhCloseQuery(query);
                 return null;
             }
 
-            return new GpuSystemLoad(query, shared, engine);
+            return new GpuSystemLoad(query, shared, engine, processMemory);
         }
 
         /// 지금 값: 공유 메모리 합계 (MiB) 와 가장 바쁜 3D 엔진의 사용률. 읽지 못한 값은 null (사용률은 앞 수집과의 사이 값이라 첫 수집은 Open 이 이미 함).
@@ -780,6 +813,33 @@ public static partial class DiskActivity
             }
 
             return (sharedMib, engine3d);
+        }
+
+        /// 프로세스 번호별 3D 엔진 사용률 합 (%) 과 전용 그래픽 메모리 (바이트): 직전 Read 가 수집한 값을 다시 펼치기만 합니다 (새 수집 없음). 카운터가 없거나 읽지 못한 쪽은 null.
+        public (Dictionary<int, double>? Engine3dPct, Dictionary<int, double>? DedicatedBytes) ReadProcesses() =>
+            (_engine != 0 && Fetch(_engine, out uint engineCount) ? SumByProcess(engineCount) : null,
+                _processMemory != 0 && Fetch(_processMemory, out uint memoryCount) ? SumByProcess(memoryCount) : null);
+
+        /// 인스턴스 이름 (`pid_1234_luid_...`) 의 프로세스 번호. 형식이 다르면 -1.
+        public static int PidOf(ReadOnlySpan<char> name)
+        {
+            int end = name.StartsWith("pid_", StringComparison.Ordinal) ? name[4..].IndexOf('_') : -1;
+            return end > 0 && int.TryParse(name.Slice(4, end), out int pid) ? pid : -1;
+        }
+
+        private Dictionary<int, double>? SumByProcess(uint count)
+        {
+            var sums = new Dictionary<int, double>();
+            for (uint i = 0; i < count; i++)
+            {
+                CounterItem item = *((CounterItem*)_buffer + i);
+                if (Usable(item) && item.Name != 0 && PidOf(MemoryMarshal.CreateReadOnlySpanFromNullTerminated((char*)item.Name)) is var pid and >= 0)
+                {
+                    sums[pid] = sums.GetValueOrDefault(pid) + item.Value;
+                }
+            }
+
+            return sums.Count > 0 ? sums : null;
         }
 
         /// 인스턴스 이름 (`pid_<번호>_luid_<..>_phys_<..>_eng_<번호>_engtype_3D`) 에서 어댑터·엔진을 가리키는 `_luid_` 부터의 뒷부분 (같은 엔진은 프로세스마다 인스턴스가 있어도 키가 같음). `_luid_` 가 없으면 이름 전체.

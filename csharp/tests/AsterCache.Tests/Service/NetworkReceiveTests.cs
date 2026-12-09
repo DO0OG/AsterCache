@@ -186,7 +186,7 @@ public sealed class NetworkReceiveTests
         string notMeasured = PlaySeriesFormat.Line(4, default, Point(), true, new PlaySeriesExtras(false, null, 0, 0));
         string[] names = PlaySeriesFormat.Header.Split(',');
 
-        Assert.Equal(["net_recv_bytes", "net_send_bytes", "net_recv_packets_n", "net_send_packets_n", "frame_events_lost_n", "net_events_lost_n"], names[^6..]);
+        Assert.Equal(["net_recv_bytes", "net_send_bytes", "net_recv_packets_n", "net_send_packets_n", "frame_events_lost_n", "net_events_lost_n"], names[^12..^6]);
         Assert.All(new[] { measured, valued, notMeasured }, line => Assert.Equal(names.Length, line.Split(',').Length));
         Assert.Equal(("0", "0", "0", "0", "3"), (Cell(measured, "net_recv_bytes"), Cell(measured, "net_send_bytes"), Cell(measured, "net_recv_packets_n"), Cell(measured, "net_send_packets_n"), Cell(measured, "net_events_lost_n")));
         Assert.Equal(("9000", "800", "7", "5", "2"), (Cell(valued, "net_recv_bytes"), Cell(valued, "net_send_bytes"), Cell(valued, "net_recv_packets_n"), Cell(valued, "net_send_packets_n"), Cell(valued, "frame_events_lost_n")));

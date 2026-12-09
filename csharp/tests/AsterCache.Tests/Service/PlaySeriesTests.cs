@@ -113,7 +113,7 @@ public sealed class PlaySeriesTests
         Assert.Equal(new PlaySeriesWriters(330, 30, 5000, 4596, "obs.exe", 4096), point.Writers); // 게임 둘의 합, 서비스, System, 그 밖은 chrome 500 + obs 4096 (이 초에 뜬 new.exe 는 셈하지 않음)
         string line = PlaySeriesFormat.Line(9, default, point);
         Assert.Equal(("330", "30", "5000", "obs.exe", "4096", "4596"), (Cell(line, "proc_write_game_bytes"), Cell(line, "proc_write_service_bytes"), Cell(line, "proc_write_system_bytes"), Cell(line, "proc_write_other_top_name"), Cell(line, "proc_write_other_top_bytes"), Cell(line, "proc_write_other_bytes")));
-        Assert.Equal("proc_write_other_bytes", PlaySeriesFormat.Header.Split(',')[^7]); // 그 뒤에 네트워크·유실 열 여섯 개가 더해짐
+        Assert.Equal("proc_write_other_bytes", PlaySeriesFormat.Header.Split(',')[^13]); // 그 뒤에 네트워크·유실 열 여섯 개와 게임 밖 프로세스 값 여섯 개가 더해짐
     }
 
     [Fact]
@@ -177,8 +177,8 @@ public sealed class PlaySeriesTests
         var point = new PlaySeriesPoint(null, null, null, null, null, null, null, null, null, null, null, null, 0, string.Empty, Writers: new PlaySeriesWriters(1, 2, 3, 44, "a,\"b\".exe", 44));
         string line = PlaySeriesFormat.Line(1, default, point);
 
-        Assert.EndsWith(",1,2,3,\"a,\"\"b\"\".exe\",44,44,,,,,,", line); // 끝의 네트워크·유실 여섯 칸은 비어 있음
-        Assert.EndsWith(",1,2,3,plain.exe,44,44,,,,,,", PlaySeriesFormat.Line(1, default, point with { Writers = new PlaySeriesWriters(1, 2, 3, 44, "plain.exe", 44) }));
+        Assert.EndsWith(",1,2,3,\"a,\"\"b\"\".exe\",44,44,,,,,,,,,,,,", line); // 끝의 네트워크·유실 여섯 칸과 게임 밖 프로세스 여섯 칸은 비어 있음
+        Assert.EndsWith(",1,2,3,plain.exe,44,44,,,,,,,,,,,,", PlaySeriesFormat.Line(1, default, point with { Writers = new PlaySeriesWriters(1, 2, 3, 44, "plain.exe", 44) }));
     }
 
     [Fact]
@@ -292,7 +292,7 @@ public sealed class PlaySeriesTests
         Assert.Equal((null, null), (start.GameReadBytes, start.GameWorkingSetMib)); // 앞의 값이 없는 첫 초
         Assert.Equal((30L * Mib, 2700L), (point.GameReadBytes, point.GameWorkingSetMib)); // 게임 프로세스만: 읽기 증가분 (새로 보인 프로세스는 셈하지 않음), 작업 집합 (2500 + 150 + 50)
         string[] names = PlaySeriesFormat.Header.Split(',');
-        Assert.Equal(["service_ops", "game_read_bytes", "game_ws_mib", "load_phase"], names[^33..^29]); // 그 뒤에 게임 밖 프로세스 열이 더해짐 (아래 테스트)
+        Assert.Equal(["service_ops", "game_read_bytes", "game_ws_mib", "load_phase"], names[^39..^35]); // 그 뒤에 게임 밖 프로세스 열이 더해짐 (아래 테스트)
         string line = PlaySeriesFormat.Line(5, default, point);
         Assert.Equal(((30L * Mib).ToString(CultureInfo.InvariantCulture), "2700", "not_loading"), (Cell(line, "game_read_bytes"), Cell(line, "game_ws_mib"), Cell(line, "load_phase")));
         string unknown = PlaySeriesFormat.Line(5, default, point with { Load = LoadState.Unknown, GameReadBytes = null });
@@ -309,7 +309,8 @@ public sealed class PlaySeriesTests
         Assert.Equal(oldHeader + ",other_ws_mib,ws_grow_top_name,ws_grow_top_mib,yield_applied_n,service_read_bytes,service_stream_requested_bytes,service_stream_accepted_bytes,"
             + "pagefile_write_pages_n,modified_mib,cpu_core_max_pct,cpu_dpc_pct,cpu_interrupt_pct,gpu_shared_mib,gpu_3d_pct,sysdisk_queue,sysdisk_read_mean_ms,sysdisk_write_mean_ms,"
             + "proc_write_game_bytes,proc_write_service_bytes,proc_write_system_bytes,proc_write_other_top_name,proc_write_other_top_bytes,proc_write_other_bytes,"
-            + "net_recv_bytes,net_send_bytes,net_recv_packets_n,net_send_packets_n,frame_events_lost_n,net_events_lost_n", PlaySeriesFormat.Header); // 예전 열의 위치와 이름은 그대로
+            + "net_recv_bytes,net_send_bytes,net_recv_packets_n,net_send_packets_n,frame_events_lost_n,net_events_lost_n,"
+            + "cpu_other_top8,cpu_perf_pct,cpu_resident_pct,gpu_game_3d_pct,gpu_other_top_3d,gpu_other_top_mib", PlaySeriesFormat.Header); // 예전 열의 위치와 이름은 그대로
 
         var builder = new PlaySeriesBuilder();
         List<ProcessUsage> first = [new(100, "game.exe", 0, 0, 0, 2000 * Mib), new(200, "AsterCache.Service.exe", 0, 0, 0, 300 * Mib), new(300, "chrome.exe", 0, 0, 0, 500 * Mib), new(301, "chrome.exe", 0, 0, 0, 100 * Mib), new(400, "obs.exe", 0, 0, 0, 200 * Mib)];
@@ -336,7 +337,7 @@ public sealed class PlaySeriesTests
     public void TheSystemWideColumnsComeLastAreDifferencesBetweenTwoReadingsAndALostValueLeavesOnlyItsCellsEmpty()
     {
         string[] names = PlaySeriesFormat.Header.Split(',');
-        Assert.Equal(["pagefile_write_pages_n", "modified_mib", "cpu_core_max_pct", "cpu_dpc_pct", "cpu_interrupt_pct", "gpu_shared_mib", "gpu_3d_pct", "sysdisk_queue", "sysdisk_read_mean_ms", "sysdisk_write_mean_ms"], names[^22..^12]);
+        Assert.Equal(["pagefile_write_pages_n", "modified_mib", "cpu_core_max_pct", "cpu_dpc_pct", "cpu_interrupt_pct", "gpu_shared_mib", "gpu_3d_pct", "sysdisk_queue", "sysdisk_read_mean_ms", "sysdisk_write_mean_ms"], names[^28..^18]);
 
         var builder = new PlaySeriesBuilder();
         ProcessorTime[] cores0 = [new(0, 1000, 0, 0), new(0, 1000, 0, 0)];
@@ -360,8 +361,50 @@ public sealed class PlaySeriesTests
         {
             string text = PlaySeriesFormat.Line(2, default, empty);
             Assert.Equal(names.Length, text.Split(',').Length);
-            Assert.All(text.Split(',')[^22..^12], cell => Assert.Equal(string.Empty, cell));
+            Assert.All(text.Split(',')[^28..^18], cell => Assert.Equal(string.Empty, cell));
         }
+    }
+
+    [Fact]
+    public void TheLastSixColumnsHoldTheEightBusiestOtherNamesTheCpuPerformanceTheResidentCpuAndThePerProcessGraphicsValues()
+    {
+        string[] names = PlaySeriesFormat.Header.Split(',');
+        Assert.Equal(["cpu_other_top8", "cpu_perf_pct", "cpu_resident_pct", "gpu_game_3d_pct", "gpu_other_top_3d", "gpu_other_top_mib"], names[^6..]);
+
+        var builder = new PlaySeriesBuilder();
+        List<ProcessUsage> first = [new(0, "Idle", 0, 0), new(100, "game.exe", 0, 0), new(200, "AsterCache.Service.exe", 0, 0), new(250, "AsterCache.Resident.exe", 0, 0)];
+        List<ProcessUsage> second = [new(0, "Idle", 0, 0), new(100, "game.exe", 0, 0), new(200, "AsterCache.Service.exe", 0, 0), new(250, "AsterCache.Resident.exe", 20, 0)];
+        for (int i = 0; i < 9; i++)
+        {
+            first.Add(new(300 + i, $"p{i}.exe", 0, 0));
+            second.Add(new(300 + i, $"p{i}.exe", 10 * (i + 1), 0));
+        }
+
+        var gpu = new PlayGpuProcesses(42.5, [("obs.exe", 30.0), ("chrome.exe", 5.5)], [("chrome.exe", 812), ("obs.exe", 300)]);
+        _ = builder.Next(Raw(0, 1000, first), [100], [], []);
+        PlaySeriesPoint point = builder.Next(Raw(0, 2000, second) with { SystemWide = new PlaySeriesSystemRaw(null, null, null, null, null, null, 87, gpu) }, [100], [], []);
+
+        string line = PlaySeriesFormat.Line(1, default, point);
+        Assert.Equal(names.Length, line.Split(',').Length);
+        Assert.Equal("p8.exe=9.0|p7.exe=8.0|p6.exe=7.0|p5.exe=6.0|p4.exe=5.0|p3.exe=4.0|p2.exe=3.0|AsterCache.Resident.exe=2.0", Cell(line, "cpu_other_top8")); // 1000 틱 중 90, 80, ... 20
+        Assert.Equal(("87", "2.00", "42.5", "obs.exe=30.0|chrome.exe=5.5", "chrome.exe=812|obs.exe=300"),
+            (Cell(line, "cpu_perf_pct"), Cell(line, "cpu_resident_pct"), Cell(line, "gpu_game_3d_pct"), Cell(line, "gpu_other_top_3d"), Cell(line, "gpu_other_top_mib")));
+        Assert.Equal(("p8.exe", "9.0"), (point.Other1!.Value.Name, point.Other1.Value.Pct.ToString("F1", CultureInfo.InvariantCulture))); // 기존 두 열은 그대로
+    }
+
+    [Fact]
+    public void WithoutTheCountersOrOnTheSecondsBetweenReadingsTheNewColumnsAreEmptyAndTheInstanceNameGivesTheProcessNumber()
+    {
+        var builder = new PlaySeriesBuilder();
+        _ = builder.Next(Raw(0, 1000, []), [], [], []);
+        PlaySeriesPoint point = builder.Next(Raw(0, 2000, []) with { SystemWide = new PlaySeriesSystemRaw(null, null, null, null, null, null) }, [], [], []);
+
+        string line = PlaySeriesFormat.Line(1, default, point);
+        Assert.Equal(PlaySeriesFormat.Header.Split(',').Length, line.Split(',').Length);
+        Assert.All(line.Split(',')[^6..], cell => Assert.Equal(string.Empty, cell));
+        Assert.Equal(1234, DiskActivity.GpuSystemLoad.PidOf("pid_1234_luid_0x0_0x1_phys_0_eng_0_engtype_3D"));
+        Assert.Equal(-1, DiskActivity.GpuSystemLoad.PidOf("luid_0x0"));
+        Assert.Equal(-1, DiskActivity.GpuSystemLoad.PidOf("pid_x_luid"));
     }
 
     [Fact]

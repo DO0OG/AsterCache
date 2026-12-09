@@ -87,7 +87,7 @@ This section is not legal advice. Have a professional check before you distribut
 **What it records.** While a registered game runs, and only for a game that the anti-cheat gate allows, it records:
 
 - File I/O information received through Event Tracing for Windows (ETW): which file, which position, how much, and when the game read or wrote; the position, size, and latency of disk reads (`.reads.bin`, `.diskio.csv`); and how a file was opened (open options, sharing mode, creation mode) and when it was closed (`.fileio.bin`).
-- Per-second CPU, memory, graphics memory, and disk values (the CSV in the `play_series` folder).
+- Per-second CPU, memory, graphics memory, and disk values (the CSV in the `play_series` folder). Since the PC runs other programs too, the per-second file also keeps those programs' names with their CPU use, 3D engine use, and graphics memory (the busiest 8 by CPU and 4 each by 3D engine and graphics memory). They are read from Windows performance counters and the process list without opening any process, stay on this PC, and are sent nowhere.
 - The frame interval (`.frames.bin`, `.longframes.csv`).
 - The bytes the game process (including its child processes) received and sent over TCP and UDP, totaled per second. It reads only the process ID and size from `Microsoft-Windows-Kernel-Network` events and never looks at the content. This session is opened only for a game that passes the same anti-cheat gate as frame recording.
 

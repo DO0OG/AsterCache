@@ -20,10 +20,16 @@ internal sealed record PlaySeriesRaw(long? CpuIdleTicks, long? CpuTotalTicks, IR
 /// 끊김의 원인 (메모리·CPU·그래픽·시스템 드라이브) 을 가르는 시스템 전체 원시 값. 누계는 그대로 담고 (차이는 PlaySeriesBuilder 가 구함) 못 읽은 값은 null.
 /// PagefileWrites 는 페이지 파일에 쓴 쪽 수의 누계, ModifiedMib 는 수정된 페이지 목록 크기, Cores 는 논리 프로세서별 시간 누계, GpuSharedMib 는 모든 어댑터의 공유 그래픽 메모리, Gpu3dPct 는 가장 바쁜 3D 엔진의 사용률,
 /// SystemDisk 는 페이지 파일이 있는 드라이브의 디스크 누계 (게임 디스크와 같은 디스크일 수 있음). 모두 프로세스를 열지 않는 조회입니다.
-internal sealed record PlaySeriesSystemRaw(uint? PagefileWrites, long? ModifiedMib, ProcessorTime[]? Cores, int? GpuSharedMib, double? Gpu3dPct, IReadOnlyList<PlayDiskCounters>? SystemDisk);
+/// CpuPerformancePct 는 CPU 성능 비율 (`% Processor Performance`, 100 이 기본 클록 기준), GpuProcesses 는 프로세스별 그래픽 값으로 2 초마다 한 번만 읽어 그 밖의 초는 null 입니다.
+internal sealed record PlaySeriesSystemRaw(uint? PagefileWrites, long? ModifiedMib, ProcessorTime[]? Cores, int? GpuSharedMib, double? Gpu3dPct, IReadOnlyList<PlayDiskCounters>? SystemDisk,
+    double? CpuPerformancePct = null, PlayGpuProcesses? GpuProcesses = null);
+
+/// 프로세스별 그래픽 값: 게임 프로세스들의 3D 엔진 사용률 합 (%), 게임이 아닌 프로세스 가운데 3D 엔진 사용률과 전용 그래픽 메모리 (MiB) 가 큰 쪽의 이름 (같은 이름은 합침) 과 값.
+internal sealed record PlayGpuProcesses(double? GamePct, IReadOnlyList<(string Name, double Value)> TopPct, IReadOnlyList<(string Name, double Value)> TopMib);
 
 /// SystemWide 의 한 초 값: 쓴 쪽 수와 프로세서 사용률은 앞뒤 차이, 나머지는 지금 값. 첫 초처럼 앞의 값이 없으면 차이 값은 null.
-internal sealed record PlaySeriesSystemPoint(long? PagefileWritePages, long? ModifiedMib, double? BusiestCorePct, double? DpcPct, double? InterruptPct, int? GpuSharedMib, double? Gpu3dPct, PlaySeriesDisk? SystemDisk);
+internal sealed record PlaySeriesSystemPoint(long? PagefileWritePages, long? ModifiedMib, double? BusiestCorePct, double? DpcPct, double? InterruptPct, int? GpuSharedMib, double? Gpu3dPct, PlaySeriesDisk? SystemDisk,
+    double? CpuPerformancePct = null, PlayGpuProcesses? GpuProcesses = null);
 
 internal interface IPlaySeriesProbe : IDisposable
 {
@@ -50,7 +56,8 @@ internal readonly record struct PlaySeriesDisk(ulong ReadCount, long ReadBytes, 
 internal sealed record PlaySeriesPoint(double? CpuSystemPct, double? CpuGamePct, double? CpuServicePct, (string Name, double Pct)? Other1, (string Name, double Pct)? Other2,
     long? AvailableMib, double? ReusedMib, long? PageReads, int? GpuMib, int? GpuGameMib, PlaySeriesDisk? Disk, string? WriteName, long WriteBytes, string Ops,
     long? GameReadBytes = null, long? GameWorkingSetMib = null, LoadState Load = LoadState.Unknown,
-    long? OtherWorkingSetMib = null, string? WsGrowName = null, long WsGrowBytes = 0, long? YieldApplied = null, ServiceReadSecond? ServiceReads = null, PlaySeriesSystemPoint? Wide = null, PlaySeriesWriters? Writers = null);
+    long? OtherWorkingSetMib = null, string? WsGrowName = null, long WsGrowBytes = 0, long? YieldApplied = null, ServiceReadSecond? ServiceReads = null, PlaySeriesSystemPoint? Wide = null, PlaySeriesWriters? Writers = null,
+    IReadOnlyList<(string Name, double Pct)>? OtherTop = null, double? ResidentPct = null);
 
 /// 그 초의 프로세스별 쓰기 전송 바이트 (프로세스 전체의 쓰기이며 드라이브별이 아님): Game 은 서비스가 아는 게임 프로세스의 합, Service 는 서비스 자신, System 은 `System` 프로세스 (번호 4, 캐시 지연 쓰기가 잡히는 곳),
 /// OtherTotal 은 위 셋을 뺀 프로세스의 합, OtherTop 은 그 가운데 가장 많이 쓴 프로세스 하나 (쓴 프로세스가 없으면 이름이 null). 서비스·System 항목을 못 찾으면 그 값만 null.
@@ -69,11 +76,15 @@ internal sealed class PlaySeriesBuilder
     private readonly Dictionary<string, long> _playCpuByName = new(StringComparer.OrdinalIgnoreCase); // 플레이 전체에서 게임·서비스를 뺀 이름별 CPU 시간 (100 ns): 초마다 이미 구한 _cpuByName 에 더하기만 함
     private readonly Dictionary<string, long> _writeByName = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, long> _growByName = new(StringComparer.OrdinalIgnoreCase);
+    private const string ResidentName = "AsterCache.Resident.exe";
     private const int SystemProcessId = 4; // Windows 의 `System` 프로세스 번호
 
     /// 프로세스별 쓰기 열을 적는 표본 간격의 상한 (초). 표본이 이보다 늦으면 그 사이 쓰기 전량이 한 `t_s` 에 실려 그 초의 프레임 끊김과 잘못 이어지므로 6칸을 비웁니다.
     /// 1.5 초는 1 초 주기에 타이머 오차와 조회 시간을 더한 값을 넉넉히 덮고, 한 초를 건너뛴 표본은 걸러내려고 고른 값이며 실측 근거는 없습니다.
     public const double MaxWriteIntervalSeconds = 1.5;
+
+    /// 게임 밖 CPU 상위 프로세스를 적는 수 (cpu_other_top8 열). 이미 읽은 프로세스 표본에서 고르기만 합니다.
+    public const int OtherTopCount = 8;
 
     private readonly Func<long> _timestamp;
     private readonly Dictionary<int, long> _gameCreated = []; // 게임 프로세스 번호가 처음 보였을 때의 생성 시각: 종료된 게임 프로세스의 번호를 다른 프로그램이 다시 쓰면 게임 쓰기로 세지 않으려는 것 (Reset 과 무관하게 유지)
@@ -109,6 +120,7 @@ internal sealed class PlaySeriesBuilder
         bool hasProcesses = before is not null && _before.Count > 0 && raw.Processes.Count > 0;
         long gameTicks = 0;
         long serviceTicks = 0;
+        long residentTicks = 0;
         long gameRead = 0;
         long gameWorkingSet = 0;
         long otherWorkingSet = 0;
@@ -131,6 +143,11 @@ internal sealed class PlaySeriesBuilder
                 if (p.Pid == 0)
                 {
                     continue; // 시스템 유휴 프로세스: CPU 시간이 유휴 시간
+                }
+
+                if (p.Name.Equals(ResidentName, StringComparison.OrdinalIgnoreCase))
+                {
+                    residentTicks += cpu; // 상주 프로세스: 아래 이름별 합산에도 그대로 들어감
                 }
 
                 if (gamePids.Contains(p.Pid))
@@ -231,7 +248,7 @@ internal sealed class PlaySeriesBuilder
         }
 
         (string, double)? Pct((string Name, long Ticks)? other) => other is { } o && cpuKnown ? (o.Name, 100.0 * o.Ticks / totalDelta) : null;
-        List<(string Name, long Ticks)> others = [.. _cpuByName.OrderByDescending(c => c.Value).Take(2).Select(c => (c.Key, c.Value))];
+        List<(string Name, long Ticks)> others = [.. _cpuByName.OrderByDescending(c => c.Value).Take(OtherTopCount).Select(c => (c.Key, c.Value))];
         return new PlaySeriesPoint(system, cpuKnown ? 100.0 * gameTicks / totalDelta : null, cpuKnown ? 100.0 * serviceTicks / totalDelta : null,
             Pct(others.Count > 0 ? others[0] : null), Pct(others.Count > 1 ? others[1] : null),
             raw.AvailableMib, before is { RepurposedBytes: { } r0 } && raw.RepurposedBytes is { } r1 && r1 >= r0 ? (r1 - r0) / 1_048_576d : null,
@@ -240,7 +257,8 @@ internal sealed class PlaySeriesBuilder
             hasProcesses ? gameRead : null, hasProcesses ? gameWorkingSet >> 20 : null, load,
             hasProcesses ? otherWorkingSet >> 20 : null, hasProcesses ? grow1?.Name : null, hasProcesses ? grow1?.Value ?? 0 : 0,
             before?.YieldApplied is { } a0 && raw.YieldApplied is { } a1 && a1 >= a0 ? a1 - a0 : null, raw.ServiceReads, Wide(before?.SystemWide, raw.SystemWide),
-            hasProcesses && timely ? new PlaySeriesWriters(writeGame, writeService, writeSystem, writeOthers, writeTopName, writeTopBytes) : null);
+            hasProcesses && timely ? new PlaySeriesWriters(writeGame, writeService, writeSystem, writeOthers, writeTopName, writeTopBytes) : null,
+            cpuKnown ? [.. others.Select(o => (o.Name, 100.0 * o.Ticks / totalDelta))] : null, cpuKnown ? 100.0 * residentTicks / totalDelta : null);
     }
 
     /// 시스템 전체 값의 한 초: 앞 값이 없거나 줄어든 누계는 차이 칸만 비움.
@@ -253,7 +271,8 @@ internal sealed class PlaySeriesBuilder
 
         ProcessorUsage? cpu = before?.Cores is { } c0 && now.Cores is { } c1 ? ProcessorTimes.Usage(c0, c1) : null;
         return new PlaySeriesSystemPoint(before?.PagefileWrites is { } w0 && now.PagefileWrites is { } w1 ? CounterDelta(w0, w1) : null, now.ModifiedMib,
-            cpu?.BusiestPct, cpu?.DpcPct, cpu?.InterruptPct, now.GpuSharedMib, now.Gpu3dPct, before?.SystemDisk is { } d0 && now.SystemDisk is { } d1 ? Disk(d0, d1) : null);
+            cpu?.BusiestPct, cpu?.DpcPct, cpu?.InterruptPct, now.GpuSharedMib, now.Gpu3dPct, before?.SystemDisk is { } d0 && now.SystemDisk is { } d1 ? Disk(d0, d1) : null,
+            now.CpuPerformancePct, now.GpuProcesses);
     }
 
     /// 32비트 누계의 앞뒤 차이: 줄었으면 앞 값이 범위 끝 (3/4 위) 에서 지금 값이 범위 처음 (1/4 아래) 으로 넘어간 순환일 때만 차이로 보고, 그 밖의 감소 (초기화) 는 null.
@@ -335,7 +354,8 @@ internal static class PlaySeriesFormat
         + "write_anyvol_top_name,write_anyvol_top_bytes,service_ops,game_read_bytes,game_ws_mib,load_phase,other_ws_mib,ws_grow_top_name,ws_grow_top_mib,yield_applied_n,service_read_bytes,service_stream_requested_bytes,service_stream_accepted_bytes,"
         + "pagefile_write_pages_n,modified_mib,cpu_core_max_pct,cpu_dpc_pct,cpu_interrupt_pct,gpu_shared_mib,gpu_3d_pct,sysdisk_queue,sysdisk_read_mean_ms,sysdisk_write_mean_ms,"
         + "proc_write_game_bytes,proc_write_service_bytes,proc_write_system_bytes,proc_write_other_top_name,proc_write_other_top_bytes,proc_write_other_bytes,"
-        + "net_recv_bytes,net_send_bytes,net_recv_packets_n,net_send_packets_n,frame_events_lost_n,net_events_lost_n";
+        + "net_recv_bytes,net_send_bytes,net_recv_packets_n,net_send_packets_n,frame_events_lost_n,net_events_lost_n,"
+        + "cpu_other_top8,cpu_perf_pct,cpu_resident_pct,gpu_game_3d_pct,gpu_other_top_3d,gpu_other_top_mib";
 
     /// 우선순위별 대기 목록 파일의 헤더: 여유 + 0 으로 채운 목록 MiB, 우선순위 0~7 별 대기 MiB, 우선순위 0~7 별 재사용 누계 MiB.
     public const string ListsHeader = "t_s,free_zero_mib,standby_mib_p0,standby_mib_p1,standby_mib_p2,standby_mib_p3,standby_mib_p4,standby_mib_p5,standby_mib_p6,standby_mib_p7,"
@@ -404,8 +424,15 @@ internal static class PlaySeriesFormat
             sb.Append(",,,,,,");
         }
 
+        // 끝의 6열: 게임 밖 CPU 상위 8개 (이름=%, | 로 구분), CPU 성능 비율, 상주 프로세스 CPU, 게임의 3D 엔진 사용률, 게임 밖 3D 엔진 사용률 상위·전용 그래픽 메모리 (MiB) 상위 (2 초마다 읽어 그 밖의 초는 빈 칸)
+        PlayGpuProcesses? g = w?.GpuProcesses;
+        sb.Append(',').Append(Top(p.OtherTop, "F1")).Append(',').Append(Num(w?.CpuPerformancePct, "F0")).Append(',').Append(Num(p.ResidentPct, "F2"))
+            .Append(',').Append(Num(g?.GamePct, "F1")).Append(',').Append(Top(g?.TopPct, "F1")).Append(',').Append(Top(g?.TopMib, "F0"));
         return sb.ToString();
     }
+
+    private static string? Top(IReadOnlyList<(string Name, double Value)>? list, string format) =>
+        list is null ? null : string.Join('|', list.Select(t => $"{Name(t.Name)}={t.Value.ToString(format, CultureInfo.InvariantCulture)}"));
 
     public static string ListsLine(long second, MemoryPriorityLists lists)
     {
@@ -452,8 +479,8 @@ internal static class PlaySeriesFormat
         return name.AsSpan().IndexOfAny(',', '"') < 0 ? name : $"\"{name.Replace("\"", "\"\"")}\"";
     }
 
-    // 이름 칸: 쉼표·따옴표·줄바꿈이 줄을 깨지 않게 밑줄로 바꿈 (프로세스 이름은 파일 이름이라 드묾)
-    private static string Name(string? name) => name is null ? string.Empty : string.Concat(name.Select(c => c is ',' or '"' or '\r' or '\n' ? '_' : c));
+    // 이름 칸: 쉼표·따옴표·줄바꿈이 줄을 깨지 않게, `|`·`=` 가 상위 목록 칸의 구분을 깨지 않게 밑줄로 바꿈 (프로세스 이름은 파일 이름이라 드묾)
+    private static string Name(string? name) => name is null ? string.Empty : string.Concat(name.Select(c => c is ',' or '"' or '\r' or '\n' or '|' or '=' ? '_' : c));
 }
 
 /// 플레이 하나의 초 단위 기록 파일 (`play_series` 폴더, CSV 헤더 포함) 과 우선순위별 대기 목록 파일 (`.lists.csv`).
@@ -803,6 +830,32 @@ internal sealed class PlaySeriesWarning(ILog? log)
     }
 }
 
+/// 프로세스별 그래픽 값을 펼치는 읽기 한 번이 LimitMs 를 넘으면 그 플레이에서는 그 읽기만 더 하지 않습니다 (수집을 포함한 다른 값의 읽기는 재지 않고 그대로 이어짐).
+internal sealed class GpuProcessReadGate(ILog? log)
+{
+    public const double LimitMs = 50;
+    private bool _off;
+
+    public T? Run<T>(Func<T?> read)
+        where T : class
+    {
+        if (_off)
+        {
+            return null;
+        }
+
+        long start = Stopwatch.GetTimestamp();
+        T? result = read();
+        if (Stopwatch.GetElapsedTime(start).TotalMilliseconds > LimitMs)
+        {
+            _off = true;
+            log?.Warn($"play series: reading the graphics counters per process took over {LimitMs:F0} ms once, those values are not read again for this play");
+        }
+
+        return result;
+    }
+}
+
 /// 초 단위 기록의 시스템 값 읽기: 프로세스를 열지 않는 조회만 씁니다 (프로세스별 CPU 시간·쓰기 바이트는 SystemProcessInformation 한 번, 그래픽 메모리·3D 엔진은 성능 카운터).
 /// 끝의 열들 (PlaySeriesSystemRaw) 은 시스템 전체 값만 읽습니다: 페이지 파일 쓰기·논리 프로세서별 시간·메모리 목록은 NtQuerySystemInformation, 시스템 드라이브는 디스크 성능 조회. 카운터와 디스크 핸들은 플레이 시작 때 한 번 열어 재사용합니다.
 internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, ILog? log = null, bool graphics = true) : IPlaySeriesProbe
@@ -813,6 +866,10 @@ internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, IL
     private bool _gpuProcessesOpened;
     private DiskActivity.GpuSystemLoad? _gpuLoad = graphics ? Open(DiskActivity.GpuSystemLoad.Open) : null; // graphics 가 거짓이면 (프레임이 막힌 게임) 그래픽 카운터를 하나도 열지 않음
     private bool _graphics = graphics;
+    private DiskActivity.ProcessorPerformance? _cpuPerformance = Open(DiskActivity.ProcessorPerformance.Open);
+    private IReadOnlyCollection<int> _gamePids = [];
+    private int _wideReads;
+    private readonly GpuProcessReadGate _gpuProcessGate = new(log);
     private readonly DiskPerformanceMonitor? _systemDisk = Open(() => PagefileRoot() is { } root ? DiskInfo.OpenPerformanceMonitor(root, keepEnabled: true) : null);
 
     /// yieldApplied: 배경 프로그램 우선순위 낮추기가 새로 우선순위를 적용한 프로세스 수의 누계 (없으면 그 열은 빈 칸). log: 읽지 못한 값을 플레이당 한 번 알릴 곳.
@@ -820,6 +877,7 @@ internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, IL
 
     public PlaySeriesRaw Read(IReadOnlyCollection<int> gamePids)
     {
+        _gamePids = gamePids;
         bool times = CpuLoad.Times(out long idle, out long total);
         _ = ProcessFaults.Snapshot(_processes); // 못 읽으면 목록이 비어 프로세스 값만 빠짐
         long available = SystemMemory.AvailableMib();
@@ -853,6 +911,7 @@ internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, IL
         _gpuProcesses?.Dispose();
         _gpuLoad?.Dispose();
         _systemDisk?.Dispose();
+        _cpuPerformance?.Dispose();
     }
 
     /// 조회마다 예외를 가두어 그 값만 비웁니다 (다른 열과 기존 열은 그대로).
@@ -862,6 +921,8 @@ internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, IL
         ProcessorTime[]? cores = Guard(ProcessorTimes.Query, "the per-processor times");
         long? modified = Guard<long?>(() => MemoryListInfo.Query() is { ModifiedBytes: >= 0 } l ? l.ModifiedBytes >> 20 : null, "the modified page list size");
         (int? sharedMib, double? engine3d) = _gpuLoad is { } gpu ? Guard<(int?, double?)>(gpu.Read, "the graphics counters") : (null, null);
+        PlayGpuProcesses? gpuProcesses = _wideReads++ % 2 == 0 && _gpuLoad is { } load ? Guard(() => _gpuProcessGate.Run(() => ReadGpuProcesses(load)), "the per-process graphics counters") : null;
+        double? performance = Guard<double?>(() => _cpuPerformance?.Percent(), "the CPU performance percentage");
         IReadOnlyList<PlayDiskCounters>? disk = Guard(() => _systemDisk?.Read()?.Select(s => new PlayDiskCounters(s.DiskNumber, s.ReadBytes, s.ReadCount, s.ReadTime100ns, s.IdleTime100ns, s.QueueDepth, s.WriteBytes, s.WriteCount, s.WriteTime100ns)).ToArray(), "the disk counters of the page file drive");
         NoteMissing(writes is null, "the page file write count");
         NoteMissing(modified is null, "the modified page list size");
@@ -869,7 +930,30 @@ internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, IL
         NoteMissing(_graphics && sharedMib is null, "the graphics shared memory");
         NoteMissing(_graphics && engine3d is null, "the 3D engine usage");
         NoteMissing(disk is null, "the disk counters of the page file drive");
-        return new PlaySeriesSystemRaw(writes, modified, cores, sharedMib, engine3d, disk);
+        NoteMissing(performance is null, "the CPU performance percentage");
+        return new PlaySeriesSystemRaw(writes, modified, cores, sharedMib, engine3d, disk, performance, gpuProcesses);
+    }
+
+    // 직전에 수집한 그래픽 카운터를 프로세스 번호별로 펼쳐 게임 값과 게임 밖 상위 4개를 고름 (수집은 gpu.Read 가 이미 함). 걸린 시간의 한도는 GpuProcessReadGate 가 지킴.
+    private PlayGpuProcesses? ReadGpuProcesses(DiskActivity.GpuSystemLoad load)
+    {
+        (Dictionary<int, double>? pct, Dictionary<int, double>? bytes) = load.ReadProcesses();
+        if (pct is null && bytes is null)
+        {
+            NoteMissing(true, "the per-process graphics counters");
+            return null;
+        }
+
+        Dictionary<int, string> names = [];
+        foreach (ProcessUsage p in _processes)
+        {
+            names[p.Pid] = p.Name;
+        }
+
+        List<(string, double)> Top(Dictionary<int, double>? values, double scale) => values is null ? [] :
+            [.. values.Where(v => !_gamePids.Contains(v.Key) && v.Value > 0).GroupBy(v => names.GetValueOrDefault(v.Key) ?? "pid" + v.Key)
+                .Select(g => (g.Key, g.Sum(v => v.Value) / scale)).OrderByDescending(t => t.Item2).Take(4)];
+        return new PlayGpuProcesses(pct is null ? null : _gamePids.Sum(id => pct.GetValueOrDefault(id)), Top(pct, 1), Top(bytes, 1_048_576d));
     }
 
     private T? Guard<T>(Func<T?> read, string source)

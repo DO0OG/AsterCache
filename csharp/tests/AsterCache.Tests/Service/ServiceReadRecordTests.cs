@@ -23,7 +23,7 @@ public sealed class ServiceReadRecordTests
     public void TheNewColumnsAreAppendedAtTheEndAndTheOldColumnsKeepTheirPlace()
     {
         string[] names = PlaySeriesFormat.Header.Split(',');
-        Assert.Equal(["yield_applied_n", "service_read_bytes", "service_stream_requested_bytes", "service_stream_accepted_bytes"], names[^26..^22]); // 그 뒤에 시스템 전체 열 열 개, 프로세스별 쓰기 열 여섯 개, 네트워크·유실 열 여섯 개가 더해짐
+        Assert.Equal(["yield_applied_n", "service_read_bytes", "service_stream_requested_bytes", "service_stream_accepted_bytes"], names[^32..^28]); // 그 뒤에 시스템 전체 열 열 개, 프로세스별 쓰기 열 여섯 개, 네트워크·유실 열 여섯 개, 게임 밖 프로세스 값 여섯 개가 더해짐
 
         string line = PlaySeriesFormat.Line(7, default, Point() with { Load = LoadState.Loading, ServiceReads = new ServiceReadSecond(48 * Mib, 64 * Mib, 60 * Mib) });
         Assert.Equal(names.Length, line.Split(',').Length);

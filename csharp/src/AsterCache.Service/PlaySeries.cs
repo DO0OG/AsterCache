@@ -479,8 +479,8 @@ internal static class PlaySeriesFormat
         return name.AsSpan().IndexOfAny(',', '"') < 0 ? name : $"\"{name.Replace("\"", "\"\"")}\"";
     }
 
-    // 이름 칸: 쉼표·따옴표·줄바꿈이 줄을 깨지 않게 밑줄로 바꿈 (프로세스 이름은 파일 이름이라 드묾)
-    private static string Name(string? name) => name is null ? string.Empty : string.Concat(name.Select(c => c is ',' or '"' or '\r' or '\n' ? '_' : c));
+    // 이름 칸: 쉼표·따옴표·줄바꿈이 줄을 깨지 않게, `|`·`=` 가 상위 목록 칸의 구분을 깨지 않게 밑줄로 바꿈 (프로세스 이름은 파일 이름이라 드묾)
+    private static string Name(string? name) => name is null ? string.Empty : string.Concat(name.Select(c => c is ',' or '"' or '\r' or '\n' or '|' or '=' ? '_' : c));
 }
 
 /// 플레이 하나의 초 단위 기록 파일 (`play_series` 폴더, CSV 헤더 포함) 과 우선순위별 대기 목록 파일 (`.lists.csv`).
@@ -830,6 +830,32 @@ internal sealed class PlaySeriesWarning(ILog? log)
     }
 }
 
+/// 프로세스별 그래픽 값을 펼치는 읽기 한 번이 LimitMs 를 넘으면 그 플레이에서는 그 읽기만 더 하지 않습니다 (수집을 포함한 다른 값의 읽기는 재지 않고 그대로 이어짐).
+internal sealed class GpuProcessReadGate(ILog? log)
+{
+    public const double LimitMs = 50;
+    private bool _off;
+
+    public T? Run<T>(Func<T?> read)
+        where T : class
+    {
+        if (_off)
+        {
+            return null;
+        }
+
+        long start = Stopwatch.GetTimestamp();
+        T? result = read();
+        if (Stopwatch.GetElapsedTime(start).TotalMilliseconds > LimitMs)
+        {
+            _off = true;
+            log?.Warn($"play series: reading the graphics counters per process took over {LimitMs:F0} ms once, those values are not read again for this play");
+        }
+
+        return result;
+    }
+}
+
 /// 초 단위 기록의 시스템 값 읽기: 프로세스를 열지 않는 조회만 씁니다 (프로세스별 CPU 시간·쓰기 바이트는 SystemProcessInformation 한 번, 그래픽 메모리·3D 엔진은 성능 카운터).
 /// 끝의 열들 (PlaySeriesSystemRaw) 은 시스템 전체 값만 읽습니다: 페이지 파일 쓰기·논리 프로세서별 시간·메모리 목록은 NtQuerySystemInformation, 시스템 드라이브는 디스크 성능 조회. 카운터와 디스크 핸들은 플레이 시작 때 한 번 열어 재사용합니다.
 internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, ILog? log = null, bool graphics = true) : IPlaySeriesProbe
@@ -843,10 +869,7 @@ internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, IL
     private DiskActivity.ProcessorPerformance? _cpuPerformance = Open(DiskActivity.ProcessorPerformance.Open);
     private IReadOnlyCollection<int> _gamePids = [];
     private int _wideReads;
-    private bool _gpuProcessesOff; // 프로세스별 그래픽 값 읽기가 한 번에 GpuProcessReadLimit 를 넘으면 이 플레이에서는 더 읽지 않음
-
-    /// 프로세스별 그래픽 값을 읽는 데 허용하는 한 번의 시간 (ms). 넘으면 그 플레이에서 그 값만 접습니다.
-    public const double GpuProcessReadLimitMs = 50;
+    private readonly GpuProcessReadGate _gpuProcessGate = new(log);
     private readonly DiskPerformanceMonitor? _systemDisk = Open(() => PagefileRoot() is { } root ? DiskInfo.OpenPerformanceMonitor(root, keepEnabled: true) : null);
 
     /// yieldApplied: 배경 프로그램 우선순위 낮추기가 새로 우선순위를 적용한 프로세스 수의 누계 (없으면 그 열은 빈 칸). log: 읽지 못한 값을 플레이당 한 번 알릴 곳.
@@ -897,9 +920,8 @@ internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, IL
         uint? writes = Guard<uint?>(SystemPageReads.QueryPagefileWrites, "the page file write count");
         ProcessorTime[]? cores = Guard(ProcessorTimes.Query, "the per-processor times");
         long? modified = Guard<long?>(() => MemoryListInfo.Query() is { ModifiedBytes: >= 0 } l ? l.ModifiedBytes >> 20 : null, "the modified page list size");
-        long readStart = Stopwatch.GetTimestamp();
         (int? sharedMib, double? engine3d) = _gpuLoad is { } gpu ? Guard<(int?, double?)>(gpu.Read, "the graphics counters") : (null, null);
-        PlayGpuProcesses? gpuProcesses = _wideReads++ % 2 == 0 && !_gpuProcessesOff && _gpuLoad is { } load ? Guard(() => ReadGpuProcesses(load, readStart), "the per-process graphics counters") : null;
+        PlayGpuProcesses? gpuProcesses = _wideReads++ % 2 == 0 && _gpuLoad is { } load ? Guard(() => _gpuProcessGate.Run(() => ReadGpuProcesses(load)), "the per-process graphics counters") : null;
         double? performance = Guard<double?>(() => _cpuPerformance?.Percent(), "the CPU performance percentage");
         IReadOnlyList<PlayDiskCounters>? disk = Guard(() => _systemDisk?.Read()?.Select(s => new PlayDiskCounters(s.DiskNumber, s.ReadBytes, s.ReadCount, s.ReadTime100ns, s.IdleTime100ns, s.QueueDepth, s.WriteBytes, s.WriteCount, s.WriteTime100ns)).ToArray(), "the disk counters of the page file drive");
         NoteMissing(writes is null, "the page file write count");
@@ -912,16 +934,10 @@ internal sealed class WindowsPlaySeriesProbe(Func<long>? yieldApplied = null, IL
         return new PlaySeriesSystemRaw(writes, modified, cores, sharedMib, engine3d, disk, performance, gpuProcesses);
     }
 
-    // 직전에 수집한 그래픽 카운터를 프로세스 번호별로 펼쳐 게임 값과 게임 밖 상위 4개를 고름 (수집은 gpu.Read 가 이미 함). 수집부터 합쳐 한 번에 한도를 넘으면 이 플레이에서는 접음.
-    private PlayGpuProcesses? ReadGpuProcesses(DiskActivity.GpuSystemLoad load, long start)
+    // 직전에 수집한 그래픽 카운터를 프로세스 번호별로 펼쳐 게임 값과 게임 밖 상위 4개를 고름 (수집은 gpu.Read 가 이미 함). 걸린 시간의 한도는 GpuProcessReadGate 가 지킴.
+    private PlayGpuProcesses? ReadGpuProcesses(DiskActivity.GpuSystemLoad load)
     {
         (Dictionary<int, double>? pct, Dictionary<int, double>? bytes) = load.ReadProcesses();
-        if (Stopwatch.GetElapsedTime(start).TotalMilliseconds > GpuProcessReadLimitMs)
-        {
-            _gpuProcessesOff = true;
-            log?.Warn($"play series: the per-process graphics counters took over {GpuProcessReadLimitMs:F0} ms once, they are not read again for this play");
-        }
-
         if (pct is null && bytes is null)
         {
             NoteMissing(true, "the per-process graphics counters");

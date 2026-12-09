@@ -408,6 +408,35 @@ public sealed class PlaySeriesTests
     }
 
     [Fact]
+    public void AReadOverTheLimitTurnsOffOnlyThePerProcessGraphicsValuesForThePlayAndLogsOnce()
+    {
+        var log = new ListLog();
+        var gate = new GpuProcessReadGate(log);
+
+        Assert.Equal("slow", gate.Run(() => { Thread.Sleep(80); return "slow"; })); // 느린 읽기의 값은 버리지 않고 그다음부터 읽지 않음
+        Assert.Null(gate.Run(() => "never"));
+        Assert.Null(gate.Run(() => "never"));
+        Assert.Contains("50 ms", Assert.Single(log.Lines), StringComparison.Ordinal);
+
+        var builder = new PlaySeriesBuilder();
+        _ = builder.Next(Raw(0, 1000, []), [], [], []);
+        PlaySeriesPoint point = builder.Next(Raw(0, 2000, []) with { SystemWide = new PlaySeriesSystemRaw(1, 2, null, 3, 4.0, null, 90, null) }, [], [], []);
+        string line = PlaySeriesFormat.Line(1, default, point);
+        Assert.Equal(("90", "4.0", string.Empty), (Cell(line, "cpu_perf_pct"), Cell(line, "gpu_3d_pct"), Cell(line, "gpu_other_top_3d"))); // 나머지 값은 이어짐
+    }
+
+    [Fact]
+    public void ABarOrEqualsSignInAProcessNameBecomesAnUnderscoreSoTheTopListsKeepTheirSeparators()
+    {
+        var gpu = new PlayGpuProcesses(1, [("a|b=c.exe", 2.0), ("d.exe", 1.0)], []);
+        var builder = new PlaySeriesBuilder();
+        _ = builder.Next(Raw(0, 1000, []), [], [], []);
+        PlaySeriesPoint point = builder.Next(Raw(0, 2000, []) with { SystemWide = new PlaySeriesSystemRaw(null, null, null, null, null, null, null, gpu) }, [], [], []);
+
+        Assert.Equal("a_b_c.exe=2.0|d.exe=1.0", Cell(PlaySeriesFormat.Line(1, default, point), "gpu_other_top_3d"));
+    }
+
+    [Fact]
     public void AValueThatCannotBeReadIsReportedOnceForAPlayWhateverTheNumberOfFailures()
     {
         var log = new ListLog();

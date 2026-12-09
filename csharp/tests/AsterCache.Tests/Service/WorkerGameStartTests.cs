@@ -17,6 +17,7 @@ public sealed class WorkerGameStartTests : IAsyncDisposable
     private readonly ListLog _log = new();
     private readonly DiskReadCoordinator _coordinator;
     private readonly CapturingWatcher _watcher = new();
+    private readonly FakeStreamer _streamer = new();
     private Worker? _worker;
     private QuickExitGuard? _quickExit;
     private AutoMode? _auto;
@@ -61,7 +62,7 @@ public sealed class WorkerGameStartTests : IAsyncDisposable
             _ = Interlocked.Increment(ref _quietReads);
             return (long)TimeSpan.FromDays(1).TotalMilliseconds; // 부팅 조용 구간이 아님 (재적용 루프의 첫 틱이 시작됐는지 세는 용도)
         }, () => false, _log);
-        _worker = new Worker(new AsterSettings(1000, games), _log, _watcher, null, new FakeStreamer(), new ReapplyChecker(ReapplyTests.NoIoEnv(), _log), quiet: quiet, prewarm: _prewarm, coordinator: _coordinator, playRecorder: recorder, now: _workerNow is null ? null : () => _workerNow.Value, quickExit: _quickExit, auto: _auto);
+        _worker = new Worker(new AsterSettings(1000, games), _log, _watcher, null, _streamer, new ReapplyChecker(ReapplyTests.NoIoEnv(), _log), quiet: quiet, prewarm: _prewarm, coordinator: _coordinator, playRecorder: recorder, now: _workerNow is null ? null : () => _workerNow.Value, quickExit: _quickExit, auto: _auto);
         await _worker.StartAsync(CancellationToken.None);
         for (int i = 0; i < 200 && _watcher.OnStart is null; i++)
         {
@@ -185,7 +186,7 @@ public sealed class WorkerGameStartTests : IAsyncDisposable
     [Fact]
     public async Task AutoRegisteredGameAfterFiveQuickExitsIsNotTreatedAsPlayUntilItRunsTenMinutes()
     {
-        GameSettings game = Games.Make("dormant", "dormant-game.exe") with { Source = "auto", OriginRoot = @"D:\Games\dormant" };
+        GameSettings game = Games.Make("dormant", Running) with { Source = "auto", OriginRoot = @"D:\Games\dormant" };
         DateTimeOffset now = DateTimeOffset.UtcNow;
         DateTimeOffset clock = now;
         _quickExit = new QuickExitGuard(new QuickExitEnv { Now = () => clock, Background = action => { action(); return Task.CompletedTask; } }, _log);
@@ -197,19 +198,48 @@ public sealed class WorkerGameStartTests : IAsyncDisposable
             clock = clock.AddMinutes(1);
         }
 
+        _ = _quickExit.BeginSession(game.Name, autoRegistered: true); // 휴면 실행이 이미 열린 채 서비스가 그 프로세스를 봄 (실제로 실행 중인 프로세스 이름을 써야 10분 뒤 점검이 실행 중으로 봄)
         _workerNow = clock;
         Worker worker = await StartWorker(game);
-        _watcher.OnStart!(new ProcessStart(1, "dormant-game.exe", Stopwatch.GetTimestamp()) { DetectedAt = clock });
+        _watcher.OnStart!(new ProcessStart(1, Running, Stopwatch.GetTimestamp()) { DetectedAt = clock });
 
         Assert.True(_quickExit.IsDormant(game.Name));
         Assert.False(_coordinator.IsRegistered(game.Name)); // 배경 프로세스 처리(디스크 양보) 없음
         Assert.DoesNotContain(_log.Lines, line => line.Contains("start stream skipped", StringComparison.Ordinal));
         clock = clock.AddMinutes(11);
         _workerNow = clock;
-        worker.NoteGameExits(); // 10분 넘게 이어진 실행은 이 주기에 플레이로 다시 다룸
+        worker.NoteGameExits(); // 10분 넘게 이어진 실행은 이 주기에 플레이로 다시 다룸 (이미 한창 실행 중이라 플레이 직전용 읽기는 하지 않음)
 
         Assert.False(_quickExit.IsDormant(game.Name));
         Assert.True(_coordinator.IsRegistered(game.Name));
+        Assert.Empty(_streamer.Calls);
+    }
+
+    [Fact]
+    public async Task PreviousRunStillGetsItsExitHandlingWhenTheRestartedRunIsDormant()
+    {
+        GameSettings game = Games.Make("fifth", "fifth-game.exe") with { Source = "auto" };
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        _workerNow = now;
+        _quickExit = new QuickExitGuard(new QuickExitEnv { Now = () => now, Background = action => { action(); return Task.CompletedTask; } }, _log);
+        for (int i = 0; i < QuickExitRule.DormantStreak - 1; i++)
+        {
+            _ = _quickExit.BeginSession(game.Name, autoRegistered: true);
+            now = now.AddSeconds(20);
+            _ = _quickExit.EndSession(game.Name);
+            now = now.AddMinutes(1);
+        }
+
+        _workerNow = now;
+        _ = await StartWorker(game);
+        _watcher.OnStart!(new ProcessStart(1, game.ExeNames[0], Stopwatch.GetTimestamp()) { DetectedAt = now }); // 다섯 번째 실행: 아직 휴면이 아님
+        Assert.False(_quickExit.IsDormant(game.Name));
+        now = now.AddSeconds(20);
+        _workerNow = now;
+        _watcher.OnStart!(new ProcessStart(2, game.ExeNames[0], Stopwatch.GetTimestamp()) { DetectedAt = now }); // 같은 프로그램이 새 프로세스 번호로 다시 뜸
+
+        Assert.True(_quickExit.IsDormant(game.Name)); // 새 실행은 휴면
+        Assert.Contains(_log.Lines, line => line.Contains("fifth: exited", StringComparison.Ordinal) && !line.Contains("quickly", StringComparison.Ordinal)); // 앞 실행의 종료 처리는 함
     }
 
     [Fact]

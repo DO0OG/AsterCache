@@ -53,7 +53,7 @@ public sealed class Worker : BackgroundService
     private CancellationTokenSource _tickWake = new(); // 취소하면 지금 기다리는 주기 대기가 일찍 끝남 (보류한 트리거가 들어왔을 때), 취소할 때마다 새것으로 바꿈
     private readonly List<ProcessStart> _heldTriggers = []; // 부팅 조용 구간에 보류한 계기 (게임 exe 가 아닌 트리거), _heldLock 으로 보호
     private readonly Func<DateTimeOffset> _now;
-    private readonly Dictionary<string, (ProcessStart Start, ChannelWriter<ProcessStart> Writer)> _dormantStarts = new(StringComparer.OrdinalIgnoreCase); // 휴면 실행의 시작 이벤트: 10분 넘게 이어지면 이것으로 시작 처리를 다시 함, _gameStateLock 으로 보호
+    private readonly Dictionary<(string Game, int Pid), (ProcessStart Start, ChannelWriter<ProcessStart> Writer)> _dormantStarts = []; // 휴면 실행의 프로세스별 시작 이벤트: 10분 넘게 이어지면 이것으로 시작 처리를 다시 함, _gameStateLock 으로 보호
     private readonly Dictionary<string, long> _latestStart = new(StringComparer.OrdinalIgnoreCase); // 게임별 가장 최근 시작의 일련번호, _gameStateLock 으로 보호
     private long _startSeq;
     private readonly Dictionary<string, string> _reapplyHold = new(StringComparer.Ordinal); // 게임 정책·재배치 시간대로 재적용을 미룬 사유 (바뀔 때만 로그), 재적용 주기 스레드에서만 씀
@@ -352,7 +352,8 @@ public sealed class Worker : BackgroundService
     }
 
     // 게임이 시작되면 실행 중인 재적용을 먼저 멈춥니다 (읽기 큐 처리보다 앞서, 감시 스레드에서 바로).
-    private Action<ProcessStart> OnStart(ChannelWriter<ProcessStart> writer) => s =>
+    // late: 게임이 이미 한창 실행 중일 때 하는 시작 처리 (휴면 해제): 플레이 직전용 디스크 읽기 (시작 접촉, 시작 스트림, 트리거 예열) 는 하지 않고 기록·추적·양보 등록만 함
+    private Action<ProcessStart> OnStart(ChannelWriter<ProcessStart> writer, bool late = false) => s =>
     {
         _riot?.NoteProcessStart(s.ExeName); // 리그 오브 레전드 게임 exe 가 시작되면 챔피언 선택 선읽기를 바로 멈춤
         GameSettings? game;
@@ -360,6 +361,7 @@ public sealed class Worker : BackgroundService
         bool dormant = false; // 자동 등록 항목이 연속으로 금방 끝나 휴면인 실행: 플레이 처리를 하지 않고 시작·종료 시각만 봄 (10분 넘게 이어지면 NoteGameExits 가 시작 처리를 다시 함)
         bool newSession = false; // 그 게임이 실행 중이 아니었을 때의 시작 = 세션의 시작 (런처 → 본체 전환은 새 세션이 아님)
         bool finishPrevious = false;
+        bool previousDormant = false; // 끝난 앞 실행이 휴면이었는가 (새 세션을 열기 전의 값)
         bool splitSession = false;
         long startSeq = 0;
         DateTimeOffset startAt = s.DetectedAt == default ? _now() : s.DetectedAt;
@@ -401,6 +403,7 @@ public sealed class Worker : BackgroundService
                     _latestStart[game.Name] = startSeq;
                     if (finishPrevious)
                     {
+                        previousDormant = _quickExit?.IsDormant(game.Name) == true;
                         bool quick = _quickExit?.EndSession(game.Name, previousEndAt) == true;
                         previousReason = quick ? "quick_exit" : "game_exit";
                     }
@@ -414,11 +417,11 @@ public sealed class Worker : BackgroundService
                     dormant = _quickExit is { } dormantGuard && (newSession ? dormantGuard.WouldBeDormant(game.Name, auto) : dormantGuard.IsDormant(game.Name));
                     if (dormant)
                     {
-                        _dormantStarts[game.Name] = (s, writer);
+                        _dormantStarts[(game.Name, s.Pid)] = (s, writer);
                     }
                     else
                     {
-                        _ = _dormantStarts.Remove(game.Name);
+                        RemoveDormantStarts(game.Name);
                         _coordinator.Yield(game.OriginRoot, "game started", game.Name);
                     }
 
@@ -430,18 +433,13 @@ public sealed class Worker : BackgroundService
 
             }
 
-            if (game is not null && dormant && finishPrevious)
+            if (game is not null && finishPrevious)
             {
-                OnGameExit(game, previousEndAt, previousReason, restarted: true, names); // 휴면 실행은 아래 플레이 처리를 건너뛰지만 앞 실행의 종료 처리는 함
+                OnGameExit(game, previousEndAt, previousReason, restarted: true, names, previousDormant); // 새 실행이 휴면이어도 앞 실행의 종료 처리는 앞 실행의 휴면 여부로 함
             }
 
             if (game is not null && !dormant)
             {
-                if (finishPrevious)
-                {
-                    OnGameExit(game, previousEndAt, previousReason, restarted: true, names);
-                }
-
                 if (_playRecorder is { } recorder)
                 {
                     TryPlayRecording("start", () => recorder.ObserveStart(game, s, _prewarm?.PlayStartSnapshot(game.Name, DateTimeOffset.UtcNow)));
@@ -454,7 +452,7 @@ public sealed class Worker : BackgroundService
                 _auto?.Tracer.NoteTargetStart(game.Name, s.ExeName); // 추적 중 등록 실행 파일이 새로 시작되면 후반 창을 그 시각에 엶
                 _auto?.Tracer.CancelShadow(game.Name); // 실행 중인 계산만 하는 계획은 게임과 CPU 를 경쟁하지 않게 취소
                 _auto?.CancelWarm(); // 자동 모드의 예열 작업도 (핫 범위 목록 스트림은 묶음 경계에서 멈추고, 그 뒤 예열은 시작하지 않음)
-                if (_prewarm is { } touching && !backOff && GamePolicy.AllowsPrewarm(game) && _settings.Auto.StartStreamEnabled) // 시작 스트림이 허용되는 게임만 (디스패처의 게이트와 같음)
+                if (_prewarm is { } touching && !backOff && !late && GamePolicy.AllowsPrewarm(game) && _settings.Auto.StartStreamEnabled) // 시작 스트림이 허용되는 게임만 (디스패처의 게이트와 같음)
                 {
                     GameSettings started = game;
                     bool continuing = !newSession; // 세션의 첫 시작은 다른 프로세스가 보여도 디스크 읽기를 건너뛰지 않음 (같은 주기에 잡힌 두 실행 파일, 조회 실패)
@@ -489,9 +487,9 @@ public sealed class Worker : BackgroundService
             _auto?.NoteLauncherStart(); // 런처가 안티치트를 더했을 수 있으므로 자동 추적 판정을 다시 탐지
         }
 
-        if (dormant)
+        if (dormant || late && game is not null)
         {
-            return; // 휴면 실행: 시작 스트림 디스패처와 트리거 예열에도 넘기지 않음
+            return; // 휴면 실행과 한창 실행 중인 게임의 늦은 시작 처리: 시작 스트림 디스패처와 트리거 예열에는 넘기지 않음
         }
 
         if (game is not null)
@@ -1055,7 +1053,7 @@ public sealed class Worker : BackgroundService
                 _coordinator.MarkExiting(grace); // 종료 유예 중 게임은 양보는 유지하되 다른 게임 시작 스트림 판단에서 뺌
             }
 
-            PromoteLongDormantRuns();
+            PromoteLongDormantRuns(names);
             if (_playRecorder is { } recorder)
             {
                 TryPlayRecording("gone", () => recorder.NoteGone(_exits.GoneSince));
@@ -1075,47 +1073,64 @@ public sealed class Worker : BackgroundService
         }
     }
 
-    // 휴면 실행이 10분 넘게 이어졌으면 휴면을 풀고, 보관해 둔 시작 이벤트로 시작 처리를 이 시점에 처음부터 합니다. 끝난 휴면 실행의 보관분은 버립니다.
-    private void PromoteLongDormantRuns()
+    private void RemoveDormantStarts(string game)
+    {
+        foreach ((string Game, int Pid) key in _dormantStarts.Keys.Where(k => string.Equals(k.Game, game, StringComparison.OrdinalIgnoreCase)).ToArray())
+        {
+            _ = _dormantStarts.Remove(key);
+        }
+    }
+
+    // 휴면 실행이 10분 넘게 이어졌으면 휴면을 풀고, 아직 실행 중인 프로세스의 보관한 시작 이벤트로 시작 처리를 이 시점에 처음부터 합니다 (이미 끝난 프로세스의 이벤트는 다시 넣지 않음). 끝난 휴면 실행의 보관분은 버립니다.
+    private void PromoteLongDormantRuns(IReadOnlySet<string> names)
     {
         if (_quickExit is not { } guard)
         {
             return;
         }
 
-        KeyValuePair<string, (ProcessStart Start, ChannelWriter<ProcessStart> Writer)>[] pending;
+        KeyValuePair<(string Game, int Pid), (ProcessStart Start, ChannelWriter<ProcessStart> Writer)>[] pending;
         lock (_gameStateLock)
         {
             pending = [.. _dormantStarts];
         }
 
-        foreach ((string name, (ProcessStart start, ChannelWriter<ProcessStart> writer)) in pending)
+        foreach (IGrouping<string, KeyValuePair<(string Game, int Pid), (ProcessStart Start, ChannelWriter<ProcessStart> Writer)>> group in pending.GroupBy(p => p.Key.Game, StringComparer.OrdinalIgnoreCase))
         {
-            if (guard.Promote(name))
+            if (!guard.IsDormant(group.Key))
             {
                 lock (_gameStateLock)
                 {
-                    _ = _dormantStarts.Remove(name);
+                    RemoveDormantStarts(group.Key);
                 }
 
-                OnStart(writer)(start);
+                continue;
             }
-            else if (!guard.IsDormant(name))
+
+            var alive = group.Where(p => names.Contains(p.Value.Start.ExeName)).ToArray();
+            if (alive.Length == 0 || !guard.Promote(group.Key))
             {
-                lock (_gameStateLock)
-                {
-                    _ = _dormantStarts.Remove(name);
-                }
+                continue;
+            }
+
+            lock (_gameStateLock)
+            {
+                RemoveDormantStarts(group.Key);
+            }
+
+            foreach (var p in alive)
+            {
+                OnStart(p.Value.Writer, late: true)(p.Value.Start);
             }
         }
     }
 
     // 게임 종료가 한 곳으로 모이는 자리: 로그와 재예열 앞당김 (종료 시 읽은 양 집계 같은 후속 작업도 여기에 붙임).
     // 재실행 분리 (restarted) 는 같은 정리를 하되 이미 판정한 종료 사유를 받고, 곧 새 실행이 이어지므로 종료 후 예열은 예약하지 않으며, 다른 게임 판단에 시작 때의 이름 스냅샷을 씁니다.
-    private void OnGameExit(GameSettings game, DateTimeOffset? exitedAt = null, string? reason = null, bool restarted = false, IReadOnlySet<string>? names = null)
+    private void OnGameExit(GameSettings game, DateTimeOffset? exitedAt = null, string? reason = null, bool restarted = false, IReadOnlySet<string>? names = null, bool? previousDormant = null)
     {
         exitedAt ??= _exits.ExitedAt(game.Name);
-        bool wasDormant = _quickExit?.IsDormant(game.Name) == true; // 휴면 실행은 플레이 처리를 하지 않았으므로 종료 후속 처리도 없음
+        bool wasDormant = previousDormant ?? _quickExit?.IsDormant(game.Name) == true; // 휴면 실행은 플레이 처리를 하지 않았으므로 종료 후속 처리도 없음
         if (!wasDormant)
         {
             _log.Info($"{game.Name}: exited");

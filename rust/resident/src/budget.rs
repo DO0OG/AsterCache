@@ -40,7 +40,7 @@ pub struct GameLedger {
     /// 게임별 누적 매핑을 유지하지 않은 플레이 수.
     #[serde(default)]
     pub no_hold_plays: u32,
-    /// 배경 재예열의 최소 간격과 하루 횟수 (기본값이면 저장하지 않음).
+    /// 배경 재예열의 마지막 완료 기록과 하루 횟수 (기본값이면 저장하지 않음).
     #[serde(default, skip_serializing_if = "RewarmGap::is_unused")]
     pub rewarm: RewarmGap,
 }
@@ -321,13 +321,12 @@ mod tests {
         l.roll_day(7);
         l.note_play_end("g", false, false);
         assert!(!serde_json::to_string(&l).unwrap().contains("rewarm"), "기본값이면 저장하지 않음");
-        l.rewarm_mut("g").note_prewarm_end(100, false);
-        assert_eq!(l.rewarm_mut("g").note_evicted(200), Some(0)); // 바로 밀려남: 간격이 120분으로 늘어남
+        l.rewarm_mut("g").note_prewarm_end(100, 3, false);
         let again: Ledger = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
         assert_eq!(again.rewarm("g"), l.rewarm("g"));
-        assert_eq!((again.rewarm("g").gap_min(), again.rewarm("g").prewarms_today), (120, 1));
+        assert_eq!((again.rewarm("g").set_fingerprint, again.rewarm("g").prewarms_today), (3, 1));
         assert!(l.roll_day(8));
-        assert_eq!((l.rewarm("g").prewarms_today, l.rewarm("g").gap_min()), (0, 120), "날이 바뀌면 횟수만 지움");
+        assert_eq!((l.rewarm("g").prewarms_today, l.rewarm("g").set_fingerprint), (0, 3), "날이 바뀌면 횟수만 지움");
         assert_eq!(l.rewarm("other"), RewarmGap::default());
     }
 
@@ -336,7 +335,7 @@ mod tests {
         let mut l = Ledger::default();
         l.roll_day(8);
         l.add_read("disk 1", 5 * MIB, Background);
-        l.rewarm_mut("g").note_prewarm_end(1, false);
+        l.rewarm_mut("g").note_prewarm_end(1, 0, false);
         assert!(!l.roll_day(7), "전날로 돌아간 시계는 날짜 바뀜이 아님");
         assert!(!l.roll_day(8), "복구돼도 다시 지우지 않음");
         assert_eq!((l.disks["disk 1"].read_bytes_today, l.rewarm("g").prewarms_today), (5 * MIB, 1));

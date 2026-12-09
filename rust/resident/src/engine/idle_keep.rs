@@ -789,16 +789,16 @@ impl Engine<'_> {
         }
     }
 
-    /// 재예열이 필요하다고 판정된 게임에 기존 배경 예열 요청을 한 건 넣습니다 (게임마다 한 시간에 한 번까지, 최소 간격과 하루 횟수, 효과 없던 예열 뒤의 일시 중지도 지킴).
+    /// 재예열이 필요하다고 판정된 게임에 기존 배경 예열 요청을 한 건 넣습니다 (게임마다 한 시간에 한 번까지, 하루 횟수와 완료 뒤 재허용 조건, 효과 없던 예열 뒤의 일시 중지도 지킴).
     fn request_idle_rewarms(&mut self, now_ms: u64) {
         let wanted: Vec<String> = self.idle_keep.games.iter().filter(|(_, state)| state.rewarm_wanted && !state.stale).map(|(name, _)| name.clone()).collect();
         for name in wanted {
-            self.note_evicted(&name); // 재예열이 필요하다는 판정은 예열한 범위가 밀려났다는 뜻이므로 남아 있던 시간을 기록합니다 (같은 예열에는 한 번만).
             if !self.idle_keep.rewarm_allowed_for(&name, now_ms) || !probe_may_request_lift(self.lift_no_gain_until_ms.get(&name).copied(), now_ms) {
                 continue;
             }
-            // 남아 있던 시간에 따라 늘어나는 최소 간격과 하루 횟수 상한: 막혀 있는 동안 표시는 그대로 두고 간격이 지나면 요청합니다.
-            if let Some(why) = self.rewarm_request_blocker(&name) {
+            // 하루 횟수 상한과 완료 뒤 재허용 조건: 막혀 있는 동안 표시는 그대로 두고 조건이 되면 요청합니다.
+            let fingerprint = self.idle_keep.games.get(&name).map_or(0, |state| state.fingerprint);
+            if let Some(why) = self.rewarm_request_blocker(&name, fingerprint) {
                 self.log_limited(&name, WaitAction::Lift, why, &format!("{name}: idle keep re-prewarm request waits ({why})"));
                 continue;
             }
@@ -1862,18 +1862,18 @@ mod tests {
     }
 
     #[test]
-    fn a_re_prewarm_request_waits_for_the_minimum_gap_that_grows_with_a_short_stay() {
+    fn a_re_prewarm_request_waits_after_a_completed_prewarm_until_a_new_run_or_a_play() {
         let dir = temp_dir("rewarm_gap");
         let stop = StopSignal::new();
         let (mut engine, _plan) = engine_with_idle_round(&dir, &stop);
         engine.warm_requests.clear();
-        engine.note_prewarm_ended(COD, false); // 이번 실행에서 방금 끝난 예열이 바로 밀려난 것으로 판정됨
+        let fingerprint = engine.idle_keep.games[COD].fingerprint;
+        engine.note_prewarm_ended(COD, fingerprint, false);
         engine.idle_keep.games.get_mut(COD).unwrap().rewarm_wanted = true;
         engine.request_idle_rewarms(2_000);
-        assert!(engine.warm_requests.is_empty() && engine.idle_keep.games[COD].rewarm_wanted, "간격이 지나기 전에는 요청하지 않고 표시는 그대로 둠");
-        assert_eq!(engine.ledger.rewarm(COD).gap_min(), 120, "남아 있던 시간이 60분 미만이라 간격이 두 배로 늘어남");
+        assert!(engine.warm_requests.is_empty() && engine.idle_keep.games[COD].rewarm_wanted, "이번 실행에서 예열이 끝났으면 요청하지 않고 표시는 그대로 둠");
         let log = std::fs::read_to_string(engine.store.dir().join("resident.log")).unwrap_or_default();
-        assert!(log.contains("idle keep re-prewarm request waits (rewarm_gap_not_elapsed)"), "{log}");
+        assert!(log.contains("idle keep re-prewarm request waits (rewarm_done_since_last_play)"), "{log}");
         // 그 예열이 이번 실행 이전의 것이면(재부팅 뒤) 막지 않음
         engine.run_start_ft = filetime_now() + 10_000_000;
         engine.request_idle_rewarms(3_000);
@@ -1889,7 +1889,7 @@ mod tests {
         let mut engine = idle_engine(&dir, &stop, &plan);
         engine.warm_requests.clear();
         for _ in 0..BACKGROUND_PREWARMS_PER_DAY {
-            engine.note_prewarm_ended(COD, false);
+            engine.note_prewarm_ended(COD, 0, false);
         }
         engine.run_start_ft = filetime_now() + 10_000_000; // 간격은 지난 것으로 두고 하루 횟수만 봄
         let blocked = |engine: &Engine| std::fs::read_to_string(engine.store.dir().join("resident.log")).unwrap_or_default().matches("lifting skipped, background_prewarm_daily_limit").count();

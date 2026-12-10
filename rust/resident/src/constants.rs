@@ -30,11 +30,13 @@ pub const REPEAT_MAX_RANGES: usize = 16_384;
 pub const REPEAT_CAP_BYTES: u64 = 1024 * MIB;
 /// 되풀이 읽기 범위·밀려난 범위가 캐시에 올라왔는지 다시 확인하는 간격, 한 번에 확인하는 범위 수, 범위마다 확인하는 최대 횟수,
 /// 확인 회차의 범위 바이트 상한, 확인 때마다 앞으로 옮기는 표본 위치 단위, 확인할 가치가 있는 가장 작은 남은 조각.
-/// 확인 한 번은 범위마다 4 KiB 표본 하나(캐시에 없으면 그만큼만 디스크로 감)이며, 기존 미스 시간 한도·하루 예산·플레이 요청 총량 상한을 그대로 거칩니다.
+/// 확인 한 번은 범위마다 4 KiB 표본 하나(캐시에 없으면 그만큼만 디스크로 감)이고, 표본이 캐시에 있으면 범위 나머지를 캐시에서 읽다가 없는 조각에서 멈춥니다. 그리고 기존 미스 시간 한도·하루 예산·플레이 요청 총량 상한을 그대로 거칩니다.
 pub const REPEAT_CHECK_INTERVAL_MS: u64 = 45_000;
 pub const REPEAT_CHECK_MAX_RANGES: usize = 16;
 pub const REPEAT_CHECK_MAX_ATTEMPTS: u32 = 3;
 pub const REPEAT_CHECK_ROUND_BYTES: u64 = 256 * MIB;
+/// 확인 때문에 디스크로 간 요청 바이트의 플레이당 합계 상한 (미스 요청 16 MiB 상한보다 훨씬 작게): 닿으면 확인만 멈추고 게임 중 캐시 유지는 이어집니다.
+pub const REPEAT_CHECK_DISK_CAP_BYTES: u64 = 4 * MIB;
 pub const REPEAT_PROBE_STEP_BYTES: u64 = 4096;
 pub const REPEAT_MIN_PIECE_BYTES: u64 = 64 * KIB;
 

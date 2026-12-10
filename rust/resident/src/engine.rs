@@ -1335,6 +1335,7 @@ impl<'a> Engine<'a> {
         };
         // 일시 중지 중인 파일(30분)은 게임 시작 시 접근·예열과 같이 다시 읽기 후보에서도 뺍니다.
         // 되풀이 읽기 범위의 파일 표를 이은 복사본으로 후보를 고릅니다 (기존 범위 목록의 파일 번호는 그대로).
+        // 복제는 주기마다 한 번이고 범위 3만 개 안팎의 벡터 복사 (밀리초 미만) 라 따로 캐시하지 않습니다.
         let with_repeat = set.with_repeat();
         let live = self.live_set(&play.game, &with_repeat, now_ms);
         let set: &SetData = &live;
@@ -1542,6 +1543,10 @@ impl<'a> Engine<'a> {
     /// 적중한 범위는 일반 회차처럼 새 순번과 확인 기록을 받고 제외 목록에서 빠져 후보로 돌아옵니다 (`absorb_outcome_into`).
     #[allow(clippy::too_many_arguments)] // 일반 회차 발행과 같은 입력을 쓰며 이 변경 범위에서 묶지 않음
     fn start_repeat_check(&mut self, play: &mut PlayState, plan: &Plan, game: &Game, set: &SetData, pressure: Option<&'static str>, current: StandbySample, now_ms: u64) -> bool {
+        // 게임이 큰 읽기 (로딩) 를 하는 동안과 확인이 디스크로 보낸 양이 상한에 닿은 뒤에는 확인하지 않습니다 (시작 때 다시 읽기를 미루는 판정과 같은 기준).
+        if play.load.big_read_started() || play.reread.repeat.disk_bytes >= REPEAT_CHECK_DISK_CAP_BYTES {
+            return false;
+        }
         if play.reread.ticket.is_some() || pressure.is_some() || !play.reread.repeat.due(now_ms) || !play.reread.miss_time.ready() || !issue_gap_elapsed(play.reread.last_issue_actual_ms, now_ms) {
             return false;
         }
@@ -3074,7 +3079,7 @@ fn reread_summary(state: &RereadPlayState) -> String {
     let skipped = if state.skipped_reasons.is_empty() { "none".to_string() } else { state.skipped_reasons.iter().map(|(reason, n)| format!("{reason}={n}")).collect::<Vec<_>>().join(",") };
     let decisions = if state.decisions.is_empty() { "none".to_string() } else { state.decisions.iter().map(|(name, n)| format!("{name}={n}")).collect::<Vec<_>>().join(",") };
     format!(
-        "active {active:.0} s, {} rounds, cache {} MiB, disk {} KiB, undecided {}, rechecked {}/{}, paused {}x resumed {}x, boundary searches {}x excluded {} MiB, miss time charged {} ms, budget waits {}x, unconfirmed dropped {} MiB, zero-reuse targets {} MiB, reused targets {} MiB, late targets {} MiB, zero-reuse skips {}x ({} ms), lap guard ends {}x, resumed rounds {}, repeated-read ranges kept {} MiB of {} MiB candidates, cache checks {} rounds/{} ranges returned {} MiB, skipped {skipped}, decisions {decisions}",
+        "active {active:.0} s, {} rounds, cache {} MiB, disk {} KiB, undecided {}, rechecked {}/{}, paused {}x resumed {}x, boundary searches {}x excluded {} MiB, miss time charged {} ms, budget waits {}x, unconfirmed dropped {} MiB, zero-reuse targets {} MiB, reused targets {} MiB, late targets {} MiB, zero-reuse skips {}x ({} ms), lap guard ends {}x, resumed rounds {}, repeated-read ranges kept {} MiB of {} MiB candidates, cache checks {} rounds/{} ranges returned {} MiB (disk {} KiB), skipped {skipped}, decisions {decisions}",
         state.rounds,
         state.cache_hit_bytes >> 20,
         state.miss_request_bytes >> 10,
@@ -3099,7 +3104,8 @@ fn reread_summary(state: &RereadPlayState) -> String {
         state.repeat.candidate_bytes >> 20,
         state.repeat.rounds,
         state.repeat.ranges,
-        state.repeat.returned_bytes >> 20
+        state.repeat.returned_bytes >> 20,
+        state.repeat.disk_bytes >> 10
     )
 }
 
@@ -3261,6 +3267,8 @@ fn absorb_outcome_into(state: &mut RereadPlayState, outcome: &RereadOutcome, now
         return OutcomeVerdict::Continue;
     }
     state.ticket = None;
+    let is_repeat_check = state.repeat.in_flight_generation == Some(outcome.generation);
+    state.repeat.in_flight_generation = None;
     state.previous = None;
     state.requested_done = state.requested_done.saturating_add(outcome.requested_bytes);
     state.round_elapsed_ms = state.round_elapsed_ms.saturating_add(outcome.elapsed_ms);
@@ -3282,6 +3290,7 @@ fn absorb_outcome_into(state: &mut RereadPlayState, outcome: &RereadOutcome, now
         *state.zero_reuse_streak.entry((range.file, range.offset)).or_default() += 1;
     }
     for range in &outcome.undecided_ranges {
+        let range = &if is_repeat_check { state.repeat.original_of(range) } else { *range };
         let streak = state.undecided_streak.entry((range.file, range.offset)).or_default();
         *streak += 1;
         if *streak >= REREAD_UNDECIDED_LIMIT {
@@ -3296,8 +3305,6 @@ fn absorb_outcome_into(state: &mut RereadPlayState, outcome: &RereadOutcome, now
     }
     // 적중으로 읽힌 범위는 새 순번과 확인 기록을 받고, 캐시에 없다고 판정된 범위는 확인 기록이 지워집니다 (순번은 그대로).
     let confirm = pick_confirm(state.round_start_lists.take(), state.round_end_lists.take());
-    let is_repeat_check = state.repeat.in_flight_generation == Some(outcome.generation);
-    state.repeat.in_flight_generation = None;
     for range in &outcome.hit_ranges {
         state.seqs.assign_keeping_confirm(range.file, range.offset, range.length, confirm);
         // 캐시에 올라왔다고 확인된 범위는 제외 목록에서 빼 후보로 돌립니다 (시작 때 캐시에 없어 제외됐던 범위도 나중에 게임이 읽어 올라오면 돌아옴).
@@ -3318,7 +3325,18 @@ fn absorb_outcome_into(state: &mut RereadPlayState, outcome: &RereadOutcome, now
         state.excluded_ranges.extend(outcome.search_excluded.iter().copied());
     }
     state.excluded_files.extend(outcome.excluded_files.iter().copied());
-    state.excluded_ranges.extend(outcome.excluded_ranges.iter().copied());
+    if is_repeat_check {
+        // 확인 회차의 미스는 표본 위치를 옮긴 범위가 아니라 원래 범위로 제외 목록에 돌려, 확인 횟수가 이어지고 같은 범위가 중복되지 않게 합니다.
+        for missed in &outcome.excluded_ranges {
+            let original = state.repeat.original_of(missed);
+            if !state.excluded_ranges.contains(&original) {
+                state.excluded_ranges.push(original);
+            }
+        }
+        state.repeat.settle(outcome.miss_bytes);
+    } else {
+        state.excluded_ranges.extend(outcome.excluded_ranges.iter().copied());
+    }
     if is_repeat_check {
         // 확인 회차의 범위는 한 바퀴의 대상이 아니므로 이어 읽을 구간 계산에 넣지 않습니다.
     } else if state.lap_active() {
@@ -3492,6 +3510,75 @@ mod tests {
         let order = crate::reread_rules::choose_ranges(&candidates, 64 * MIB, false, 64 * MIB, 8);
         assert_eq!(order[0].file, 1, "되풀이 범위가 첫 로딩보다 먼저");
         assert_eq!(order.iter().map(|range| range.length).sum::<u64>(), 7 * MIB);
+    }
+
+    /// 확인 회차 하나를 제외 목록 갱신까지 거쳐 돌립니다: 선택한 범위가 모두 캐시 미스라고 보고합니다. 고른 범위들을 돌려줍니다.
+    fn run_missing_check(play: &mut PlayState, set: &SetData, generation: u64, now_ms: u64) -> Vec<Range> {
+        let excluded = play.reread.excluded_ranges.clone();
+        let seqs = std::mem::take(&mut play.reread.seqs);
+        let probes = play.reread.repeat.select(set, &seqs, &excluded, &HashSet::new(), now_ms);
+        play.reread.seqs = seqs;
+        play.reread.ticket = Some(RereadTicket { generation, requested_bytes: Default::default(), disk_bytes: Default::default(), billed_bytes: Default::default() });
+        play.reread.repeat.in_flight_generation = Some(generation);
+        let outcome = RereadOutcome { generation, excluded_ranges: probes.clone(), miss_bytes: 4096 * probes.len() as u64, ..RereadOutcome::default() };
+        absorb_outcome_into(&mut play.reread, &outcome, now_ms);
+        probes
+    }
+
+    #[test]
+    fn a_range_that_keeps_missing_is_checked_at_most_three_times_at_new_pages_and_stays_one_excluded_entry() {
+        let set = repeat_test_set(Vec::new());
+        let mut play = bare_play("g");
+        let original = Range { file: 0, offset: 0, length: MIB, grade: 4 };
+        play.reread.excluded_ranges.push(original);
+        let mut starts = Vec::new();
+        for turn in 0..6 {
+            let probes = run_missing_check(&mut play, &set, 10 + turn, turn * REPEAT_CHECK_INTERVAL_MS);
+            starts.extend(probes.iter().map(|range| range.offset));
+            assert_eq!(play.reread.excluded_ranges, [original], "미스는 원래 범위로 돌아가고 중복되지 않음");
+        }
+        assert_eq!(starts, [0, 4096, 8192], "표본으로 올린 페이지를 다시 표본으로 쓰지 않고 3번을 넘지 않음");
+        assert_eq!(play.reread.repeat.disk_bytes, 3 * 4096);
+    }
+
+    #[test]
+    fn an_untried_repeat_range_that_misses_becomes_one_excluded_entry_and_counts_toward_the_same_limit() {
+        let set = repeat_test_set(vec![Range { file: 1, offset: 0, length: MIB, grade: 6 }]);
+        let mut play = bare_play("g");
+        let mut count = 0;
+        for turn in 0..6 {
+            count += run_missing_check(&mut play, &set, 20 + turn, turn * REPEAT_CHECK_INTERVAL_MS).len();
+        }
+        assert_eq!(count, 3);
+        assert_eq!(play.reread.excluded_ranges, [Range { file: 1, offset: 0, length: MIB, grade: 6 }]);
+    }
+
+    #[test]
+    fn checks_stop_alone_when_their_disk_bytes_reach_the_cap_and_a_long_range_is_checked_in_parts() {
+        let set = repeat_test_set(Vec::new());
+        let mut play = bare_play("g");
+        play.reread.excluded_ranges.push(Range { file: 0, offset: 0, length: 600 * MIB, grade: 4 });
+        let probes = run_missing_check(&mut play, &set, 30, 0);
+        assert_eq!(probes[0].length, REPEAT_CHECK_ROUND_BYTES, "한 회차의 바이트 상한보다 긴 범위는 앞부분만 확인");
+        play.reread.repeat.settle(REPEAT_CHECK_DISK_CAP_BYTES);
+        assert!(run_missing_check(&mut play, &set, 31, 10 * REPEAT_CHECK_INTERVAL_MS).is_empty(), "상한에 닿으면 확인만 멈춤");
+        assert!(!play.reread.stopped, "게임 중 캐시 유지 전체는 멈추지 않음");
+    }
+
+    #[test]
+    fn no_cache_check_is_issued_while_the_game_reads_heavily_such_as_during_a_load() {
+        let dir = temp_dir("repeat_check_load");
+        let stop = StopSignal::new();
+        let (mut engine, plan, mut play) = deferred_start_setup(&dir, &stop);
+        let game = plan.games.iter().find(|g| g.name == "Call of Duty").unwrap();
+        let set = repeat_test_set(Vec::new());
+        play.reread.excluded_ranges.push(Range { file: 0, offset: 0, length: MIB, grade: 4 });
+        play.reread.repeat.arm(0);
+        let sample = StandbySample { at_ms: 100_000, standby_pages: 1000, repurposed_pages: 0 };
+        assert!(!engine.start_repeat_check(&mut play, &plan, game, &set, None, sample, 100_000), "큰 읽기 중에는 확인하지 않음");
+        assert_eq!(play.reread.repeat.rounds, 0);
+        play.load = LoadMonitor::default();
+        assert!(engine.start_repeat_check(&mut play, &plan, game, &set, None, sample, 100_000), "큰 읽기가 없으면 이 주기를 확인에 씀 (여기서는 발행 직전 검사가 멈춤)");
     }
 
     #[test]

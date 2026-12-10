@@ -165,8 +165,8 @@ pub struct Engine<'a> {
     idle_keep: IdleKeep,
     /// 이 서비스가 시작된 시각 (FILETIME): 배경 재예열 간격은 이번 실행에서 끝난 예열만 기준으로 합니다.
     run_start_ft: u64,
-    /// 마지막으로 어떤 게임이든 플레이가 끝난 시각(FILETIME, 0 이면 이번 실행에서 없음): 배경 재예열을 다시 허용하는 조건에 씁니다.
-    last_play_end_ft: u64,
+    /// 게임마다 이번 실행에서 마지막으로 플레이가 끝난 시각(FILETIME, 없으면 이번 실행에서 끝난 적 없음): 그 게임의 배경 재예열을 다시 허용하는 조건에 씁니다.
+    last_play_end_ft: HashMap<String, u64>,
     /// 게임·작업마다 같은 사유로 이어서 멈춘 기록: 같은 줄이 로그를 채우지 않게 요약만 남기는 데 씁니다.
     stop_streaks: HashMap<(String, WaitAction), StopStreak>,
 }
@@ -650,7 +650,7 @@ impl<'a> Engine<'a> {
             bad_idle_only_logged: HashSet::new(),
             idle_keep: IdleKeep::default(),
             run_start_ft: filetime_now(),
-            last_play_end_ft: 0,
+            last_play_end_ft: HashMap::new(),
             stop_streaks: HashMap::new(),
         })
     }
@@ -1226,7 +1226,7 @@ impl<'a> Engine<'a> {
         play.record.fast_exit = fast_exit;
         play.record.ran_seconds = ran_ms as f64 / 1000.0;
         self.ledger.note_play_end(game, fast_exit, false);
-        self.note_play_end_for_rewarm();
+        self.note_play_end_for_rewarm(game);
         self.bill_reread_requests(&mut play);
         self.save_ledger();
         let has_in_flight = self.reread_worker.as_ref().is_some_and(RereadWorker::has_round_in_flight);

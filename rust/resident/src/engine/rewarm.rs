@@ -29,12 +29,12 @@ impl Engine<'_> {
     }
 
     /// 자동 재예열 요청(캐시 점검, 게임이 없을 때의 유지)을 지금 낼 수 없는 사유 (없으면 None): 오늘 배경 예열 횟수를 다 썼거나,
-    /// 마지막으로 완료한 예열 뒤 서비스가 다시 시작되지도, 범위 목록(`set_fingerprint`)이 바뀌지도, 플레이가 끝나지도 않았을 때입니다.
+    /// 마지막으로 완료한 예열 뒤 서비스가 다시 시작되지도, 범위 목록(`set_fingerprint`)이 바뀌지도, 그 게임의 플레이가 끝나지도 않았을 때입니다.
     pub(super) fn rewarm_request_blocker(&self, game: &str, set_fingerprint: u64) -> Option<&'static str> {
         let state = self.ledger.rewarm(game);
         if state.daily_limit_reached() {
             Some("background_prewarm_daily_limit")
-        } else if !state.may_prewarm_again(self.run_start_ft, self.last_play_end_ft, set_fingerprint) {
+        } else if !state.may_prewarm_again(self.run_start_ft, self.last_play_end_ft.get(game).copied().unwrap_or(0), set_fingerprint) {
             Some("rewarm_done_since_last_play")
         } else {
             None
@@ -53,9 +53,9 @@ impl Engine<'_> {
         self.save_ledger();
     }
 
-    /// 플레이가 끝났음을 적습니다: 그 뒤에는 모든 게임의 배경 재예열이 한 번씩 다시 허용됩니다.
-    pub(super) fn note_play_end_for_rewarm(&mut self) {
-        self.last_play_end_ft = filetime_now();
+    /// 그 게임의 플레이가 끝났음을 적습니다: 그 뒤에는 그 게임의 배경 재예열만 한 번 다시 허용됩니다. 다른 게임의 재예열에는 영향이 없습니다.
+    pub(super) fn note_play_end_for_rewarm(&mut self, game: &str) {
+        self.last_play_end_ft.insert(game.to_string(), filetime_now());
     }
 
     /// 예열·캐시 점검이 끝났을 때 개별 로그 줄을 남길지 정합니다. `reason` 은 `disk_busy` 로 멈춘 사유이고, 다른 결과이면 None 입니다.
@@ -124,9 +124,11 @@ mod tests {
         assert_eq!(engine.rewarm_request_blocker("B", 1), None, "다른 게임에는 영향 없음");
         // 범위 목록이 바뀌면 다시 허용
         assert_eq!(engine.rewarm_request_blocker("A", 2), None);
-        // 마지막 완료 뒤 어떤 게임이든 플레이가 끝나면 다시 허용
+        // 마지막 완료 뒤 그 게임의 플레이가 끝나면 다시 허용, 다른 게임의 플레이 끝은 허용하지 않음
         std::thread::sleep(std::time::Duration::from_millis(5));
-        engine.note_play_end_for_rewarm();
+        engine.note_play_end_for_rewarm("B");
+        assert_eq!(engine.rewarm_request_blocker("A", 1), Some("rewarm_done_since_last_play"));
+        engine.note_play_end_for_rewarm("A");
         assert_eq!(engine.rewarm_request_blocker("A", 1), None);
         // 다시 완료하면 또 막힘
         std::thread::sleep(std::time::Duration::from_millis(5));

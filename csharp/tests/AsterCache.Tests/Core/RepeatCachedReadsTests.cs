@@ -149,7 +149,10 @@ public sealed class RepeatCachedReadsTests : IDisposable
         ], (_, _) => true);
         var exclusions = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
         {
-            [GamePath] = null, [@"D:\Games\sparse.bin"] = null, [@"D:\Games\changed.bin"] = null, [@"D:\Games\volatile.bin"] = "volatile",
+            [GamePath] = null,
+            [@"D:\Games\sparse.bin"] = null,
+            [@"D:\Games\changed.bin"] = null,
+            [@"D:\Games\volatile.bin"] = "volatile",
         };
         ResidentPlanFileInfo? Info(string path) => path switch
         {

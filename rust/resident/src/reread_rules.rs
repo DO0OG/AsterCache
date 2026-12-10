@@ -89,6 +89,8 @@ pub enum CandidateCohort {
     FirstLoad,
     Released,
     Match,
+    /// 이전 플레이에서 캐시를 거쳐 되풀이해 읽힌 범위: 예열 여부와 무관하며 다른 묶음보다 먼저 지킵니다.
+    Repeat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -598,11 +600,12 @@ pub fn choose_ranges(candidates: &[RereadCandidate], standby_bytes: u64, first_l
     choose_ranges_with_deferred(candidates, standby_bytes, first_long_load_ended, round_bytes, max_files).ranges
 }
 
-/// 로딩 단계 묶음의 읽기 순서: 첫 긴 로딩이 끝나기 전에는 첫 로딩·해제 구간이, 끝난 뒤에는 경기 중 로딩 구간이 먼저입니다.
+/// 로딩 단계 묶음의 읽기 순서: 되풀이 읽기 범위가 가장 먼저이고, 첫 긴 로딩이 끝나기 전에는 첫 로딩·해제 구간이, 끝난 뒤에는 경기 중 로딩 구간이 먼저입니다.
 fn cohort_rank(first_long_load_ended: bool, cohort: CandidateCohort) -> u8 {
     match (first_long_load_ended, cohort) {
-        (false, CandidateCohort::FirstLoad | CandidateCohort::Released) | (true, CandidateCohort::Match) => 0,
-        (false, CandidateCohort::Match) | (true, CandidateCohort::FirstLoad | CandidateCohort::Released) => 1,
+        (_, CandidateCohort::Repeat) => 0,
+        (false, CandidateCohort::FirstLoad | CandidateCohort::Released) | (true, CandidateCohort::Match) => 1,
+        (false, CandidateCohort::Match) | (true, CandidateCohort::FirstLoad | CandidateCohort::Released) => 2,
     }
 }
 

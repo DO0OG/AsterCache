@@ -25,6 +25,18 @@ pub const SET_MAX_RANGES: usize = 16_384;
 pub const MATCH_RANGES_CAP_BYTES: u64 = 512 * MIB;
 /// 범위 오프셋의 배수 (형식 문서 7절).
 pub const RANGE_ALIGN: u64 = 4096;
+/// 계획 파일 `set.repeat_only` (이전 플레이에서 캐시를 거쳐 되풀이해 읽힌 범위) 의 범위 수와 합계 상한.
+pub const REPEAT_MAX_RANGES: usize = 16_384;
+pub const REPEAT_CAP_BYTES: u64 = 1024 * MIB;
+/// 되풀이 읽기 범위·밀려난 범위가 캐시에 올라왔는지 다시 확인하는 간격, 한 번에 확인하는 범위 수, 범위마다 확인하는 최대 횟수,
+/// 확인 회차의 범위 바이트 상한, 확인 때마다 앞으로 옮기는 표본 위치 단위, 확인할 가치가 있는 가장 작은 남은 조각.
+/// 확인 한 번은 범위마다 4 KiB 표본 하나(캐시에 없으면 그만큼만 디스크로 감)이며, 기존 미스 시간 한도·하루 예산·플레이 요청 총량 상한을 그대로 거칩니다.
+pub const REPEAT_CHECK_INTERVAL_MS: u64 = 45_000;
+pub const REPEAT_CHECK_MAX_RANGES: usize = 16;
+pub const REPEAT_CHECK_MAX_ATTEMPTS: u32 = 3;
+pub const REPEAT_CHECK_ROUND_BYTES: u64 = 256 * MIB;
+pub const REPEAT_PROBE_STEP_BYTES: u64 = 4096;
+pub const REPEAT_MIN_PIECE_BYTES: u64 = 64 * KIB;
 
 // ---- R-1 계획 파일 ----
 /// 계획 파일을 확인하는 주기 (형식 문서 8절).

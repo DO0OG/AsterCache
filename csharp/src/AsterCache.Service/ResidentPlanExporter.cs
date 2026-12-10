@@ -274,6 +274,20 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                 }
             }
 
+            // 이전 플레이에서 캐시를 거쳐 되풀이해 읽힌 범위 (게임 중 캐시 유지가 가장 먼저 지킴): 게임이 고쳐 쓰는 가변 파일은 뺍니다.
+            RepeatCachedList? repeatReads = noSetReason is null && traceAllowed ? RepeatCachedStore.Read(RepeatCachedStore.PathFor(AutoTracer.RawTracePath(game))) : null;
+            Dictionary<string, string?>? repeatExclusions = null;
+            if (repeatReads is { Blocks.Count: > 0 })
+            {
+                IReadOnlyDictionary<string, string> repeatMarks = AutoTracer.ReadVolatile(AutoTracer.VolatilePath(game));
+                repeatExclusions = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+                foreach (string path in repeatReads.Files.Keys)
+                {
+                    cachedPaths.Add(path);
+                    repeatExclusions[path] = VolatileFiles.Reason(path, repeatMarks);
+                }
+            }
+
             IReadOnlySet<uint>? disks;
             try
             {
@@ -310,7 +324,9 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
                 idleLiftExclusions,
                 final => info?.Invoke($"{game.Name}: {WaitFinalLine(final)}"),
                 waitExclusions,
-                staleMarked));
+                staleMarked,
+                repeatReads,
+                repeatExclusions));
         }
 
         source.Retain(cachedPaths);
@@ -483,6 +499,7 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
             return bytes;
         }
 
+        bytes = FitRepeatOnly(document, bytes, startRereadBytes, games);
         JObject[] withIdle = [.. games.OfType<JObject>().Where(g => g.TryGetValue("set", out object? set) && set is JObject s && s.ContainsKey("idle_only"))
             .OrderBy(g => g.TryGetValue("last_play_end_filetime", out object? end) && end is long at ? at : long.MinValue)];
         if (withIdle.Length > 0)
@@ -545,6 +562,25 @@ public sealed class ResidentPlanExporter(string dataDir, string configPath, Func
             {
                 break;
             }
+        }
+
+        return bytes;
+    }
+
+    /// 계획 파일이 경계 (startRereadBytes) 를 넘으면 되풀이 읽기 항목 (set.repeat_only) 을 마지막 플레이가 가장 오래된 게임부터 버립니다 (부가 항목이라 가장 먼저 줄임).
+    private static byte[] FitRepeatOnly(JObject document, byte[] bytes, long startRereadBytes, List<object?> games)
+    {
+        JObject[] withRepeat = [.. games.OfType<JObject>().Where(g => g.TryGetValue("set", out object? set) && set is JObject s && s.ContainsKey("repeat_only"))
+            .OrderBy(g => g.TryGetValue("last_play_end_filetime", out object? end) && end is long at ? at : long.MinValue)];
+        foreach (JObject game in withRepeat)
+        {
+            if (bytes.Length <= startRereadBytes)
+            {
+                break;
+            }
+
+            _ = ((JObject)game["set"]!).Remove("repeat_only");
+            bytes = Serialize(document);
         }
 
         return bytes;

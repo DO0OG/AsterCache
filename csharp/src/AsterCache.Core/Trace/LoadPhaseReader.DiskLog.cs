@@ -57,6 +57,7 @@ public static partial class LoadPhaseReader
             }
 
             wait?.Add(log.Stem, WaitRecord(opened.Log, opened.Learning, table, cancelled, out reason), reason);
+            wait?.AddRepeat(RepeatRecordOf(opened.Log, opened.Learning, cancelled));
         }
 
         wait?.OrderByStart();

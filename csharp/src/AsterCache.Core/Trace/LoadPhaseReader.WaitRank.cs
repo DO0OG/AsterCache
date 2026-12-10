@@ -7,6 +7,17 @@ public sealed class LoadPhaseWaitLogs
 
     public List<(string Id, string Reason)> Skipped { get; } = [];
 
+    /// 같은 읽기 기록에서 모은 플레이별 되풀이 읽기 블록 (RepeatCachedMerger.Merge 의 입력, 같은 세션은 한 번만).
+    public List<RepeatCachedPlay> Repeat { get; } = [];
+
+    internal void AddRepeat(RepeatCachedPlay play)
+    {
+        if (!Repeat.Any(other => other.SessionId == play.SessionId))
+        {
+            Repeat.Add(play);
+        }
+    }
+
     internal void Add(string id, LoadPhasePlayRecord? play, string? reason)
     {
         if (play is null)

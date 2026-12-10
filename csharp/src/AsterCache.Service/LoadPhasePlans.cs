@@ -416,6 +416,29 @@ internal static class LoadPhasePlans
         ? "wait-ranked ranges: left out of the total wait score: " + string.Join(", ", leftOut.Select(item => string.Create(CultureInfo.InvariantCulture, $"{item.ScoreUs / summary.TotalScoreUs * 100:0.0}% {item.Reason}")))
         : null;
 
+    /// 읽기 기록에서 학습한 플레이별 되풀이 읽기 블록을 합쳐 게임별 파일로 저장합니다 (쓸 수 있는 읽기 기록이 하나도 없으면 기존 파일을 그대로 두고 null, 쓸 블록이 없으면 파일을 지움). 로그 한 줄을 돌려줍니다.
+    /// 스파스 파일은 캐시에 있어도 디스크에서 다시 읽히므로 유지 효과가 없어 뺍니다. 지금 파일의 크기·수정 시각이 읽을 때와 다른 파일도 뺍니다.
+    internal static string? RebuildRepeatCached(GameSettings g, IReadOnlyList<RepeatCachedPlay> plays, Func<string, bool> isSparse, Func<string, LoadRefillFileStat?> stat, DateTimeOffset now)
+    {
+        string path = RepeatCachedStore.PathFor(AutoTracer.RawTracePath(g));
+        if (plays.Count == 0)
+        {
+            return null; // 쓸 수 있는 읽기 기록이 없으면 기존 파일을 그대로 둠
+        }
+
+        RepeatCachedList list = RepeatCachedMerger.Merge(plays, (file, generation) => !isSparse(file) && stat(file) is { } now1 && now1.Size == generation.Size && now1.MTimeTicks == generation.MTimeTicks);
+        if (list.Blocks.Count == 0)
+        {
+            File.Delete(path);
+        }
+        else
+        {
+            RepeatCachedStore.Write(path, list, now);
+        }
+
+        return string.Create(CultureInfo.InvariantCulture, $"repeated cached reads built from {list.Plays} plays: {list.Blocks.Count} blocks/{list.Bytes / (double)(1 << 20):0.0} MiB in {list.Files.Count} files");
+    }
+
     /// 플레이 기록으로 범위 목록 파일을 다시 만들어 저장하고 (구간을 가진 키가 없으면 낡은 파일을 지움) 로그 줄들을 돌려줍니다.
     /// sessionId 가 있으면 그 세션 (방금 끝난 플레이) 의 구간마다 처음 읽을 때 메모리에 있던 비율 (prewarm-eval 과 같은 계산, 같은 입력 필터) 한 줄도 냅니다.
     /// keepIfEmpty 가 참이면 (이전 버전의 범위 목록을 읽어 온 직후 다시 만드는 경우) 구간을 하나도 만들지 못해도 기존 파일을 지우지 않습니다.
@@ -578,6 +601,11 @@ internal static class LoadPhasePlans
         if (volatileLine is not null)
         {
             lines.Add(volatileLine);
+        }
+
+        if (RebuildRepeatCached(g, wait.Repeat, IsSparse, Stat, now) is { } repeatLine)
+        {
+            lines.Add(repeatLine);
         }
 
         if (sessionId is null)

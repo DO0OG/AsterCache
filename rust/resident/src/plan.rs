@@ -1,7 +1,8 @@
 //! 계획 파일 읽기와 검증 (형식 문서 2·4~8절). 운영체제를 부르지 않는 순수 코드입니다.
 
 use crate::constants::{
-    HOLD_FLOOR_MAX_MIB, HOLD_FLOOR_MIN_MIB, HOLD_SET_CAP_BYTES, MATCH_RANGES_CAP_BYTES, MAX_GRADE, PLAN_FORMAT, PLAN_MAX_BYTES, PLAN_VERSION, RANGE_ALIGN, SET_CAP_BYTES, SET_MAX_RANGES,
+    HOLD_FLOOR_MAX_MIB, HOLD_FLOOR_MIN_MIB, HOLD_SET_CAP_BYTES, MATCH_RANGES_CAP_BYTES, MAX_GRADE, PLAN_FORMAT, PLAN_MAX_BYTES, PLAN_VERSION, RANGE_ALIGN, REPEAT_CAP_BYTES, REPEAT_MAX_RANGES,
+    SET_CAP_BYTES, SET_MAX_RANGES,
 };
 use serde::{Deserialize, Deserializer};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -84,6 +85,18 @@ pub struct IdleOnly {
     pub problem: Option<String>,
 }
 
+/// 이전 플레이에서 캐시를 거쳐 되풀이해 읽힌 범위 (선택 필드 `repeat_only`): 게임 중 캐시 유지가 서비스가 예열했는지와 무관하게 가장 먼저 지킵니다.
+/// 파일 표는 기존 범위 목록과 따로 두며, 같은 파일이 양쪽에 있어도 됩니다 (겹침은 파일 ID 로 가림).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepeatOnly {
+    pub files: Vec<SetFile>,
+    pub ranges: Vec<Range>,
+    /// 항목을 버렸을 때의 사유 (한 줄 로그용).
+    pub problem: Option<String>,
+    /// `SetData::with_repeat` 로 파일 표를 기존 범위 목록 뒤에 이은 복사본인가: 그러면 `ranges` 의 파일 번호가 이은 표 기준입니다.
+    pub merged: bool,
+}
+
 /// 검증을 통과한 첫 로딩 범위 목록. `ranges` 는 물리 위치 순서 그대로입니다.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetData {
@@ -100,6 +113,8 @@ pub struct SetData {
     pub match_ranges_problem: Option<String>,
     /// 게임이 실행 중이 아닐 때만 예열하는 선택 항목. 없거나 잘못되면 비어 있고 그 밖의 범위 목록은 그대로입니다.
     pub idle: IdleOnly,
+    /// 이전 플레이에서 되풀이해 읽힌 범위. 없거나 잘못되면 비어 있고 그 밖의 범위 목록은 그대로입니다.
+    pub repeat: RepeatOnly,
     /// 내용이 바뀌었는지 가리는 지문 (`generation` 이 바뀐 뒤 범위 목록이 같은지 볼 때 씀).
     pub fingerprint: u64,
 }
@@ -186,6 +201,22 @@ impl SetData {
         copy.files.extend(self.idle.files.iter().cloned());
         copy.ranges.extend(self.idle.ranges.iter().map(|r| Range { file: base + r.file, ..*r }));
         copy.bytes = copy.ranges.iter().map(|r| r.length).sum();
+        copy
+    }
+
+    /// 되풀이 읽기 범위의 파일을 기존 파일 표 뒤에 이어 붙인 복사본 (게임 중 캐시 유지 전용: 파일 번호가 기존 범위 목록과 겹치지 않음). 이미 이은 복사본이면 그대로 돌려줍니다.
+    pub fn with_repeat(&self) -> SetData {
+        let mut copy = self.clone();
+        if copy.repeat.merged || copy.repeat.ranges.is_empty() {
+            return copy;
+        }
+
+        let base = copy.files.len();
+        copy.files.extend(self.repeat.files.iter().cloned());
+        for range in &mut copy.repeat.ranges {
+            range.file += base;
+        }
+        copy.repeat.merged = true;
         copy
     }
 
@@ -320,6 +351,16 @@ struct RawSet {
     /// 선택 필드: 타입이 틀려도 범위 목록 전체 파싱을 실패시키지 않습니다.
     #[serde(default)]
     idle_only: Option<serde_json::Value>,
+    /// 선택 필드: 타입이 틀려도 범위 목록 전체 파싱을 실패시키지 않습니다.
+    #[serde(default)]
+    repeat_only: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct RawRepeatOnly {
+    files: Vec<RawIdleFile>,
+    /// [파일 번호, 오프셋, 길이, 등급]
+    ranges: Vec<[u64; 4]>,
 }
 
 #[derive(Deserialize)]
@@ -500,6 +541,11 @@ fn convert_set(raw: RawSet, roots: &[String]) -> Result<SetData, String> {
         }
     };
 
+    let repeat = match raw.repeat_only {
+        None | Some(serde_json::Value::Null) => RepeatOnly::default(),
+        Some(value) => convert_repeat_only(value, roots).unwrap_or_else(|why| RepeatOnly { problem: Some(format!("invalid repeat_only ignored ({why})")), ..RepeatOnly::default() }),
+    };
+
     let fingerprint = fingerprint(raw.built_at_filetime, raw.bytes, roots, &files, &ranges, &match_ranges);
     Ok(SetData {
         source: raw.source,
@@ -512,8 +558,50 @@ fn convert_set(raw: RawSet, roots: &[String]) -> Result<SetData, String> {
         match_ranges,
         match_ranges_problem,
         idle,
+        repeat,
         fingerprint,
     })
+}
+
+/// 되풀이 읽기 항목을 기존 범위와 같은 검사 (4 KiB 정렬·파일 길이·등급·허용 루트·겹침) 로 읽습니다. 범위 수와 합계가 상한을 넘으면 항목 전체를 버립니다.
+fn convert_repeat_only(value: serde_json::Value, roots: &[String]) -> Result<RepeatOnly, String> {
+    let raw: RawRepeatOnly = serde_json::from_value(value).map_err(|e| format!("invalid repeat_only item: {e}"))?;
+    if raw.ranges.len() > REPEAT_MAX_RANGES {
+        return Err(format!("{} ranges is over the {REPEAT_MAX_RANGES} range limit", raw.ranges.len()));
+    }
+    let mut files = Vec::with_capacity(raw.files.len());
+    for f in raw.files {
+        let file_ref = parse_file_ref(&f.file_ref).ok_or_else(|| format!("bad file_ref {}", f.file_ref))?;
+        let in_roots = is_clean_absolute(&f.path) && roots.iter().any(|r| is_under(&f.path, r));
+        if files.iter().any(|other: &SetFile| other.file_ref == file_ref || normalize_path(&other.path) == normalize_path(&f.path)) {
+            return Err(format!("repeat_only file {} is listed twice", f.path));
+        }
+        files.push(SetFile { path: f.path, file_ref, length: f.length, mtime_filetime: f.mtime_filetime, in_roots, hold: false, change_time: f.change_time_filetime });
+    }
+
+    let mut ranges = Vec::with_capacity(raw.ranges.len());
+    let mut total = 0u64;
+    for [file, offset, length, grade] in raw.ranges {
+        let Some(entry) = files.get(file as usize) else {
+            return Err(format!("repeat_only range file index {file} is out of the file list"));
+        };
+        if offset % RANGE_ALIGN != 0 || length == 0 || offset.checked_add(length).map_or(true, |end| end > entry.length) {
+            return Err(format!("repeat_only range [{file}, {offset}, {length}] is outside the file (length {})", entry.length));
+        }
+        if grade > u64::from(MAX_GRADE) {
+            return Err(format!("repeat_only range [{file}, {offset}, {length}, {grade}] has a grade over {MAX_GRADE}"));
+        }
+        total = total.checked_add(length).ok_or("repeat_only total overflows")?;
+        ranges.push(Range { file: file as usize, offset, length, grade: grade as u8 });
+    }
+
+    if total > REPEAT_CAP_BYTES {
+        return Err(format!("repeat_only total {total} is over {REPEAT_CAP_BYTES}"));
+    }
+    if has_overlap(&ranges) {
+        return Err("repeat_only ranges overlap inside a file".into());
+    }
+    Ok(RepeatOnly { files, ranges, problem: None, merged: false })
 }
 
 /// 게임이 실행 중이 아닐 때만 예열하는 항목을 기존 범위와 같은 검사(4 KiB 정렬·파일 길이·허용 루트·겹침)로 읽습니다. 기존 범위 목록의 파일과 같은 파일이 있으면 항목 전체를 버립니다.
@@ -1056,6 +1144,38 @@ mod tests {
         assert!(warm.match_ranges.is_empty());
         assert_eq!(warm.bytes, 1_118_208, "ranges 와 match_ranges 합집합만 올립니다");
         assert!(warm.ranges.iter().any(|range| range.file == 0 && range.offset == 1_048_576 && range.length == 4096 && range.grade == 5));
+    }
+
+    #[test]
+    fn repeat_only_is_optional_validated_like_ranges_and_dropped_alone_when_invalid() {
+        let mut v = example();
+        assert!(parse_value(&v).unwrap().games[0].set.as_ref().unwrap().repeat.ranges.is_empty(), "필드가 없으면 비어 있음");
+        let root = v["games"][0]["allowed_roots"][0].as_str().unwrap().to_string();
+        let path = format!("{root}\\repeat.pak");
+        v["games"][0]["set"]["repeat_only"] = json!({
+            "files": [{"path": path, "file_ref": "0x00000000000000aa", "length": 4_194_304, "mtime_filetime": 5}],
+            "ranges": [[0, 4096, 65536, 7], [0, 131072, 65536, 3]],
+        });
+        let plan = parse_value(&v).unwrap();
+        let set = plan.games[0].set.as_ref().unwrap();
+        assert!(set.repeat.problem.is_none());
+        assert_eq!(set.repeat.ranges.len(), 2);
+        assert!(!set.repeat.merged);
+        let merged = set.with_repeat();
+        let base = set.files.len();
+        assert!(merged.repeat.merged && merged.files.len() == base + 1);
+        assert!(merged.repeat.ranges.iter().all(|range| range.file == base), "파일 번호가 이은 표 기준으로 바뀜");
+        assert_eq!(merged.with_repeat().files.len(), base + 1, "두 번 이어도 한 번만");
+        assert_eq!(merged.fingerprint, set.fingerprint, "지문은 바뀌지 않음");
+
+        v["games"][0]["set"]["repeat_only"]["ranges"] = json!([[0, 4096, 65536, 7], [0, 8192, 65536, 3]]);
+        let bad = parse_value(&v).unwrap();
+        let bad_set = bad.games[0].set.as_ref().expect("나머지 범위 목록은 그대로");
+        assert!(bad_set.repeat.ranges.is_empty() && bad_set.repeat.problem.as_deref().unwrap().contains("overlap"));
+        v["games"][0]["set"]["repeat_only"]["ranges"] = json!([[0, 4096, 4_194_304, 7]]);
+        assert!(parse_value(&v).unwrap().games[0].set.as_ref().unwrap().repeat.problem.as_deref().unwrap().contains("outside the file"));
+        v["games"][0]["set"]["repeat_only"] = json!("not an object");
+        assert!(parse_value(&v).unwrap().games[0].set.as_ref().unwrap().repeat.problem.is_some());
     }
 
     #[test]

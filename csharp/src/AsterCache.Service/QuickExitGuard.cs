@@ -125,7 +125,7 @@ public sealed class QuickExitGuard
 
         if (notice is not null)
         {
-            SafeLog(LogLevel.Info, notice);
+            SafeLog(LogLevel.Warn, notice); // 휴면으로 바뀔 때 한 번만 경고
         }
 
         QueueBackground(() => AttachDrivers(game, session.Id));
@@ -298,7 +298,7 @@ public sealed class QuickExitGuard
                         ? new QuickExitEffect(game, effectVersion, end, state.Count, [.. state.Runs], state.BackedOff,
                             state.NormalDrivers, FirstQuick: true, Clear: true)
                         : new QuickExitEffect(game, effectVersion, end, state.Count, [.. state.Runs], state.BackedOff,
-                            state.NormalDrivers, FirstQuick: false, Clear: false, SecondQuick: true);
+                            state.NormalDrivers, FirstQuick: false, Clear: false, SecondQuick: true, Dormant: session.Dormant);
                     break;
                 case QuickExitKind.Between:
                     if (session.BackOff)
@@ -428,7 +428,7 @@ public sealed class QuickExitGuard
             + "; new kernel drivers since the last normal run: " + DriverText(newDrivers, effect.NormalDrivers is null, current is null);
         ApplyNotice(effect, () =>
         {
-            SafeLog(LogLevel.Warn, warning);
+            SafeLog(effect.Dormant ? LogLevel.Debug : LogLevel.Warn, warning); // 휴면 진입 때 한 번 남긴 뒤의 실행은 줄마다 경고하지 않음
             _env.Notify(effect.Game, new QuickExitRecord(effect.Count, effect.Runs, effect.At, effect.BackedOff ?? BackedOffResult.None,
                 newDrivers is null ? null : [.. newDrivers.Select(d => d.Name)]));
         });
@@ -632,5 +632,5 @@ public sealed class QuickExitGuard
 
     private sealed record QuickExitEffect(string Game, long Version, DateTimeOffset At, int Count, IReadOnlyList<int> Runs,
         string? BackedOff, IReadOnlyList<KernelDriver>? NormalDrivers, bool FirstQuick, bool Clear,
-        int? LaunchSeconds = null, IReadOnlyList<KernelDriver>? Added = null, bool SecondQuick = false);
+        int? LaunchSeconds = null, IReadOnlyList<KernelDriver>? Added = null, bool SecondQuick = false, bool Dormant = false);
 }

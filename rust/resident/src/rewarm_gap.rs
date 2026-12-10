@@ -41,7 +41,7 @@ impl RewarmGap {
     }
 
     /// 배경 재예열 요청을 지금 내도 되는가. 완료한 적이 없거나, 이번 실행(`run_start_filetime`) 이전의 완료이거나, 범위 목록이 바뀌었거나,
-    /// 마지막 완료 뒤 플레이가 끝났으면(`last_play_end_filetime`) 허용합니다.
+    /// 마지막 완료 뒤 그 게임의 플레이가 끝났으면(`last_play_end_filetime`, 다른 게임의 것은 넘기지 않음) 허용합니다.
     pub fn may_prewarm_again(&self, run_start_filetime: u64, last_play_end_filetime: u64, current_set_fingerprint: u64) -> bool {
         let end = self.last_prewarm_end_filetime;
         end == 0 || end < run_start_filetime || self.set_fingerprint != current_set_fingerprint || last_play_end_filetime > end

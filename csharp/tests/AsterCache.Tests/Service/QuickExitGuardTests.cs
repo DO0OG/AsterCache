@@ -78,6 +78,17 @@ public sealed class QuickExitGuardTests
     }
 
     [Fact]
+    public void DormantRunsLeaveOnlyOneWarningAndTheLaterQuickExitsAreBelowInfo()
+    {
+        QuickExitGuard guard = Make();
+        QuickRuns(guard, QuickExitRule.DormantStreak + 5, auto: true);
+
+        Assert.Single(_log.Lines, l => l.StartsWith("Warn: cod: quick exit 5 in a row; treated as not a game", StringComparison.Ordinal)); // 휴면 진입 줄
+        Assert.Equal(QuickExitRule.DormantStreak - 1, _log.Lines.Count(l => l.StartsWith("Warn: cod: quick exit ", StringComparison.Ordinal) && l.Contains("runs ", StringComparison.Ordinal))); // 휴면 전의 2~5번째 종료 요약
+        Assert.Contains(_log.Lines, l => l.StartsWith("Debug: cod: quick exit 10 in a row (runs", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void ManuallyRegisteredGameNeverGoesDormant()
     {
         QuickExitGuard guard = Make();

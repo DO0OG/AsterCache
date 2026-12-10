@@ -33,7 +33,9 @@ public sealed record ResidentPlanGameInput(
     IReadOnlyDictionary<string, string?>? IdleLiftExclusions = null,
     Action<LoadPhaseWaitFinal>? OnWaitFinal = null,
     IReadOnlyDictionary<string, string?>? WaitRankedExclusions = null,
-    IReadOnlySet<string>? StaleMarkedPaths = null);
+    IReadOnlySet<string>? StaleMarkedPaths = null,
+    RepeatCachedList? RepeatReads = null,
+    IReadOnlyDictionary<string, string?>? RepeatExclusions = null);
 
 public sealed record ResidentPlanInput(
     long Generation,
@@ -51,7 +53,7 @@ public sealed record ResidentPlanInput(
 /// WaitRankedExclusions 는 대기 시간 순위 후보에만 쓰는 HoldExclusions 입니다 (같은 모양, 없으면 HoldExclusions 를 그대로 씀): 낡은 변경 표시만으로는 후보를 제외하지 않습니다.
 /// StaleMarkedPaths 는 낡은 변경 표시만 있어 이 예외로 후보가 된 경로입니다: 범위 목록 파일에 저장된 파일 ID 와 ChangeTime 이 둘 다 있고 지금 파일에서 새로 조회한 값과 같아야 쓰며, 하나라도 없거나 다르면 뺍니다.
 /// IdleLiftExclusions 는 게임이 실행 중이 아닐 때만 예열하는 범위 (게임이 쓰는 파일을 게임이 실행 중이 아닐 때만 예열함, 계획 파일 set.idle_only) 에 넣을 수 있는 경로 → 뺄 사유 (null 이면 넣을 수 있음, 목록에 없으면 뺌) 이고, null 이면 그 범위를 만들지 않습니다.</summary>
-public static class ResidentPlanBuilder
+public static partial class ResidentPlanBuilder
 {
     /// 상주 서비스가 받는 범위 오프셋의 정렬 단위 (rust/resident/src/plan.rs RANGE_ALIGN).
     private const long RangeAlign = 4096;
@@ -125,6 +127,11 @@ public static class ResidentPlanBuilder
         CapabilityDecision startTouch = DecideBoth(CapabilityFeature.ResidentStartTouch, game.RegisteredAntiCheat, game.DetectedAntiCheat);
         CapabilityDecision hold = DecideBoth(CapabilityFeature.ResidentHold, game.RegisteredAntiCheat, game.DetectedAntiCheat);
         (JObject? set, string? noSetReason) = BuildSet(plan, game, trace.Outcome == CapabilityOutcome.Allow, fileInfo, headBytes, layout, fileAllowed, cancelled);
+        if (set is not null && trace.Outcome == CapabilityOutcome.Allow && hold.Outcome == CapabilityOutcome.Allow && BuildRepeatOnly(game, fileInfo, fileAllowed, cancelled) is { } repeatOnly)
+        {
+            set.Add("repeat_only", repeatOnly);
+        }
+
 
         bool idle = set is not null && baseline.Outcome == CapabilityOutcome.Allow && game.LegacyPrewarmEnabled;
         // 옛 예열 범위로 만든 범위 목록은 매핑 유지용 제외 판정(캐시 없는 읽기, 순위 뒤 수정)을 거치지 않으므로 게임이 실행된 뒤에는 매핑하지 않습니다.

@@ -15,6 +15,7 @@ pub mod plan_io;
 pub mod plan_watch;
 pub mod probe_rules;
 pub mod records;
+pub mod repeat_keep;
 pub mod reread_rules;
 pub mod rewarm_gap;
 pub mod stop;

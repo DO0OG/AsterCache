@@ -171,6 +171,19 @@ pub struct PlayRecord {
     pub reread_lap_guard_ends: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reread_resume_rounds: Option<u32>,
+    /// 이전 플레이에서 되풀이해 읽힌 범위: 계획이 담은 바이트, 후보였던 바이트 합과 실제 고른(유지한) 바이트 합, 캐시에 올라왔는지 확인한 회차·범위 수, 확인에서 적중해 후보로 돌아온 바이트.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_repeat_plan_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_candidate_repeat_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_kept_repeat_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_repeat_check_rounds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_repeat_check_ranges: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread_repeat_returned_bytes: Option<u64>,
 }
 
 /// 게임 중 회차나 경계 찾기가 끝날 때마다 `reread_rounds.jsonl` 에 한 줄.
@@ -219,6 +232,9 @@ pub struct RereadRoundLine {
     pub lap_target_bytes: u64,
     pub lap_processed_bytes: u64,
     pub lap_guard_ends: u32,
+    /// 이 회차가 고른 범위 가운데 이전 플레이에서 되풀이해 읽힌 범위에서 온 바이트와, 이 플레이에서 그 범위에서 지금까지 고른 바이트의 합.
+    pub kept_repeat_bytes: u64,
+    pub kept_repeat_total_bytes: u64,
     /// 경계 찾기를 하지 않는 때라 연속 미스에서 멈추지 않고 계속 읽은 횟수.
     pub surge_continued: u32,
     /// 대기 목록의 우선순위(0~7)별 페이지 수와 재사용 누계: 기록만 하고 판정에는 쓰지 않습니다. 조회에 실패하면 없음.
@@ -407,6 +423,8 @@ mod tests {
             lap_target_bytes: 100,
             lap_processed_bytes: 40,
             lap_guard_ends: 1,
+            kept_repeat_bytes: 16,
+            kept_repeat_total_bytes: 17,
             surge_continued: 1,
             standby_pages_by_priority: Some([1; 8]),
             repurposed_pages_by_priority: None,
@@ -444,6 +462,8 @@ mod tests {
             "lap_target_bytes",
             "lap_processed_bytes",
             "lap_guard_ends",
+            "kept_repeat_bytes",
+            "kept_repeat_total_bytes",
             "standby_pages_by_priority",
             "repurposed_pages_by_priority",
         ] {

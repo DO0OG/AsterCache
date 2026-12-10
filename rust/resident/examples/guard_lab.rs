@@ -179,6 +179,7 @@ fn main() {
         match_ranges: Vec::new(),
         match_ranges_problem: None,
         idle: Default::default(),
+        repeat: Default::default(),
         fingerprint: 0,
     };
     let roots: Vec<String> = paths.iter().filter_map(|p| std::path::Path::new(p).parent()).map(|d| normalize_path(&d.to_string_lossy())).collect();

@@ -739,6 +739,7 @@ mod tests {
             match_ranges: Vec::new(),
             match_ranges_problem: None,
             idle: Default::default(),
+            repeat: Default::default(),
             fingerprint: 0,
         }
     }
